@@ -8,7 +8,6 @@ import pytest
 from continuum_agent import (
     AgentSDK,
     Completion,
-    ContextBudgetExceeded,
     ConversationBusy,
     PendingRun,
     RecoveryRequired,
@@ -196,15 +195,29 @@ async def test_second_runner_same_conversation_is_rejected(config):
         await task
 
 
-async def test_giant_initial_request_fails_without_dropping_text(config):
+async def test_giant_initial_request_pauses_without_dropping_text(config):
+    """An input that cannot be decomposed must pause, not fail, and keep its text.
+
+    There is no smaller representation of a single user message: truncating it would
+    silently discard the request, and summarizing it would summarize the task itself.
+    The correct outcome is an actionable pause that names the limiting component, with
+    the transcript intact and no model call made.
+    """
     config = config.model_copy(update={"agent": config.agent.model_copy(update={"context_window": 5000})})
     text = "unabridged " * 10000
     model = ScriptedModel([])
     async with sdk_for(config, model) as sdk:
-        with pytest.raises(ContextBudgetExceeded):
-            await sdk.run("c", text)
+        result = await sdk.run("c", text)
+        assert result.status == "paused"
+        assert result.reason == "context_configuration_required"
         assert (await sdk.store.read_messages("c"))[0].content == text
         assert model.calls == [] and sdk.index.points == {}
+        events = [event async for event in sdk.events("c", follow=False)]
+        paused = [event for event in events if event.kind == "paused"]
+        assert paused and paused[-1].data["reason"] == "context_configuration_required"
+        assert paused[-1].data["limiting_component"] in {
+            "system_prompt_and_tools", "retained_messages", "summary"}
+        assert paused[-1].data["component_tokens"]["retained_messages"] > 0
 
 
 async def test_autonomous_compaction_full_round_trip(config):

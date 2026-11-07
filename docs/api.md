@@ -35,6 +35,33 @@ forever, and the reason names the cause:
 | --- | --- | --- |
 | `model_stalled` | `max_stalled_responses` consecutive empty `stop` responses | inspect the endpoint; a hosted glitch usually clears on retry |
 | `output_budget_exhausted` | `max_truncated_responses` consecutive `length` finishes that reported spending the whole output budget with no content and no tool calls | raise `max_output_tokens` (or lower the model's reasoning effort); retrying the same budget cannot succeed |
+| `context_configuration_required` | no projection fits even after compaction, preview reduction and summary refinement | raise the window, shorten the system prompt, or reduce `max_tool_context_chars`; the event names the limiting component |
+
+### Context overflow recovery
+
+The configured `context_window` is a claim. When the endpoint rejects a request, the SDK
+learns a smaller effective target for that **endpoint profile** (base URL, model,
+tokenizer, chat template) and for that **request kind** (agent or summary), then retries
+a materially smaller projection, counting both input and reserved output. Attempts are
+bounded and floored. Successful small requests preserve the learned ceiling and preview;
+they do not prove that a larger request will fit. The learning expires after the configured
+memory interval. The initial request retains its configured output reservation.
+
+| Behaviour | Guarantee |
+| --- | --- |
+| provider error shapes | `code`, `type`, a nested detail code, and a narrow context-length message pattern all enter the same path; other 4xx keep their own handling and no response body is echoed |
+| summary requests | budgeted independently, so a summary that overflows shrinks without resizing the agent request |
+| refinement | after a proactive compaction the summary can be rebuilt at the same boundary under a smaller budget, compare-and-swap checked against the current summary identity |
+| rejected requests | consume nothing: no result acknowledgement is ever committed for a prompt the model did not see |
+| tool effects | never re-executed by recovery |
+| pause | `context_configuration_required`, with the measured `component_tokens`, the effective window and the recovery state |
+
+A learned target is persisted per conversation in `context_checkpoints` and is ignored
+once its last overflow observation is older than `context_recovery_memory_seconds`
+(default one hour), including in a long-lived SDK instance. Capacity is deployment state
+that can be corrected on the server. Custom token counters may expose a stable
+`context_profile` string identifying their tokenizer and template configuration; the
+bundled Hugging Face counter provides one automatically.
 
 A host call made while this instance's own background scheduler is driving the same
 conversation waits for that automatic resume instead of raising — but only for
@@ -74,6 +101,16 @@ await sdk.reconfigure_history_search("batch-job-42", True)
 A runtime allowlist enforces the same surface: if history is off and a model still
 emits a `search_history` call, it is answered with a normal "not available" tool
 result and nothing is indexed or read.
+
+Two guarantees are separate and the SDK keeps them separate in its wording:
+
+* **Permanent retention.** Every message row stays in the SQL transcript, whether or not
+  the conversation indexes it. Disabling search never deletes, truncates, or evicts
+  original content, and `read_history`-style pointers in prompts name the permanent row.
+* **Model-side retrieval.** Only an *enabled* conversation is offered the tools that can
+  reach it. A truncated preview in a disabled conversation therefore says the row is
+  retained by the host and suggests re-running the command, instead of instructing the
+  model to call a tool it does not have.
 
 Tool callbacks have the signature:
 

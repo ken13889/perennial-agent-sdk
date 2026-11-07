@@ -12,9 +12,15 @@ from continuum_agent import schema as s
 from continuum_agent.store import Store
 from continuum_agent.types import Completion
 from tests.integration.test_live_services import live as live
+from tests.test_context_hardening import verify_v7_migration
 from tests.test_fix2_regressions import registered
 
 pytestmark = pytest.mark.integration
+
+
+async def test_postgres_v6_migration_allows_same_boundary_refinement(live):
+    config, store, _, _ = live
+    await verify_v7_migration(store, config.memory.collection + "-refinement")
 
 
 async def test_postgres_supervised_claim_has_one_winner_under_overlap(live):

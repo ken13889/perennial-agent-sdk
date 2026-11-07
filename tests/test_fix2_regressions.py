@@ -189,8 +189,12 @@ async def test_settlement_failure_releases_waiter_and_heartbeat(config, monkeypa
 
 
 async def test_sdk_cancels_the_actual_reference_adapter(config):
+    # The terminate grace must stay inside the supervisor's cancel-confirmation window
+    # (default 5s) but be generous enough that a loaded machine cannot time it out: this
+    # test asserts how an adapter *classifies* a confirmed termination, not how fast it
+    # happens.
     adapter = SubprocessAdapter([sys.executable, "-c", "import time; time.sleep(30)"],
-                                 terminate_grace_seconds=0.5)
+                                 terminate_grace_seconds=2.0)
     model = ScriptedModel([tool_completion("job", {"execution_mode": "background"}),
                            Completion("draft")])
     async with sdk_for(async_config(config, default_delivery="manual"), model,

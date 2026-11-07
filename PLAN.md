@@ -1,7 +1,11 @@
+Current implementation note: schema v7 permits immutable summary refinements at the same
+boundary. Context recovery retains learned previews across successes/restarts and retries
+only when the total input/output request shrinks. See docs/operations.md for migration.
+
 # Implementation plan: supervised tool and skill execution
 
 Status: implemented, opt-in (`SDKConfig.async_tools.enabled=False` by default).
-Schema version: **5**. Updated: 2026-11-07.
+Schema version: **6**. Updated: 2026-11-07.
 
 The second-audit remediation adds durable consuming-request coverage, permanent
 result archives anchored in the execution journal, fenced SQL lifecycle operations,
@@ -14,6 +18,13 @@ BM25 and embedding work entirely and is then never offered `search_history` /
 `read_history`. The migration backfills `TRUE`, so existing conversations keep the
 behaviour they had. All steps are additive and re-runnable; run
 `python -m continuum_agent.manage migrate` before deploying.
+
+v6 adds `context_checkpoints`: the effective request capacity a conversation learned
+from real endpoint rejections, per endpoint profile and request kind, with the estimate,
+the reserved output, the summary identity and boundary, and the provider usage behind
+the last decision. It is purely additive (a new table, no backfill) and stores no prompt
+text. See `docs/architecture.md` ("Context recovery") and `docs/api.md` ("Context overflow
+recovery"); the finding-by-finding remediation is `plan_fix3.md`.
 
 Before deploying v4, stop older workers and run `python -m continuum_agent.manage migrate`.
 The v3-to-v4 migration conservatively invalidates legacy retrieval/archival eligibility

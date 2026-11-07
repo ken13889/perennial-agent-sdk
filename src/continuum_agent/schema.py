@@ -1,10 +1,14 @@
-"""Schema version 5. All IDs exposed to the model are conversation-local integers.
+"""Schema version 6. All IDs exposed to the model are conversation-local integers.
 
 Version 2 added supervised tool execution (job records, delivery ranges, a durable
 completion outbox, per-conversation pending work). Version 5 adds the per-conversation
 `history_search` toggle: a conversation that opts out never indexes its history and is
 never offered the history tools, which removes the BM25/embedding cost from its
-compaction path. Every step is additive, so older databases upgrade in place.
+compaction path. Version 6 adds `context_checkpoints`: the effective capacity a
+conversation learned from real endpoint rejections, plus the request/usage metadata
+needed to rebuild a recovery decision after a restart. The immutable transcript stays the
+source of truth; a checkpoint stores no prompt text. Every step is additive, so older
+databases upgrade in place.
 """
 from sqlalchemy import (
     JSON,
@@ -23,7 +27,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 7
 metadata = MetaData()
 versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
 conversations = Table(
@@ -109,7 +113,6 @@ summaries = Table(
     Column("attempt_id", ForeignKey("summary_attempts.id"), nullable=False),
     Column("text", Text, nullable=False),
     Column("created_at", Float, nullable=False),
-    UniqueConstraint("conversation_id", "through_id", name="uq_summary_boundary"),
 )
 tool_executions = Table(
     "tool_executions", metadata,
@@ -315,4 +318,25 @@ model_requests = Table(
     Column("coverage", JSON, nullable=False),
     Column("response_message_id", BigInteger),
     Column("created_at", Float, nullable=False),
+)
+
+# Learned request capacity, per conversation, endpoint profile and request kind. The
+# configured window is a claim; this row is what actual rejections taught the runtime.
+# It deliberately stores no prompt text: the transcript and `model_requests` already own
+# that, and copying every prompt into another unbounded table would be a new retention
+# problem rather than a recovery feature.
+context_checkpoints = Table(
+    "context_checkpoints", metadata,
+    Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
+    Column("profile_key", String(32), primary_key=True),
+    Column("kind", String(16), primary_key=True),
+    Column("window", Integer, nullable=False),
+    Column("overflowed", Boolean, nullable=False, default=False),
+    Column("observations", Integer, nullable=False, default=0),
+    Column("estimated_input", Integer, nullable=False, default=0),
+    Column("requested_output", Integer, nullable=False, default=0),
+    Column("summary_id", String(36)),
+    Column("summary_through", BigInteger, nullable=False, default=0),
+    Column("usage", JSON, nullable=False),
+    Column("updated_at", Float, nullable=False),
 )

@@ -454,8 +454,12 @@ class ExecutionSupervisor:
                 return None
             running.cancel_forwarded = True
             try:
+                # Give the adapter a real window to confirm termination. An implicit
+                # one-second cap made any backend with a longer terminate grace report
+                # `uncertain` for a cancellation it had actually completed, which is the
+                # opposite of the honesty this path exists to provide.
                 status = await bounded(cancel(running.operation),
-                    max(0.05, min(1.0, self.config.shutdown_grace_seconds)))
+                    max(0.05, self.config.cancel_confirm_seconds))
                 if status is not None and status.state in OUTCOME_STATES:
                     running.cancel_outcome = self._adapter_outcome(status)
             except asyncio.CancelledError:

@@ -7,21 +7,20 @@ offered tools that read an index nobody builds.
 """
 from __future__ import annotations
 
-
 import pytest
+from pydantic import Field
 from sqlalchemy import select
 
-from continuum_agent import schema as s
 from continuum_agent import (
     AgentSDK,
     Completion,
 )
+from continuum_agent import schema as s
 from continuum_agent.compaction import Compactor
 from continuum_agent.errors import ConfigurationError
 from continuum_agent.events import EventBus
 from continuum_agent.store import Store
 from continuum_agent.tools import Arguments
-from pydantic import Field
 from tests.helpers import (
     FakeEmbedder,
     FakeIndex,
@@ -198,7 +197,8 @@ async def test_disabled_summarizer_is_told_the_summary_is_the_only_record(store,
     await compactor.compact(lease, await store.conversation("c"), original, None, run["id"],
                             history_search=False)
     system = model.calls[0]["messages"][0]["content"]
-    assert "replaces the transcript completely" in system
+    assert "Earlier transcript rows remain retained" in system
+    assert "no history tools" in system
     assert "exact file paths" in system
 
 
@@ -226,7 +226,10 @@ async def test_migration_backfills_existing_conversations_to_enabled(tmp_path):
         # way a database that predates this feature actually looks.
         def rewind(conn):
             conn.exec_driver_sql("ALTER TABLE conversations DROP COLUMN history_search")
-            conn.exec_driver_sql("DELETE FROM schema_versions WHERE version = 5")
+            # Every version stamp at or above the feature must go: the current schema is
+            # newer than v5, and a leftover stamp would make `migrate` think there is
+            # nothing left to do.
+            conn.exec_driver_sql("DELETE FROM schema_versions WHERE version >= 5")
             conn.exec_driver_sql("INSERT INTO schema_versions (version) VALUES (4)")
         await store.call(rewind)
         await store.call(lambda conn: conn.exec_driver_sql(

@@ -36,7 +36,21 @@ class ProviderError(AgentError):
 
 
 class ProviderContextOverflow(ProviderError):
-    pass
+    """The endpoint rejected the request because the context did not fit.
+
+    ``limit_tokens`` is the capacity the provider *stated*, when it stated one. It is
+    advisory: a provider may report a limit that is not the number it enforces. Recovery
+    therefore treats it as an upper bound on a geometric decrease, never as a measurement.
+    ``requested_tokens`` is the size this SDK believed it was sending, so the recovery
+    decision can be explained from the event stream alone.
+    """
+
+    def __init__(self, message: str, *, status_code: int | None = None,
+                 limit_tokens: int | None = None,
+                 requested_tokens: int | None = None) -> None:
+        super().__init__(message, status_code=status_code)
+        self.limit_tokens = limit_tokens
+        self.requested_tokens = requested_tokens
 
 
 class IndexUnavailable(AgentError):

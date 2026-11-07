@@ -22,6 +22,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
+from sqlalchemy.schema import CreateTable
 
 from . import schema as s
 from .config import AsyncToolConfig, DatabaseConfig
@@ -42,6 +43,9 @@ T = TypeVar("T")
 # Single source of truth. Two copies of this constant drifted once already, which made a
 # freshly created database report the previous version to `check_schema`.
 SCHEMA_VERSION = s.SCHEMA_VERSION
+# Distinguishes "the caller did not supply a CAS target" from an explicit ``None``, which
+# is a meaningful target (the first summary in a conversation).
+_UNSET: Any = object()
 
 
 class Store:
@@ -140,6 +144,8 @@ class Store:
                 # whose version stamp was lost still needs the additive steps. Every one
                 # of them is guarded by an existence check, so this is safe to re-run.
                 self._migrate_v5(conn)
+                self._migrate_v6(conn)
+                self._migrate_v7(conn)
                 conn.execute(insert(s.versions).values(version=SCHEMA_VERSION))
                 return
             # Each step is additive and re-runnable, so an interrupted migration is safe.
@@ -158,6 +164,14 @@ class Store:
             if current < 5:
                 self._migrate_v5(conn)
                 conn.execute(insert(s.versions).values(version=5))
+                current = 5
+            if current < 6:
+                self._migrate_v6(conn)
+                conn.execute(insert(s.versions).values(version=6))
+                current = 6
+            if current < 7:
+                self._migrate_v7(conn)
+                conn.execute(insert(s.versions).values(version=7))
         await self.call(operation)
 
     def _migrate_v3(self, conn: Connection) -> None:
@@ -222,6 +236,38 @@ class Store:
                     f"ALTER TABLE conversations ADD COLUMN history_search "
                     f"BOOLEAN NOT NULL DEFAULT {default}")
         s.metadata.create_all(conn, checkfirst=True)
+
+    def _migrate_v6(self, conn: Connection) -> None:
+        """v5 -> v6: learned context capacity checkpoints.
+
+        Purely additive: a new table with no backfill. An existing conversation simply
+        has no learned target yet, which is exactly the pre-existing behaviour.
+        """
+        s.metadata.create_all(conn, checkfirst=True)
+
+    def _migrate_v7(self, conn: Connection) -> None:
+        """Permit immutable summary refinements at an already-covered boundary.
+
+        SQLite cannot drop a table constraint, so copy the summary rows into the
+        current definition inside the migration transaction. Nothing references this
+        table through a foreign key; transcript cursors store stable summary IDs.
+        PostgreSQL can remove the constraint directly. Re-running is harmless.
+        """
+        constraints = inspect(conn).get_unique_constraints("summaries")
+        if not any(set(item["column_names"]) == {"conversation_id", "through_id"}
+                   for item in constraints):
+            return
+        if not self.sqlite:
+            conn.exec_driver_sql("ALTER TABLE summaries DROP CONSTRAINT uq_summary_boundary")
+            return
+        ddl = str(CreateTable(s.summaries).compile(dialect=conn.dialect))
+        conn.exec_driver_sql(ddl.replace("CREATE TABLE summaries (", "CREATE TABLE summaries_v7 (", 1))
+        columns = ", ".join(column.name for column in s.summaries.columns)
+        conn.exec_driver_sql(f"INSERT INTO summaries_v7 ({columns}) SELECT {columns} FROM summaries")
+        conn.exec_driver_sql("DROP TABLE summaries")
+        conn.exec_driver_sql("ALTER TABLE summaries_v7 RENAME TO summaries")
+        for index in s.summaries.indexes:
+            index.create(conn, checkfirst=True)
 
     async def check_schema(self) -> None:
         try:
@@ -545,12 +591,32 @@ class Store:
         return attempt_id
 
     async def commit_summary(self, lease: Lease, conversation_id: str, through_id: int, text: str,
-                             attempt_id: str, previous_id: str | None) -> str:
+                             attempt_id: str, previous_id: str | None, *,
+                             expected_id: str | None = _UNSET,
+                             allow_same_boundary: bool = False) -> str:
+        """Commit a summary and advance the conversation's summary cursor.
+
+        ``expected_id`` is the compare-and-swap target: the summary this commit replaces.
+        It defaults to ``previous_id`` (the chain link it will store), which is the normal
+        append case. Refinement at the *same* boundary passes the current summary as the
+        CAS target while linking the new summary to the current one's own predecessor, so
+        the chain stays acyclic and a stale writer cannot overwrite a newer refinement.
+
+        ``allow_same_boundary`` exists because a recovery summary may re-cover exactly the
+        prefix the current summary covers. Without it, the strictly advancing rule made
+        every post-compaction recovery impossible: the cursor had already moved, so no
+        legal boundary remained even though a better projection was available.
+        """
         summary_id = str(uuid4())
+        target = previous_id if expected_id is _UNSET else expected_id
         def operation(conn: Connection) -> None:
             self._assert_scope(conn, lease, conversation_id)
             conversation = conn.execute(select(s.conversations).where(s.conversations.c.id == conversation_id)).mappings().one()
-            if conversation["summary_id"] != previous_id or through_id <= conversation["summary_until"]:
+            if conversation["summary_id"] != target:
+                raise ProtocolError("Stale compaction boundary")
+            if through_id < conversation["summary_until"]:
+                raise ProtocolError("Stale compaction boundary")
+            if through_id == conversation["summary_until"] and not allow_same_boundary:
                 raise ProtocolError("Stale compaction boundary")
             if through_id >= conversation["next_message_id"]:
                 raise ProtocolError("Compaction boundary is outside the transcript")
@@ -559,6 +625,60 @@ class Store:
             conn.execute(update(s.conversations).where(s.conversations.c.id == conversation_id).values(summary_id=summary_id, summary_until=through_id))
         await self.call(operation)
         return summary_id
+
+    async def save_context_checkpoint(self, lease: Lease, conversation_id: str,
+                                      checkpoint: JSON) -> None:
+        """Persist the effective capacity this conversation learned, per profile and kind.
+
+        The row is a *decision record*, not a prompt copy: it holds the target window, the
+        estimate that produced the last request, the reserved output, the summary identity
+        and boundary. A restart can therefore rebuild the recovery state without replaying
+        the transcript, and an operator can explain why a conversation is compacting early.
+
+        The write is fenced by the conversation's run lease for the same reason summary
+        commits are: a stale runner must not raise another runner's learned ceiling after
+        that runner has already shrunk it.
+        """
+        row = {
+            "conversation_id": conversation_id,
+            "profile_key": str(checkpoint["profile_key"]),
+            "kind": str(checkpoint["kind"]),
+            "window": int(checkpoint["window"]),
+            "overflowed": bool(checkpoint.get("overflowed", False)),
+            "observations": int(checkpoint.get("observations", 0)),
+            "estimated_input": int(checkpoint.get("estimated_input", 0)),
+            "requested_output": int(checkpoint.get("requested_output", 0)),
+            "summary_id": checkpoint.get("summary_id"),
+            "summary_through": int(checkpoint.get("summary_through", 0)),
+            "usage": dict(checkpoint.get("usage") or {}),
+        }
+        def operation(conn: Connection) -> None:
+            self._assert_scope(conn, lease, conversation_id)
+            row["updated_at"] = self._now(conn)
+            conn.execute(delete(s.context_checkpoints).where(
+                s.context_checkpoints.c.conversation_id == conversation_id,
+                s.context_checkpoints.c.profile_key == row["profile_key"],
+                s.context_checkpoints.c.kind == row["kind"],
+            ))
+            conn.execute(insert(s.context_checkpoints).values(**row))
+        await self.call(operation)
+
+    async def load_context_checkpoints(self, conversation_id: str, *,
+                                       older_than_seconds: float | None = None) -> list[JSON]:
+        """Learned capacity rows for a conversation, optionally ignoring stale ones.
+
+        Capacity is deployment state that can be corrected on the server, so a checkpoint
+        is allowed to expire. Expired rows are still returned by the unfiltered call so an
+        operational view can report what was learned and when.
+        """
+        def operation(conn: Connection) -> list[JSON]:
+            query = select(s.context_checkpoints).where(
+                s.context_checkpoints.c.conversation_id == conversation_id)
+            if older_than_seconds is not None:
+                query = query.where(
+                    s.context_checkpoints.c.updated_at >= self._now(conn) - older_than_seconds)
+            return [dict(r) for r in conn.execute(query).mappings()]
+        return await self.call(operation, write=False)
 
     async def stage_chunks(self, lease: Lease, conversation_id: str, items: list[Chunk], retain: int) -> None:
         def operation(conn: Connection) -> None:
@@ -1980,6 +2100,21 @@ class Store:
                 coverage=coverage, created_at=self._now(conn)))
             return request_id
         return await self.call(operation)
+
+    async def discard_model_request(self, request_id: str) -> None:
+        """Drop the intent record for a request the endpoint rejected.
+
+        A rejected request consumed nothing: the model never saw the prompt, so its
+        coverage must never be acknowledged. `record_completion` acknowledges coverage,
+        and it is only reached for an accepted response, but the row itself would
+        otherwise linger as an unattributed request. Deleting it only when no response is
+        linked keeps the invariant safe even if this is called defensively.
+        """
+        def operation(conn: Connection) -> None:
+            conn.execute(delete(s.model_requests).where(
+                s.model_requests.c.id == request_id,
+                s.model_requests.c.response_message_id.is_(None)))
+        await self.call(operation)
 
     async def materialize_job_archive(self, lease: Lease, conversation_id: str,
                                       job_id: str) -> int | None:

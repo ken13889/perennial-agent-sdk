@@ -101,6 +101,7 @@ from the transcript. The defaults are deliberately conservative:
 | `cleanup_batch_size` | 100 | bounded work per sweep |
 | `max_concurrent_resumes` | 4 | wakeups run per-conversation so one slow model call cannot stall the rest |
 | `heartbeat_seconds` | 5 | live job lease renewal and cross-process cancellation polling |
+| `cancel_confirm_seconds` | 5 | how long `adapter.cancel()` may take to confirm termination before the outcome is recorded `uncertain`; must be at least the adapter's own terminate grace |
 | `unread_grace_turns` | 2 | reminders allowed before a run pauses with unread results |
 
 Operational settings are readable from the environment (`ASYNC_*`) so the CLI and a
@@ -156,6 +157,33 @@ reason it cannot be archived yet — `not_retrieved`, `stale_retrieval`,
 disappears from both lists is a reporting bug, not a clean bill of health: the field
 that decides eligibility (`retrieved_at`) is NULL for a result nobody has read, and a
 NULL comparison is not a match.
+
+## Context-overflow operations
+
+A rejection that means "the context did not fit" is a deployment signal, not a bug in the
+conversation. The runtime answers it by learning a smaller effective window and retiring
+a retry budget, so the useful things to watch are:
+
+| Signal | Meaning | Action |
+| --- | --- | --- |
+| `context_overflow` events | the endpoint rejected a request | check `estimated_input` against `limit_tokens`; a large gap means the tokenizer under-counts for this endpoint |
+| `context_compaction_unavailable` | compaction could not happen (no boundary, or the summarizer failed) | inspect the paired `summarization_attempt_failed` event |
+| `context_checkpoint_failed` | the learned target could not be persisted | the database is unhealthy; recovery still works in-process |
+| `paused` with `context_configuration_required` | no projection fits | read `component_tokens` and `limiting_component` in the payload |
+| `context_checkpoints` rows | the effective window per profile and kind | expired overflow observations in `usage.recovery.learned_at` are ignored, even if successful requests recently updated the row |
+
+Recovery is bounded by construction: `context_recovery_attempts` (default 4) per request
+kind, a floor of `context_recovery_floor_tokens`/`context_recovery_min_input_tokens`, and
+a single summary refinement per request. A run cannot loop on rejections, and a rejected
+request consumes nothing: no job result is acknowledged for a prompt the model never saw.
+
+Two configuration mistakes are worth naming because they look like recovery failures:
+
+* setting `context_window` far above the endpoint's real capacity — legal, and now
+  recovered, but every conversation pays a rejection to learn it;
+* setting `max_output_tokens` close to the window — legal arithmetically, but it leaves
+  no room for a summary request, so compaction is reported as unavailable rather than
+  silently producing a summary that cannot be sent.
 
 ### What a job record can and cannot guarantee
 
@@ -250,3 +278,18 @@ requires the complete archive and published outbox event, and retains the journa
 lookup pointer. `jobs reconcile` reports queued rows as `recoverable`, not as dispatched;
 a live SDK with the matching registry performs the actual recovery. Status includes
 queued/running-only conversations, and scope is applied before reconciliation limits.
+
+
+## Upgrading summary refinement to schema v7
+
+Stop older workers and back up the database, then run
+`python -m continuum_agent.manage migrate` with the application's database configuration.
+Restart the updated workers after migration. Version 7 removes the unique summary-boundary
+constraint so immutable summary refinements can share a covered range. PostgreSQL drops
+the constraint; SQLite rebuilds only the summaries table in the migration transaction,
+preserving summary IDs, rows, foreign keys, and indexes. Existing transcript cursors and
+summary attempts remain intact. No production migration is performed by the test suite.
+
+The experimental `context_recovery_promote_after` / `AGENT_CONTEXT_PROMOTE_AFTER` setting
+has been removed: repeated small successes do not justify increasing a rejected budget.
+Use `context_recovery_memory_seconds` to control when learned limits expire.

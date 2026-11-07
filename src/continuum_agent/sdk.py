@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
 from collections.abc import AsyncIterator
@@ -11,8 +12,10 @@ from uuid import uuid4
 from .async_utils import bounded
 from .compaction import Compactor, render_context, select_boundary
 from .config import SDKConfig
+from .context import ContextBudgetPolicy, Projection, RequestProfile
 from .delivery import rendered_coverage, result_span
 from .errors import (
+    CompactionError,
     ConfigurationError,
     ContextBudgetExceeded,
     ConversationBusy,
@@ -81,6 +84,9 @@ HISTORY_TOOL_NAMES = frozenset({"search_history", "read_history"})
 # Runs that may be resumed automatically. Anything else (user input, recovery,
 # exhausted budgets) waits for the host.
 RESUMABLE_WAIT_REASONS = frozenset({"awaiting_background_jobs"})
+# Pause reasons produced by context recovery. They are deliberately *not* resumable: the
+# limit is a deployment property, so an automatic retry would repeat the same rejection.
+CONTEXT_PAUSE_REASONS = frozenset({"context_configuration_required"})
 
 
 def _reported_completion_tokens(usage: object) -> int | None:
@@ -192,8 +198,14 @@ class AgentSDK:
             schema for schema in self.tool_schemas
             if schema["function"]["name"] not in HISTORY_TOOL_NAMES
         ]
-        self._exposed = {schema["function"]["name"] for schema in self.tool_schemas}
-        self._exposed_without_history = self._exposed - HISTORY_TOOL_NAMES
+        # Immutable sets: a caller could otherwise mutate the registry's exposure through
+        # the accessor, and mypy (correctly) refuses to call a mutable set a frozenset.
+        self._exposed: frozenset[str] = frozenset(
+            schema["function"]["name"] for schema in self.tool_schemas)
+        self._exposed_without_history: frozenset[str] = self._exposed - HISTORY_TOOL_NAMES
+        # Effective request capacity, learned per endpoint profile and request kind. It is
+        # per conversation so one conversation's rejection cannot shrink another's.
+        self._budgets: dict[str, ContextBudgetPolicy] = {}
         self.compactor = Compactor(self.store, self.model, self.memory, self.counter, config.agent,
                                    self.events_bus, tool_schemas=self.tool_schemas,
                                    preserve_jobs=config.async_tools.enabled)
@@ -304,6 +316,7 @@ class AgentSDK:
         if self._owned_index:
             await stage(self.index.close())
         await stage(self.store.close())
+        self._budgets.clear()
         self._started = False
 
     def _require_started(self) -> None:
@@ -316,6 +329,81 @@ class AgentSDK:
 
     def _exposed_for(self, history_search: bool) -> frozenset[str]:
         return self._exposed if history_search else self._exposed_without_history
+
+    def _request_profile(self) -> RequestProfile:
+        """The identity a learned capacity belongs to.
+
+        Capacity is a property of the endpoint, the model, the tokenizer that produced the
+        estimate and the chat template that framed the request. Keying observations by all
+        four is what stops one model's rejection from shrinking another model's requests.
+        """
+        return RequestProfile(
+            endpoint=self.config.model.base_url,
+            model=self.config.model.model,
+            tokenizer=(f"{type(self.counter).__module__}.{type(self.counter).__qualname__}:"
+                       f"{getattr(self.counter, 'context_profile', '')}"),
+            template=hashlib.sha256(json_text({
+                "extra_body": self.config.model.extra_body,
+                "reasoning": self.config.agent.replay_reasoning_field,
+                "model_adapter": (f"{type(self.model).__module__}.{type(self.model).__qualname__}:"
+                                  f"{getattr(self.model, 'context_profile', '')}"),
+            }).encode()).hexdigest(),
+        )
+
+    async def _context_policy(self, conversation_id: str) -> ContextBudgetPolicy:
+        """The conversation's effective-capacity policy, seeded from its checkpoint.
+
+        A checkpoint older than ``context_recovery_memory_seconds`` is ignored: capacity
+        is deployment state that can be corrected on the server, and a permanently
+        remembered ceiling would punish a conversation for a fault that no longer exists.
+        """
+        policy = self._budgets.get(conversation_id)
+        if policy is not None:
+            return policy
+        policy = ContextBudgetPolicy(self.config.agent, self._request_profile())
+        try:
+            rows = await self.store.load_context_checkpoints(
+                conversation_id,
+                older_than_seconds=self.config.agent.context_recovery_memory_seconds)
+        except Exception:  # pragma: no cover - a broken checkpoint must not stop the run
+            rows = []
+        for row in rows:
+            if row["profile_key"] != policy.profile.key:
+                continue
+            try:
+                policy.seed(str(row["kind"]), window=int(row["window"]),
+                            overflowed=bool(row["overflowed"]),
+                            observations=int(row["observations"]), usage=dict(row.get("usage") or {}))
+            except (TypeError, ValueError):
+                # Advisory metadata must not make an otherwise readable transcript fail.
+                continue
+        # One SDK instance may serve an unbounded number of conversations, so the cache is
+        # bounded. Evicting a policy is always safe: it is rebuilt from the persisted
+        # checkpoint on the next access.
+        if len(self._budgets) >= 512:
+            self._budgets.pop(next(iter(self._budgets)))
+        self._budgets[conversation_id] = policy
+        return policy
+
+    async def _save_checkpoint(self, lease: Lease, conversation_id: str,
+                               policy: ContextBudgetPolicy, kind: str, *,
+                               estimated_input: int, requested_output: int,
+                               conversation: JSON | None = None) -> None:
+        """Persist what this conversation learned. Never fails a healthy run.
+
+        The checkpoint is durability metadata for the *next* process, not part of the
+        run's correctness, so a write failure is reported as an event instead of
+        destroying a run whose model call already succeeded.
+        """
+        try:
+            row = conversation or await self.store.conversation(conversation_id)
+            await self.store.save_context_checkpoint(lease, conversation_id, policy.snapshot(
+                kind, estimated_input=estimated_input, requested_output=requested_output,
+                summary_id=row.get("summary_id"), summary_through=int(row.get("summary_until") or 0)))
+        except Exception as exc:
+            with suppress(Exception):
+                await self.events_bus.emit(conversation_id, "context_checkpoint_failed",
+                                           {"error_type": type(exc).__name__})
 
     def _system_prompt(self, history_search: bool = True) -> str:
         names = [schema["function"]["name"] for schema in self._schemas_for(history_search)]
@@ -472,6 +560,9 @@ class AgentSDK:
                     return await self._result(run, reason="not_paused")
                 if (state or {}).get("waiting_reason") not in RESUMABLE_WAIT_REASONS:
                     return await self._result(run, reason="not_resumable")
+            # A different SDK process may have updated the learned target since this
+            # instance last owned the conversation. Reload it under the run lease.
+            self._budgets.pop(conversation_id, None)
             await self.store.set_run_status(lease, run["id"], "running")
             await self.events_bus.emit(conversation_id, "run_started_or_resumed", {"steps_so_far": run["steps"]}, run["id"], lease=lease, status="running")
             return await self._drive(lease, conversation_id, run, automatic=automatic)
@@ -635,49 +726,100 @@ class AgentSDK:
                         raw={"sdk_generated": "length_continuation"})
                     active = await self.store.read_messages(conversation_id, conversation["summary_until"] + 1)
             if base_steps + generated >= self.config.agent.max_steps:
-                if self.config.async_tools.enabled:
-                    # Keep the async waiting metadata consistent with the ordinary run
-                    # reason. A stale `awaiting_background_jobs` here would let the
-                    # scheduler auto-resume a run that had actually exhausted its budget.
-                    state = await self.store.run_async_state(run["id"])
-                    await self.store.set_run_waiting(
-                        lease, run["id"], reason="step_limit",
-                        required_jobs=list((state or {}).get("required_jobs") or []),
-                        draft_message_id=(state or {}).get("draft_message_id"),
-                    )
-                await self.store.set_run_status(lease, run["id"], "paused", reason="step_limit")
-                await self.events_bus.emit(conversation_id, "paused", {"reason": "step_limit"}, run["id"], lease=lease, status="paused")
-                return await self._result(await self.store.get_run(run["id"]))
-            summary = await self.store.get_summary(conversation["summary_id"])
-            prompt = render_context(conversation["system_prompt"], summary["text"] if summary else None, active, self.config.agent)
-            count = self.counter.count(prompt, schemas)
+                return await self._pause_step_limit(lease, conversation_id, run["id"])
+
+            # Effective capacity: the configured window is a claim, so this policy may
+            # already hold a smaller target learned from a real rejection. One policy per
+            # conversation and per request kind, so a summary request's failure never
+            # silently resizes an agent request (or another conversation's).
+            budget = await self._context_policy(conversation_id)
             compacted = False
-            if count >= int(self.config.agent.input_budget * self.config.agent.compaction_ratio) and select_boundary(active) is not None:
-                await self.compactor.compact(lease, conversation, active, summary, run["id"],
-                                             history_search=history_search, tool_schemas=schemas)
-                compacted = True
-                conversation = await self.store.conversation(conversation_id)
-                active = await self.store.read_messages(conversation_id, conversation["summary_until"] + 1)
-                summary = await self.store.get_summary(conversation["summary_id"])
-                prompt = render_context(conversation["system_prompt"], summary["text"] if summary else None, active, self.config.agent)
-                count = self.counter.count(prompt, schemas)
-            if count > self.config.agent.input_budget:
-                raise ContextBudgetExceeded("Current user request/retained round plus instructions exceeds input budget; use a larger window or smaller tool preview")
-            await self.events_bus.emit(conversation_id, "model_request", {"estimated_input_tokens": count, "invocation_step": generated + 1},
-                                       run["id"], lease=lease, status="model_call")
-            model_request_id = await self.store.prepare_model_request(
-                lease, conversation_id, run["id"],
-                rendered_coverage(active, self.config.agent.max_tool_context_chars))
-            try:
-                completion = await self.model.complete(prompt, tools=schemas, max_output_tokens=self.config.agent.max_output_tokens)
-            except ProviderContextOverflow:
-                if compacted or select_boundary(active) is None:
-                    raise
-                await self.compactor.compact(lease, conversation, active, summary, run["id"],
-                                             history_search=history_search, tool_schemas=schemas)
-                # Count this as a generation attempt to bound pathological endpoint failures.
-                generated += 1
-                continue
+            refined = False
+            overflow: ProviderContextOverflow | None = None
+            rejected_size = 0
+            while True:
+                if base_steps + generated >= self.config.agent.max_steps:
+                    return await self._pause_step_limit(lease, conversation_id, run["id"])
+                # ---- render (and compact/shrink) until the request fits ---------- #
+                while True:
+                    projection = budget.projection("agent")
+                    ceiling = projection.input_budget(self.config.agent.safety_tokens)
+                    summary = await self.store.get_summary(conversation["summary_id"])
+                    prompt = render_context(conversation["system_prompt"],
+                                            summary["text"] if summary else None, active,
+                                            self.config.agent, history_search=history_search,
+                                            max_tool_chars=projection.max_tool_context_chars)
+                    count = self.counter.count(prompt, schemas)
+                    boundary = select_boundary(active)
+                    needs_smaller = (overflow is not None
+                                     and count + projection.max_output_tokens >= rejected_size)
+                    pressing = (count > ceiling
+                                or (count >= int(ceiling * self.config.agent.compaction_ratio)
+                                    and boundary is not None))
+                    if (pressing or overflow is not None) and not compacted and boundary is not None:
+                        compacted = True
+                        if await self._compact_context(
+                                lease, conversation_id, run["id"], conversation, active,
+                                budget, schemas=schemas, history_search=history_search):
+                            conversation, active = await self._reload(conversation_id)
+                            continue
+                    if count > ceiling or needs_smaller:
+                        # Shrinking the projection is the only lever that does not change
+                        # the transcript, so it is tried before pausing. It must be a
+                        # *material* change: retrying a byte-identical request that the
+                        # endpoint already rejected just burns a call.
+                        smaller = budget.on_overflow(
+                            "agent", limit_tokens=(overflow.limit_tokens if overflow else None),
+                            requested_tokens=count)
+                        if smaller is not None:
+                            continue
+                        if not refined and await self._compact_context(
+                                lease, conversation_id, run["id"], conversation, active,
+                                budget, schemas=schemas, history_search=history_search,
+                                recover=True):
+                            # Refinement changes the handoff without replenishing the
+                            # request's bounded retry allowance.
+                            refined = True
+                            conversation, active = await self._reload(conversation_id)
+                            continue
+                        return await self._pause_context(
+                            lease, conversation_id, run["id"],
+                            detail=self._context_detail(
+                                conversation, active, summary, schemas, budget.projection("agent"), budget,
+                                history_search=history_search))
+                    overflow = None
+                    break
+                if base_steps + generated >= self.config.agent.max_steps:
+                    return await self._pause_step_limit(lease, conversation_id, run["id"])
+                await self.events_bus.emit(conversation_id, "model_request", {
+                    "estimated_input_tokens": count, "invocation_step": generated + 1,
+                    "projection": projection.as_event(),
+                }, run["id"], lease=lease, status="model_call")
+                model_request_id = await self.store.prepare_model_request(
+                    lease, conversation_id, run["id"],
+                    rendered_coverage(active, projection.max_tool_context_chars))
+                try:
+                    completion = await self.model.complete(prompt, tools=schemas, max_output_tokens=projection.max_output_tokens)
+                except ProviderContextOverflow as exc:
+                    # A rejected request consumed nothing: the coverage row is dropped so
+                    # no job result is ever acknowledged for a prompt the model never saw.
+                    await self.store.discard_model_request(model_request_id)
+                    await self.events_bus.emit(conversation_id, "context_overflow", {
+                        "estimated_input": count, "limit_tokens": exc.limit_tokens,
+                        "projection": projection.as_event(),
+                    }, run["id"], lease=lease)
+                    budget.on_overflow("agent", limit_tokens=exc.limit_tokens,
+                                       requested_tokens=count)
+                    await self._save_checkpoint(
+                        lease, conversation_id, budget, "agent", estimated_input=count,
+                        requested_output=projection.max_output_tokens, conversation=conversation)
+                    rejected_size = count + projection.max_output_tokens
+                    overflow = exc
+                    # Count the rejected attempt against the step budget: a run that only
+                    # produces rejections must not be unbounded.
+                    generated += 1
+                    continue
+                break
             if completion.finish_reason not in {"stop", "tool_calls", "length"}:
                 raise ProtocolError("Unsupported/incomplete model finish reason")
             if completion.finish_reason == "tool_calls" and not completion.tool_calls:
@@ -691,6 +833,12 @@ class AgentSDK:
                         and not completion.tool_calls
                         and completion.finish_reason in {"stop", "length"})
             message = await self.store.record_completion(lease, conversation_id, run["id"], completion, request_id=model_request_id)
+            budget.on_success("agent", input_tokens=count,
+                              output_tokens=_reported_completion_tokens(completion.usage),
+                              provider_usage=completion.usage if isinstance(completion.usage, dict) else None)
+            await self._save_checkpoint(
+                lease, conversation_id, budget, "agent", estimated_input=count,
+                requested_output=projection.max_output_tokens, conversation=conversation)
             generated += 1
 
             if unusable:
@@ -705,7 +853,7 @@ class AgentSDK:
                 # truncations, and burned eight identical generations when it did not.
                 spent = _reported_completion_tokens(completion.usage)
                 truncated = (completion.finish_reason == "length" and spent is not None
-                             and spent >= self.config.agent.max_output_tokens)
+                             and spent >= projection.max_output_tokens)
                 if truncated:
                     truncated_responses += 1
                     if truncated_responses >= self.config.agent.max_truncated_responses:
@@ -717,7 +865,7 @@ class AgentSDK:
                             reason="output_budget_exhausted",
                             event={"consecutive": truncated_responses,
                                    "cause": "output_budget",
-                                   "max_output_tokens": self.config.agent.max_output_tokens,
+                                   "max_output_tokens": projection.max_output_tokens,
                                    "completion_tokens": spent})
                 if stalled_responses >= self.config.agent.max_stalled_responses:
                     return await self._pause_stalled(
@@ -727,7 +875,7 @@ class AgentSDK:
                 if truncated:
                     reminder = (
                         "Your reply hit the "
-                        f"{self.config.agent.max_output_tokens}-token output limit before "
+                        f"{projection.max_output_tokens}-token output limit before "
                         "producing any text or tool call, so nothing of it was recorded. "
                         "Do not restate the plan: spend little on internal reasoning and "
                         "emit exactly one tool call in your next response."
@@ -762,6 +910,18 @@ class AgentSDK:
                     await self.store.finish_tool(lease, tool["key"], ToolResult(
                         "Tool was NOT executed: generation was truncated. Issue a complete tool request.", True))
 
+    async def _pause_step_limit(self, lease: Lease, conversation_id: str, run_id: str) -> RunResult:
+        if self.config.async_tools.enabled:
+            state = await self.store.run_async_state(run_id)
+            await self.store.set_run_waiting(
+                lease, run_id, reason="step_limit",
+                required_jobs=list((state or {}).get("required_jobs") or []),
+                draft_message_id=(state or {}).get("draft_message_id"))
+        await self.store.set_run_status(lease, run_id, "paused", reason="step_limit")
+        await self.events_bus.emit(conversation_id, "paused", {"reason": "step_limit"},
+                                   run_id, lease=lease, status="paused")
+        return await self._result(await self.store.get_run(run_id))
+
     async def _pause_stalled(self, lease: Lease, conversation_id: str, run_id: str, *,
                              reason: str, event: JSON) -> RunResult:
         """Pause a run whose model keeps producing responses with nothing usable in them."""
@@ -769,6 +929,116 @@ class AgentSDK:
                                    lease=lease, status="paused")
         state = await self.store.run_async_state(run_id)
         await self.store.set_run_waiting(lease, run_id, reason=reason,
+            required_jobs=list((state or {}).get("required_jobs") or []))
+        await self.store.set_run_status(lease, run_id, "paused", reason=reason)
+        return await self._result(await self.store.get_run(run_id), reason=reason)
+
+    async def _reload(self, conversation_id: str) -> tuple[JSON, list[Message]]:
+        conversation = await self.store.conversation(conversation_id)
+        active = await self.store.read_messages(conversation_id, conversation["summary_until"] + 1)
+        return conversation, active
+
+    async def _compact_context(self, lease: Lease, conversation_id: str, run_id: str,
+                               conversation: JSON, active: list[Message],
+                               budget: ContextBudgetPolicy, *, schemas: list[JSON],
+                               history_search: bool, recover: bool = False) -> bool:
+        """Compact (or refine) the handoff, shrinking the *summary* budget on rejection.
+
+        The summary request is budgeted independently: it carries its own instructions,
+        its own output reservation and no tool schemas in simple mode. Treating "the agent
+        request fits" as proof that "the summary request fits" was the original defect —
+        recovery compacted, the summary overflowed, and the run died.
+
+        Returns False when no compaction is possible right now (no boundary, or the
+        summarizer failed). That is not fatal: the caller still has the projection lever,
+        and the transcript is untouched either way.
+        """
+        for _ in range(self.config.agent.context_recovery_attempts + 1):
+            projection = budget.projection("summary")
+            summary = await self.store.get_summary(conversation["summary_id"])
+            try:
+                info = await self.compactor.compact(
+                    lease, conversation, active, summary, run_id,
+                    history_search=history_search, tool_schemas=schemas,
+                    projection=projection,
+                    input_budget=budget.projection("agent").input_budget(
+                        self.config.agent.safety_tokens),
+                    allow_refine=recover, agent_projection=budget.projection("agent"))
+            except ProviderContextOverflow as exc:
+                smaller = budget.on_overflow("summary", limit_tokens=exc.limit_tokens,
+                                             requested_tokens=projection.window)
+                await self._save_checkpoint(lease, conversation_id, budget, "summary",
+                    estimated_input=0, requested_output=projection.max_output_tokens)
+                if smaller is None:
+                    return False
+                continue
+            except (ContextBudgetExceeded, CompactionError) as exc:
+                await self.events_bus.emit(
+                    conversation_id, "context_compaction_unavailable",
+                    {"error_type": type(exc).__name__, "recover": recover},
+                    run_id, lease=lease)
+                return False
+            after = int(info.get("summary_input_tokens") or 0)
+            usage = info.get("usage")
+            budget.on_success("summary", input_tokens=after,
+                              provider_usage=usage if isinstance(usage, dict) else None)
+            await self._save_checkpoint(lease, conversation_id, budget, "summary",
+                                        estimated_input=after,
+                                        requested_output=projection.max_output_tokens)
+            return True
+        return False
+
+    def _context_detail(self, conversation: JSON, active: list[Message],
+                        summary: JSON | None, schemas: list[JSON],
+                        projection: Projection, budget: ContextBudgetPolicy,
+                        *, history_search: bool) -> JSON:
+        """Name the component that makes the request irreducible.
+
+        A pause that only says "context does not fit" forces the host to guess whether to
+        raise the window, shorten the system prompt, drop a tool, or split the request.
+        Measuring the three components answers that question directly, and they are
+        measured with the same renderer and counter the request itself used.
+        """
+        config = self.config.agent
+        system = self.counter.count(
+            [{"role": "system", "content": conversation["system_prompt"]}], schemas)
+        handoff = 0
+        if summary:
+            handoff = self.counter.count(
+                [{"role": "user", "content": "<conversation-summary>\n"
+                  + summary["text"] + "\n</conversation-summary>"}], [])
+        retained = self.counter.count(
+            [message.wire(max_tool_chars=projection.max_tool_context_chars,
+                          history_search=history_search)
+             for message in active if not message.raw.get("context_hidden")], [])
+        components = {"system_prompt_and_tools": system, "summary": handoff,
+                      "retained_messages": retained}
+        return {
+            "limiting_component": max(components, key=lambda name: components[name]),
+            "component_tokens": components,
+            "effective_window": projection.window,
+            "configured_window": config.context_window,
+            "input_budget": projection.input_budget(config.safety_tokens),
+            "max_output_tokens": projection.max_output_tokens,
+            "max_tool_context_chars": projection.max_tool_context_chars,
+            "recovery_state": budget.describe(),
+        }
+
+    async def _pause_context(self, lease: Lease, conversation_id: str, run_id: str, *,
+                             detail: JSON) -> RunResult:
+        """Pause for the host when no smaller projection can fit the request.
+
+        This is deliberately *not* auto-resumable and not a failure: the transcript, the
+        summary and every tool outcome are intact, and the host's action (a larger window,
+        a smaller tool preview, a shorter system prompt) is named in the event payload.
+        """
+        reason = "context_configuration_required"
+        await self.events_bus.emit(conversation_id, "paused",
+                                   {"reason": reason, **detail}, run_id,
+                                   lease=lease, status="paused")
+        state = await self.store.run_async_state(run_id)
+        await self.store.set_run_waiting(
+            lease, run_id, reason=reason,
             required_jobs=list((state or {}).get("required_jobs") or []))
         await self.store.set_run_status(lease, run_id, "paused", reason=reason)
         return await self._result(await self.store.get_run(run_id), reason=reason)
@@ -1201,12 +1471,29 @@ class AgentSDK:
 
     async def _deliver_automatic(self, lease: Lease, conversation_id: str, run_id: str,
                                  pending: list[JSON]) -> int:
-        """Fit a batch against the actual prompt budget before materializing it."""
+        """Fit a batch against the actual prompt budget before materializing it.
+
+        This path builds a prompt, counts it and can trigger compaction, so it must use
+        exactly the same conversation policy as the main loop. It previously counted
+        against the SDK-wide tool list and compacted without the history flag, so a
+        conversation that had opted out of history search still paid for indexing and was
+        handed a summary promising a retrieval tool it does not have.
+        """
         conversation = await self.store.conversation(conversation_id)
+        history_search = bool(conversation.get("history_search", True))
+        schemas = self._schemas_for(history_search)
+        budget = await self._context_policy(conversation_id)
+        projection = budget.projection("agent")
         active = await self.store.read_messages(conversation_id, conversation["summary_until"] + 1)
         summary = await self.store.get_summary(conversation["summary_id"])
-        prompt = render_context(conversation["system_prompt"], summary["text"] if summary else None,
-                                active, self.config.agent)
+
+        def rendered(messages: list[Message], handoff: JSON | None,
+                     chars: int) -> list[JSON]:
+            return render_context(conversation["system_prompt"],
+                                  handoff["text"] if handoff else None, messages,
+                                  self.config.agent, history_search=history_search,
+                                  max_tool_chars=chars)
+        prompt = rendered(active, summary, projection.max_tool_context_chars)
         selected = pending[:4]
         per_job = self.config.async_tools.result_preview_chars // max(1, len(selected))
         compacted = False
@@ -1240,9 +1527,9 @@ class AgentSDK:
             raw = {"sdk_generated": "background_job_result",
                    "job_ids": [j["id"] for j in selected], "result_spans": spans}
             preview = Message(conversation_id, 0, "user", text, raw=raw)
-            fits = (len(text) <= self.config.agent.max_tool_context_chars and
-                    self.counter.count(prompt + [preview.wire()], self.tool_schemas)
-                    <= self.config.agent.input_budget)
+            fits = (len(text) <= projection.max_tool_context_chars and
+                    self.counter.count(prompt + [preview.wire(history_search=history_search)], schemas)
+                    <= projection.input_budget(self.config.agent.safety_tokens))
             if fits:
                 await self.store.append_delivery_message(lease, conversation_id, run_id=run_id,
                     content=text, raw=raw, deliveries=deliveries)
@@ -1252,13 +1539,16 @@ class AgentSDK:
             elif len(selected) > 1:
                 selected = selected[:-1]
             elif not compacted and select_boundary(active) is not None:
-                await self.compactor.compact(lease, conversation, active, summary, run_id)
-                compacted = True
-                conversation = await self.store.conversation(conversation_id)
-                active = await self.store.read_messages(conversation_id, conversation["summary_until"] + 1)
-                summary = await self.store.get_summary(conversation["summary_id"])
-                prompt = render_context(conversation["system_prompt"], summary["text"] if summary else None,
-                                        active, self.config.agent)
+                if await self._compact_context(
+                        lease, conversation_id, run_id, conversation, active, budget,
+                        schemas=schemas, history_search=history_search):
+                    compacted = True
+                    conversation, active = await self._reload(conversation_id)
+                    summary = await self.store.get_summary(conversation["summary_id"])
+                    projection = budget.projection("agent")
+                    prompt = rendered(active, summary, projection.max_tool_context_chars)
+                    continue
+                return 0
             else:
                 return 0
         return 0

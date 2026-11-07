@@ -28,6 +28,11 @@ The SQL database is the source of truth:
 - `history_chunks`, `embedding_jobs`: the bounded index manifest, lexical outbox,
   and durable dense-vector job queue.
 - `leases`, `index_profiles`: concurrency fencing and shared configuration identity.
+- `context_checkpoints`: the effective request capacity a conversation learned from real
+  endpoint rejections, per endpoint profile and request kind, plus the estimate, the
+  reserved output, the summary identity and boundary, and the provider usage that
+  produced the last decision. It stores no prompt text: the transcript and
+  `model_requests` already own that.
 
 No SDK operation deletes original messages. Summary generation requests/responses
 are audit records, not fabricated assistant/user turns. Their raw reasoning is in
@@ -41,10 +46,50 @@ SQLite uses WAL, full synchronous commits, foreign keys, and serialized write
 transactions. SQLite is for a single-machine small deployment/test scenario;
 PostgreSQL is the supplied multi-process default.
 
+## Context recovery
+
+The configured `context_window` is a claim, not a measurement. It is validated only for
+internal arithmetic consistency, so a deployment can legitimately describe more capacity
+than the endpoint enforces. A rejection therefore has to *teach* the runtime:
+
+* `RequestProfile` identifies who is being learned — endpoint, model, tokenizer, chat
+  template. Capacity learned for one profile is never applied to another, and the probe
+  that proves it is part of the regression suite.
+* Capacity is tracked per request **kind**. A summary request carries its own
+  instructions, its own output reservation and (in simple mode) no tool schemas, so "the
+  agent request fits" is not evidence that the summary request fits. Treating them as one
+  budget is what made a compaction overflow immediately after the request it was meant to
+  relieve.
+* A recognised rejection decreases the effective window geometrically, bounded by
+  `context_recovery_attempts` and floored at a window that still leaves room for
+  instructions plus a minimal output reservation. A provider-stated limit is used as an
+  upper bound on that decrease, never as an exact capacity.
+* A success is a lower bound, not permission to exceed a learned ceiling. Both the
+  ceiling and reduced preview survive successful calls and restart. Their last overflow
+  timestamp drives expiry; routine successful checkpoint writes do not extend that expiry.
+* A retry must be *materially* smaller. If shrinking the projection does not reduce the
+  total input-plus-output reservation, no identical provider retry is sent, because resending
+  a byte-identical request that was just rejected can only burn a call.
+* When every lever is spent the run pauses with `context_configuration_required` and an
+  event payload naming the limiting component (`system_prompt_and_tools`, `summary`, or
+  `retained_messages`) with its measured size. That pause is deliberately not
+  auto-resumable: the limit is deployment state, and an automatic retry would repeat it.
+
+The levers, in order: compact (or **refine** the existing summary at the same boundary,
+which the previous strictly-advancing cursor made impossible), shrink the rendered tool
+preview, then pause. Refinement keeps the prior summary and the immutable transcript, and
+uses compare-and-swap on the summary identity so a stale writer cannot overwrite it.
+
+Recovery never re-executes a tool, and a rejected request never acknowledges a result:
+coverage is committed by `record_completion`, which is only reached for an accepted
+response, and the intent row for a rejected request is discarded.
+
 ## Foreground compaction transaction sequence
 
-1. Count the system prompt, previous handoff, active messages, and four schemas.
-   Reserve generation output and safety tokens. At the threshold, pause generation.
+1. Resolve the conversation policy and count the system prompt, previous handoff,
+   active messages and the conversation's own schema list against the **effective**
+   budget (configured capacity reduced by anything a real rejection taught). Reserve
+   generation output and safety tokens. At the threshold, pause generation.
 2. Select a boundary that does not split any assistant/tool-result group. Preserve
    the latest complete current tool round or latest user turn.
 3. Construct deterministic overlapping chunks only for messages crossing the
@@ -62,6 +107,13 @@ Failure before the cursor commit leaves the original active history intact. A
 Qdrant outage blocks summary publication rather than promising inaccessible
 memory. Already indexed chunks may remain if summarization fails; originals are
 still authoritative. The critical path does not wait for dense embedding.
+
+**Explicit tradeoff.** Because step 4 precedes the summary commit, an index outage
+makes otherwise-local context recovery unavailable with history search enabled. That is
+deliberate: committing a summary whose archive is not ready would let the model be told to
+search history that cannot answer. Deployments that prefer inference availability over
+that retrieval guarantee must turn history search off for the affected conversations
+rather than weaken the guarantee for all of them.
 
 System instructions are never replaced by a model-generated summary. Tool output
 previews can be shortened in context, but stored results are complete and carry

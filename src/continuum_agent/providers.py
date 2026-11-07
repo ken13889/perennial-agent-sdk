@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import math
 import random
+import re
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -11,13 +15,91 @@ from .config import EmbeddingConfig, EndpointConfig
 from .errors import ProtocolError, ProviderContextOverflow, ProviderError
 from .types import JSON, Completion, json_text
 
+# A host-supplied classifier for provider error shapes this adapter does not know.
+# It must inspect the status code and parsed body only, and return ``None`` to defer to
+# the built-in rules. It must not log or echo the body: error payloads can contain the
+# prompt or credentials.
+ErrorNormalizer = Callable[[int, object], ProviderError | None]
+
+# Codes/type names that a provider uses for "the request did not fit". `type` is checked
+# as well as `code` because the same condition is reported in either field by different
+# OpenAI-compatible servers; recognising only one shape meant recovery never started and
+# an overflow surfaced as a generic ProviderError.
+CONTEXT_OVERFLOW_CODES = frozenset({
+    "context_length_exceeded",
+    "context_window_exceeded",
+    "model_context_window_exceeded",
+    "exceeded_context_length",
+})
+# Last-resort message match, deliberately narrow: it only fires for HTTP 400/413/422 and
+# only for phrases that name context length. It must never classify every bad request as
+# an overflow, because that would trigger a compaction loop on a malformed payload.
+_CONTEXT_MESSAGE = re.compile(
+    r"(?:maximum context length(?: is| of)?\s*\d+|"
+    r"context (?:length|window).{0,80}(?:exceed|too (?:long|large)|limit)|"
+    r"exceed.{0,80}context (?:length|window)|prompt (?:is )?too long|"
+    r"input (?:is )?too long|reduce the length of the (?:messages|prompt))",
+    re.IGNORECASE,
+)
+# Provider-reported capacity fields. Only integers are accepted: a provider that reports
+# a string or an object here is telling us nothing usable, and guessing is worse than
+# falling back to a geometric decrease.
+_LIMIT_FIELDS = ("context_window", "context_length", "limit", "max_context_tokens")
+
+
+def _mapping(value: object) -> JSON:
+    return value if isinstance(value, dict) else {}
+
+
+def _token_limit(*candidates: JSON) -> int | None:
+    for candidate in candidates:
+        for field in _LIMIT_FIELDS:
+            value = candidate.get(field)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+    return None
+
+
+def provider_error_from_body(status_code: int, body: object) -> ProviderError | None:
+    """Classify a provider error body, or return ``None`` to use the status default.
+
+    Only shapes are inspected; the body is never logged, echoed into an exception
+    message, or persisted. A body that is not a JSON object, or that carries no
+    recognisable shape, is treated as a plain rejection.
+    """
+    payload = _mapping(body)
+    error = _mapping(payload.get("error")) or payload
+    detail = (_mapping(error.get("details")) or _mapping(error.get("detail"))
+              or _mapping(payload.get("details")) or _mapping(payload.get("detail")))
+    codes = (error.get("code"), error.get("type"), detail.get("code"), detail.get("type"))
+    if status_code in {400, 413, 422} and any(
+            isinstance(code, str) and code.strip().lower() in CONTEXT_OVERFLOW_CODES
+            for code in codes):
+        return ProviderContextOverflow(
+            "Provider rejected the context budget", status_code=status_code,
+            limit_tokens=_token_limit(error, detail, payload))
+    message = (error.get("message") or detail.get("message") or payload.get("message")
+               or payload.get("detail") or "")
+    if status_code in {400, 413, 422} and isinstance(message, str) \
+            and _CONTEXT_MESSAGE.search(message):
+        return ProviderContextOverflow(
+            "Provider rejected the context budget", status_code=status_code,
+            limit_tokens=_token_limit(error, detail, payload))
+    return None
+
 
 class OpenAICompatible:
     """Small asynchronous Chat Completions / Embeddings adapter; no hosted service dependency."""
 
-    def __init__(self, config: EndpointConfig, client: httpx.AsyncClient | None = None) -> None:
+    def __init__(self, config: EndpointConfig, client: httpx.AsyncClient | None = None,
+                 error_normalizer: ErrorNormalizer | None = None) -> None:
         self.config = config
         self._owned = client is None
+        # Host extension point: a deployment whose server reports overflow in a shape
+        # this adapter does not recognise can supply its own classifier. Returning None
+        # defers to the built-in rules, so an extension cannot accidentally swallow a
+        # normal rejection.
+        self.error_normalizer = error_normalizer
         self.client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(config.timeout_seconds, connect=min(10, config.timeout_seconds)),
             follow_redirects=False,
@@ -42,12 +124,15 @@ class OpenAICompatible:
                 )
                 if response.status_code >= 400:
                     try:
-                        error = response.json().get("error", {})
-                    except (ValueError, AttributeError):
-                        error = {}
-                    code = error.get("code", "") if isinstance(error, dict) else ""
-                    if code in {"context_length_exceeded", "context_window_exceeded"}:
-                        raise ProviderContextOverflow("Provider rejected the context budget", status_code=response.status_code)
+                        body: object = response.json()
+                    except ValueError:
+                        # A non-JSON error page is a generic rejection, not a crash.
+                        body = {}
+                    normalised = provider_error_from_body(response.status_code, body)
+                    if normalised is None and self.error_normalizer is not None:
+                        normalised = self.error_normalizer(response.status_code, body)
+                    if normalised is not None:
+                        raise normalised
                     if response.status_code not in {408, 425, 429, 500, 502, 503, 504}:
                         raise ProviderError("Model endpoint rejected request", status_code=response.status_code)
                     header = response.headers.get("Retry-After", "")
@@ -172,6 +257,11 @@ class HuggingFaceTokenCounter:
         from transformers import AutoTokenizer
         self.tokenizer = AutoTokenizer.from_pretrained(local_path, local_files_only=True, trust_remote_code=False)
         self.template_kwargs = template_kwargs
+        self.context_profile = hashlib.sha256(json_text({
+            "path": str(Path(local_path).resolve()),
+            "template": getattr(self.tokenizer, "chat_template", None),
+            "options": template_kwargs,
+        }).encode()).hexdigest()
 
     def count(self, messages: list[JSON], tools: list[JSON] | None = None) -> int:
         tokens = self.tokenizer.apply_chat_template(

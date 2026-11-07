@@ -13,6 +13,24 @@ def json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def retrieval_hint(message_id: int, *, history_search: bool) -> str:
+    """Capability-aware pointer for a truncated context preview.
+
+    Permanent retention and model-side retrieval are different capabilities, and the two
+    must not be conflated in a prompt. With history tools available the model can be told
+    to read the exact message back. Without them the row still exists — nothing is
+    deleted — but the model cannot reach it, so the hint names an action the conversation
+    can actually perform. Telling a model to call a tool it was never offered produces
+    invented calls at best and a fabricated citation at worst.
+    """
+    if history_search:
+        return (f"[Context preview truncated. Full result is permanent message {message_id}; "
+                f"use read_history(start_id={message_id}, end_id={message_id}, offset=0).]")
+    return (f"[Context preview truncated. Full result is permanent message {message_id}, "
+            "retained by the host; history tools are disabled for this conversation. Re-run "
+            "the command or read the file again if you need the complete output.]")
+
+
 @dataclass(frozen=True, slots=True)
 class Message:
     conversation_id: str
@@ -28,7 +46,8 @@ class Message:
     run_id: str | None = None
     finish_reason: str | None = None
 
-    def wire(self, *, max_tool_chars: int | None = None, reasoning_field: str | None = None) -> JSON:
+    def wire(self, *, max_tool_chars: int | None = None, reasoning_field: str | None = None,
+             history_search: bool = True) -> JSON:
         text = self.content
         # SDK-generated data messages (background job results, notifications) can be as
         # large as the tool output they carry, so they need the same bounded preview as
@@ -36,10 +55,7 @@ class Message:
         # results push the rendered prompt past the input budget.
         bounded = self.role == "tool" or bool(self.raw.get("sdk_generated"))
         if bounded and max_tool_chars is not None and len(text) > max_tool_chars:
-            text = text[:max_tool_chars] + (
-                f"\n[Context preview truncated. Full result is permanent message {self.id}; "
-                f"use read_history(start_id={self.id}, end_id={self.id}, offset=0).]"
-            )
+            text = text[:max_tool_chars] + "\n" + retrieval_hint(self.id, history_search=history_search)
         result: JSON = {"role": self.role, "content": text}
         if self.tool_calls:
             result["tool_calls"] = self.tool_calls

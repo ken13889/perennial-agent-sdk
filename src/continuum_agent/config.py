@@ -7,6 +7,27 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
+from .errors import ConfigurationError
+
+
+def _env_int(name: str, default: int) -> int:
+    """Read an integer setting, treating a blank value as absent.
+
+    `MODEL_CONTEXT_WINDOW=` in a deployment file is a common escaping accident, and a raw
+    `int("")` reports it as "invalid literal for int()" with no hint about which variable
+    or what a valid value looks like. A non-numeric value is a configuration error, not a
+    programming error, so it is named explicitly at construction time.
+    """
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError:
+        raise ConfigurationError(
+            f"{name} must be an integer (got {raw.strip()[:32]!r}); unset it to use the default"
+        ) from None
+
 
 class FrozenConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
@@ -26,7 +47,7 @@ class EndpointConfig(FrozenConfig):
         parsed = urlparse(self.base_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username:
             raise ValueError("base_url must be an HTTP(S) URL without embedded credentials")
-        forbidden = {"messages", "tools", "tool_choice", "stream", "model", "max_completion_tokens", "input"}
+        forbidden = {"messages", "tools", "tool_choice", "stream", "model", "max_completion_tokens", "max_tokens", "max_output_tokens", "input"}
         if forbidden.intersection(self.extra_body):
             raise ValueError("extra_body cannot override SDK-controlled request fields")
         return self
@@ -119,6 +140,12 @@ class AsyncToolConfig(FrozenConfig):
     max_concurrent_resumes: int = Field(default=4, ge=1, le=64)
     outbox_publish_seconds: float = Field(default=5, gt=0)
     shutdown_grace_seconds: float = Field(default=10, ge=0)
+    # How long the supervisor allows `adapter.cancel()` to *confirm* termination before it
+    # records the outcome as uncertain. This used to be an implicit one second, which made
+    # a backend whose own terminate grace exceeded one second report `uncertain` on a
+    # cancellation it had actually carried out. It is bounded so a wedged adapter cannot
+    # block the supervisor, and it must be at least as long as the adapter's own grace.
+    cancel_confirm_seconds: float = Field(default=5, gt=0, le=60)
     expose_job_tools: bool = True
     allow_model_cancel: bool = True
     allow_model_cleanup: bool = True
@@ -167,6 +194,25 @@ class AgentConfig(FrozenConfig):
     # max_output_tokens or a less verbose reasoning budget, not another retry.
     max_truncated_responses: int = Field(default=3, ge=1, le=50)
     max_tool_context_chars: int = Field(default=12000, ge=128)
+    # -- context-overflow recovery ---------------------------------------- #
+    # A configured window is a claim, not a measurement. When the endpoint actually
+    # rejects the request, the effective target must shrink; these fields bound how far
+    # and how often. Recovery is per request kind (agent vs summary) because the two
+    # requests differ in prompt, tool surface and output reservation: a summary request
+    # fitting is not evidence that an agent request over the same history fits.
+    context_recovery_attempts: int = Field(default=4, ge=0, le=16)
+    context_recovery_ratio: float = Field(default=0.75, gt=0.1, lt=1)
+    # The smallest input budget worth attempting. Below this a retry would carry framing
+    # and an output reservation with no room for instructions, so the run pauses with an
+    # actionable reason instead of sending a request that cannot succeed.
+    context_recovery_min_input_tokens: int = Field(default=512, ge=64)
+    context_recovery_floor_tokens: int = Field(default=2048, ge=256)
+    # A learned window is remembered for this long. Capacity is deployment state that can
+    # legitimately change, so the checkpoint is allowed to expire rather than permanently
+    # capping a conversation that was corrected on the server side.
+    context_recovery_memory_seconds: float = Field(default=3600, gt=0)
+    context_recovery_min_tool_chars: int = Field(default=512, ge=32)
+    context_recovery_min_output_tokens: int = Field(default=256, ge=1)
     lease_ttl: float = Field(default=90, ge=1)
     tool_timeout_seconds: float = Field(default=300, gt=0)
     event_callback_timeout: float = Field(default=2, gt=0)
@@ -182,6 +228,14 @@ class AgentConfig(FrozenConfig):
     def validate_budget(self) -> AgentConfig:
         if max(self.max_output_tokens, self.summary_output_tokens) + self.safety_tokens >= self.context_window:
             raise ValueError("Output reservation plus safety margin must be smaller than context_window")
+        # Recovery has to have somewhere to go. A configuration whose floor already
+        # exceeds the configured window can never build a viable smaller request, so it
+        # is rejected at construction instead of surfacing as a mysterious pause later.
+        if (self.safety_tokens + self.context_recovery_min_input_tokens
+                + self.context_recovery_min_output_tokens) >= self.context_window:
+            raise ValueError(
+                "context_recovery_min_input_tokens plus the minimum output reservation and "
+                "safety margin must be smaller than context_window")
         return self
 
     @property
@@ -241,12 +295,29 @@ class SDKConfig(FrozenConfig):
                 history_search=os.getenv("MEMORY_HISTORY_SEARCH", "true").lower() == "true",
             ),
             agent=AgentConfig(
-                context_window=int(os.getenv("MODEL_CONTEXT_WINDOW", "32768")),
-                max_output_tokens=int(os.getenv("MODEL_OUTPUT_TOKENS", "4096")),
-                summary_output_tokens=int(os.getenv("SUMMARY_OUTPUT_TOKENS", "4096")),
+                context_window=_env_int("MODEL_CONTEXT_WINDOW", 32768),
+                max_output_tokens=_env_int("MODEL_OUTPUT_TOKENS", 4096),
+                summary_output_tokens=_env_int("SUMMARY_OUTPUT_TOKENS", 4096),
                 max_stalled_responses=int(os.getenv("AGENT_MAX_STALLED_RESPONSES", "8")),
                 max_truncated_responses=int(
                     os.getenv("AGENT_MAX_TRUNCATED_RESPONSES", "3")),
+                # Recovery policy must be visible to every process: the operational CLI
+                # reports the same targets the service acts on, and a second service
+                # instance must not learn a different floor for the same endpoint.
+                context_recovery_attempts=_env_int(
+                    "AGENT_CONTEXT_RECOVERY_ATTEMPTS", 4),
+                context_recovery_ratio=float(
+                    os.getenv("AGENT_CONTEXT_RECOVERY_RATIO", "0.75")),
+                context_recovery_min_input_tokens=_env_int(
+                    "AGENT_CONTEXT_MIN_INPUT_TOKENS", 512),
+                context_recovery_floor_tokens=_env_int(
+                    "AGENT_CONTEXT_FLOOR_TOKENS", 2048),
+                context_recovery_memory_seconds=float(
+                    os.getenv("AGENT_CONTEXT_MEMORY_SECONDS", "3600")),
+                context_recovery_min_tool_chars=_env_int(
+                    "AGENT_CONTEXT_MIN_TOOL_CHARS", 512),
+                context_recovery_min_output_tokens=_env_int(
+                    "AGENT_CONTEXT_MIN_OUTPUT_TOKENS", 256),
                 skills_directory=os.getenv("SKILLS_DIRECTORY", "/skills"),
             ),
             async_tools=AsyncToolConfig(
@@ -283,6 +354,8 @@ class SDKConfig(FrozenConfig):
                 max_concurrent_resumes=int(os.getenv("ASYNC_MAX_CONCURRENT_RESUMES", "4")),
                 heartbeat_seconds=float(os.getenv("ASYNC_HEARTBEAT_SECONDS", "5")),
                 shutdown_grace_seconds=float(os.getenv("ASYNC_SHUTDOWN_GRACE_SECONDS", "10")),
+                cancel_confirm_seconds=float(
+                    os.getenv("ASYNC_CANCEL_CONFIRM_SECONDS", "5")),
                 expose_job_tools=os.getenv("ASYNC_EXPOSE_JOB_TOOLS", "true").lower() == "true",
                 allow_model_cancel=os.getenv("ASYNC_ALLOW_MODEL_CANCEL", "true").lower() == "true",
                 allow_model_cleanup=(

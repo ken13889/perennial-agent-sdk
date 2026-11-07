@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from importlib.resources import files
 
 from .config import AgentConfig
-from .errors import CompactionError, ContextBudgetExceeded, ProtocolError
+from .context import Projection
+from .errors import CompactionError, ContextBudgetExceeded, ProtocolError, ProviderContextOverflow
 from .events import EventBus
 from .memory import Memory
 from .store import Store
@@ -132,14 +134,67 @@ def append_transcript_hint(summary: str, through_id: int, *, history_search: boo
     )
 
 
-def render_context(system_prompt: str, summary: str | None, messages: list[Message], config: AgentConfig) -> list[JSON]:
+def safe_cut_points(messages: list[Message]) -> list[int]:
+    """Indices at which ``messages`` can be sliced without splitting a tool round.
+
+    Context recovery has to be able to drop the oldest part of a prefix, and a blind
+    slice would either orphan a tool result (no preceding assistant call) or drop an
+    assistant call whose results follow. Both are protocol violations the wire format
+    cannot express, so the trim must be round-aligned.
+    """
+    pending: set[str] = set()
+    points: list[int] = []
+    for index, message in enumerate(messages):
+        if message.role == "tool":
+            if message.tool_call_id:
+                pending.discard(message.tool_call_id)
+            continue
+        if not pending:
+            points.append(index)
+        if message.tool_calls:
+            pending = {call["id"] for call in message.tool_calls}
+    return points
+
+
+def summary_source(message: Message, *, max_chars: int) -> str:
+    """The text a summarizer is shown for one message.
+
+    ``context_hidden`` rows are full-result archives: they exist so an oversized result
+    stays retrievable without occupying the inference prompt. They must not therefore be
+    fed to a summarizer at full size, because the summary request has its own budget and
+    inherits none of the agent request's headroom. A stable manifest (id, size, digest)
+    plus a bounded excerpt keeps the detail available to the summarizer's judgement
+    without letting one archived result dominate the request. The permanent archive row
+    is never modified or removed to achieve this.
+    """
+    if message.raw.get("context_hidden"):
+        digest = message.raw.get("digest")
+        if not isinstance(digest, str) or not digest:
+            digest = hashlib.sha256(message.content.encode("utf-8")).hexdigest()
+        excerpt = message.content[:max_chars]
+        return (f"[hidden full-result archive, not part of the working context] message "
+                f"{message.id}; {len(message.content)} chars; digest {digest[:16]}\n{excerpt}")
+    if message.role == "tool" or message.raw.get("sdk_generated"):
+        if len(message.content) > max_chars:
+            return message.content[:max_chars] + (
+                f"\n[preview of {len(message.content)} chars; the permanent message remains "
+                f"{message.id}]")
+    return message.content
+
+
+def render_context(system_prompt: str, summary: str | None, messages: list[Message],
+                   config: AgentConfig, *, history_search: bool = True,
+                   max_tool_chars: int | None = None) -> list[JSON]:
     validate_tool_pairs(messages)
+    limit = config.max_tool_context_chars if max_tool_chars is None else max_tool_chars
     result: list[JSON] = [{"role": "system", "content": system_prompt}]
     if summary:
         # Upstream renders the handoff as a user/history message, not system policy.
         result.append({"role": "user", "content": "<conversation-summary>\n" + summary + "\n</conversation-summary>"})
-    result.extend(message.wire(max_tool_chars=config.max_tool_context_chars,
-                               reasoning_field=config.replay_reasoning_field) for message in messages if not message.raw.get("context_hidden"))
+    result.extend(message.wire(max_tool_chars=limit,
+                               reasoning_field=config.replay_reasoning_field,
+                               history_search=history_search)
+                  for message in messages if not message.raw.get("context_hidden"))
     return result
 
 
@@ -175,8 +230,8 @@ class Compactor:
             # A terse handoff here left the live lab's model with nothing to act on, and
             # it stopped producing usable turns right after compaction.
             constraints += (
-                " This handoff replaces the transcript completely: earlier messages cannot be "
-                "read back, so anything you omit is lost. Therefore include, concretely and "
+                " Earlier transcript rows remain retained, but this model has no history tools. "
+                "Preserve the details needed to continue without model-side retrieval. Therefore include, concretely and "
                 "without hedging: the exact file paths already created or modified; what is "
                 "still unimplemented or known broken; the exact commands that were run and "
                 "their pass/fail outcome; and the next concrete action to take. Name the "
@@ -197,14 +252,19 @@ class Compactor:
         return {"role": "system", "content": SUMMARY_PROMPT + constraints}
 
     def full_prompt(self, prefix: list[Message], previous: str | None,
-                    *, history_search: bool = True) -> list[JSON]:
+                    *, history_search: bool = True,
+                    max_tool_chars: int | None = None) -> list[JSON]:
+        limit = self.config.max_tool_context_chars if max_tool_chars is None else max_tool_chars
         result = [self._system(history_search=history_search)]
         if previous:
             result.append({"role": "user", "content": "<previous-summary>\n" + previous + "\n</previous-summary>"})
         for message in prefix:
-            wire = message.wire(max_tool_chars=self.config.max_tool_context_chars)
-            if message.role != "tool":
-                wire["content"] = f"[message {message.id}]\n" + wire["content"]
+            wire = message.wire(max_tool_chars=limit, history_search=history_search)
+            source = summary_source(message, max_chars=limit)
+            # The message id is the stable pointer a reader can use to fetch the row; a
+            # summarizer that loses it cannot refer to the original at all.
+            wire["content"] = (source if message.role == "tool"
+                               else f"[message {message.id}]\n" + source)
             if message.reasoning:
                 wire["content"] += "\n[historical model reasoning, not verified facts]\n" + message.reasoning
             result.append(wire)
@@ -212,99 +272,243 @@ class Compactor:
         return result
 
     def simple_prompt(self, prefix: list[Message], previous: str | None,
-                      *, history_search: bool = True) -> list[JSON]:
+                      *, history_search: bool = True,
+                      max_tool_chars: int | None = None,
+                      budget: int | None = None) -> list[JSON]:
         """Adapt SimpleSummarizedHistory: one text user message, abbreviated tool data,
         priority to the first entry plus newest entries, no tool schemas.
+
+        Every role is bounded here, not only ``tool``. A ``role="user"`` background
+        archive or SDK data message can be arbitrarily large, and leaving it unbounded
+        meant a summary request could be far larger than the agent request whose estimate
+        was supposed to describe it.
         """
+        limit = self.config.max_tool_context_chars if max_tool_chars is None else max_tool_chars
+        tool_limit = max(1, limit // 2)
         entries = []
         if previous:
             entries.append("[previous conversation-summary]\n" + previous)
         for message in prefix:
-            content = message.content
-            if message.role == "tool":
-                content = content[:self.config.max_tool_context_chars // 2]
+            if message.raw.get("context_hidden"):
+                content = summary_source(message, max_chars=tool_limit)
+            elif message.role == "tool":
+                content = message.content[:tool_limit]
+            else:
+                content = summary_source(message, max_chars=limit)
             entry = f"[message {message.id}; {message.role}]\n{content}"
             for call in message.tool_calls:
                 entry += f"\nUsed tool {call['function']['name']} with arguments: {call['function']['arguments'][:200]}"
             if message.reasoning:
-                entry += "\n[historical reasoning; unverified]\n" + message.reasoning[:self.config.max_tool_context_chars // 2]
+                entry += "\n[historical reasoning; unverified]\n" + message.reasoning[:tool_limit]
             entries.append(entry)
+        # The heading must describe the retrieval capability this conversation really
+        # has. Promising `read_history` to a conversation whose history tools are off is
+        # an instruction the model cannot follow, in the one message it is most likely to
+        # trust about what it can do.
+        if history_search:
+            truthful = "All originals remain in read_history.\n\n"
+        else:
+            truthful = (
+                "History tools are disabled for this conversation: earlier messages cannot "
+                "be read back, so the continuation must record anything it still needs.\n\n")
         heading = (
             "The following is a compressed version of the preceding history in the current conversation. "
             "The first entry is kept; some intermediate history/tool data may be omitted from this "
-            "summarization input. All originals remain in read_history.\n\n"
+            "summarization input. " + truthful
         )
+        ceiling = self.config.summary_input_budget if budget is None else budget
+
         def render(selected: list[str]) -> list[JSON]:
             return [self._system(history_search=history_search), {"role": "user", "content": heading + "\n\n".join(selected)},
                     {"role": "user", "content": SUMMARY_REQUEST}]
         selected = [entries[0]] if entries else []
-        if self.counter.count(render(selected)) > self.config.summary_input_budget:
+        if self.counter.count(render(selected)) > ceiling:
             raise ContextBudgetExceeded("The summary instructions and highest-priority history entry do not fit")
         recent: list[str] = []
         for entry in reversed(entries[1:]):
             candidate = selected + [entry] + list(reversed(recent))
-            if self.counter.count(render(candidate)) <= self.config.summary_input_budget:
+            if self.counter.count(render(candidate)) <= ceiling:
                 recent.append(entry)
         return render(selected + list(reversed(recent)))
 
+    def _summary_prompt(self, mode: str, prefix: list[Message], previous_text: str | None,
+                        *, history_search: bool, budget: Projection, ceiling: int,
+                        schemas: list[JSON]) -> list[JSON]:
+        """Build a summary request that fits ``ceiling``, dropping the oldest rounds.
+
+        A previous *agent* request fitting is not evidence that a *summary* request over
+        the same history fits: the summary adds its own instructions and reserves its own
+        output. When the full prefix cannot be represented, the newest complete rounds are
+        kept — they are what a continuation needs — and the oldest are dropped. That is
+        safe only because the permanent transcript keeps them and the previous summary
+        still describes the range before this prefix.
+        """
+        def build(source: list[Message]) -> list[JSON]:
+            if mode == "full":
+                return self.full_prompt(source, previous_text, history_search=history_search,
+                                        max_tool_chars=budget.max_tool_context_chars)
+            return self.simple_prompt(source, previous_text, history_search=history_search,
+                                      max_tool_chars=budget.max_tool_context_chars,
+                                      budget=ceiling)
+
+        prompt = build(prefix)
+        tools = schemas if mode == "full" else None
+        if self.counter.count(prompt, tools) <= ceiling:
+            return prompt
+        cuts = safe_cut_points(prefix)
+        # Preserve the earliest complete unit, especially the original user request.
+        # A fitting suffix alone is not a summary of the task's requirements.
+        first_end = next((cut for cut in cuts if cut > 0), len(prefix))
+        for cut in cuts:
+            if cut <= first_end:
+                continue
+            prompt = build(prefix[:first_end] + prefix[cut:])
+            if self.counter.count(prompt, tools) <= ceiling:
+                return prompt
+        raise ContextBudgetExceeded(
+            "No complete-round prefix of this history fits the summary budget")
+
     async def compact(self, lease: Lease, conversation: JSON, messages: list[Message], previous: JSON | None,
                       run_id: str, *, history_search: bool = True,
-                      tool_schemas: list[JSON] | None = None) -> None:
+                      tool_schemas: list[JSON] | None = None,
+                      projection: Projection | None = None,
+                      input_budget: int | None = None,
+                      allow_refine: bool = False,
+                      agent_projection: Projection | None = None) -> JSON:
+        """Commit a summary, or refuse and leave the active transcript untouched.
+
+        ``projection`` carries the *effective* summary budget. It is separate from the
+        agent projection because the two requests have different prompts, tool surfaces
+        and output reservations; a summary that overflows must shrink independently of
+        the agent request that preceded it.
+
+        When no legal boundary remains but a summary is already in force, the summary is
+        **refined**: the same covered range is rebuilt from the permanent transcript under
+        a strictly smaller budget. Without that, a rejection immediately after a proactive
+        compaction was unrecoverable, because the cursor had already advanced.
+        """
+        config = self.config
+        budget = projection or Projection(
+            window=config.context_window, max_output_tokens=config.summary_output_tokens,
+            max_tool_context_chars=config.max_tool_context_chars)
+        agent_budget = agent_projection or Projection(
+            window=config.context_window, max_output_tokens=config.max_output_tokens,
+            max_tool_context_chars=config.max_tool_context_chars)
+        agent_ceiling = (agent_budget.input_budget(config.safety_tokens)
+                         if input_budget is None else input_budget)
+        summary_ceiling = budget.input_budget(config.safety_tokens)
+        if summary_ceiling <= 0:
+            raise ContextBudgetExceeded(
+                "The summary output reservation does not leave room for a summary request")
+
         boundary = select_boundary(messages)
+        refine = False
         if boundary is None:
-            raise ContextBudgetExceeded("No older completed turn/round can be compacted safely")
-        prefix, tail = messages[:boundary], messages[boundary:]
-        through_id = prefix[-1].id
-        previous_text = previous["text"] if previous else None
+            if not allow_refine:
+                raise ContextBudgetExceeded("No older completed turn/round can be compacted safely")
+            through_id = int(conversation["summary_until"])
+            if previous is None or through_id <= 0:
+                raise ContextBudgetExceeded("No older completed turn/round can be compacted safely")
+            # Re-cover exactly what the current summary covers. The prefix is no longer
+            # active, so it is read back from the permanent transcript rather than guessed.
+            transcript = await self.store.read_messages(conversation["id"], 1, through_id)
+            prefix = [message for message in transcript if message.id <= through_id]
+            if not prefix:
+                raise ContextBudgetExceeded("The summarized prefix is no longer in the transcript")
+            tail = messages
+            parent_id = previous.get("previous_id")
+            parent = await self.store.get_summary(parent_id) if parent_id else None
+            previous_text = parent["text"] if parent else None
+            if parent:
+                prefix = [message for message in prefix if message.id > parent["through_id"]]
+            refine = True
+        else:
+            prefix, tail = messages[:boundary], messages[boundary:]
+            through_id = prefix[-1].id
+            previous_text = previous["text"] if previous else None
+        link_id = (previous.get("previous_id") if refine and previous else
+                   (previous["id"] if previous else None))
+        expected_id = previous["id"] if (refine and previous) else link_id
         # The conversation's own registry, because a conversation with history search off
         # has a smaller tool surface and counting against the SDK-wide list would
         # over-report the post-compaction size.
         schemas = self.tool_schemas if tool_schemas is None else list(tool_schemas)
-        before = self.counter.count(render_context(conversation["system_prompt"], previous_text, messages, self.config), schemas)
+        before = self.counter.count(
+            render_context(conversation["system_prompt"], previous["text"] if previous else None,
+                           messages, config, history_search=history_search,
+                           max_tool_chars=agent_budget.max_tool_context_chars), schemas)
         await self.events.emit(conversation["id"], "compaction_started", {
-            "through_id": through_id, "retained_from_id": tail[0].id, "estimated_tokens_before": before,
+            "through_id": through_id, "retained_from_id": tail[0].id if tail else through_id,
+            "estimated_tokens_before": before, "refine": refine,
+            "projection": budget.as_event(),
         }, run_id, lease=lease, status="compacting")
         try:
             # This is deliberately on the foreground critical path. If BM25 indexing
             # fails, no summary cursor is committed and the complete active history stays.
             # When history search is off there is no index to build, so the whole
-            # chunk/BM25/embedding cost is skipped.
-            await self.memory.archive(conversation["id"], prefix, run_id, enabled=history_search)
+            # chunk/BM25/embedding cost is skipped. A refinement re-covers a range that is
+            # already archived, so it must not pay for indexing again.
+            if not refine:
+                await self.memory.archive(conversation["id"], prefix, run_id, enabled=history_search)
             last_error: Exception | None = None
+            overflow_error: ProviderContextOverflow | None = None
             for mode in ("full", "simple"):
                 started = time.monotonic()
                 raw: JSON = {}
                 attempt_id = None
                 try:
-                    prompt = (self.full_prompt(prefix, previous_text,
-                                               history_search=history_search)
-                              if mode == "full" else
-                              self.simple_prompt(prefix, previous_text,
-                                                 history_search=history_search))
+                    prompt = self._summary_prompt(mode, prefix, previous_text,
+                                                 history_search=history_search, budget=budget,
+                                                 ceiling=summary_ceiling, schemas=schemas)
                     tools = schemas if mode == "full" else None
-                    if self.counter.count(prompt, tools) > self.config.summary_input_budget:
-                        raise ContextBudgetExceeded("Full summarization input exceeds its reserved budget")
-                    await self.events.emit(conversation["id"], "summarization_request", {"mode": mode}, run_id, lease=lease)
-                    response = await self.model.complete(prompt, tools=tools, max_output_tokens=self.config.summary_output_tokens, summarizing=True)
+                    if self.counter.count(prompt, tools) > summary_ceiling:
+                        raise ContextBudgetExceeded("Summarization input exceeds its reserved budget")
+                    await self.events.emit(conversation["id"], "summarization_request",
+                                           {"mode": mode, "refine": refine,
+                                            "projection": budget.as_event()},
+                                           run_id, lease=lease)
+                    response = await self.model.complete(prompt, tools=tools, max_output_tokens=budget.max_output_tokens, summarizing=True)
                     raw = response.raw or {"content": response.content, "reasoning": response.reasoning,
                                            "finish_reason": response.finish_reason, "usage": response.usage}
                     if response.tool_calls:
                         raise CompactionError("Summarizer attempted to call a tool")
                     summary = append_transcript_hint(extract_summary(response.content, response.finish_reason), through_id, history_search=history_search)
-                    after = self.counter.count(render_context(conversation["system_prompt"], summary, tail, self.config), schemas)
-                    if after >= before or after > self.config.input_budget:
+                    after = self.counter.count(
+                        render_context(conversation["system_prompt"], summary, tail, config,
+                                       history_search=history_search,
+                                       max_tool_chars=agent_budget.max_tool_context_chars), schemas)
+                    # A refinement must shrink, not merely differ: committing a summary
+                    # that is bigger than the one it replaces would turn recovery into a
+                    # loop that consumes a summary request per attempt.
+                    if after >= before or after > agent_ceiling:
                         raise CompactionError("Summary does not reduce the context into the available budget")
                     attempt_id = await self.store.record_summary_attempt(lease, conversation["id"], run_id, through_id,
                         mode, raw, None, int((time.monotonic() - started) * 1000))
-                    summary_id = await self.store.commit_summary(lease, conversation["id"], through_id, summary, attempt_id,
-                                                                previous["id"] if previous else None)
+                    summary_id = await self.store.commit_summary(
+                        lease, conversation["id"], through_id, summary, attempt_id,
+                        link_id, expected_id=expected_id, allow_same_boundary=refine)
                     await self.events.emit(conversation["id"], "compaction_completed", {
                         "mode": mode, "summary_id": summary_id, "through_id": through_id,
                         "estimated_tokens_before": before, "estimated_tokens_after": after,
+                        "refine": refine, "projection": budget.as_event(),
                     }, run_id, lease=lease, status="running")
-                    return
+                    return {"summary_id": summary_id, "through_id": through_id, "mode": mode,
+                            "refine": refine, "estimated_tokens_after": after,
+                            "summary_input_tokens": self.counter.count(prompt, tools),
+                            "usage": response.usage,
+                            "projection": budget.as_event()}
                 except asyncio.CancelledError:
                     raise
+                except ProviderContextOverflow as exc:
+                    overflow_error = exc
+                    await self.store.record_summary_attempt(lease, conversation["id"], run_id,
+                        through_id, mode, raw, type(exc).__name__,
+                        int((time.monotonic() - started) * 1000))
+                    # Simple mode removes schemas and abbreviates history, so it may fit
+                    # even when full mode was rejected. Only then shrink the target.
+                    if mode == "simple":
+                        raise
+                    last_error = exc
                 except Exception as exc:
                     # Persistence/lease errors must not trigger another summary after a
                     # successful commit. The next run reconstructs its state from SQL.
@@ -316,6 +520,8 @@ class Compactor:
                     await self.events.emit(conversation["id"], "summarization_attempt_failed", {
                         "mode": mode, "error_type": type(exc).__name__,
                     }, run_id, lease=lease)
+            if overflow_error is not None:
+                raise overflow_error
             raise CompactionError("Full and simple summarization both failed; active transcript is unchanged") from last_error
         except asyncio.CancelledError:
             raise
