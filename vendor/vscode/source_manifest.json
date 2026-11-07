@@ -1,0 +1,15 @@
+{
+  "inspected_on": "2026-11-06",
+  "upstream_repository": "https://github.com/microsoft/vscode",
+  "upstream_ref": "main",
+  "upstream_commit_sha": null,
+  "snapshot_type": "Normalized rendered SummaryPrompt text; not a full repository snapshot",
+  "sources": [
+    "https://raw.githubusercontent.com/microsoft/vscode/main/extensions/copilot/src/extension/prompts/node/agent/summarizedConversationHistory.tsx",
+    "https://raw.githubusercontent.com/microsoft/vscode/main/extensions/copilot/src/extension/prompts/node/agent/simpleSummarizedHistoryPrompt.tsx"
+  ],
+  "prompt_file": "vendor/vscode/SummaryPrompt.rendered.txt",
+  "sha256": "77ce67860df5b7574c476bcaf3128d6441c5bb939a124fcb09cab2c24c52d417",
+  "license": "MIT",
+  "license_file": "vendor/vscode/LICENSE.txt"
+}

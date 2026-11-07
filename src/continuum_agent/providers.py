@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+import asyncio
+import math
+import random
+from typing import Any
+
+import httpx
+
+from .config import EmbeddingConfig, EndpointConfig
+from .errors import ProtocolError, ProviderContextOverflow, ProviderError
+from .types import JSON, Completion, json_text
+
+
+class OpenAICompatible:
+    """Small asynchronous Chat Completions / Embeddings adapter; no hosted service dependency."""
+
+    def __init__(self, config: EndpointConfig, client: httpx.AsyncClient | None = None) -> None:
+        self.config = config
+        self._owned = client is None
+        self.client = client or httpx.AsyncClient(
+            timeout=httpx.Timeout(config.timeout_seconds, connect=min(10, config.timeout_seconds)),
+            follow_redirects=False,
+        )
+
+    async def close(self) -> None:
+        if self._owned:
+            await self.client.aclose()
+
+    async def _post(self, path: str, payload: JSON) -> JSON:
+        headers = {"Content-Type": "application/json"}
+        if self.config.api_key:
+            headers["Authorization"] = "Bearer " + self.config.api_key.get_secret_value()
+        for attempt in range(self.config.retries + 1):
+            retry_after = None
+            try:
+                response = await self.client.post(
+                    self.config.base_url.rstrip("/") + path,
+                    json=payload,
+                    headers=headers,
+                    timeout=self.config.timeout_seconds,
+                )
+                if response.status_code >= 400:
+                    try:
+                        error = response.json().get("error", {})
+                    except (ValueError, AttributeError):
+                        error = {}
+                    code = error.get("code", "") if isinstance(error, dict) else ""
+                    if code in {"context_length_exceeded", "context_window_exceeded"}:
+                        raise ProviderContextOverflow("Provider rejected the context budget", status_code=response.status_code)
+                    if response.status_code not in {408, 425, 429, 500, 502, 503, 504}:
+                        raise ProviderError("Model endpoint rejected request", status_code=response.status_code)
+                    header = response.headers.get("Retry-After", "")
+                    try:
+                        retry_after = min(30.0, max(0.0, float(header)))
+                    except ValueError:
+                        pass
+                    if attempt == self.config.retries:
+                        raise ProviderError("Model endpoint transient failures exhausted retries", status_code=response.status_code)
+                else:
+                    try:
+                        result = response.json()
+                    except ValueError as exc:
+                        raise ProtocolError("Model endpoint returned invalid JSON") from exc
+                    if not isinstance(result, dict):
+                        raise ProtocolError("Model response must be a JSON object")
+                    return result
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if attempt == self.config.retries:
+                    raise ProviderError("Model endpoint transport retries exhausted") from exc
+            delay = retry_after if retry_after is not None else self.config.retry_base_seconds * 2**attempt
+            await asyncio.sleep(delay * (1 + random.random() * 0.1))
+        raise AssertionError("unreachable")
+
+    async def complete(
+        self,
+        messages: list[JSON],
+        *,
+        tools: list[JSON] | None = None,
+        max_output_tokens: int,
+        summarizing: bool = False,
+    ) -> Completion:
+        payload: JSON = {
+            **self.config.extra_body,
+            "model": self.config.model,
+            "messages": messages,
+            "stream": False,
+            "max_completion_tokens": max_output_tokens,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "none" if summarizing else "auto"
+        if summarizing:
+            payload["temperature"] = 0
+        data = await self._post("/chat/completions", payload)
+        try:
+            choice = data["choices"][0]
+            message = choice["message"]
+            if message.get("role") != "assistant":
+                raise ValueError("role")
+            content = message.get("content") or ""
+            reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
+            if not isinstance(content, str) or not isinstance(reasoning, str):
+                raise ValueError("text-only endpoint required")
+            tool_calls = message.get("tool_calls") or []
+            if not isinstance(tool_calls, list):
+                raise ValueError("tool_calls")
+            ids: set[str] = set()
+            for call in tool_calls:
+                if call.get("type") != "function" or not isinstance(call.get("id"), str) or not call["id"]:
+                    raise ValueError("tool call identifier")
+                if call["id"] in ids:
+                    raise ValueError("duplicate tool call identifier")
+                ids.add(call["id"])
+                if not isinstance(call["function"]["name"], str) or not isinstance(call["function"]["arguments"], str):
+                    raise ValueError("tool call fields")
+            # Preserve the complete provider response, including any extra reasoning fields.
+            return Completion(content, reasoning, tool_calls, choice.get("finish_reason") or "stop", data.get("usage") or {}, data)
+        except (KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
+            raise ProtocolError("Malformed Chat Completions response") from exc
+
+    async def embed(self, texts: list[str]) -> list[list[float]]:
+        if not isinstance(self.config, EmbeddingConfig):
+            raise TypeError("EmbeddingConfig is required for embedding requests")
+        if not texts:
+            return []
+        data = await self._post("/embeddings", {
+            **self.config.extra_body,
+            "model": self.config.model,
+            "input": texts,
+            "encoding_format": "float",
+        })
+        try:
+            entries = data["data"]
+            if not isinstance(entries, list) or len(entries) != len(texts):
+                raise ValueError("batch length")
+            by_index = {entry["index"]: entry["embedding"] for entry in entries}
+            if set(by_index) != set(range(len(texts))):
+                raise ValueError("indices")
+            vectors = [by_index[i] for i in range(len(texts))]
+            for vector in vectors:
+                if len(vector) != self.config.dimensions:
+                    raise ValueError("dimensions")
+                if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in vector):
+                    raise ValueError("non-finite component")
+                if not any(v != 0 for v in vector):
+                    raise ValueError("zero vector")
+            return [[float(v) for v in vector] for vector in vectors]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ProtocolError("Invalid embedding batch, indices, dimensions, or numeric values") from exc
+
+
+class ConservativeTokenCounter:
+    """Pessimistic UTF-8 byte budgeting; replace with your server's exact tokenizer/template.
+
+    This deliberately does not pretend that a generic characters/4 estimate is exact.
+    The extra framing reserve is still model-dependent; configure a safety margin.
+    """
+
+    def count(self, messages: list[JSON], tools: list[JSON] | None = None) -> int:
+        return len(json_text({"messages": messages, "tools": tools or []}).encode("utf-8")) + 32 * len(messages) + 64
+
+
+class HuggingFaceTokenCounter:
+    """Local-only tokenizer with the same chat template as the inference server.
+
+    No remote code is trusted and no model/tokenizer is downloaded. Construct off the
+    request path; loading a tokenizer is synchronous. Install the `tokenizer` extra.
+    """
+
+    def __init__(self, local_path: str, **template_kwargs: Any) -> None:
+        from transformers import AutoTokenizer
+        self.tokenizer = AutoTokenizer.from_pretrained(local_path, local_files_only=True, trust_remote_code=False)
+        self.template_kwargs = template_kwargs
+
+    def count(self, messages: list[JSON], tools: list[JSON] | None = None) -> int:
+        tokens = self.tokenizer.apply_chat_template(
+            messages,
+            tools=tools or None,
+            tokenize=True,
+            add_generation_prompt=True,
+            **self.template_kwargs,
+        )
+        return len(tokens)

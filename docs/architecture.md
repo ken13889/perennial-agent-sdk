@@ -1,0 +1,201 @@
+# Architecture and invariants
+
+## Components
+
+`AgentSDK` owns the foreground generation/tool loop, `Compactor` owns the
+source-derived handoff, `Store` owns SQL state, and `Memory` coordinates archival,
+retrieval, and asynchronous embedding. `OpenAICompatible` uses asynchronous HTTP
+for Chat Completions and Embeddings. `QdrantIndex` uses explicit REST requests so
+native payload BM25 does not depend on a lagging generated client library.
+
+The caller supplies `run_command(arguments, ToolContext)` and
+`execute_skill(arguments, ToolContext)`. These are awaited, never imported or
+implemented as local shell execution. `ToolContext.idempotency_key` is stable for
+one durable tool invocation. Future MCP clients belong behind these callbacks.
+
+## Permanent state
+
+The SQL database is the source of truth:
+
+- `conversations`: immutable system prompt, current summary pointer, active run,
+  sequential message/event counters, and last durable state.
+- `messages`: user, assistant, and tool messages; original content, reasoning,
+  tool calls, provider response, finish reason, and run ID.
+- `runs`, `tool_executions`: request idempotency and external-action journals.
+- `summary_attempts`, `summaries`: raw summarizer responses, failures, mode,
+  covered message boundary, prior-summary linkage, and committed handoff.
+- `events`: conversation-local event cursor and metadata-only progress records.
+- `history_chunks`, `embedding_jobs`: the bounded index manifest, lexical outbox,
+  and durable dense-vector job queue.
+- `leases`, `index_profiles`: concurrency fencing and shared configuration identity.
+
+No SDK operation deletes original messages. Summary generation requests/responses
+are audit records, not fabricated assistant/user turns. Their raw reasoning is in
+`summary_attempts`; actual model-turn reasoning is in `messages.reasoning`.
+
+The asynchronous Store API runs short SQLAlchemy transactions in bounded worker
+threads. It is **not an asyncpg/native-async database layer**. Network/SQL blocking
+never occurs on the asyncio event-loop thread. Cancellation waits for the short
+transaction before releasing its slot. PostgreSQL uses pooled connections; file
+SQLite uses WAL, full synchronous commits, foreign keys, and serialized write
+transactions. SQLite is for a single-machine small deployment/test scenario;
+PostgreSQL is the supplied multi-process default.
+
+## Foreground compaction transaction sequence
+
+1. Count the system prompt, previous handoff, active messages, and four schemas.
+   Reserve generation output and safety tokens. At the threshold, pause generation.
+2. Select a boundary that does not split any assistant/tool-result group. Preserve
+   the latest complete current tool round or latest user turn.
+3. Construct deterministic overlapping chunks only for messages crossing the
+   boundary. In SQL, stage the newest chunks and mark excess old ones inactive.
+4. Under a per-conversation memory lease, delete evicted Qdrant points and upsert
+   text-only points. Wait for Qdrant operations to complete, then mark lexical
+   readiness. Dense jobs become claimable. At this point BM25 is usable.
+5. Call the model with the copied upstream structured prompt. Tools are disabled.
+   If full native history fails, use the source-derived simplified history path.
+6. Validate the complete handoff, reduction, and remaining context budget. Save the
+   audit attempt and atomically commit the new summary/cursor in SQL.
+7. Emit completion, reconstruct context from committed state, and resume the agent.
+
+Failure before the cursor commit leaves the original active history intact. A
+Qdrant outage blocks summary publication rather than promising inaccessible
+memory. Already indexed chunks may remain if summarization fails; originals are
+still authoritative. The critical path does not wait for dense embedding.
+
+System instructions are never replaced by a model-generated summary. Tool output
+previews can be shortened in context, but stored results are complete and carry
+message-ID pointers. History reads adapt page size to the model-facing preview
+budget so `next_offset` is not lost through ordinary preview truncation.
+
+When supervised execution is enabled the summarizer also receives an explicit
+preservation rule: keep every job id it still depends on, record per job whether the
+outcome is **known** or **unknown**, and never assert that a job succeeded, failed or
+was cancelled unless its result was read. A summary is the durable record of what the
+run still owes, so a dropped job id or an invented outcome is unrecoverable.
+
+## Search representation
+
+All conversations use one collection. A point contains `conversation_id`,
+`message_id`, channel (`content`, `reasoning`, or `tool_calls`), ordinal,
+`start_char`, `end_char`, original chunk text, and schema version. UUID point IDs
+are deterministic internal identities, never the model-facing message IDs.
+Chunks use Unicode **character offsets**, not tokenizer-specific token offsets.
+They preserve message/channel boundaries and overlap within oversized messages.
+
+Each point can initially have no dense vector. A scoring-enabled `text` index
+provides native BM25. The named dense vector encodes embedding model, declared
+revision, and dimension identity. Changing models requires a new index/rebuild;
+identical dimensions alone are not treated as compatibility.
+
+Hybrid queries prefetch lexical and dense candidates with mandatory conversation
+filters on **each branch and the final query**, then use native RRF. An optional
+reasoning-exclusion filter is applied consistently. Search response ownership is
+validated again. Duplicate overlapping hits are collapsed per message/channel;
+results include surrounding message-ID suggestions for `read_history`.
+
+BM25 term statistics are Qdrant's native collection/shard statistics, not a
+separately maintained per-conversation IDF corpus. Filtering restricts returned
+records; it is not a replacement for host-side access control.
+
+Until dense data exists, or if query embedding fails/times out, semantic/hybrid
+requests return BM25 with explicit `mode` and `degraded_reason`. Query vectors
+have a bounded process-local LRU cache. No semantic-quality claims are made for
+an unspecified embedding model.
+
+The retention cap applies **per conversation**, across all indexed channels.
+Original transcript reads have no retention cutoff. Search absence is therefore
+not proof that an old fact never occurred. `read_history` supports an inclusive
+range of up to 101 messages with character pagination; pages reconstruct full
+original source even after eviction.
+
+## Concurrency, failures, and recovery
+
+One renewable `run:<conversation>` lease protects a runner. Its fencing counter
+monotonically increases after ownership changes and is checked on transactional
+writes. Many different conversations can proceed concurrently. A separate
+`memory:<conversation>` lease serializes retention and embedding application.
+Lease loss cancels the operation and prevents a stale owner from committing state.
+
+Assistant messages and prepared tool journal entries are saved atomically before
+external execution. Completed tool results are saved atomically with the journal
+state. A crash between an external effect and its acknowledgment is inherently
+ambiguous: the SDK raises `RecoveryRequired` instead of repeating an effect. The
+host resolves it, or supplies an explicitly durable-idempotent executor.
+
+Dense workers claim rows with PostgreSQL `FOR UPDATE SKIP LOCKED`, an owner,
+generation, and expiring claim. Expired claims can be reclaimed; stale generations
+cannot mark jobs complete. Embedding output is dimension/finite/nonzero checked.
+Application uses **vectors-only updates**, never an upsert that could resurrect
+an evicted point. Failed jobs retry with backoff, then become visible dead letters.
+
+SQL and Qdrant are not a distributed atomic transaction. Durable staging and
+idempotent operations recover partial writes; `memory.reconcile(conversation_id)`
+repairs retained-index drift after restore/outage. This is eventual consistency,
+not an exactly-once cross-database claim. Restoring a different database and
+Qdrant snapshot independently requires reconciliation before normal use.
+
+## Supervised execution
+
+`execution.py` supervises external tool and skill execution. It is a separate module
+from the run loop because the two have different failure domains: a job worker must
+survive the run pausing, and the run must never append a message on a worker's
+behalf.
+
+```text
+dispatch(lease)
+  ├─ admission check (capacity refusal happens before side effects)
+  ├─ register_execution  → durable row, unique per tool_execution_key
+  ├─ claim_job           → running, fenced by (job_id, owner, generation)
+  ├─ asyncio.Task(handler) with a strong reference in `_running`
+  └─ answer:
+       foreground  → wait on an Event, not on the task (never cancels work)
+                     inline result, or promote_to_background at the threshold
+       background  → envelope immediately
+```
+
+Writing rules that the code enforces:
+
+* The worker writes only its own job row, an outbox event, and a pending-work
+  revision. It never appends a transcript message or changes a run's status.
+* Only the run lease holder performs delivery, and only at a boundary where no tool
+  round is outstanding.
+* `complete_job` is one transaction: outcome + outbox + wakeup. A crash before the
+  notification cannot lose the wakeup; a stale owner is rejected by the generation
+  check.
+* A foreground result is acknowledged through its own tool reply; a background batch
+  is acknowledged only after the model response that carried it is durable.
+* Materializing a result or notice and recording its job-to-delivery links is **one
+  transaction** (`append_delivery_message`). Two transactions leave a window in which
+  the transcript shows a payload that no delivery row accounts for, so a concurrent
+  reader can neither deduplicate nor prove retrieval for it.
+* A wakeup revision clears any pending retry delay, and pausing a run re-arms it. A
+  deferral recorded while a run was still live is stale the moment that run pauses;
+  leaving it in place delays the resume by a full retry interval for no reason, which
+  looks exactly like a lost wakeup from the outside.
+* Only work that is still in flight keeps a run paused. The assistant message that a
+  pause recorded is stored as a *draft*: on resume the marker is consumed and a model
+  request is issued instead of treating the draft as the final answer. Pausing again on
+  already-terminal work deadlocks `manual` delivery, because the resume lands on the
+  same draft every time.
+* A page read acknowledges only the character range that was returned. Acknowledging
+  the whole payload after page one would mark unread text as retrieved and let
+  retention purge the only remaining copy of it.
+* A host call waits for this instance's own scheduler resume rather than reporting
+  `ConversationBusy` for an internal race, while two host calls stay mutually
+  exclusive. Sharing the outcome with a second host call would silently convert a
+  documented error into an unrequested join, so only the scheduler path is shared.
+
+Retrieval coverage compares **character** offsets (delivery ranges) with the
+character length of the stored result. Using UTF-8 byte counts there silently left
+any result containing multi-byte characters permanently "unretrieved" — a bug found
+by live testing, not by unit tests.
+
+Concurrency is bounded in three places: a global running limit, a per-conversation
+running limit, and a queue limit. Admission failure returns an explicit capacity
+message instead of creating an unbounded number of detached tasks.
+
+An in-process execution is not restartable merely because its row is durable. After
+process loss the outcome becomes `uncertain` unless a backend adapter can reconnect;
+it is never silently re-run. `close()` stops admission, requests cancellation, waits
+`shutdown_grace_seconds`, then cancels and marks unfinished work uncertain.

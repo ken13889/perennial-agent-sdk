@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Continuum Lab — compaction run</title>
+  <link rel="stylesheet" href="/styles.css?v=2">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">◈</span>
+      <div>
+        <p class="eyebrow">Continuum Agent SDK · local lab</p>
+        <h1>Compaction observatory</h1>
+      </div>
+    </div>
+    <div class="run-controls">
+      <label class="run-picker">
+        <span>Run</span>
+        <select id="run-select"></select>
+      </label>
+      <span id="live-dot" class="live-dot" title="polling"></span>
+      <span id="status-pill" class="pill">waiting</span>
+      <span id="compaction-pill" class="pill muted">0 / 2 compactions</span>
+      <span id="elapsed" class="mono muted">00:00</span>
+      <button id="stop-button" class="button danger" type="button">Force stop</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel timeline-panel">
+      <header class="panel-header">
+        <h2>Live event stream</h2>
+        <input id="filter" class="filter" type="search" placeholder="Filter events, tools, files">
+      </header>
+      <div id="timeline" class="timeline" aria-live="polite"></div>
+      <footer class="panel-footer">
+        <span id="event-count" class="muted mono">0 events</span>
+        <span id="cursor" class="muted mono">cursor 0</span>
+      </footer>
+    </section>
+
+    <section class="panel tree-panel">
+      <header class="panel-header">
+        <h2>Workspace tree</h2>
+        <span id="tree-meta" class="muted mono"></span>
+      </header>
+      <div class="workspace">
+        <div id="tree" class="tree"></div>
+        <div class="preview">
+          <header class="preview-header">
+            <span id="preview-path" class="mono">Select a file to preview</span>
+            <button id="refresh-preview" class="button ghost" type="button">Reload</button>
+          </header>
+          <pre id="preview-content" class="preview-content"></pre>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel report-panel">
+      <header class="panel-header">
+        <h2>Verification</h2>
+        <span id="report-status" class="pill">in progress</span>
+      </header>
+      <div id="banners" class="banners"></div>
+      <div id="metrics" class="metrics"></div>
+      <div id="report-checks" class="checks"></div>
+      <details class="disclosure">
+        <summary>Latest handoff summary</summary>
+        <pre id="summary-text" class="code-block">No summary yet.</pre>
+      </details>
+      <details class="disclosure">
+        <summary>Smoke test output</summary>
+        <pre id="smoke-output" class="code-block">Not run yet.</pre>
+      </details>
+      <details class="disclosure">
+        <summary>Raw runner log (tail)</summary>
+        <pre id="runner-log" class="code-block">Loading…</pre>
+      </details>
+      <details class="disclosure">
+        <summary>Run metadata</summary>
+        <pre id="metadata" class="code-block">Loading…</pre>
+      </details>
+    </aside>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js?v=2" defer></script>
+</body>
+</html>

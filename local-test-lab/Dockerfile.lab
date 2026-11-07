@@ -1,0 +1,24 @@
+FROM python:3.13-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PYTHONPATH=/lab
+
+WORKDIR /lab
+
+# Build and install the SDK under test from the repository root.
+COPY pyproject.toml README.md LICENSE ./
+COPY vendor/vscode/LICENSE.txt ./vendor/vscode/LICENSE.txt
+COPY src ./src
+RUN python -m pip install --no-cache-dir '.[postgres,test]' 'fastapi>=0.115,<1' 'uvicorn>=0.34,<1'
+
+# Lab-only services, UI, and scenario files.
+COPY local-test-lab/harness ./harness
+COPY local-test-lab/ui ./ui
+COPY local-test-lab/scenario ./scenario
+
+# /workspace and /data are bind-mounted by compose at run time.
+VOLUME ["/workspace", "/data"]
+CMD ["python", "-m", "harness.runner"]

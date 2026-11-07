@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal, Protocol
+
+JSON = dict[str, Any]
+Role = Literal["user", "assistant", "tool"]
+
+
+def json_text(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Message:
+    conversation_id: str
+    id: int
+    role: Role
+    content: str = ""
+    reasoning: str = ""
+    tool_calls: list[JSON] = field(default_factory=list)
+    tool_call_id: str | None = None
+    name: str | None = None
+    raw: JSON = field(default_factory=dict)
+    created_at: float = 0.0
+    run_id: str | None = None
+    finish_reason: str | None = None
+
+    def wire(self, *, max_tool_chars: int | None = None, reasoning_field: str | None = None) -> JSON:
+        text = self.content
+        # SDK-generated data messages (background job results, notifications) can be as
+        # large as the tool output they carry, so they need the same bounded preview as
+        # a tool message. Truncating only `role="tool"` let a batch of background
+        # results push the rendered prompt past the input budget.
+        bounded = self.role == "tool" or bool(self.raw.get("sdk_generated"))
+        if bounded and max_tool_chars is not None and len(text) > max_tool_chars:
+            text = text[:max_tool_chars] + (
+                f"\n[Context preview truncated. Full result is permanent message {self.id}; "
+                f"use read_history(start_id={self.id}, end_id={self.id}, offset=0).]"
+            )
+        result: JSON = {"role": self.role, "content": text}
+        if self.tool_calls:
+            result["tool_calls"] = self.tool_calls
+        if self.tool_call_id is not None:
+            result["tool_call_id"] = self.tool_call_id
+        if self.role == "assistant" and reasoning_field and self.reasoning:
+            result[reasoning_field] = self.reasoning
+        return result
+
+
+@dataclass(frozen=True, slots=True)
+class Completion:
+    content: str
+    reasoning: str = ""
+    tool_calls: list[JSON] = field(default_factory=list)
+    finish_reason: str = "stop"
+    usage: JSON = field(default_factory=dict)
+    raw: JSON = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class Event:
+    conversation_id: str
+    id: int
+    kind: str
+    created_at: float
+    run_id: str | None = None
+    data: JSON = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class Lease:
+    resource: str
+    owner: str
+    fence: int
+    ttl: float
+
+
+@dataclass(frozen=True, slots=True)
+class ToolContext:
+    conversation_id: str
+    run_id: str
+    message_id: int
+    call_id: str
+    idempotency_key: str
+    execution: AsyncJobController | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolResult:
+    content: str
+    is_error: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.content, str) or not isinstance(self.is_error, bool):
+            raise TypeError("ToolResult requires string content and a boolean is_error")
+
+    @classmethod
+    def from_value(cls, value: ToolResult | str | JSON) -> ToolResult:
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, str):
+            return cls(value)
+        if isinstance(value, dict):
+            return cls(json_text(value))
+        raise TypeError("Tool callbacks must return ToolResult, str, or a JSON object")
+
+
+class AsyncJobController:
+    """Handle a handler uses to report progress and observe cancellation.
+
+    Deliberately narrow: it exposes no database internals and no completion
+    credentials. A handler returns its value through the normal callback return
+    path; it must never call ``complete()`` itself.
+    """
+
+    __slots__ = ("job_id", "idempotency_key", "attempt", "_cancelled", "_deadline", "_reporter")
+
+    def __init__(
+        self,
+        job_id: str,
+        idempotency_key: str,
+        attempt: int,
+        deadline: float | None = None,
+        reporter: Callable[[str | None, float | None], Awaitable[None]] | None = None,
+    ) -> None:
+        self.job_id = job_id
+        self.idempotency_key = idempotency_key
+        self.attempt = attempt
+        self._cancelled = False
+        self._deadline = deadline
+        self._reporter = reporter
+
+    @property
+    def deadline(self) -> float | None:
+        return self._deadline
+
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancelled
+
+    def request_cancel(self) -> None:
+        """Set the local cancellation token; the handler polls ``raise_if_cancelled``."""
+        self._cancelled = True
+
+    def raise_if_cancelled(self) -> None:
+        if self._cancelled:
+            raise JobCancelled("Execution was cancelled")
+
+    async def report_progress(self, *, message: str | None = None, fraction: float | None = None) -> None:
+        if fraction is not None and not (0.0 <= fraction <= 1.0):
+            raise ValueError("fraction must be between 0 and 1")
+        if message is not None and len(message) > 500:
+            message = message[:500]
+        if self._reporter is None:
+            return
+        await self._reporter(message, fraction)
+
+
+class JobCancelled(Exception):
+    """Raised inside a handler when cooperative cancellation is observed."""
+
+
+@dataclass(frozen=True, slots=True)
+class RunResult:
+    conversation_id: str
+    run_id: str
+    status: Literal["completed", "paused"]
+    content: str
+    message_id: int | None
+    steps: int
+    reason: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Chunk:
+    id: str
+    conversation_id: str
+    message_id: int
+    channel: str
+    ordinal: int
+    start_char: int
+    end_char: int
+    text: str
+
+    def payload(self) -> JSON:
+        return {
+            "conversation_id": self.conversation_id,
+            "message_id": self.message_id,
+            "channel": self.channel,
+            "ordinal": self.ordinal,
+            "start_char": self.start_char,
+            "end_char": self.end_char,
+            "text": self.text,
+            "schema_version": 1,
+        }
+
+
+class ChatModel(Protocol):
+    async def complete(
+        self,
+        messages: list[JSON],
+        *,
+        tools: list[JSON] | None = None,
+        max_output_tokens: int,
+        summarizing: bool = False,
+    ) -> Completion: ...
+
+
+class Embedder(Protocol):
+    async def embed(self, texts: list[str]) -> list[list[float]]: ...
+
+
+class TokenCounter(Protocol):
+    def count(self, messages: list[JSON], tools: list[JSON] | None = None) -> int: ...
+
+
+ToolCallback = Callable[[JSON, ToolContext], Awaitable[ToolResult | str | JSON]]
+EventCallback = Callable[[Event], Awaitable[None]]
+ExecutionMode = Literal["foreground", "background"]
+JobState = Literal[
+    "queued", "running", "awaiting_external", "completed", "failed", "cancelled", "uncertain"
+]
+
+# Terminal states never change again; `uncertain` needs host reconciliation.
+TERMINAL_JOB_STATES = frozenset({"completed", "failed", "cancelled"})
+
+
+@dataclass(frozen=True, slots=True)
+class RemoteOperation:
+    """Identity of work the SDK does not own, returned by an ExecutionAdapter."""
+
+    operation_id: str
+    state: str = "running"
+    detail: JSON = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterStatus:
+    state: JobState
+    content: str | None = None
+    is_error: bool = False
+    detail: JSON = field(default_factory=dict)
+
+
+class ExecutionAdapter(Protocol):
+    """Application-owned backend for work that can outlive the foreground wait.
+
+    ``cancel`` and ``reconnect`` are optional. A backend that cannot be terminated
+    must leave the outcome `uncertain` rather than claim a clean cancellation.
+    """
+
+    name: str
+
+    async def start(self, arguments: JSON, controller: AsyncJobController) -> RemoteOperation: ...
+
+    async def status(self, operation: RemoteOperation) -> AdapterStatus: ...
+
+    async def cancel(self, operation: RemoteOperation) -> AdapterStatus | None: ...
+
+    async def reconnect(self, operation: RemoteOperation) -> RemoteOperation | None: ...

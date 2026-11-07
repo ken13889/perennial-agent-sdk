@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kiosk Shop</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="site-header">
+    <div>
+      <p class="eyebrow">Small-batch coffee gear</p>
+      <h1>Kiosk Shop</h1>
+    </div>
+    <button id="cart-toggle" class="cart-toggle" type="button" aria-controls="cart-panel" aria-expanded="false">
+      Cart <span id="cart-count" class="badge">0</span>
+    </button>
+  </header>
+
+  <main>
+    <section class="toolbar" aria-label="Catalog filters">
+      <label>Search <input id="search" type="search" placeholder="Search products"></label>
+      <label>Category <select id="category"></select></label>
+      <label>Sort
+        <select id="sort">
+          <option value="featured">Featured</option>
+          <option value="price-asc">Price: low to high</option>
+          <option value="price-desc">Price: high to low</option>
+          <option value="rating">Rating</option>
+        </select>
+      </label>
+    </section>
+
+    <p id="result-count" class="muted"></p>
+    <section id="product-grid" class="product-grid" aria-live="polite"></section>
+  </main>
+
+  <aside id="cart-panel" class="cart-panel" aria-label="Shopping cart" hidden>
+    <!-- TODO: implement cart lines, discount form, totals, and checkout form. -->
+    <h2>Your cart</h2>
+    <p class="muted">Cart UI is not implemented yet.</p>
+  </aside>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,73 @@
+name: continuum-agent
+
+x-sdk: &sdk
+  build:
+    context: .
+    target: runtime
+  image: continuum-agent-sdk:local
+  environment: &sdk-env
+    DATABASE_URL: postgresql+psycopg://agent:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/agent
+    QDRANT_URL: http://qdrant:6333
+    QDRANT_COLLECTION: ${QDRANT_COLLECTION:-agent_history_v1}
+    MODEL_BASE_URL: ${CONTAINER_MODEL_BASE_URL:-http://host.docker.internal:8000/v1}
+    MODEL_NAME: ${MODEL_NAME:-local-model}
+    MODEL_API_KEY: ${MODEL_API_KEY:-}
+    EMBEDDING_BASE_URL: ${CONTAINER_EMBEDDING_BASE_URL:-http://host.docker.internal:8000/v1}
+    EMBEDDING_MODEL: ${EMBEDDING_MODEL:-local-embedding-model}
+    EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+    EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-768}
+    EMBEDDING_REVISION: ${EMBEDDING_REVISION:-1}
+    EMBEDDING_WORKERS: ${WORKER_SERVICE_CONCURRENCY:-2}
+    HISTORY_MAX_CHUNKS: ${HISTORY_MAX_CHUNKS:-1000}
+  extra_hosts:
+    - host.docker.internal:host-gateway
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: agent
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports:
+      - 127.0.0.1:${POSTGRES_PORT:-5432}:5432
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U agent -d agent']
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.0
+    ports:
+      - 127.0.0.1:${QDRANT_PORT:-6333}:6333
+    volumes:
+      - qdrant_data:/qdrant/storage
+    restart: unless-stopped
+
+  init:
+    <<: *sdk
+    command: [python, -m, continuum_agent.manage, initialize]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    restart: 'no'
+
+  embedding-worker:
+    <<: *sdk
+    profiles: [worker]
+    command: [python, -m, continuum_agent.manage, worker]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  postgres_data:
+  qdrant_data:

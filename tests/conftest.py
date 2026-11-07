@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+import pytest_asyncio
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from continuum_agent import AgentConfig, DatabaseConfig, EmbeddingConfig, MemoryConfig, SDKConfig
+from continuum_agent.events import EventBus
+from continuum_agent.memory import Memory
+from continuum_agent.store import Store
+from tests.helpers import FakeEmbedder, FakeIndex
+
+
+@pytest.fixture
+def config(tmp_path):
+    return SDKConfig(
+        database=DatabaseConfig(url="sqlite:///" + str(tmp_path / "agent.db"), auto_migrate=True),
+        embedding=EmbeddingConfig(dimensions=4),
+        memory=MemoryConfig(embedding_workers=0, chunk_chars=400, overlap_chars=40, retry_base_seconds=0),
+        agent=AgentConfig(context_window=32768, max_output_tokens=1000, summary_output_tokens=2000, safety_tokens=100),
+    )
+
+
+@pytest_asyncio.fixture
+async def store(config):
+    instance = Store(config.database)
+    await instance.migrate()
+    yield instance
+    await instance.close()
+
+
+@pytest_asyncio.fixture
+async def memory(store, config):
+    index = FakeIndex()
+    embedder = FakeEmbedder()
+    service = Memory(store, index, embedder, config.memory, config.embedding, EventBus(store), 30)
+    await service.initialize()
+    yield service
+    await service.close()
+
+
+async def append_messages(store, conversation_id, texts):
+    await store.create_conversation(conversation_id, "system")
+    lease = await store.acquire("run:" + conversation_id, 30)
+    assert lease is not None
+    try:
+        return [await store.append_message(lease, conversation_id, role="user", content=text) for text in texts]
+    finally:
+        await store.release(lease)
+

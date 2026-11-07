@@ -1,0 +1,179 @@
+# Operations
+
+## Deployment and configuration
+
+Use PostgreSQL for multiple application processes or many simultaneous agents.
+All processes sharing one Qdrant collection must share one authoritative SQL
+database and the same embedding/chunk/retention profile. The shared job queue
+supports exactly one collection per SQL database; startup enforces this. A
+collection change requires an explicit migration, not just a renamed setting. Do not point independent
+SQL databases with overlapping conversation IDs at the same collection.
+
+Run `python -m continuum_agent.manage initialize` as a deployment step. PostgreSQL
+schema initialization uses an advisory transaction lock. Normal startup defaults
+to `auto_migrate=False` and checks version compatibility; a newer schema is not
+downgraded. The initial schema is version 1. Future changes require explicit
+versioned migrations, not blindly rerunning `create_all` to alter existing tables.
+
+For local SQLite use `DatabaseConfig(url="sqlite:////absolute/path/agent.db",
+auto_migrate=True)`. Do not use SQLite on a shared/network filesystem, or a shared
+in-memory connection. SQLite writes serialize even though its public API is async.
+
+Environment settings are explicitly loaded with `SDKConfig.from_env()`. Advanced
+options use validated config constructors:
+
+```python
+from continuum_agent import AgentConfig, SDKConfig
+config = SDKConfig.from_env()
+config = SDKConfig(
+    database=config.database,
+    model=config.model,
+    embedding=config.embedding,
+    memory=config.memory,
+    agent=AgentConfig(
+        context_window=65536,
+        max_output_tokens=4096,
+        summary_output_tokens=4096,
+        compaction_ratio=0.75,
+        max_steps=200,
+        lease_ttl=90,
+        tool_timeout_seconds=600,
+        skills_directory="/skills",
+    ),
+)
+```
+
+Use validated construction rather than Pydantic's unchecked `model_copy(update=...)`
+for untrusted configuration input. The examples' values must match the actual
+inference-server context capacity, tokenizer, and embedding dimensions.
+
+Tune `database.workers` with your connection budget: each process has its own pool.
+Embedding concurrency is `memory.embedding_workers` per SDK/process; optional
+worker containers claim from the same SQL queue. Set in-app workers to zero when
+dedicating separate workers. Native BM25 does not need a model service or a second
+sparse-embedding model.
+
+## Failure behavior
+
+Model transport/429/selected 5xx errors retry with bounded exponential backoff.
+Authentication and invalid protocol responses do not retry. Model context-overflow
+errors can trigger a foreground compaction when a safe boundary is available.
+There is no infinite silent discard/retry loop. Inspect the stored run and resume
+after correcting an operational issue.
+
+External callback exceptions, timeouts, and cancellation can mean the remote
+operation already executed. The SDK records uncertainty. Resolve the outcome from
+your execution backend, or declare the executor durably idempotent before allowing
+retries. Timeout/cancellation of a Python coroutine does **not** prove remote
+termination. A nonzero exit status with a known result is a normal `ToolResult`
+error, not an ambiguous exception.
+
+Embedding failures do not stop BM25 retrieval. Jobs have bounded attempts and
+visible failed/dead-letter state; after repairing the endpoint call
+`await sdk.store.retry_failed_embeddings(conversation_id)`. Workers reclaim
+expired jobs after a crash. They do not blindly mark a stale generation finished.
+
+Qdrant failure during foreground indexing prevents summary commitment. The run
+is resumable and the full active transcript remains. Retry after service repair.
+If Qdrant data has been restored or removed independently, call
+`await sdk.memory.reconcile(conversation_id)` before normal use. This rebuilds
+**retained** chunks from the SQL manifest, deletes orphan points, and requeues
+missing dense work. It does not reindex every evicted historic chunk.
+
+A hard-killed runner can be resumed once its lease expires (default 90 seconds).
+Do not shorten the TTL below realistic event-loop/DB stall tolerances. Keep
+observers and callbacks nonblocking; blocking synchronous application code can
+prevent lease renewal. Fencing protects durable state, but cannot undo an
+external action already sent to another service.
+
+## Supervised job operations
+
+With `ASYNC_TOOLS_ENABLED=true`, operational job records are bounded separately
+from the transcript. The defaults are deliberately conservative:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `max_retained_jobs_per_conversation` | 10 000 | admission is refused past this, never silently truncated |
+| `retrieved_retention_seconds` | 7 d | when a fully read result becomes archivable |
+| `archived_retention_seconds` | 30 d | when an archived record may be purged |
+| `cleanup_batch_size` | 100 | bounded work per sweep |
+
+Two sweeps run inside a live client (`reconcile_interval_seconds`, default 30 s):
+
+* **reconcile** marks jobs whose owner disappeared as `uncertain`. A job that never
+  dispatched can be claimed again; a job that had started is never replayed, because
+  its side effect may already have happened.
+* **retention** archives eligible terminal jobs and purges expired archives. Neither
+  step touches `messages`, summaries, or Qdrant history, so a purged job is still
+  readable through `read_history`.
+
+Diagnostics use the same code paths as the agent tools:
+
+```bash
+python -m continuum_agent.manage jobs status
+python -m continuum_agent.manage jobs status --conversation kiosk-shop-1
+python -m continuum_agent.manage jobs reconcile --dry-run
+python -m continuum_agent.manage jobs cleanup --dry-run
+python -m continuum_agent.manage jobs cleanup --conversation kiosk-shop-1
+```
+
+`status` reports per conversation: state counts, `active`, `uncertain`,
+`unretrieved`, `retained_jobs`, `retained_result_bytes`, `cleanup_backlog`,
+`oldest_running_age_seconds`, `pending_wakeup_age_seconds`, and
+`oldest_cancel_age_seconds`. A growing `pending_wakeup_age_seconds` means wakeups
+are not being consumed: check that a live client is running, and that the scheduler
+log has no `scheduler_iteration_failed` entries.
+
+`--dry-run` never mutates. `reconcile` without it does mutate, because resolving an
+abandoned job is the whole point of the command.
+
+### What a job record can and cannot guarantee
+
+An in-process execution is not restartable merely because its row is durable. After
+process loss the outcome becomes `uncertain` unless a backend adapter can reconnect;
+it is never silently retried. Cancellation is cooperative unless the adapter owns a
+terminable process tree. `uncertain` is not cleanup-eligible and requires the host to
+call `resolve_async_job` with an authoritative outcome.
+
+## Data retention and confidentiality
+
+The 1,000-chunk cap bounds the current search index **per conversation**, not the
+full archive. Messages, summaries, raw local-model reasoning, tool results, and
+events are retained indefinitely by this SDK. Plan disk capacity and implement
+explicit application-level deletion/retention policies where required. Original
+reasoning may contain sensitive data and unverified statements.
+
+Default SDK logs include identifiers, phases, counts, timings, and numeric token
+usage only. They do not include prompts, reasoning, commands, or tool output.
+`JsonEventFormatter` can format the `continuum_agent` logger. Do not enable HTTP
+wire/SQL parameter logging with real secrets. The permanent database intentionally
+contains original content and must be protected accordingly.
+
+Conversation filtering is defense in depth, not authentication. Authenticate and
+authorize users in the host app, allocate conversation IDs in the appropriate
+namespace, protect executor endpoints, and never expose raw admin/Store methods
+to the model. Historical content is labeled as data; this labeling alone is not a
+complete prompt-injection defense for an unrestricted executor.
+
+The supplied Compose file is a local development deployment. It is not TLS,
+RBAC, a production secrets manager, a cluster, or a sandbox. Add your deployment's
+network/authentication controls. `run_command` and `execute_skill` remain entirely
+your responsibility, as requested.
+
+## Backups and upgrades
+
+Back up PostgreSQL regularly and keep encrypted copies appropriate to the content.
+The full transcript and summaries are recoverable from SQL alone; Qdrant is a
+bounded derived index. Qdrant snapshots accelerate restoration but are not a
+substitute for SQL backups. Reconcile any independently restored data before use.
+
+Changing embedding model or revision is a new vector identity, even at the same
+dimension. Use a deliberate new collection/profile and rebuild plan. Startup
+rejects silent mixing rather than averaging incompatible embeddings. The shipped
+release does not contain an automatic cross-model migration command.
+
+Python dependency ranges are bounded but this is not a complete transitive lock.
+`requirements-tested.txt` records the principal versions exercised in delivery.
+Generate a deployment lock/image digest under your own dependency-update process,
+then run the test suite. Docker base images use explicit major/minor tags, not
+immutable digests. No claim of offline-reproducible image builds is made.

@@ -1,0 +1,10 @@
+.env.generated
+.lab-secret
+.tmp-*
+/data/*
+!/data/.gitkeep
+/workspace/*
+!/workspace/.gitkeep
+__pycache__/
+*.pyc
+.pytest_cache/

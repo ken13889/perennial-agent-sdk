@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import tomllib
+from pathlib import Path
+
+import yaml
+
+from continuum_agent import TOOL_SCHEMAS
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_vendored_source_manifest_and_schemas():
+    manifest = json.loads((ROOT / "vendor/vscode/source_manifest.json").read_text())
+    prompt = (ROOT / manifest["prompt_file"]).read_bytes()
+    assert hashlib.sha256(prompt).hexdigest() == manifest["sha256"]
+    assert prompt == (ROOT / "src/continuum_agent/prompts/vscode_summary.txt").read_bytes()
+    assert (ROOT / "vendor/vscode/LICENSE.txt").read_text().startswith("MIT License")
+    assert "Microsoft Corporation" in (ROOT / "vendor/vscode/LICENSE.txt").read_text()
+    schema_file = ROOT / "docs/tool-schemas.json"
+    if schema_file.exists():
+        assert json.loads(schema_file.read_text()) == TOOL_SCHEMAS
+
+
+def test_package_metadata():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    assert project["name"] == "continuum-agent-sdk"
+    assert project["requires-python"] == ">=3.12"
+    assert "psycopg" in project["optional-dependencies"]["postgres"][0]
+
+
+def test_no_builtin_shell_execution_or_argument_parser():
+    # SDK delegates external effects. Docker build RUN directives are unrelated.
+    forbidden = {"parse_args", "create_subprocess_exec", "create_subprocess_shell", "Popen"}
+    for path in (ROOT / "src/continuum_agent").rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Attribute):
+                    assert node.func.attr not in forbidden
+                    assert not (isinstance(node.func.value, ast.Name) and node.func.value.id == "os" and node.func.attr in {"system", "popen"})
+
+
+def test_container_manifests():
+    path = ROOT / "compose.yaml"
+    if not path.exists():
+        return  # Container test stage need not include deployment files.
+    deployment = yaml.safe_load(path.read_text())
+    test_stack = yaml.safe_load((ROOT / "compose.test.yaml").read_text())
+    assert deployment["services"]["qdrant"]["image"] == "qdrant/qdrant:v1.20.0"
+    assert deployment["services"]["postgres"]["image"] == "postgres:18-alpine"
+    assert test_stack["services"]["tests"]["environment"]["REQUIRE_INTEGRATION"] == "1"
+    assert not test_stack["services"]["qdrant"].get("ports")

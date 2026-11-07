@@ -1,0 +1,170 @@
+[
+  {
+    "type": "function",
+    "function": {
+      "name": "search_history",
+      "description": "Search archived history in this conversation only, using BM25 and semantic retrieval. Returns message IDs and source excerpts. Index retention is limited; use read_history for the permanent original. Reasoning is historical model output, not verified fact.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "query": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Query",
+            "type": "string"
+          },
+          "limit": {
+            "default": 8,
+            "maximum": 20,
+            "minimum": 1,
+            "title": "Limit",
+            "type": "integer"
+          },
+          "mode": {
+            "default": "hybrid",
+            "enum": [
+              "hybrid",
+              "bm25",
+              "semantic"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "include_reasoning": {
+            "default": true,
+            "title": "Include Reasoning",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "title": "SearchHistoryArgs",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "read_history",
+      "description": "Read an inclusive range from this conversation's permanent transcript. Expand around a search hit with start_id/end_id. For large ranges keep the same arguments and use next_offset as offset until it is null. This also reads messages evicted from search.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "start_id": {
+            "minimum": 1,
+            "title": "Start Id",
+            "type": "integer"
+          },
+          "end_id": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "End Id"
+          },
+          "offset": {
+            "default": 0,
+            "minimum": 0,
+            "title": "Offset",
+            "type": "integer"
+          },
+          "max_chars": {
+            "default": 12000,
+            "maximum": 24000,
+            "minimum": 1,
+            "title": "Max Chars",
+            "type": "integer"
+          },
+          "include_reasoning": {
+            "default": true,
+            "title": "Include Reasoning",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "start_id"
+        ],
+        "title": "ReadHistoryArgs",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "run_command",
+      "description": "Send a terminal command to the application's execution callback. The application owns execution, environment, and permissions. Use this to browse user-installed skill files and read only relevant skill instructions. The SDK never executes commands locally.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "maxLength": 200000,
+            "minLength": 1,
+            "title": "Command",
+            "type": "string"
+          },
+          "cwd": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Cwd"
+          },
+          "timeout_seconds": {
+            "default": 120,
+            "exclusiveMinimum": 0,
+            "maximum": 86400,
+            "title": "Timeout Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "title": "RunCommandArgs",
+        "type": "object"
+      }
+    }
+  },
+  {
+    "type": "function",
+    "function": {
+      "name": "execute_skill",
+      "description": "Invoke a user-installed skill through the application's callback. Read its instructions via run_command before using it. Only supply the named skill and its documented arguments; individual skill definitions are not loaded into this agent's default tool context.",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "skill": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Skill",
+            "type": "string"
+          },
+          "arguments": {
+            "additionalProperties": true,
+            "title": "Arguments",
+            "type": "object"
+          }
+        },
+        "required": [
+          "skill"
+        ],
+        "title": "ExecuteSkillArgs",
+        "type": "object"
+      }
+    }
+  }
+]

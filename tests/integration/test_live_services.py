@@ -1,0 +1,194 @@
+"""Real PostgreSQL + Qdrant tests. No fake database/vector engine.
+
+The deterministic embedder avoids a GPU/model dependency; these tests verify vector
+storage and ranking integration, not learned semantic quality. Set both TEST_* URLs.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+from uuid import uuid4
+
+import httpx
+import pytest
+import pytest_asyncio
+from sqlalchemy import delete
+
+from continuum_agent import schema as schema
+
+from continuum_agent import AgentSDK, DatabaseConfig, EmbeddingConfig, MemoryConfig, SDKConfig
+from continuum_agent.events import EventBus
+from continuum_agent.memory import Memory
+from continuum_agent.qdrant import QdrantIndex
+from continuum_agent.store import Store
+from continuum_agent.types import Completion
+from tests.conftest import append_messages
+from tests.helpers import FakeEmbedder, ScriptedModel, TestCounter, tool_completion
+
+pytestmark = pytest.mark.integration
+
+
+@pytest_asyncio.fixture
+async def live():
+    database_url, qdrant_url = os.getenv("TEST_DATABASE_URL"), os.getenv("TEST_QDRANT_URL")
+    if not database_url or not qdrant_url:
+        if os.getenv("REQUIRE_INTEGRATION") == "1":
+            pytest.fail("REQUIRE_INTEGRATION=1 but TEST_DATABASE_URL/TEST_QDRANT_URL missing")
+        pytest.skip("Real PostgreSQL/Qdrant URLs not supplied")
+    if not database_url.startswith("postgresql+psycopg:"):
+        pytest.fail("Integration suite requires PostgreSQL, not SQLite")
+    collection = "test_" + uuid4().hex
+    config = SDKConfig(database=DatabaseConfig(url=database_url), embedding=EmbeddingConfig(dimensions=4),
+                       memory=MemoryConfig(qdrant_url=qdrant_url, collection=collection, embedding_workers=0,
+                                           chunk_chars=400, overlap_chars=40, max_chunks_per_conversation=4))
+    store = Store(config.database)
+    index = QdrantIndex(config.memory, config.embedding)
+    deadline = asyncio.get_running_loop().time() + 90
+    async with httpx.AsyncClient(timeout=3) as client:
+        while True:
+            try:
+                (await client.get(qdrant_url.rstrip("/") + "/readyz")).raise_for_status()
+                break
+            except (httpx.HTTPError, OSError):
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise
+                await asyncio.sleep(.5)
+    await store.migrate()
+    memory = Memory(store,index,FakeEmbedder(),config.memory,config.embedding,EventBus(store))
+    await memory.initialize()
+    try:
+        yield config, store, memory, index
+    finally:
+        await memory.close()
+        async with httpx.AsyncClient(timeout=10) as client:
+            await client.delete(qdrant_url.rstrip("/") + "/collections/" + collection)
+        await index.close()
+        # Scope cleanup to this fixture's namespace. Never drop a database or
+        # unrelated transcripts; no stale jobs from another collection can remain.
+        def cleanup(connection):
+            prefix = collection + "-"
+            for table in reversed(schema.metadata.sorted_tables):
+                if "conversation_id" in table.c:
+                    connection.execute(delete(table).where(table.c.conversation_id.startswith(prefix, autoescape=True)))
+            connection.execute(delete(schema.conversations).where(schema.conversations.c.id.startswith(prefix, autoescape=True)))
+            connection.execute(delete(schema.leases).where(
+                schema.leases.c.resource.startswith("run:" + prefix, autoescape=True)
+                | schema.leases.c.resource.startswith("memory:" + prefix, autoescape=True)))
+            connection.execute(delete(schema.index_profiles).where(schema.index_profiles.c.collection == collection))
+        await store.call(cleanup)
+        await store.close()
+
+
+async def test_native_bm25_then_rrf_tenant_filter_and_retention(live):
+    config, store, memory, index = live
+    a, b = config.memory.collection + "-a", config.memory.collection + "-b"
+    messages = await append_messages(store,a,["Zebra compile failure fixed in worker.py", "Ship the repair after tests pass"])
+    foreign = await append_messages(store,b,["Zebra secret from another conversation"])
+    await memory.archive(a,messages,"test")
+    await memory.archive(b,foreign,"test")
+    search = await memory.search(a,"Zebra")
+    assert search["mode"] == "bm25" and search["hits"][0]["message_id"] == 1
+    assert "secret" not in str(search)
+    while await memory.process_embedding_batch():
+        pass
+    search = await memory.search(a,"Zebra")
+    assert search["mode"] == "hybrid" and search["hits"]
+    semantic = await memory.search(a,"Zebra", mode="semantic")
+    assert semantic["mode"] == "semantic" and semantic["hits"]
+    more = await append_messages(store,a,[f"new record {i}" for i in range(6)])
+    await memory.archive(a,more,"test")
+    assert len(await index.point_ids(a)) == 4
+    assert "Zebra" in (await memory.read(a,1))["text"]
+    assert len(await index.point_ids(b)) == 1
+
+
+async def test_postgres_multi_store_fencing_atomic_ids_and_job_claims(live):
+    config, store, memory, index = live
+    other = Store(config.database)
+    conversation = config.memory.collection + "-concurrency"
+    try:
+        await asyncio.gather(store.migrate(), other.migrate())
+        await store.create_conversation(conversation,"system")
+        leases = await asyncio.gather(store.acquire("run:"+conversation,30), other.acquire("run:"+conversation,30))
+        assert sum(lease is not None for lease in leases)==1
+        lease=next(item for item in leases if item)
+        messages=await asyncio.gather(*[store.append_message(lease,conversation,role="user",content=f"entry {i}") for i in range(30)])
+        assert sorted(m.id for m in messages)==list(range(1,31))
+        await store.release(lease)
+        await memory.archive(conversation,sorted(messages,key=lambda m:m.id),"test")
+        jobs1,jobs2=await asyncio.gather(store.claim_jobs(2,30,4),other.claim_jobs(2,30,4))
+        assert len(jobs1)+len(jobs2)==4
+        assert all(j["conversation_id"] == conversation for j in jobs1 + jobs2)
+        assert not ({j["chunk_id"] for j in jobs1}&{j["chunk_id"] for j in jobs2})
+    finally:
+        await other.close()
+
+
+async def test_postgres_end_to_end_sdk_compaction_and_restart(live):
+    config, store, memory, index=live
+    config=config.model_copy(update={"agent":config.agent.model_copy(update={
+        "context_window":9000,"max_output_tokens":700,"summary_output_tokens":2000,
+        "safety_tokens":100,"compaction_ratio":.6,"max_tool_context_chars":16000,
+    })})
+    conversation=config.memory.collection + "-sdk"
+    model=ScriptedModel([tool_completion("run_command",{"command":"first"},"one"),
+                         tool_completion("run_command",{"command":"second"},"two"),Completion("verified")])
+    async def execute(arguments, context):
+        return "unique diagnosis " + "x"*14000
+    async with AgentSDK(config,model=model,embedder=FakeEmbedder(),index=index,
+                        token_counter=TestCounter(),run_command=execute) as sdk:
+        result=await sdk.run(conversation,"Run both checks",request_id="stable-request")
+        assert result.content=="verified"
+        assert (await sdk.status(conversation))["summary_until"]>0
+    async with AgentSDK(config,model=ScriptedModel([]),embedder=FakeEmbedder(),index=index,
+                        token_counter=TestCounter(),run_command=execute) as sdk:
+        result=await sdk.run(conversation,"Run both checks",request_id="stable-request")
+        assert result.content=="verified" and result.status=="completed"
+        assert len(await sdk.store.read_messages(conversation))==6
+
+
+async def test_postgres_supervised_execution_persistence(live):
+    """Supervised execution must work on real PostgreSQL, not only SQLite.
+
+    The pending-work query builds its clock expression per dialect, and a Python
+    conditional-expression precedence mistake there produced valid SQLite and invalid
+    PostgreSQL. This test exists so that class of bug fails here instead of in a live
+    run.
+    """
+    config, store, memory, index = live
+    conversation = config.memory.collection + "-jobs"
+    await store.create_conversation(conversation, "system")
+    lease = await store.acquire("run:" + conversation, 60)
+    assert lease is not None
+    try:
+        run = await store.start_run(lease, conversation, "supervise", "req-jobs")
+        job = await store.register_execution(
+            lease, conversation, run_id=run["id"], execution_key="k1",
+            tool_name="run_command", arguments={}, requested_mode="background",
+            background_visible=True,
+        )
+        claimed = await store.claim_job(job["id"], "owner-1", 30)
+        assert claimed is not None and claimed["state"] == "running"
+        done = await store.complete_job(job["id"], "owner-1", result="payload", is_error=False)
+        assert done["state"] == "completed"
+
+        # The scheduler entry point: this is the query that must be valid PostgreSQL.
+        pending = await store.pending_work_conversations()
+        assert any(row["conversation_id"] == conversation for row in pending)
+
+        work = await store.pending_work(conversation)
+        assert await store.claim_work(conversation, generation_window=10,
+                                      revision=int(work["pending_revision"]))
+        await store.ack_work(conversation, int(work["pending_revision"]))
+        remaining = await store.pending_work_conversations()
+        assert all(row["conversation_id"] != conversation for row in remaining)
+
+        # Character-based retrieval coverage must also hold on PostgreSQL.
+        acknowledged = await store.acknowledge_retrieval(
+            conversation, job["id"], start_char=0, end_char=len("payload"),
+            model_message_id=None)
+        assert acknowledged["retrieved_at"] is not None
+        archived = await store.archive_jobs(conversation, [job["id"]])
+        assert archived["archived"] == [job["id"]]
+    finally:
+        await store.release(lease)

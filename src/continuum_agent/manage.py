@@ -1,0 +1,200 @@
+"""Operational entry points, not an agent CLI. No argument parser dependency."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import signal
+import sys
+
+from sqlalchemy.exc import OperationalError
+
+from .compaction import SUMMARY_PROMPT, SUMMARY_REQUEST, extract_summary
+from .config import SDKConfig
+from .errors import AgentError, IndexUnavailable
+from .json_logging import JsonEventFormatter
+from .providers import OpenAICompatible
+from .qdrant import QdrantIndex
+from .sdk import AgentSDK
+from .store import Store
+
+HELP = (
+    "Usage: python -m continuum_agent.manage "
+    "{migrate|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]}"
+)
+
+
+async def jobs_command(config: SDKConfig, arguments: list[str]) -> dict[str, object]:
+    """Operational job diagnostics. Read-only unless cleanup is requested without --dry-run.
+
+    Scoped to `--conversation` when supplied; otherwise it reports every conversation
+    that still holds operational records.
+    """
+    subcommand = arguments[0] if arguments else "status"
+    dry_run = "--dry-run" in arguments
+    conversation = None
+    if "--conversation" in arguments:
+        index = arguments.index("--conversation")
+        if index + 1 < len(arguments):
+            conversation = arguments[index + 1]
+    if subcommand not in {"status", "reconcile", "cleanup"}:
+        raise ValueError("jobs subcommand must be status, reconcile, or cleanup")
+
+    store = Store(config.database)
+    try:
+        await store.check_schema()
+        if subcommand == "status":
+            targets = [conversation] if conversation else await store.conversations_with_terminal_jobs(limit=500)
+            report: dict[str, object] = {}
+            for target in targets:
+                report[target] = await store.job_stats(target)
+            return {"command": "jobs status", "conversations": report}
+
+        if subcommand == "reconcile":
+            expired = await store.expired_jobs(limit=config.async_tools.cleanup_batch_size)
+            outcome = {"examined": len(expired), "uncertain": [], "recovered": []}
+            for job in expired:
+                if job["started_at"] is None and job["attempts"] == 0:
+                    outcome["recovered"].append(job["id"])
+                    continue
+                # A started attempt may have had side effects; it is never replayed.
+                if dry_run:
+                    outcome["uncertain"].append(job["id"])
+                elif await store.mark_job_uncertain(job["id"], None, "OwnerLost"):
+                    outcome["uncertain"].append(job["id"])
+            return {"command": "jobs reconcile", "dry_run": dry_run, **outcome}
+
+        targets = [conversation] if conversation else await store.conversations_with_terminal_jobs(limit=500)
+        archived: list[str] = []
+        skipped: list[dict[str, object]] = []
+        for target in targets:
+            if dry_run:
+                rows, _ = await store.list_jobs(target, view="terminal", limit=100)
+                for job in rows:
+                    reason = store._archive_blocker(job)
+                    if reason:
+                        skipped.append({"job_id": job["id"], "conversation_id": target, "reason": reason})
+                    else:
+                        archived.append(job["id"])
+                continue
+            outcome = await store.archive_eligible_jobs(
+                target, older_than_seconds=config.async_tools.retrieved_retention_seconds,
+                batch_size=config.async_tools.cleanup_batch_size,
+            )
+            archived.extend(outcome.get("archived") or [])
+        return {"command": "jobs cleanup", "dry_run": dry_run,
+                "archived": archived, "skipped": skipped}
+    finally:
+        await store.close()
+
+
+async def initialize(config: SDKConfig, *, migrate: bool, wait_seconds: float = 120) -> None:
+    """Wait for service startup, fail fast on an incompatible schema/index configuration."""
+    store = Store(config.database)
+    index = QdrantIndex(config.memory, config.embedding)
+    deadline = asyncio.get_running_loop().time() + wait_seconds
+    try:
+        while True:
+            try:
+                if migrate:
+                    await store.migrate()
+                else:
+                    # Establish the connection first, so transient startup connection
+                    # errors are distinguished from a missing/incompatible schema.
+                    await store.call(lambda conn: conn.exec_driver_sql("SELECT 1").scalar(), write=False)
+                    await store.check_schema()
+                await index.initialize()
+                return
+            except (OperationalError, IndexUnavailable):
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise
+                await asyncio.sleep(1)
+    finally:
+        await index.close()
+        await store.close()
+
+
+async def probe_model(config: SDKConfig) -> dict[str, object]:
+    """Explicit opt-in endpoint probe. Makes inference requests; executes no tools."""
+    model, embedder = OpenAICompatible(config.model), OpenAICompatible(config.embedding)
+    try:
+        answer = await model.complete([{"role": "user", "content": "Reply with the single word READY."}], max_output_tokens=256)
+        vectors = await embedder.embed(["A local conversation-memory endpoint probe."])
+        summary = await model.complete([
+            {"role": "system", "content": SUMMARY_PROMPT + "\nKeep analysis brief and each summary section to one sentence."},
+            {"role": "user", "content": "The user asked to run project tests. A confirmed tool result reported 12 passing tests. No files were changed. The next action is to report these verified results."},
+            {"role": "user", "content": SUMMARY_REQUEST},
+        ], max_output_tokens=config.agent.summary_output_tokens, summarizing=True)
+        extracted = extract_summary(summary.content, summary.finish_reason)
+        return {"model_responded": bool(answer.content), "embedding_dimensions": len(vectors[0]),
+                "summary_format_valid": bool(extracted), "reasoning_field_received": bool(summary.reasoning)}
+    finally:
+        await model.close()
+        await embedder.close()
+
+
+async def main(arguments: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if arguments is None else arguments
+    if not arguments or arguments in (["help"], ["--help"], ["-h"]):
+        print(HELP)
+        return 0
+    command = arguments[0]
+    if command == "jobs":
+        config = SDKConfig.from_env()
+        if not config.async_tools.enabled:
+            print(json.dumps({"command": "jobs", "status": "disabled",
+                              "message": "Set ASYNC_TOOLS_ENABLED=true to inspect job records."}))
+            return 0
+        print(json.dumps(await jobs_command(config, arguments[1:])))
+        return 0
+    if len(arguments) != 1 or command not in {"migrate", "initialize", "check", "worker", "probe-model"}:
+        print(HELP, file=sys.stderr)
+        return 2
+    config = SDKConfig.from_env()
+    if command == "migrate":
+        store = Store(config.database)
+        try:
+            await store.migrate()
+        finally:
+            await store.close()
+    elif command in {"initialize", "check"}:
+        await initialize(config, migrate=command == "initialize")
+    elif command == "probe-model":
+        print(json.dumps(await probe_model(config)))
+        return 0
+    else:
+        if config.memory.embedding_workers < 1:
+            raise ValueError("The worker service requires EMBEDDING_WORKERS >= 1")
+        stop = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        installed = []
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, stop.set)
+                installed.append(sig)
+            except NotImplementedError:
+                pass  # On platforms without signal handlers, cancellation still closes the SDK.
+        try:
+            async with AgentSDK(config):
+                await stop.wait()
+        finally:
+            for sig in installed:
+                loop.remove_signal_handler(sig)
+    print(json.dumps({"command": command, "status": "ok"}))
+    return 0
+
+
+if __name__ == "__main__":
+    handler = logging.StreamHandler()
+    handler.setFormatter(JsonEventFormatter())
+    logging.getLogger("continuum_agent").addHandler(handler)
+    logging.getLogger("continuum_agent").setLevel(logging.INFO)
+    try:
+        raise SystemExit(asyncio.run(main()))
+    except Exception as exc:
+        # URLs may contain database credentials; do not log full exception strings here.
+        payload = {"status": "failed", "error_type": type(exc).__name__}
+        if isinstance(exc, AgentError):
+            payload["message"] = str(exc)
+        print(json.dumps(payload), file=sys.stderr)
+        raise SystemExit(1) from None

@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator
+
+from .store import Store
+from .types import Event, EventCallback, JSON, Lease
+
+logger = logging.getLogger("continuum_agent")
+
+
+class EventBus:
+    def __init__(self, store: Store, callback: EventCallback | None = None, callback_timeout: float = 2) -> None:
+        self.store = store
+        self.callback = callback
+        self.callback_timeout = callback_timeout
+
+    async def emit(self, conversation_id: str, kind: str, data: JSON | None = None, run_id: str | None = None,
+                   *, lease: Lease | None = None, status: str | None = None) -> Event:
+        event = await self.store.emit(conversation_id, kind, data, run_id, lease=lease, status=status)
+        logger.info("agent_event", extra={"agent_event": {
+            "conversation_id": event.conversation_id, "event_id": event.id,
+            "kind": event.kind, "run_id": event.run_id, "data": event.data,
+        }})
+        if self.callback:
+            try:
+                async with asyncio.timeout(self.callback_timeout):
+                    await self.callback(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Observer failures cannot turn a successfully committed action into a retry.
+                logger.warning("agent_event_callback_failed", extra={"event_id": event.id})
+        return event
+
+    async def watch(self, conversation_id: str, after: int = 0, *, follow: bool = True,
+                    poll_seconds: float = 0.25) -> AsyncIterator[Event]:
+        if after < 0 or poll_seconds <= 0:
+            raise ValueError("Invalid event cursor or poll interval")
+        while True:
+            batch = await self.store.list_events(conversation_id, after)
+            for event in batch:
+                yield event
+                after = event.id
+            if not batch:
+                if not follow:
+                    return
+                await asyncio.sleep(poll_seconds)

@@ -1,0 +1,365 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+from .types import JSON, AsyncJobController, ExecutionAdapter, ToolResult
+
+
+class Arguments(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class SearchHistoryArgs(Arguments):
+    query: str = Field(min_length=1, max_length=4000)
+    limit: int = Field(default=8, ge=1, le=20)
+    mode: Literal["hybrid", "bm25", "semantic"] = "hybrid"
+    include_reasoning: bool = True
+
+
+class ReadHistoryArgs(Arguments):
+    start_id: int = Field(ge=1)
+    end_id: int | None = Field(default=None, ge=1)
+    offset: int = Field(default=0, ge=0)
+    max_chars: int = Field(default=12000, ge=1, le=24000)
+    include_reasoning: bool = True
+
+    @model_validator(mode="after")
+    def validate_range(self) -> ReadHistoryArgs:
+        end = self.start_id if self.end_id is None else self.end_id
+        if end < self.start_id or end - self.start_id > 100:
+            raise ValueError("Request an inclusive range of at most 101 messages")
+        return self
+
+
+class RunCommandArgs(Arguments):
+    command: str = Field(min_length=1, max_length=200000)
+    cwd: str | None = None
+    timeout_seconds: float = Field(default=120, gt=0, le=86400)
+
+
+class ExecuteSkillArgs(Arguments):
+    skill: str = Field(min_length=1, max_length=256)
+    arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+# Reserved orchestration argument. It is extracted before business validation, so a
+# tool whose own arguments happen to be called `execution_mode` must be rejected at
+# registration instead of silently losing a field.
+EXECUTION_MODE_FIELD = "execution_mode"
+
+
+class ListJobsArgs(Arguments):
+    state: Literal["active", "uncertain", "unretrieved", "terminal", "archived"] | None = None
+    cursor: str | None = Field(default=None, max_length=256)
+    limit: int = Field(default=50, ge=1, le=100)
+
+
+class GetJobArgs(Arguments):
+    job_id: str = Field(min_length=1, max_length=64)
+    cursor: str | None = Field(default=None, max_length=256)
+    max_chars: int = Field(default=12000, ge=1, le=24000)
+
+
+class WaitJobArgs(Arguments):
+    job_id: str = Field(min_length=1, max_length=64)
+    timeout_seconds: float | None = Field(default=None, gt=0, le=60)
+
+
+class CancelJobArgs(Arguments):
+    job_id: str = Field(min_length=1, max_length=64)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class CleanupJobsArgs(Arguments):
+    job_ids: list[str] | None = Field(default=None, max_length=100)
+    older_than_seconds: float | None = Field(default=None, ge=0)
+
+
+ARGUMENT_MODELS: dict[str, type[Arguments]] = {
+    "search_history": SearchHistoryArgs,
+    "read_history": ReadHistoryArgs,
+    "run_command": RunCommandArgs,
+    "execute_skill": ExecuteSkillArgs,
+}
+DESCRIPTIONS = {
+    "search_history": (
+        "Search archived history in this conversation only, using BM25 and semantic retrieval. "
+        "Returns message IDs and source excerpts. Index retention is limited; use read_history for "
+        "the permanent original. Reasoning is historical model output, not verified fact."
+    ),
+    "read_history": (
+        "Read an inclusive range from this conversation's permanent transcript. Expand around "
+        "a search hit with start_id/end_id. For large ranges keep the same arguments and use "
+        "next_offset as offset until it is null. This also reads messages evicted from search."
+    ),
+    "run_command": (
+        "Send a terminal command to the application's execution callback. The application owns "
+        "execution, environment, and permissions. Use this to browse user-installed skill files "
+        "and read only relevant skill instructions. The SDK never executes commands locally."
+    ),
+    "execute_skill": (
+        "Invoke a user-installed skill through the application's callback. Read its instructions "
+        "via run_command before using it. Only supply the named skill and its documented arguments; "
+        "individual skill definitions are not loaded into this agent's default tool context."
+    ),
+}
+# Only these can be handed off: they are the application-owned external executors.
+EXECUTOR_NAMES = frozenset({"run_command", "execute_skill"})
+
+JOB_TOOL_MODELS: dict[str, type[Arguments]] = {
+    "list_background_jobs": ListJobsArgs,
+    "get_background_job": GetJobArgs,
+    "wait_for_background_job": WaitJobArgs,
+    "cancel_background_job": CancelJobArgs,
+    "cleanup_background_jobs": CleanupJobsArgs,
+}
+JOB_TOOL_DESCRIPTIONS = {
+    "list_background_jobs": (
+        "List background and finished-but-unread jobs in this conversation. Status and "
+        "progress only; use get_background_job for the result payload. Paginate with cursor."
+    ),
+    "get_background_job": (
+        "Read a job's status and its result. Large results are paginated: pass next_cursor back "
+        "as cursor until it is null. Reading a result marks that range as retrieved."
+    ),
+    "wait_for_background_job": (
+        "Wait for an existing job to finish, then return its status/result. A wait timeout never "
+        "cancels or restarts the work."
+    ),
+    "cancel_background_job": (
+        "Request cancellation of a job. Returns whether cancellation was confirmed, is still "
+        "pending, or the outcome is uncertain because the external effect may continue."
+    ),
+    "cleanup_background_jobs": (
+        "Archive finished jobs whose results you have fully read. Active, uncertain and unread "
+        "jobs are skipped and reported."
+    ),
+}
+
+
+def _schema(name: str, model: type[Arguments], description: str, *,
+            execution_mode: bool = False) -> JSON:
+    parameters = model.model_json_schema()
+    if execution_mode:
+        parameters = {**parameters, "properties": dict(parameters.get("properties") or {})}
+        parameters["properties"][EXECUTION_MODE_FIELD] = {
+            "type": "string",
+            "enum": ["foreground", "background"],
+            "default": "foreground",
+            "description": (
+                "foreground waits for the result (default). background returns a job handle "
+                "immediately; read it later with get_background_job or wait_for_background_job."
+            ),
+        }
+    return {"type": "function", "function": {"name": name, "description": description,
+                                             "parameters": parameters}}
+
+
+# `TOOL_SCHEMAS` is the legacy constant: the four built-in tools with no orchestration
+# argument. Published schema snapshots and disabled-feature behaviour depend on it
+# staying byte-identical. `EXECUTOR_TOOL_SCHEMAS` adds the reserved `execution_mode`
+# argument and is what the SDK uses when supervised execution is enabled.
+TOOL_SCHEMAS: list[JSON] = [
+    _schema(name, model, DESCRIPTIONS[name]) for name, model in ARGUMENT_MODELS.items()
+]
+LEGACY_TOOL_SCHEMAS: list[JSON] = list(TOOL_SCHEMAS)
+EXECUTOR_TOOL_SCHEMAS: list[JSON] = [
+    _schema(name, model, DESCRIPTIONS[name], execution_mode=name in EXECUTOR_NAMES)
+    for name, model in ARGUMENT_MODELS.items()
+]
+JOB_TOOL_SCHEMAS: list[JSON] = [
+    _schema(name, model, JOB_TOOL_DESCRIPTIONS[name]) for name, model in JOB_TOOL_MODELS.items()
+]
+
+
+def job_tool_schemas(
+    *, allow_cancel: bool = True, allow_cleanup: bool = True
+) -> list[JSON]:
+    """Effective job-tool schemas; the host may withhold cancel/cleanup from the model."""
+    blocked = set()
+    if not allow_cancel:
+        blocked.add("cancel_background_job")
+    if not allow_cleanup:
+        blocked.add("cleanup_background_jobs")
+    return [schema for schema in JOB_TOOL_SCHEMAS
+            if schema["function"]["name"] not in blocked]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSpec:
+    """Registration for an application tool that may run in the background.
+
+    ``background_supported`` is an author capability flag. It never selects the
+    invocation mode; the agent does, and ``foreground`` is the default.
+    """
+
+    name: str
+    description: str
+    arguments: type[Arguments]
+    handler: Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON]]
+    background_supported: bool = False
+    execution_timeout_seconds: float | None = None
+    adapter: ExecutionAdapter | None = None
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.name.replace("_", "").isalnum():
+            raise ValueError("ToolSpec.name must be a simple identifier")
+        if self.name in {"search_history", "read_history", *EXECUTOR_NAMES}:
+            raise ValueError(f"ToolSpec.name {self.name!r} is reserved by the SDK")
+        if self.name in JOB_TOOL_MODELS:
+            raise ValueError(f"ToolSpec.name {self.name!r} collides with a job tool")
+        if not (isinstance(self.arguments, type) and issubclass(self.arguments, Arguments)):
+            raise ValueError("ToolSpec.arguments must be a pydantic Arguments subclass")
+        fields = self.arguments.model_fields
+        if EXECUTION_MODE_FIELD in fields:
+            raise ValueError(
+                f"{self.name}: {EXECUTION_MODE_FIELD!r} is reserved for SDK orchestration"
+            )
+        if not callable(self.handler):
+            raise ValueError("ToolSpec.handler must be callable")
+        if self.execution_timeout_seconds is not None and self.execution_timeout_seconds <= 0:
+            raise ValueError("ToolSpec.execution_timeout_seconds must be positive")
+
+    def schema(self) -> JSON:
+        return _schema(self.name, self.arguments, self.description,
+                       execution_mode=self.background_supported)
+
+
+@dataclass(frozen=True, slots=True)
+class SkillSpec:
+    """Executable capability for one skill name.
+
+    Only skills with a handler or an adapter can run in the background. An
+    instructions-only skill is foreground-only, because there is no durable unit of
+    work to supervise.
+    """
+
+    name: str
+    handler: Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON]] | None = None
+    adapter: ExecutionAdapter | None = None
+    background_supported: bool = False
+    execution_timeout_seconds: float | None = None
+    foreground_only_reason: str = "this skill has no executable handler"
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.name.strip():
+            raise ValueError("SkillSpec.name must be non-empty")
+        if self.background_supported and self.handler is None and self.adapter is None:
+            raise ValueError(
+                f"{self.name}: background_supported requires a handler or an adapter"
+            )
+        if self.background_supported and self.foreground_only_reason != "this skill has no executable handler":
+            # An explicit reason alongside a supported flag is contradictory.
+            raise ValueError(f"{self.name}: cannot be both background-supported and foreground-only")
+        if self.execution_timeout_seconds is not None and self.execution_timeout_seconds <= 0:
+            raise ValueError("SkillSpec.execution_timeout_seconds must be positive")
+
+    @property
+    def executable(self) -> bool:
+        return self.handler is not None or self.adapter is not None
+
+
+def validate_registration(tools: list[ToolSpec], skills: list[SkillSpec]) -> None:
+    names: set[str] = set()
+    for spec in tools:
+        if spec.name in names:
+            raise ValueError(f"Duplicate tool registration: {spec.name}")
+        names.add(spec.name)
+    skill_names: set[str] = set()
+    for spec in skills:
+        if spec.name in skill_names:
+            raise ValueError(f"Duplicate skill registration: {spec.name}")
+        skill_names.add(spec.name)
+
+
+def extract_execution_mode(name: str, payload: JSON) -> tuple[JSON, str]:
+    """Split the reserved orchestration argument from the business payload."""
+    if EXECUTION_MODE_FIELD not in payload:
+        return payload, "foreground"
+    remaining = dict(payload)
+    mode = remaining.pop(EXECUTION_MODE_FIELD)
+    if mode not in {"foreground", "background"}:
+        raise ValueError(f"Invalid {EXECUTION_MODE_FIELD}: must be 'foreground' or 'background'")
+    # Mirrors the nested shape used by execute_skill: the mode stays top-level and the
+    # business payload keeps its own fields untouched.
+    return remaining, str(mode)
+
+
+
+
+ALL_ARGUMENT_MODELS: dict[str, type[Arguments]] = {**ARGUMENT_MODELS, **JOB_TOOL_MODELS}
+
+
+def parse_arguments(name: str, raw: str, *, extra_models: dict[str, type[Arguments]] | None = None) -> JSON:
+    models = dict(ALL_ARGUMENT_MODELS)
+    if extra_models:
+        models.update(extra_models)
+    if name not in models:
+        available = ", ".join(sorted(models))
+        raise ValueError(f"Unknown tool; available tools are {available}")
+    if len(raw) > 1_000_000:
+        raise ValueError("Tool arguments are too large")
+
+    def reject_constant(_: str) -> Any:
+        raise ValueError("Non-finite JSON numbers are not allowed")
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> JSON:
+        obj: JSON = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("Duplicate JSON object keys are not allowed")
+            obj[key] = value
+        return obj
+
+    decoded = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    try:
+        return models[name].model_validate(decoded).model_dump()
+    except ValidationError as exc:
+        # Return useful field names, never echo arbitrarily large/sensitive input values.
+        detail = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['type']}" for e in exc.errors(include_input=False))
+        raise ValueError("Invalid tool arguments: " + detail) from exc
+
+
+def decode_arguments(raw: str) -> JSON:
+    """Strict JSON decode with duplicate-key and non-finite rejection, no validation.
+
+    Needed because the reserved orchestration argument must be removed *before* the
+    business model validates, otherwise ``extra="forbid"`` rejects it.
+    """
+    if len(raw) > 1_000_000:
+        raise ValueError("Tool arguments are too large")
+
+    def reject_constant(_: str) -> Any:
+        raise ValueError("Non-finite JSON numbers are not allowed")
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> JSON:
+        obj: JSON = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("Duplicate JSON object keys are not allowed")
+            obj[key] = value
+        return obj
+
+    decoded = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
+    if not isinstance(decoded, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    return decoded
+
+
+def validate_arguments(name: str, decoded: JSON, *, extra_models: dict[str, type[Arguments]] | None = None) -> JSON:
+    """Validate already-decoded arguments (used when the mode was stripped first)."""
+    models = dict(ALL_ARGUMENT_MODELS)
+    if extra_models:
+        models.update(extra_models)
+    if name not in models:
+        raise ValueError("Unknown tool")
+    try:
+        return models[name].model_validate(decoded).model_dump()
+    except ValidationError as exc:
+        detail = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['type']}" for e in exc.errors(include_input=False))
+        raise ValueError("Invalid tool arguments: " + detail) from exc

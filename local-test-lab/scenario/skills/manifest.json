@@ -1,0 +1,24 @@
+{
+  "skills": {
+    "shop_checks": {
+      "description": "Run the Kiosk Shop unit tests",
+      "command": "python -m pytest -q shop/tests"
+    },
+    "shop_self_test": {
+      "description": "Run the shop server offline self-test",
+      "command": "python shop/server.py --self-test"
+    },
+    "task_complete": {
+      "description": "Declare the task finished; the executor re-runs verification",
+      "command": "python -m pytest -q shop/tests && python shop/server.py --self-test"
+    },
+    "continue_task": {
+      "description": "Internal continuation nudge used when the model stops early",
+      "command": "echo 'continue'"
+    },
+    "workspace_inventory": {
+      "description": "List workspace files with sizes and hashes",
+      "command": "python - <<'PY'\nimport hashlib, pathlib\nroot = pathlib.Path('.')\nfor path in sorted(root.rglob('*')):\n    if path.is_file() and '.git' not in path.parts and '__pycache__' not in path.parts:\n        data = path.read_bytes()\n        print(f'{path.as_posix()}\\t{len(data)} bytes\\tsha256:{hashlib.sha256(data).hexdigest()[:12]}')\nPY"
+    }
+  }
+}

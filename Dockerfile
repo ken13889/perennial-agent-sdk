@@ -1,0 +1,28 @@
+FROM python:3.13-slim AS wheels
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1
+WORKDIR /build
+COPY pyproject.toml README.md LICENSE ./
+COPY vendor/vscode/LICENSE.txt ./vendor/vscode/LICENSE.txt
+COPY src ./src
+RUN python -m pip wheel --wheel-dir /wheels '.[postgres,test]'
+
+FROM python:3.13-slim AS runtime
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN groupadd --gid 10001 agent && useradd --uid 10001 --gid agent --create-home agent
+COPY --from=wheels /wheels /wheels
+RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels 'continuum-agent-sdk[postgres]' && rm -rf /wheels
+WORKDIR /app
+USER 10001:10001
+CMD ["python", "-m", "continuum_agent.manage", "check"]
+
+FROM runtime AS test
+USER root
+COPY --from=wheels /wheels /wheels
+RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels 'continuum-agent-sdk[test]' && rm -rf /wheels
+COPY --chown=10001:10001 tests /app/tests
+COPY --chown=10001:10001 pyproject.toml /app/pyproject.toml
+COPY --chown=10001:10001 vendor /app/vendor
+COPY --chown=10001:10001 src /app/src
+RUN mkdir -p /app/reports && chown -R 10001:10001 /app
+USER 10001:10001
+CMD ["python", "-m", "pytest", "-q", "--cov=continuum_agent", "--cov-report=term-missing", "--junitxml=reports/junit.xml"]

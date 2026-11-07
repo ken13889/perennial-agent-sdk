@@ -1,0 +1,281 @@
+name: continuum-agent-lab
+
+x-lab-base: &lab-base
+  image: continuum-agent-lab:local
+  build:
+    context: ..
+    dockerfile: local-test-lab/Dockerfile.lab
+  environment: &lab-env
+    PYTHONUNBUFFERED: "1"
+    PYTHONDONTWRITEBYTECODE: "1"
+    LAB_RUN_ID: ${LAB_RUN_ID:?}
+    LAB_CONVERSATION_ID: ${LAB_CONVERSATION_ID:?}
+    LAB_DATA_DIR: /data
+    LAB_WORKSPACE_DIR: /workspace
+    LAB_SCENARIO_DIR: /lab/scenario
+    LAB_SKILLS_DIR: /skills
+    LAB_MODEL_MODE: ${LAB_MODEL_MODE:-guided}
+    LAB_SUMMARY_MODE: ${LAB_SUMMARY_MODE:-local-fallback}
+    LAB_STOP_MODE: ${LAB_STOP_MODE:-task_complete}
+    LAB_COMPLETION_TOOL: ${LAB_COMPLETION_TOOL:-true}
+    LAB_NUDGE_ON_NO_TOOL: ${LAB_NUDGE_ON_NO_TOOL:-true}
+    LAB_MAX_NUDGES: ${LAB_MAX_NUDGES:-40}
+    LAB_STALL_LIMIT: ${LAB_STALL_LIMIT:-6}
+    LAB_LOOP_THRESHOLD: ${LAB_LOOP_THRESHOLD:-3}
+    LAB_LOOP_LIMIT: ${LAB_LOOP_LIMIT:-12}
+    LAB_DISABLE_THINKING: ${LAB_DISABLE_THINKING:-true}
+    LAB_SUMMARY_MAX_CHARS: ${LAB_SUMMARY_MAX_CHARS:-12000}
+    # Shared with the gateway so it clamps to exactly the SDK's per-response limit.
+    LAB_MAX_TOOL_CALLS: ${LAB_MAX_TOOL_CALLS:-4}
+    MODEL_NAME: ${MODEL_NAME:-minicpm5-2b-local}
+    EMBEDDING_MODEL: ${EMBEDDING_MODEL:-all-minilm-l6-v2}
+    EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-384}
+    LAB_CHUNK_CHARS: ${LAB_CHUNK_CHARS:-800}
+    LAB_OVERLAP_CHARS: ${LAB_OVERLAP_CHARS:-120}
+    # Keep the env-derived chunking profile identical for the runner, the operational
+    # CLI, and any one-off container, or the index fingerprint check will reject them.
+    HISTORY_CHUNK_CHARS: ${LAB_CHUNK_CHARS:-800}
+    HISTORY_OVERLAP_CHARS: ${LAB_OVERLAP_CHARS:-120}
+  init: true
+  security_opt:
+    - no-new-privileges:true
+  stop_grace_period: 45s
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_DB: agent
+      POSTGRES_USER: agent
+      POSTGRES_PASSWORD: ${LAB_POSTGRES_PASSWORD:?Run local-test-lab/launch.py}
+    volumes:
+      - lab_postgres:/var/lib/postgresql
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -U agent -d agent"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.0
+    volumes:
+      - lab_qdrant:/qdrant/storage
+    restart: unless-stopped
+
+  model-gateway:
+    <<: *lab-base
+    command:
+      - python
+      - -m
+      - uvicorn
+      - harness.model_gateway:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --log-level
+      - info
+    environment:
+      <<: *lab-env
+      MODEL_UPSTREAM_URL: ${MODEL_UPSTREAM_URL:-http://host.docker.internal:8080/v1}
+      MODEL_UPSTREAM_NAME: ${MODEL_UPSTREAM_NAME:-}
+      MODEL_UPSTREAM_API_KEY: ${MODEL_UPSTREAM_API_KEY:-}
+      MODEL_UPSTREAM_TIMEOUT_SECONDS: ${MODEL_UPSTREAM_TIMEOUT_SECONDS:-900}
+      EMBEDDING_MODE: ${EMBEDDING_MODE:-upstream}
+      EMBEDDING_UPSTREAM_URL: ${EMBEDDING_UPSTREAM_URL:-http://host.docker.internal:8081/v1}
+      EMBEDDING_UPSTREAM_TIMEOUT_SECONDS: ${EMBEDDING_UPSTREAM_TIMEOUT_SECONDS:-120}
+      LAB_EMBEDDING_MAX_TOKENS: ${LAB_EMBEDDING_MAX_TOKENS:-500}
+      LAB_EMBEDDING_MAX_CHARS: ${LAB_EMBEDDING_MAX_CHARS:-1000}
+      LAB_PLAN_STATE: /data/gateway/plan_state.json
+      LOG_LEVEL: ${LAB_LOG_LEVEL:-INFO}
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 10s
+    restart: unless-stopped
+
+  executor:
+    <<: *lab-base
+    command:
+      - python
+      - -m
+      - uvicorn
+      - harness.executor_service:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --log-level
+      - info
+    environment:
+      <<: *lab-env
+      WORKSPACE_DIR: /workspace
+      SKILLS_DIR: /skills
+      IDEMPOTENCY_FILE: /data/executor/idempotency.json
+      EXECUTOR_MAX_OUTPUT_CHARS: ${EXECUTOR_MAX_OUTPUT_CHARS:-20000}
+      EXECUTOR_MAX_TIMEOUT_SECONDS: ${EXECUTOR_MAX_TIMEOUT_SECONDS:-300}
+      EXECUTOR_DEFAULT_TIMEOUT_SECONDS: ${EXECUTOR_DEFAULT_TIMEOUT_SECONDS:-120}
+      LAB_SPEC_TESTS_DIR: /lab/scenario/seed/shop/tests
+      LAB_COMPLETION_VERIFY: ${LAB_COMPLETION_VERIFY:-python -m pytest -q -p no:cacheprovider shop/tests && python shop/server.py --self-test}
+      LOG_LEVEL: ${LAB_LOG_LEVEL:-INFO}
+    volumes:
+      - ./workspace:/workspace
+      - ./data/executor:/data/executor
+      # The task's specification tests are mounted READ-ONLY over the workspace copy.
+      # Without this the agent can overwrite them, then sees its own broken imports as
+      # "test failures" and loops. The spec must be immutable for the whole run, not
+      # merely restored before the final check.
+      - ./scenario/seed/shop/tests:/workspace/shop/tests:ro
+      - ./scenario:/lab/scenario:ro
+      - ./scenario/skills:/skills:ro
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()"
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 5s
+    restart: unless-stopped
+
+  runner:
+    <<: *lab-base
+    command: [python, -m, harness.runner]
+    environment:
+      <<: *lab-env
+      DATABASE_URL: postgresql+psycopg://agent:${LAB_POSTGRES_PASSWORD:?}@postgres:5432/agent
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_COLLECTION: ${QDRANT_COLLECTION:-agent_history_lab_minilm}
+      LAB_GATEWAY_URL: http://model-gateway:8000
+      LAB_EXECUTOR_URL: http://executor:8000
+      # Token counts come from the real chat server (apply-template + tokenize).
+      TOKENIZER_BASE_URL: ${TOKENIZER_BASE_URL:-http://host.docker.internal:8080}
+      MODEL_CONTEXT_WINDOW: ${MODEL_CONTEXT_WINDOW:-131072}
+      MODEL_OUTPUT_TOKENS: ${MODEL_OUTPUT_TOKENS:-8192}
+      SUMMARY_OUTPUT_TOKENS: ${SUMMARY_OUTPUT_TOKENS:-4096}
+      MODEL_SAFETY_TOKENS: ${MODEL_SAFETY_TOKENS:-1024}
+      COMPACTION_RATIO: ${COMPACTION_RATIO:-0.72}
+      MODEL_TIMEOUT_SECONDS: ${MODEL_TIMEOUT_SECONDS:-900}
+      MODEL_RETRIES: ${MODEL_RETRIES:-2}
+      LAB_MAX_STEPS: ${LAB_MAX_STEPS:-200}
+      LAB_MAX_TOOL_CALLS: ${LAB_MAX_TOOL_CALLS:-4}
+      LAB_MAX_TOOL_CONTEXT_CHARS: ${LAB_MAX_TOOL_CONTEXT_CHARS:-12000}
+      LAB_STOP_AFTER_COMPACTIONS: ${LAB_STOP_AFTER_COMPACTIONS:-2}
+      LAB_TASK_COMPLETE_GRACE_SECONDS: ${LAB_TASK_COMPLETE_GRACE_SECONDS:-120}
+      LAB_MAX_RESUMES: ${LAB_MAX_RESUMES:-10}
+      LAB_EMBEDDING_DRAIN_SECONDS: ${LAB_EMBEDDING_DRAIN_SECONDS:-180}
+      # Supervised (foreground/background) tool execution plus the lab's fake-delay tool.
+      LAB_ASYNC_TOOLS: ${LAB_ASYNC_TOOLS:-true}
+      # The operational CLI reads SDKConfig.from_env(); keep it consistent with the
+      # harness value so `manage jobs` reports the same state the runner uses.
+      ASYNC_TOOLS_ENABLED: ${LAB_ASYNC_TOOLS:-true}
+      # A short threshold plus an artificial delay on test commands guarantees the
+      # foreground handoff path is exercised even when the model never asks for a
+      # background execution itself.
+      LAB_FOREGROUND_YIELD_SECONDS: ${LAB_FOREGROUND_YIELD_SECONDS:-6}
+      LAB_TOOL_DELAY_SECONDS: ${LAB_TOOL_DELAY_SECONDS:-9}
+      LAB_TOOL_DELAY_MATCH: ${LAB_TOOL_DELAY_MATCH:-pytest}
+      LAB_FAKE_DELAY_SECONDS: ${LAB_FAKE_DELAY_SECONDS:-20}
+      LAB_EXECUTION_TIMEOUT_SECONDS: ${LAB_EXECUTION_TIMEOUT_SECONDS:-900}
+      LAB_DELIVERY_MODE: ${LAB_DELIVERY_MODE:-automatic}
+      LAB_MAX_RUNNING_JOBS: ${LAB_MAX_RUNNING_JOBS:-8}
+      LAB_MAX_RUNNING_PER_CONVERSATION: ${LAB_MAX_RUNNING_PER_CONVERSATION:-3}
+      LAB_JOB_HEARTBEAT_SECONDS: ${LAB_JOB_HEARTBEAT_SECONDS:-5}
+      LAB_SCHEDULER_POLL_SECONDS: ${LAB_SCHEDULER_POLL_SECONDS:-0.5}
+      # Short maintenance windows so a live run actually exercises archive + purge.
+      LAB_RECONCILE_INTERVAL_SECONDS: ${LAB_RECONCILE_INTERVAL_SECONDS:-20}
+      LAB_RETRIEVED_RETENTION_SECONDS: ${LAB_RETRIEVED_RETENTION_SECONDS:-2}
+      LAB_ARCHIVED_RETENTION_SECONDS: ${LAB_ARCHIVED_RETENTION_SECONDS:-600}
+      # The SDK-side names, so the operational CLI applies the same retention policy.
+      ASYNC_RETRIEVED_RETENTION_SECONDS: ${LAB_RETRIEVED_RETENTION_SECONDS:-2}
+      ASYNC_ARCHIVED_RETENTION_SECONDS: ${LAB_ARCHIVED_RETENTION_SECONDS:-600}
+      LAB_ALLOW_MODEL_CANCEL: ${LAB_ALLOW_MODEL_CANCEL:-true}
+      LAB_ALLOW_MODEL_CLEANUP: ${LAB_ALLOW_MODEL_CLEANUP:-true}
+      LAB_COMPLETION_VERIFY: ${LAB_COMPLETION_VERIFY:-python -m pytest -q -p no:cacheprovider shop/tests && python shop/server.py --self-test}
+      LAB_MAX_WALL_SECONDS: ${LAB_MAX_WALL_SECONDS:-3600}
+      LAB_RESET_WORKSPACE: ${LAB_RESET_WORKSPACE:-true}
+      LAB_STRICT: ${LAB_STRICT:-true}
+      LAB_REQUIRED_FILES: ${LAB_REQUIRED_FILES:-TASK.md,README.md,shop/pricing.py,shop/server.py,shop/index.html,shop/styles.css,shop/app.js,shop/tests/test_shop.py}
+      LAB_SMOKE_TEST: ${LAB_SMOKE_TEST:-python -m pytest -q shop/tests && python shop/server.py --self-test}
+      LOG_LEVEL: ${LAB_LOG_LEVEL:-INFO}
+    volumes:
+      - ./workspace:/workspace
+      - ./data:/data
+      - ./scenario/skills:/skills:ro
+      # Read-only helper scripts for chaos probes run as one-off containers.
+      - ./chaos_cancel.py:/lab/chaos_cancel.py:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      model-gateway:
+        condition: service_healthy
+      executor:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    restart: "no"
+
+  ui:
+    <<: *lab-base
+    command:
+      - python
+      - -m
+      - uvicorn
+      - harness.ui_service:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --log-level
+      - warning
+    environment:
+      <<: *lab-env
+      LAB_UI_DIR: /lab/ui
+      LAB_RUNS_DIR: /data/runs
+      LAB_CURRENT_FILE: /data/current.json
+      LAB_CONTROL_DIR: /data/control
+      WORKSPACE_DIR: /workspace
+      LAB_TREE_FILES: ${LAB_TREE_FILES:-3000}
+      LAB_PREVIEW_BYTES: ${LAB_PREVIEW_BYTES:-262144}
+    ports:
+      - 127.0.0.1:${LAB_UI_PORT:?Run local-test-lab/launch.py}:8080
+    volumes:
+      - ./workspace:/workspace:ro
+      - ./data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3).read()"
+      interval: 5s
+      timeout: 5s
+      retries: 40
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  lab_postgres:
+  lab_qdrant:
+
+networks:
+  default:
+    # Many hosts exhaust Docker's default predefined address pools. A dedicated,
+    # small lab subnet avoids colliding with unrelated compose projects.
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${LAB_SUBNET:-10.213.47.0/24}

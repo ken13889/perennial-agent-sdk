@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "continuum-agent-sdk"
+version = "0.1.0"
+description = "Durable Python agent runtime with VS Code-derived foreground compaction and scoped hybrid conversation memory"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE", "vendor/vscode/LICENSE.txt"]
+readme = "README.md"
+dependencies = [
+  "httpx>=0.28.1,<0.29",
+  "pydantic>=2.11,<3",
+  "SQLAlchemy>=2.0.40,<2.1",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2,<4"]
+tokenizer = ["transformers>=4.51,<6"]
+test = ["pytest>=8.3,<10", "pytest-asyncio>=1.0,<2", "pytest-cov>=6,<8", "PyYAML>=6,<7"]
+dev = ["ruff>=0.11,<1", "mypy>=1.15,<2", "build>=1.2,<2"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+continuum_agent = ["py.typed", "prompts/*.txt"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = ["integration: requires real PostgreSQL and Qdrant services"]
+filterwarnings = ["error"]
+
+[tool.coverage.run]
+source = ["continuum_agent"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+omit = ["*/manage.py"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+check_untyped_defs = true
+warn_unused_ignores = true

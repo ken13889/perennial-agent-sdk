@@ -1,0 +1,892 @@
+"""Deterministic lifecycle tests for supervised tool execution.
+
+These use scripted models and controllable futures/events. Nothing sleeps for the
+real 30-second threshold: the configuration lowers it to milliseconds, and completion
+is triggered by an explicit event so the ordering is reproducible.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from continuum_agent import AgentSDK, AgentConfig, AsyncToolConfig, Completion, SkillSpec, ToolSpec
+from continuum_agent.tools import Arguments
+from pydantic import Field
+from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
+
+
+class SlowArgs(Arguments):
+    label: str = Field(default="x", min_length=1)
+
+
+class FastArgs(Arguments):
+    label: str = Field(default="x", min_length=1)
+
+
+def async_config(config, **updates):
+    values = dict(
+        enabled=True,
+        foreground_yield_after_seconds=0.05,
+        execution_timeout_seconds=5,
+        scheduler_poll_seconds=0.01,
+        wait_default_seconds=1,
+        wait_max_seconds=2,
+        heartbeat_seconds=0.05,
+        shutdown_grace_seconds=1,
+        result_preview_chars=2048,
+    )
+    values.update(updates)
+    return config.model_copy(update={"async_tools": AsyncToolConfig(**values)})
+
+
+def sdk_for(config, model, **kwargs):
+    return AgentSDK(config, model=model, embedder=FakeEmbedder(), index=FakeIndex(),
+                    token_counter=TestCounter(), **kwargs)
+
+
+async def required_jobs(sdk, run_id):
+    """The durable dependency list is authoritative, regardless of list views."""
+    state = await sdk.store.run_async_state(run_id)
+    return list((state or {}).get("required_jobs") or [])
+
+
+async def until(predicate, *, timeout=10.0, interval=0.01):
+    """Poll a durable condition against a wall-clock budget.
+
+    A fixed iteration count is not a budget: `asyncio.sleep(0.01)` is only a lower
+    bound, so an iteration-bounded poll can expire in a fraction of the intended time
+    and report a latency bug that does not exist. A scheduler retry is bounded by a
+    retry interval, so the deadline must be expressed in seconds.
+    """
+    deadline = asyncio.get_running_loop().time() + timeout
+    result = await predicate()
+    while not result and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(interval)
+        result = await predicate()
+    return result
+
+
+async def async_state_report(sdk, run_id, conversation_id="c"):
+    """Failure diagnostics for scheduling assertions."""
+    conversation = await sdk.store.conversation(conversation_id)
+    state = await sdk.store.run_async_state(run_id)
+    pending = await sdk.store.pending_work_conversations()
+    messages = await sdk.store.read_messages(conversation_id)
+    trail = [(m.id, m.role, m.raw.get("sdk_generated"), m.finish_reason)
+             for m in messages]
+    jobs = [await sdk.store.get_job(conversation_id, job_id)
+            for job_id in list((state or {}).get("required_jobs") or [])]
+    return (f"conversation_status={conversation.get('status')} "
+            f"active_run={conversation.get('active_run_id')} state={state} "
+            f"pending_work={pending} messages={trail} "
+            f"jobs={[(j or {}).get('job_id', '')[:8] + ':' + (j or {}).get('state', '') for j in jobs]}")
+
+
+async def test_fast_foreground_tool_returns_one_normal_reply(config):
+    """A fast call must not produce an envelope or a duplicate delivery."""
+    calls = []
+
+    async def handler(arguments, controller):
+        calls.append(arguments["label"])
+        return f"done {arguments['label']}"
+
+    spec = ToolSpec(name="quick", description="d", arguments=FastArgs, handler=handler)
+    model = ScriptedModel([
+        tool_completion("quick", {"label": "a"}, "c1"),
+        Completion("finished"),
+    ])
+    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+        result = await sdk.run("c", "task")
+        assert result.status == "completed"
+        assert calls == ["a"]
+        messages = await sdk.store.read_messages("c")
+        replies = [m for m in messages if m.role == "tool"]
+        assert len(replies) == 1
+        assert "done a" in replies[0].content
+        assert "job_id" not in replies[0].content
+        status = await sdk.status("c")
+        assert status["jobs"]["by_state"].get("completed") == 1
+        # A foreground result arrives in its own tool reply, so it counts as read.
+        assert status["jobs"]["unretrieved"] == 0
+        jobs = await sdk.jobs("c", view="terminal")
+        assert len(jobs["jobs"]) == 1
+        assert jobs["jobs"][0]["retrieved"] is True
+
+
+async def test_slow_foreground_hands_off_and_handler_runs_once(config):
+    release = asyncio.Event()
+    started = asyncio.Event()
+    attempts = []
+
+    async def handler(arguments, controller):
+        attempts.append(1)
+        started.set()
+        await release.wait()
+        return "late result"
+
+    spec = ToolSpec(name="slow", description="d", arguments=SlowArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("slow", {"label": "s"}, "c1"),
+        Completion("I will continue"),
+        Completion("final"),
+    ])
+    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+        run_task = asyncio.create_task(sdk.run("c", "task"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        # The tool reply is the handoff envelope, and the run must not finish while
+        # required work is outstanding.
+        first = await asyncio.wait_for(run_task, timeout=3)
+        assert first.status == "paused"
+        assert first.reason == "awaiting_background_jobs"
+        messages = await sdk.store.read_messages("c")
+        replies = [m for m in messages if m.role == "tool"]
+        assert len(replies) == 1
+        envelope = json.loads(replies[0].content)
+        assert envelope["background_reason"] == "foreground_wait_exceeded"
+        assert envelope["state"] in {"running", "queued"}
+        job_id = envelope["job_id"]
+        assert attempts == [1]
+
+        release.set()
+        job = await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+        assert job["state"] == "completed"
+        assert attempts == [1], "the handler must not be re-invoked for the same execution"
+
+
+async def test_explicit_background_returns_envelope_even_when_fast(config):
+    calls = []
+
+    async def handler(arguments, controller):
+        calls.append(1)
+        return "immediate"
+
+    spec = ToolSpec(name="bg", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("bg", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("waiting"),
+        Completion("final"),
+    ])
+    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+        result = await sdk.run("c", "task")
+        assert result.status in {"paused", "completed"}
+        messages = await sdk.store.read_messages("c")
+        envelope = json.loads([m for m in messages if m.role == "tool"][0].content)
+        assert envelope["background_reason"] == "requested"
+        assert envelope["execution_mode"] == "background"
+        assert calls == [1]
+
+
+async def test_host_call_waits_for_the_sdks_own_scheduler_resume(config):
+    """An internal scheduler race must not surface as ConversationBusy to the host.
+
+    Two *host* calls stay mutually exclusive (see
+    `test_second_runner_same_conversation_is_rejected`); only the SDK's own automatic
+    resume is joined, because that collision is an implementation detail.
+    """
+    from continuum_agent.sdk import RunResult
+
+    model = ScriptedModel([Completion("done")])
+    async with sdk_for(config, model) as sdk:
+        scheduled: asyncio.Future = asyncio.get_running_loop().create_future()
+        sdk._scheduler_runs["c"] = scheduled
+        joined = asyncio.create_task(sdk._with_runner("c", None, None))
+        # It must still be waiting, not raising ConversationBusy.
+        await asyncio.sleep(0.05)
+        assert not joined.done(), "the host call must join the scheduler resume"
+        scheduled.set_result(RunResult("c", "run-1", "paused", "", None, 1,
+                                       "awaiting_background_jobs"))
+        result = await asyncio.wait_for(joined, timeout=2)
+        assert result.run_id == "run-1"
+
+
+async def test_mode_is_stripped_before_business_validation(config):
+    received = {}
+
+    async def handler(arguments, controller):
+        received.update(arguments)
+        return "ok"
+
+    spec = ToolSpec(name="strip", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("strip", {"label": "z", "execution_mode": "foreground"}, "c1"),
+        Completion("done"),
+    ])
+    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+        await sdk.run("c", "task")
+        assert received == {"label": "z"}
+
+
+async def test_foreground_only_tool_rejects_background_without_side_effects(config):
+    calls = []
+
+    async def handler(arguments, controller):
+        calls.append(1)
+        return "ok"
+
+    spec = ToolSpec(name="fg", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=False)
+    model = ScriptedModel([
+        tool_completion("fg", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("done"),
+    ])
+    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+        await sdk.run("c", "task")
+        replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
+        assert "foreground-only" in replies[0].content
+        assert replies[0].raw.get("is_error") is True
+        assert calls == [], "a rejected capability request must not run the handler"
+
+
+async def test_skill_capability_is_resolved_per_name(config):
+    calls = []
+
+    async def handler(arguments, controller):
+        calls.append(arguments)
+        return "researched"
+
+    skills = [SkillSpec(name="research", handler=handler, background_supported=True)]
+    model = ScriptedModel([
+        tool_completion("execute_skill", {"skill": "nonexistent", "arguments": {},
+                                          "execution_mode": "background"}, "c1"),
+        tool_completion("execute_skill", {"skill": "research", "arguments": {"topic": "t"},
+                                          "execution_mode": "foreground"}, "c2"),
+        Completion("done"),
+    ])
+    async with sdk_for(async_config(config), model, skills=skills) as sdk:
+        await sdk.run("c", "task")
+        replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
+        assert "cannot run in the background" in replies[0].content
+        # The skill handler receives the documented nested payload, unchanged.
+        assert calls == [{"skill": "research", "arguments": {"topic": "t"}}]
+
+
+async def test_disabled_feature_keeps_legacy_behaviour(config):
+    calls = []
+
+    async def execute(arguments, context):
+        calls.append(arguments)
+        return "legacy ok"
+
+    model = ScriptedModel([
+        tool_completion("run_command", {"command": "ls"}, "c1"),
+        Completion("done"),
+    ])
+    async with sdk_for(config, model, run_command=execute) as sdk:
+        result = await sdk.run("c", "task")
+        assert result.status == "completed"
+        # Legacy callbacks receive the validated payload, including model defaults.
+        assert calls == [{"command": "ls", "cwd": None, "timeout_seconds": 120}]
+        names = [schema["function"]["name"] for schema in sdk.tool_schemas]
+        assert names == ["search_history", "read_history", "run_command", "execute_skill"]
+        assert "execution_mode" not in json.dumps(sdk.tool_schemas)
+        assert (await sdk.store.run_async_state(result.run_id)) is None
+
+
+async def test_job_tools_are_exposed_only_when_enabled(config):
+    model = ScriptedModel([Completion("done")])
+    async with sdk_for(async_config(config), model) as sdk:
+        names = [schema["function"]["name"] for schema in sdk.tool_schemas]
+        assert "list_background_jobs" in names
+        assert "execution_mode" in json.dumps(
+            [s for s in sdk.tool_schemas if s["function"]["name"] == "run_command"])
+    model2 = ScriptedModel([Completion("done")])
+    async with sdk_for(async_config(config, expose_job_tools=False), model2) as sdk:
+        names = [schema["function"]["name"] for schema in sdk.tool_schemas]
+        assert "list_background_jobs" not in names
+
+
+async def test_get_background_job_is_paginated_and_acknowledged(config):
+    calls = []
+
+    async def handler(arguments, controller):
+        calls.append(1)
+        return "R" * 900
+
+    spec = ToolSpec(name="big", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("big", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("note"),
+        Completion("final"),
+    ])
+    async with sdk_for(async_config(config, result_preview_chars=300), model,
+                       tools=[spec]) as sdk:
+        result = await sdk.run("c", "task")
+        job_id = (await required_jobs(sdk, result.run_id))[0]
+        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+
+    # A second client resumes the paused run, which is the restart path a host uses.
+    # The first client is closed so its scheduler cannot hold the conversation lease.
+    model2 = ScriptedModel([
+        tool_completion("get_background_job", {"job_id": job_id}, "c2"),
+        Completion("read"),
+        Completion("final"),
+    ])
+    async with sdk_for(async_config(config, result_preview_chars=300), model2,
+                       tools=[spec]) as sdk2:
+        conversation = await sdk2.store.conversation("c")
+        if conversation["active_run_id"]:
+            continued = await sdk2.resume("c")
+        else:
+            continued = await sdk2.run("c", "read the earlier result")
+        assert continued.status in {"paused", "completed"}
+        replies = [m for m in await sdk2.store.read_messages("c") if m.role == "tool"]
+        payload = json.loads(replies[-1].content)
+        assert len(payload["result"]) == 300
+        assert payload["next_cursor"]
+        # Every recorded range stays inside the payload it describes.
+        for row in await sdk2.store.recorded_deliveries("c", job_id):
+            assert row["end_char"] <= 900
+
+
+async def test_partial_read_does_not_mark_the_rest_retrieved(config):
+    """Reading page one must not acknowledge characters the model never received."""
+    async def handler(arguments, controller):
+        return "R" * 900
+
+    spec = ToolSpec(name="big", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("big", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("note"),
+        Completion("final"),
+    ])
+    # manual delivery: nothing is pushed to the transcript, so coverage is driven purely
+    # by the model's own reads.
+    tuned = async_config(config, result_preview_chars=300, default_delivery="manual")
+    async with sdk_for(tuned, model, tools=[spec]) as sdk:
+        result = await sdk.run("c", "task")
+        job_id = (await required_jobs(sdk, result.run_id))[0]
+        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+
+    model2 = ScriptedModel([
+        tool_completion("get_background_job", {"job_id": job_id}, "c2"),
+        Completion("read"),
+        Completion("final"),
+    ])
+    async with sdk_for(tuned, model2, tools=[spec]) as sdk2:
+        conversation = await sdk2.store.conversation("c")
+        if conversation["active_run_id"]:
+            await sdk2.resume("c")
+        else:
+            await sdk2.run("c", "read the earlier result")
+
+        async def page_read():
+            return [row for row in await sdk2.store.recorded_deliveries("c", job_id)
+                    if row["retrieved_at"] is not None]
+
+        acknowledged = await until(page_read)
+        assert acknowledged, "the page that was returned must be acknowledged"
+        assert all(row["end_char"] <= 300 for row in acknowledged), (
+            f"a page read acknowledged beyond the returned range: {acknowledged}")
+        assert (await sdk2.get_job("c", job_id))["retrieved"] is False, (
+            "two thirds of the payload were never delivered to the model")
+
+
+async def test_cancellation_of_queued_and_running_jobs(config):
+    release = asyncio.Event()
+    started = asyncio.Event()
+    observed_cancel = []
+
+    async def handler(arguments, controller):
+        started.set()
+        while not release.is_set():
+            if controller.cancel_requested:
+                observed_cancel.append(True)
+                controller.raise_if_cancelled()
+            await asyncio.sleep(0.01)
+        return "finished anyway"
+
+    spec = ToolSpec(name="cancellable", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("cancellable", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("note"),
+        Completion("final"),
+    ])
+    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+        run_task = asyncio.create_task(sdk.run("c", "task"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        run = await asyncio.wait_for(run_task, timeout=3)
+        assert run.status == "paused"
+        job_id = (await required_jobs(sdk, run.run_id))[0]
+        before = await sdk.cancel_job("c", job_id, "not needed")
+        assert before["cancellation"] in {"requested", "confirmed"}
+        for _ in range(200):
+            if observed_cancel:
+                break
+            await asyncio.sleep(0.01)
+        job = await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+        assert job["state"] == "cancelled"
+        release.set()
+
+
+async def test_scheduler_resumes_the_paused_run_after_completion(config):
+    """A durable wakeup must continue the same run without a host resume()."""
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def handler(arguments, controller):
+        started.set()
+        await release.wait()
+        return "background payload"
+
+    spec = ToolSpec(name="deferred", description="d", arguments=SlowArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("deferred", {"label": "s", "execution_mode": "background"}, "c1"),
+        Completion("waiting for it"),
+        Completion("used the result"),
+    ])
+    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+        run_task = asyncio.create_task(sdk.run("c", "task"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        first = await asyncio.wait_for(run_task, timeout=3)
+        assert first.status == "paused" and first.reason == "awaiting_background_jobs"
+        run_id = first.run_id
+        release.set()
+        # No explicit resume: the scheduler must notice the completion and continue.
+        for _ in range(400):
+            run = await sdk.store.get_run(run_id)
+            if run["status"] == "completed":
+                break
+            await asyncio.sleep(0.01)
+        run = await sdk.store.get_run(run_id)
+        assert run["status"] == "completed", f"run stayed {run['status']}"
+        messages = await sdk.store.read_messages("c")
+        assert any("BACKGROUND RESULTS" in m.content for m in messages)
+        assert any("background payload" in m.content for m in messages)
+        # The batch was materialized once, not once per loop iteration.
+        assert sum("BACKGROUND RESULTS" in m.content for m in messages) == 1
+
+
+async def test_automatic_resume_preserves_the_step_budget(config):
+    """An automatic wakeup must not hand the run a fresh step allowance."""
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def handler(arguments, controller):
+        started.set()
+        await release.wait()
+        return "late"
+
+    spec = ToolSpec(name="budgeted", description="d", arguments=SlowArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("budgeted", {"label": "s", "execution_mode": "background"}, "c1"),
+        Completion("waiting"),
+        Completion("second"),
+        Completion("third"),
+    ])
+    # max_steps=2: the original request plus one step. The automatic resume must not
+    # restart the count, so the run pauses for the step limit instead of looping.
+    tuned = config.model_copy(update={"agent": config.agent.model_copy(update={"max_steps": 2})})
+    async with sdk_for(async_config(tuned), model, tools=[spec]) as sdk:
+        run_task = asyncio.create_task(sdk.run("c", "task"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await asyncio.wait_for(run_task, timeout=3)
+        run_id = (await sdk.store.conversation("c"))["active_run_id"]
+        release.set()
+        for _ in range(400):
+            run = await sdk.store.get_run(run_id)
+            if run["status"] != "running":
+                break
+            await asyncio.sleep(0.01)
+        run = await sdk.store.get_run(run_id)
+        assert run["status"] == "paused"
+        # The point is the budget, not which pause reason wins the race: an automatic
+        # wakeup must not grant extra model steps beyond max_steps.
+        assert int(run["steps"]) <= 2
+
+
+async def test_busy_lease_retains_the_wakeup_instead_of_losing_it(config):
+    """A completion arriving while another runner holds the lease must not be dropped.
+
+    Acknowledge-then-resume loses the wakeup exactly in the case the scheduler exists
+    for: a live runner is busy. The work revision must survive for a later attempt.
+    """
+    async def handler(arguments, controller):
+        return "done"
+
+    spec = ToolSpec(name="busy", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("busy", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("note"),
+        Completion("final"),
+    ])
+    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+        await sdk.run("c", "task")
+        # Simulate a competing runner holding the conversation lease.
+        rival = await sdk.store.acquire("run:c", 60)
+        assert rival is not None
+        try:
+            work = await sdk.store.pending_work("c")
+            if work is not None and int(work["pending_revision"]) > int(work["handled_revision"]):
+                before = int(work["pending_revision"])
+                # Force the scheduler's path for this revision.
+                await sdk.store.ack_work("c", int(work["handled_revision"]))
+                row = {**work, "handled_revision": int(work["handled_revision"])}
+                await sdk._handle_work(row)
+                after = await sdk.store.pending_work("c")
+                assert int(after["handled_revision"]) <= before, (
+                    "a busy lease must not acknowledge work it could not handle")
+        finally:
+            await sdk.store.release(rival)
+
+
+async def test_retention_archives_retrieved_and_purges_expired(config):
+    async def handler(arguments, controller):
+        return "retained payload"
+
+    spec = ToolSpec(name="kept", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("kept", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("note"),
+        Completion("final"),
+    ])
+    # Zero retention windows make eligibility immediate and keep the test fast. Manual
+    # delivery keeps the result unread until this test acknowledges it explicitly, and a
+    # long sweep interval keeps the background scheduler from racing the assertions.
+    tuned = async_config(config, retrieved_retention_seconds=0,
+                         archived_retention_seconds=3600, default_delivery="manual",
+                         reconcile_interval_seconds=3600)
+    async with sdk_for(tuned, model, tools=[spec]) as sdk:
+        result = await sdk.run("c", "task")
+        job_id = (await required_jobs(sdk, result.run_id))[0]
+        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+
+        # Unread work is never archived, even with a zero retention window.
+        await sdk.supervisor.run_retention()
+        unread = await sdk.get_job("c", job_id)
+        assert unread is not None and unread["archived"] is False
+
+        await sdk.acknowledge_job_result("c", job_id)
+        outcome = await sdk.supervisor.run_retention()
+        assert job_id in outcome["archived"]
+        assert (await sdk.get_job("c", job_id))["archived"] is True
+
+        # The archive window protects the row; a zero window purges it, and the
+        # permanent transcript keeps the result either way.
+        protected = await sdk.store.purge_archived_jobs(older_than_seconds=3600)
+        assert job_id not in protected["purged"], "the 1h archive window must protect it"
+        assert await sdk.get_job("c", job_id) is not None
+        purged = await sdk.store.purge_archived_jobs(older_than_seconds=0)
+        assert job_id in purged["purged"]
+        assert await sdk.get_job("c", job_id) is None
+        messages = await sdk.store.read_messages("c")
+        assert any(m.role == "tool" for m in messages), "transcript must survive a purge"
+
+
+async def test_retained_job_bound_refuses_admission(config):
+    async def handler(arguments, controller):
+        return "ok"
+
+    spec = ToolSpec(name="bounded", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("bounded", {"label": "a", "execution_mode": "background"}, "c1"),
+        tool_completion("bounded", {"label": "b", "execution_mode": "background"}, "c2"),
+        Completion("done"),
+        Completion("done"),
+        Completion("done"),
+    ])
+    tuned = async_config(config, max_retained_jobs_per_conversation=1)
+    async with sdk_for(tuned, model, tools=[spec]) as sdk:
+        await sdk.run("c", "task")
+        replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
+        assert "Capacity" in replies[1].content
+
+
+async def test_notifications_mode_does_not_count_as_retrieval(config):
+    """A notice says the result exists; it is not evidence the model read it."""
+    async def handler(arguments, controller):
+        return "payload that must be fetched explicitly"
+
+    spec = ToolSpec(name="noticed", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("noticed", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("note"),
+        Completion("final"),
+        Completion("final"),
+    ])
+    tuned = async_config(config, default_delivery="notifications")
+    async with sdk_for(tuned, model, tools=[spec]) as sdk:
+        result = await sdk.run("c", "task")
+        job_id = (await required_jobs(sdk, result.run_id))[0]
+        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+        # The notice is materialized at the next safe boundary, which the scheduler
+        # triggers when it resumes the paused run. Wait for that effect rather than
+        # assuming it happened before run() returned.
+        async def noticed():
+            messages = await sdk.store.read_messages("c")
+            found = [m for m in messages
+                     if m.raw.get("sdk_generated") == "background_job_notice"]
+            return found
+
+        notices = await until(noticed)
+        assert notices, ("a notice must be materialized in notifications mode: "
+                         + await async_state_report(sdk, result.run_id))
+        assert "payload that must be fetched" not in notices[0].content
+        # The payload was never delivered, so the job is still unretrieved.
+        job = await sdk.get_job("c", job_id)
+        assert job["retrieved"] is False
+        # PLAN §6.2: the message and its links commit together, so this read cannot
+        # observe the notice without the delivery row that accounts for it.
+        deliveries = await sdk.store.recorded_deliveries("c", job_id)
+        assert any(row["kind"] == "notice" and row["retrieved_at"] is None
+                   for row in deliveries), (
+            "the notice was visible before its delivery link committed")
+
+
+async def test_materialized_notice_is_never_visible_before_its_delivery_link(config):
+    """Regression: message and links were two transactions, so a reader could see a
+    notice that no delivery row accounted for and re-deliver or lose it."""
+    async def handler(arguments, controller):
+        return "payload"
+
+    spec = ToolSpec(name="linked", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("linked", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("note"),
+        Completion("final"),
+        Completion("final"),
+    ])
+    tuned = async_config(config, default_delivery="notifications")
+    async with sdk_for(tuned, model, tools=[spec]) as sdk:
+        result = await sdk.run("c", "task")
+        job_id = (await required_jobs(sdk, result.run_id))[0]
+        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+
+        async def noticed():
+            messages = await sdk.store.read_messages("c")
+            return any(m.raw.get("sdk_generated") == "background_job_notice"
+                       for m in messages)
+
+        assert await until(noticed), (
+            "a notice must be materialized: "
+            + await async_state_report(sdk, result.run_id))
+        # One read, no grace period: a two-transaction implementation fails here.
+        deliveries = await sdk.store.recorded_deliveries("c", job_id)
+        assert any(row["kind"] == "notice" for row in deliveries), (
+            "materialization and its delivery link must share one transaction")
+
+
+async def test_notification_is_not_repeated_for_the_same_revision(config):
+    """Re-noticing every boundary would spam the transcript instead of prompting a read."""
+    async def handler(arguments, controller):
+        return "payload"
+
+    spec = ToolSpec(name="once", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("once", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("note"),
+        Completion("final"),
+        Completion("final"),
+    ])
+    tuned = async_config(config, default_delivery="notifications")
+    async with sdk_for(tuned, model, tools=[spec]) as sdk:
+        result = await sdk.run("c", "task")
+        job_id = (await required_jobs(sdk, result.run_id))[0]
+        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+
+        async def delivered_notice():
+            return [row for row in await sdk.store.recorded_deliveries("c", job_id)
+                    if row["kind"] == "notice"]
+
+        notices = await until(delivered_notice)
+        assert len(notices) == 1, "a notice must not repeat for the same revision"
+
+
+async def test_automatic_batch_is_bounded_and_reports_the_remainder(config):
+    """A burst of finished jobs must not overflow the prompt in one message."""
+    released = asyncio.Event()
+    started = asyncio.Event()
+    gate = [0]
+
+    async def handler(arguments, controller):
+        gate[0] += 1
+        if gate[0] >= 6:
+            started.set()
+        await released.wait()
+        return "X" * 4000
+
+    spec = ToolSpec(name="burst", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    calls = [tool_completion("burst", {"label": str(i), "execution_mode": "background"},
+                             f"c{i}") for i in range(6)]
+    model = ScriptedModel([*calls, Completion("note"), Completion("final"),
+                           Completion("final"), Completion("final"), Completion("final")])
+    # Six concurrent executions need capacity well above the per-conversation default.
+    tuned = async_config(config, max_running_jobs=8, max_running_jobs_per_conversation=8)
+    async with sdk_for(tuned, model, tools=[spec]) as sdk:
+        run_task = asyncio.create_task(sdk.run("c", "task"))
+        await asyncio.wait_for(started.wait(), timeout=3)
+        released.set()
+        result = await asyncio.wait_for(run_task, timeout=6)
+        messages = await sdk.store.read_messages("c")
+        batches = [m for m in messages
+                   if m.raw.get("sdk_generated") == "background_job_result"]
+        assert batches, "at least one batch must be delivered"
+        # Bounded: no message may carry every payload, and each batch is capped.
+        delivered = [job_id for m in batches for job_id in (m.raw.get("job_ids") or [])]
+        assert all(len(m.raw.get("job_ids") or []) <= 4 for m in batches)
+        assert len(delivered) == len(set(delivered)), "a job must not be delivered twice"
+        assert any(len(m.raw.get("job_ids") or []) < 6 for m in batches)
+
+
+async def test_subprocess_adapter_terminates_and_reports_definitively(config, tmp_path):
+    """The adapter contract: hard termination is confirmed, not guessed."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+    from subprocess_adapter import SubprocessAdapter  # noqa: PLC0415
+
+    script = tmp_path / "sleeper.py"
+    script.write_text(
+        "import time, sys\n"
+        "print('started', flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+
+    async def handler(arguments, controller):
+        from continuum_agent import AsyncJobController
+        adapter = SubprocessAdapter([sys.executable, str(script)],
+                                    terminate_grace_seconds=5)
+        operation = await adapter.start({}, controller)
+        # Wait for real output so the process is genuinely alive before cancelling.
+        for _ in range(200):
+            status = await adapter.status(operation)
+            if status.state == "running":
+                await asyncio.sleep(0.02)
+                break
+            return "unexpected state"
+        cancelled = await adapter.cancel(operation)
+        await adapter.close()
+        return f"cancel-state={cancelled.state} cancelled={cancelled.state == 'cancelled'}"
+
+    spec = ToolSpec(name="proc", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("proc", {"label": "a"}, "c1"),
+        Completion("done"),
+        Completion("done"),
+    ])
+    async with sdk_for(async_config(config, foreground_yield_after_seconds=5,
+                                   execution_timeout_seconds=30), model,
+                       tools=[spec]) as sdk:
+        await sdk.run("c", "task")
+        replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
+        assert "cancel-state=cancelled" in replies[0].content
+
+
+async def test_unknown_job_ids_are_scoped_to_the_conversation(config):
+    async def handler(arguments, controller):
+        return "ok"
+
+    spec = ToolSpec(name="scoped", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("scoped", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("note"),
+        Completion("final"),
+    ])
+    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+        result = await sdk.run("c1", "task")
+        job_id = (await required_jobs(sdk, result.run_id))[0]
+        assert await sdk.get_job("c2", job_id) is None
+        assert await sdk.cancel_job("c2", job_id) is None
+        assert await sdk.wait_for_job("c2", job_id, timeout_seconds=0.05) is None
+
+
+async def test_cleanup_requires_retrieval_and_is_idempotent(config):
+    async def handler(arguments, controller):
+        return "payload"
+
+    spec = ToolSpec(name="clean", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("clean", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("note"),
+        Completion("final"),
+    ])
+    # Manual delivery leaves the outcome unread, which is the interesting case here.
+    async with sdk_for(async_config(config, default_delivery="manual"), model,
+                       tools=[spec]) as sdk:
+        result = await sdk.run("c", "task")
+        job_id = (await required_jobs(sdk, result.run_id))[0]
+        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+        # Unretrieved terminal work is not cleanup-eligible.
+        outcome = await sdk.cleanup_jobs("c", [job_id])
+        assert outcome["archived"] == []
+        assert outcome["skipped"][0]["reason"] == "not_retrieved"
+        await sdk.acknowledge_job_result("c", job_id)
+        again = await sdk.cleanup_jobs("c", [job_id])
+        assert again["archived"] == [job_id]
+        assert (await sdk.cleanup_jobs("c", [job_id]))["archived"] == []
+
+
+async def test_uncertain_job_blocks_cleanup_and_can_be_resolved(config):
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def handler(arguments, controller):
+        started.set()
+        await gate.wait()
+        return "ok"
+
+    spec = ToolSpec(name="risky", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("risky", {"label": "a", "execution_mode": "background"}, "c1"),
+        Completion("note"),
+        Completion("final"),
+    ])
+    async with sdk_for(async_config(config, default_delivery="manual"), model,
+                       tools=[spec]) as sdk:
+        run_task = asyncio.create_task(sdk.run("c", "task"))
+        await asyncio.wait_for(started.wait(), timeout=2)
+        result = await asyncio.wait_for(run_task, timeout=3)
+        job_id = (await required_jobs(sdk, result.run_id))[0]
+        await sdk.store.mark_job_uncertain(job_id, None, "ProcessGone")
+        assert (await sdk.get_job("c", job_id))["state"] == "uncertain"
+        assert (await sdk.cleanup_jobs("c", [job_id]))["archived"] == []
+        resolved = await sdk.resolve_async_job("c", job_id, "confirmed by backend")
+        assert resolved["state"] == "completed"
+        assert resolved["side_effects_certain"] is True
+        gate.set()
+
+
+async def test_capacity_refusal_happens_before_side_effects(config):
+    calls = []
+    gate = asyncio.Event()
+
+    async def handler(arguments, controller):
+        calls.append(1)
+        await gate.wait()
+        return "ok"
+
+    spec = ToolSpec(name="cap", description="d", arguments=FastArgs, handler=handler,
+                    background_supported=True)
+    model = ScriptedModel([
+        tool_completion("cap", {"label": "a", "execution_mode": "background"}, "c1"),
+        tool_completion("cap", {"label": "b", "execution_mode": "background"}, "c2"),
+        Completion("done"),
+    ])
+    async with sdk_for(async_config(config, max_running_jobs_per_conversation=1), model,
+                       tools=[spec]) as sdk:
+        await sdk.run("c", "task")
+        replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
+        assert "Capacity" in replies[1].content
+        assert len(calls) == 1
+        gate.set()
