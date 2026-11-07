@@ -160,11 +160,12 @@ Writing rules that the code enforces:
   revision. It never appends a transcript message or changes a run's status.
 * Only the run lease holder performs delivery, and only at a boundary where no tool
   round is outstanding.
-* `complete_job` is one transaction: outcome + outbox + wakeup. A crash before the
-  notification cannot lose the wakeup; a stale owner is rejected by the generation
-  check.
-* A foreground result is acknowledged through its own tool reply; a background batch
-  is acknowledged only after the model response that carried it is durable.
+* `settle_job` is one fenced transaction: state + payload + digest + error flag +
+  revision + outbox + wakeup. A stale claim generation is rejected, so an expired
+  attempt can never overwrite a successor's outcome.
+* Foreground replies and background batches are acknowledged only when the successful
+  consuming model response commits, using durable request coverage of the characters
+  that survived rendering and compaction.
 * Materializing a result or notice and recording its job-to-delivery links is **one
   transaction** (`append_delivery_message`). Two transactions leave a window in which
   the transcript shows a payload that no delivery row accounts for, so a concurrent
@@ -172,15 +173,37 @@ Writing rules that the code enforces:
 * A wakeup revision clears any pending retry delay, and pausing a run re-arms it. A
   deferral recorded while a run was still live is stale the moment that run pauses;
   leaving it in place delays the resume by a full retry interval for no reason, which
-  looks exactly like a lost wakeup from the outside.
-* Only work that is still in flight keeps a run paused. The assistant message that a
-  pause recorded is stored as a *draft*: on resume the marker is consumed and a model
-  request is issued instead of treating the draft as the final answer. Pausing again on
-  already-terminal work deadlocks `manual` delivery, because the resume lands on the
-  same draft every time.
-* A page read acknowledges only the character range that was returned. Acknowledging
-  the whole payload after page one would mark unread text as retrieved and let
-  retention purge the only remaining copy of it.
+  looks exactly like a lost wakeup from the outside. The revision increment happens in
+  SQL, because read-then-write loses a concurrent completion's bump.
+* Wakeup claims are fenced: acknowledge and defer only while the claim generation is
+  still current, so an expired scheduler cannot clear a successor's claim.
+* Required in-flight work pauses the run. Required terminal work remains blocking until
+  fully consumed; bounded reminders precede an `awaiting_result_read` pause. The saved
+  assistant message is a draft: resume consumes its marker and issues another model
+  request, allowing the model to retrieve remaining pages.
+* An `uncertain` outcome never auto-resumes. It is resolvable only by the host, so
+  resuming it would retry an unknown external effect forever.
+* A page read acknowledges only the character range that was returned, and coverage is
+  a contiguous union from zero for the current revision. Minimum-start/maximum-end
+  would let a read of the first and last character mark eight unread middle characters
+  as retrieved, which then became purge-eligible.
+* The operational result copy is authoritative and is never truncated. Growth is
+  bounded by refusing new work at the retained-byte budget, so the only copy of a
+  payload is never silently replaced by a preview.
+* A live execution is guarded by a heartbeat/control task, independent of model turns.
+  It renews the lease only for the current generation, observes cross-process
+  cancellation requests, and stops writing once ownership is lost.
+* Delivery and finalization are separate observations, so a job can finish between
+  them. The boundary is retried once before completing, instead of finalizing a run
+  whose result the model was never shown.
+* Each wakeup runs as its own bounded task (`max_concurrent_resumes`), so a slow model
+  call in one conversation cannot delay another's resume, reconciliation, or retention.
+  The resume revalidates the run's status and permitted reason *under* the lease, so a
+  step-limit or host pause that happened after the claim is never overridden.
+* Consecutive unusable model responses are bounded (`max_stalled_responses`). A model
+  that keeps returning a truncated, empty response pauses the run with reason
+  `model_stalled`; the live lab produced 518 continuation prompts before this bound
+  existed.
 * A host call waits for this instance's own scheduler resume rather than reporting
   `ConversationBusy` for an internal race, while two host calls stay mutually
   exclusive. Sharing the outcome with a second host call would silently convert a
@@ -198,4 +221,25 @@ message instead of creating an unbounded number of detached tasks.
 An in-process execution is not restartable merely because its row is durable. After
 process loss the outcome becomes `uncertain` unless a backend adapter can reconnect;
 it is never silently re-run. `close()` stops admission, requests cancellation, waits
-`shutdown_grace_seconds`, then cancels and marks unfinished work uncertain.
+`shutdown_grace_seconds`, then cancels and marks unfinished work uncertain. The SDK
+allows up to 250 ms beyond that grace for bounded shutdown bookkeeping. If storage
+is unavailable, expired leases drive reconciliation on restart; external termination
+is confirmed only when the backend establishes it.
+
+
+## v4 lifecycle guarantees
+
+Model requests persist final rendered result coverage. `record_completion` commits
+its assistant response, contiguous current-revision coverage, and dependency discharge
+in one transaction. No process-local acknowledgement queue participates in correctness.
+Full result archives are separate from model previews and carry a permanent execution
+journal anchor. Hidden archive messages are excluded from normal inference; they remain
+available to compaction/history archival and exact `read_history` retrieval.
+
+PostgreSQL row locks serialize supervised claims and terminal transitions. Worker
+mutations also match owner/generation/state/lease predicates. Admission reserves capacity
+under a database lock. Reconciliation excludes queued registrations with a live run
+lease and resolves the exact backend/name/version before adoption. Outbox claims are
+fenced; logical events are persisted exactly once in the event journal with their run
+attribution. Observer callbacks remain best effort and can replay the durable event
+stream by cursor. Progress persistence is coalesced and flushed before settlement.

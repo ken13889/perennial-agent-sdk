@@ -409,6 +409,92 @@ The first five were invisible to unit tests and obvious in a live run. Items 6�
 found by treating an intermittent test failure as a product bug and driving it to a
 deterministic reproduction — an intermittent failure is a scheduling bug report.
 
+### What the 2026-11-07 audit added
+
+A structured audit of the supervised-execution lifecycle found further lifecycle
+defects that unit tests could not see, because SQLite serializes writes and the tests
+never exercised the failure boundaries. Each is now pinned by a regression test in
+`tests/test_async_hardening.py`:
+
+11. **Oversized results were replaced by a truncated copy.** `trim_job_result` ran
+    after the terminal commit and kept only `max_result_bytes`, so a background
+    result's tail existed nowhere: the transcript had never received the full text.
+    The operational copy is now authoritative and never trimmed; growth is bounded by
+    refusing admission at `max_retained_result_bytes`.
+12. **Cancellation was confirmed without telling the backend.** `cancel_job` set a
+    local token, `_invoke_adapter` raised `JobCancelled`, and the job was stored as
+    `cancelled` — while `adapter.cancel()` had never been called and the process was
+    still alive. A false assurance that external work stopped is worse than a delayed
+    cancellation, so the backend is now invoked and its termination observed.
+13. **A new user message was answered with someone else's result.** A scheduler resume
+    racing a host `run(conversation, new_message)` returned the scheduler's result and
+    silently dropped the new text. Only an equivalent `resume()` may join now.
+14. **The execution deadline subtracted incompatible clocks.** `deadline_at` is a
+    database epoch timestamp; supervision subtracted `time.monotonic()`, producing an
+    enormous timeout. A 0.12 s deadline let a 0.32 s handler finish. One clock domain
+    is now used, and the budget starts at dispatch rather than at registration.
+15. **Job leases expired while the job was alive.** `job_heartbeat` had no caller, so
+    a second SDK instance classified running work as abandoned. A heartbeat/control
+    task now renews only the current generation and observes cross-process
+    cancellation.
+16. **Terminal writes were not fenced.** The `generation` column was written but never
+    checked, so an expired attempt could overwrite a successor's outcome. A claim token
+    `(owner, claim_generation)` now gates every terminal, progress, and lease write.
+17. **Wakeup revisions could be lost.** `_bump_work` read then wrote a literal `+1`,
+    which loses a concurrent completion on PostgreSQL. The increment is now in SQL, and
+    acknowledge/defer require the claim generation.
+18. **Retrieval coverage used endpoints, not a union.** Acknowledging `[0,1)` and
+    `[9,10)` marked ten characters read. Coverage is now a contiguous union from zero
+    for the current revision, excluding notices and older revisions.
+19. **A preview acknowledged the entire result.** Automatic delivery truncated the
+    body but acknowledged `len(result)`, making the unread tail purge-eligible.
+20. **Backend verdicts were flattened.** An adapter's `uncertain` became `failed` with
+    `side_effects_certain=True`. A typed outcome now preserves state and certainty.
+21. **Shutdown could hang forever.** After the grace period `close()` awaited an
+    unbounded gather, so a handler that suppresses cancellation blocked the process.
+    Every stage is now bounded.
+22. **The subprocess reference adapter could deadlock on its own pipe.** Output was
+    read only after exit, so a chatty child filled the buffer and never exited. Output
+    is now drained concurrently into a bounded buffer.
+23. **Hidden tools were executable.** Schema exposure was not an allowlist: a
+    `cleanup_background_jobs` call was accepted even with cleanup disabled. The
+    effective registry is now enforced before a tool is marked running.
+24. **Foreground-only tools were promoted to background.** The capability flag was
+    only checked for an explicit background request, so a foreground-only handler
+    still handed off. Capability now travels with the dispatch.
+25. **An uncertain job was re-delivered every boundary.** It can never become a
+    retrieved result, so the loop burned model turns until the step limit.
+26. **Cursors lost precision and crashed on malformed input.** A six-decimal float
+    skipped or repeated rows; `NaN|`/`Infinity|` raised into the run. Cursors are now
+    versioned, validated, and never raise.
+27. **Notices linked jobs they did not name.** Omitted jobs were recorded as notified
+    and then never named again.
+28. **Purge could erase an owed event.** Outbox rows had no publisher and were deleted
+    with the job. Publication is now a real sweep that purge respects.
+29. **Registration accepted impossible tools.** A handler was required even for an
+    adapter-only tool, and provider-incompatible names were accepted.
+
+Items 11–29 are permanent regression tests, and the two PostgreSQL-only ones run in
+the lab network against the real database, where the fencing and claim races are
+observable at all.
+
+### Two defects the live run found that the audit could not
+
+30. **The controller inside `ToolContext` broke every executor callback.** Making the
+    context carry the live `AsyncJobController` meant `json.dumps(context)` raised
+    `TypeError: Object of type AsyncJobController is not JSON serializable`, and every
+    job failed. `ToolContext` is application data that hosts log and transmit; it must
+    stay plain. The controller is now an **optional third callback parameter**: a
+    callback that declares one receives it, everything else is unchanged.
+31. **A looping model was prompted forever.** 518 continuation prompts in a single run,
+    because each unusable (`length`, empty) response appended a reminder and asked
+    again. Consecutive unusable responses are now bounded by
+    `agent.max_stalled_responses`, after which the run pauses with reason
+    `model_stalled` for the host to inspect.
+
+Both were only visible in a live run with a real model: one needed an application that
+serializes the context, the other needed a model that repeats itself.
+
 ## Resume on step-limit pauses
 
 A 200-step limit pauses a long build rather than finishing it. The runner now calls

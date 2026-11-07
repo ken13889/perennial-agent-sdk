@@ -18,18 +18,26 @@ import os
 import signal
 import sys
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
-from continuum_agent.types import AdapterStatus, AsyncJobController, JSON, RemoteOperation
+from continuum_agent.types import JSON, AdapterStatus, AsyncJobController, RemoteOperation
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class _Running:
     process: asyncio.subprocess.Process
     command: tuple[str, ...]
     started_at: float
-    stdout_tail: list[str] = field(default_factory=list)
+    # A bounded head/tail buffer filled by a live drain task. Reading only after exit
+    # deadlocks as soon as the child writes more than the OS pipe buffer.
+    head: list[str] = field(default_factory=list)
+    tail: list[str] = field(default_factory=list)
+    head_chars: int = 0
+    tail_chars: int = 0
+    total_chars: int = 0
+    drain: asyncio.Task[None] | None = None
 
 
 class SubprocessAdapter:
@@ -66,6 +74,8 @@ class SubprocessAdapter:
         self.poll_seconds = poll_seconds
         self.terminate_grace_seconds = terminate_grace_seconds
         self._running: dict[str, _Running] = {}
+        self._terminal: OrderedDict[str, AdapterStatus] = OrderedDict()
+        self._locks: dict[str, asyncio.Lock] = {}
 
     async def start(self, arguments: JSON, controller: AsyncJobController) -> RemoteOperation:
         process = await asyncio.create_subprocess_exec(
@@ -78,7 +88,12 @@ class SubprocessAdapter:
             start_new_session=os.name != "nt",
         )
         operation_id = f"{controller.job_id}:{process.pid}"
-        self._running[operation_id] = _Running(process, self.command, time.monotonic())
+        running = _Running(process, self.command, time.monotonic())
+        self._running[operation_id] = running
+        # Start draining immediately: the child may print far more than the pipe buffer
+        # holds before it exits, and a full pipe blocks it forever.
+        running.drain = asyncio.create_task(
+            self._drain(operation_id, running), name=f"drain-{process.pid}")
         return RemoteOperation(
             operation_id=operation_id,
             state="running",
@@ -86,6 +101,29 @@ class SubprocessAdapter:
         )
 
     async def status(self, operation: RemoteOperation) -> AdapterStatus:
+        return await self._observe(operation, cancel=False)
+
+    async def cancel(self, operation: RemoteOperation) -> AdapterStatus:
+        return await self._observe(operation, cancel=True)
+
+    async def _observe(self, operation: RemoteOperation, *, cancel: bool) -> AdapterStatus:
+        lock = self._locks.setdefault(operation.operation_id, asyncio.Lock())
+        async with lock:
+            cached = self._terminal.get(operation.operation_id)
+            if cached is not None:
+                return cached
+            status = await (self._cancel(operation) if cancel else self._status(operation))
+            if status.state in {"completed", "failed", "cancelled"}:
+                self._terminal[operation.operation_id] = status
+                self._terminal.move_to_end(operation.operation_id)
+                while len(self._terminal) > 512:
+                    expired, _ = self._terminal.popitem(last=False)
+                    self._locks.pop(expired, None)
+            elif operation.operation_id not in self._running:
+                self._locks.pop(operation.operation_id, None)
+            return status
+
+    async def _status(self, operation: RemoteOperation) -> AdapterStatus:
         running = self._running.get(operation.operation_id)
         if running is None:
             return AdapterStatus(state="uncertain", is_error=True,
@@ -101,13 +139,13 @@ class SubprocessAdapter:
             detail={"exit_code": code},
         )
 
-    async def cancel(self, operation: RemoteOperation) -> AdapterStatus:
+    async def _cancel(self, operation: RemoteOperation) -> AdapterStatus:
         running = self._running.get(operation.operation_id)
         if running is None:
             return AdapterStatus(state="uncertain", is_error=True,
                                  content="Unknown subprocess operation")
         if running.process.returncode is not None:
-            return await self.status(operation)
+            return await self._status(operation)
         confirmed = await self._terminate(running.process)
         if not confirmed:
             # The process outlived the grace period: its side effects may continue.
@@ -145,7 +183,7 @@ class SubprocessAdapter:
         try:
             await asyncio.wait_for(process.wait(), timeout=self.terminate_grace_seconds)
             return True
-        except (asyncio.TimeoutError, TimeoutError):
+        except TimeoutError:
             pass
         if os.name != "nt":
             with contextlib.suppress(OSError, ProcessLookupError):
@@ -156,30 +194,64 @@ class SubprocessAdapter:
         try:
             await asyncio.wait_for(process.wait(), timeout=self.terminate_grace_seconds)
             return True
-        except (asyncio.TimeoutError, TimeoutError):
+        except TimeoutError:
             return False
 
-    async def _collect(self, operation_id: str, running: _Running) -> str:
-        """Drain remaining output once, bounded, then forget the process."""
+    async def _drain(self, operation_id: str, running: _Running) -> None:
+        """Read output continuously into a bounded buffer."""
+        stream = running.process.stdout
+        if stream is None:
+            return
+        budget = max(1024, self.max_output_chars)
+        head_budget = budget // 2
         try:
-            chunks: list[str] = []
-            if running.process.stdout is not None:
-                while True:
-                    block = await running.process.stdout.read(8192)
-                    if not block:
-                        break
-                    chunks.append(block.decode("utf-8", "replace"))
+            while True:
+                block = await stream.read(8192)
+                if not block:
+                    break
+                text = block.decode("utf-8", "replace")
+                running.total_chars += len(text)
+                if running.head_chars < head_budget:
+                    room = head_budget - running.head_chars
+                    running.head.append(text[:room])
+                    running.head_chars += min(room, len(text))
+                    text = text[room:]
+                    if not text:
+                        continue
+                running.tail.append(text)
+                running.tail_chars += len(text)
+                # Keep only the newest half-window of the tail.
+                while running.tail_chars > head_budget:
+                    excess = running.tail_chars - head_budget
+                    first = running.tail[0]
+                    if len(first) <= excess:
+                        running.tail.pop(0)
+                        running.tail_chars -= len(first)
+                    else:
+                        running.tail[0] = first[excess:]
+                        running.tail_chars -= excess
+        except (asyncio.CancelledError, Exception):
+            # A cancelled or broken pipe ends draining; status still reports the exit code.
+            return
+
+    async def _collect(self, operation_id: str, running: _Running) -> str:
+        """Join the drainer and render the bounded buffer once."""
+        try:
+            if running.drain is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(asyncio.shield(running.drain),
+                                           timeout=self.terminate_grace_seconds)
             with contextlib.suppress(Exception):
-                await running.process.wait()
-            text = "".join(chunks)
+                await asyncio.wait_for(running.process.wait(),
+                                       timeout=self.terminate_grace_seconds)
+            text = "".join(running.head) + "".join(running.tail)
+            omitted = running.total_chars - len(text)
+            if omitted > 0:
+                text = ("".join(running.head)
+                        + f"\n...[{omitted} chars truncated by the adapter]...\n"
+                        + "".join(running.tail))
         finally:
             self._running.pop(operation_id, None)
-        if len(text) > self.max_output_chars:
-            half = self.max_output_chars // 2
-            omitted = len(text) - self.max_output_chars
-            text = (text[:half]
-                    + f"\n...[{omitted} chars truncated by the adapter]...\n"
-                    + text[-half:])
         return text
 
     async def close(self) -> None:
@@ -188,6 +260,8 @@ class SubprocessAdapter:
             running = self._running[operation_id]
             if running.process.returncode is None:
                 await self._terminate(running.process)
+            if running.drain is not None and not running.drain.done():
+                running.drain.cancel()
             with contextlib.suppress(Exception):
                 await self._collect(operation_id, running)
 

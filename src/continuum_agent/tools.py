@@ -1,17 +1,23 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .types import JSON, AsyncJobController, ExecutionAdapter, ToolResult
 
+# Provider-compatible tool identifier. Anything outside this set is rejected by model
+# endpoints, so it must fail at registration rather than at call time.
+_TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
 
 class Arguments(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
 
 class SearchHistoryArgs(Arguments):
@@ -142,7 +148,7 @@ JOB_TOOL_DESCRIPTIONS = {
 }
 
 
-def _schema(name: str, model: type[Arguments], description: str, *,
+def _schema(name: str, model: type[BaseModel], description: str, *,
             execution_mode: bool = False) -> JSON:
     parameters = model.model_json_schema()
     if execution_mode:
@@ -200,32 +206,62 @@ class ToolSpec:
 
     name: str
     description: str
-    arguments: type[Arguments]
-    handler: Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON]]
+    arguments: type[BaseModel] | JSON
+    handler: Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON]] | None
     background_supported: bool = False
     execution_timeout_seconds: float | None = None
     adapter: ExecutionAdapter | None = None
+    version: str = "1"
 
     def __post_init__(self) -> None:
-        if not self.name or not self.name.replace("_", "").isalnum():
-            raise ValueError("ToolSpec.name must be a simple identifier")
+        # Provider-facing names are restricted: a Unicode or overlong identifier is
+        # rejected by model endpoints, so it must fail at registration instead of
+        # producing a tool the model can never reliably call.
+        if not self.version or len(self.version) > 64:
+            raise ValueError("Tool version must be 1..64 characters")
+        if not self.name or not _TOOL_NAME.fullmatch(self.name):
+            raise ValueError(
+                "ToolSpec.name must match [a-zA-Z0-9_-]{1,64} so providers accept it")
         if self.name in {"search_history", "read_history", *EXECUTOR_NAMES}:
             raise ValueError(f"ToolSpec.name {self.name!r} is reserved by the SDK")
         if self.name in JOB_TOOL_MODELS:
             raise ValueError(f"ToolSpec.name {self.name!r} collides with a job tool")
-        if not (isinstance(self.arguments, type) and issubclass(self.arguments, Arguments)):
-            raise ValueError("ToolSpec.arguments must be a pydantic Arguments subclass")
-        fields = self.arguments.model_fields
+        if isinstance(self.arguments, dict):
+            from jsonschema.validators import validator_for
+            validator_for(self.arguments).check_schema(self.arguments)
+            if self.arguments.get("type") != "object":
+                raise ValueError("Tool arguments schema must describe an object")
+            fields = self.arguments.get("properties", {})
+        elif isinstance(self.arguments, type) and issubclass(self.arguments, BaseModel):
+            fields = self.arguments.model_json_schema(by_alias=True).get("properties", {})
+        else:
+            raise ValueError("ToolSpec.arguments must be a Pydantic model or JSON Schema")
         if EXECUTION_MODE_FIELD in fields:
             raise ValueError(
                 f"{self.name}: {EXECUTION_MODE_FIELD!r} is reserved for SDK orchestration"
             )
-        if not callable(self.handler):
+        if self.adapter is not None:
+            _validate_adapter(self.adapter)
+        if self.handler is None and self.adapter is None:
+            # An adapter-only tool is legal; a tool with neither cannot ever execute.
+            raise ValueError("ToolSpec requires a handler or an adapter")
+        if self.handler is not None and not callable(self.handler):
             raise ValueError("ToolSpec.handler must be callable")
-        if self.execution_timeout_seconds is not None and self.execution_timeout_seconds <= 0:
-            raise ValueError("ToolSpec.execution_timeout_seconds must be positive")
+        if self.execution_timeout_seconds is not None:
+            if not math.isfinite(self.execution_timeout_seconds):
+                raise ValueError("ToolSpec.execution_timeout_seconds must be finite")
+            if self.execution_timeout_seconds <= 0:
+                raise ValueError("ToolSpec.execution_timeout_seconds must be positive")
 
     def schema(self) -> JSON:
+        if isinstance(self.arguments, dict):
+            import copy
+            parameters = copy.deepcopy(self.arguments)
+            if self.background_supported:
+                parameters.setdefault("properties", {})[EXECUTION_MODE_FIELD] = {
+                    "type": "string", "enum": ["foreground", "background"], "default": "foreground"}
+            return {"type": "function", "function": {"name": self.name,
+                    "description": self.description, "parameters": parameters}}
         return _schema(self.name, self.arguments, self.description,
                        execution_mode=self.background_supported)
 
@@ -245,10 +281,13 @@ class SkillSpec:
     background_supported: bool = False
     execution_timeout_seconds: float | None = None
     foreground_only_reason: str = "this skill has no executable handler"
+    version: str = "1"
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
             raise ValueError("SkillSpec.name must be non-empty")
+        if self.adapter is not None:
+            _validate_adapter(self.adapter)
         if self.background_supported and self.handler is None and self.adapter is None:
             raise ValueError(
                 f"{self.name}: background_supported requires a handler or an adapter"
@@ -256,8 +295,11 @@ class SkillSpec:
         if self.background_supported and self.foreground_only_reason != "this skill has no executable handler":
             # An explicit reason alongside a supported flag is contradictory.
             raise ValueError(f"{self.name}: cannot be both background-supported and foreground-only")
-        if self.execution_timeout_seconds is not None and self.execution_timeout_seconds <= 0:
-            raise ValueError("SkillSpec.execution_timeout_seconds must be positive")
+        if not self.version or len(self.version) > 64:
+            raise ValueError("Skill version must be 1..64 characters")
+        if self.execution_timeout_seconds is not None and (not math.isfinite(self.execution_timeout_seconds)
+                                                          or self.execution_timeout_seconds <= 0):
+            raise ValueError("SkillSpec.execution_timeout_seconds must be positive and finite")
 
     @property
     def executable(self) -> bool:
@@ -271,10 +313,10 @@ def validate_registration(tools: list[ToolSpec], skills: list[SkillSpec]) -> Non
             raise ValueError(f"Duplicate tool registration: {spec.name}")
         names.add(spec.name)
     skill_names: set[str] = set()
-    for spec in skills:
-        if spec.name in skill_names:
-            raise ValueError(f"Duplicate skill registration: {spec.name}")
-        skill_names.add(spec.name)
+    for skill in skills:
+        if skill.name in skill_names:
+            raise ValueError(f"Duplicate skill registration: {skill.name}")
+        skill_names.add(skill.name)
 
 
 def extract_execution_mode(name: str, payload: JSON) -> tuple[JSON, str]:
@@ -295,8 +337,8 @@ def extract_execution_mode(name: str, payload: JSON) -> tuple[JSON, str]:
 ALL_ARGUMENT_MODELS: dict[str, type[Arguments]] = {**ARGUMENT_MODELS, **JOB_TOOL_MODELS}
 
 
-def parse_arguments(name: str, raw: str, *, extra_models: dict[str, type[Arguments]] | None = None) -> JSON:
-    models = dict(ALL_ARGUMENT_MODELS)
+def parse_arguments(name: str, raw: str, *, extra_models: dict[str, type[BaseModel] | JSON] | None = None) -> JSON:
+    models: dict[str, type[BaseModel] | JSON] = dict(ALL_ARGUMENT_MODELS)
     if extra_models:
         models.update(extra_models)
     if name not in models:
@@ -318,7 +360,16 @@ def parse_arguments(name: str, raw: str, *, extra_models: dict[str, type[Argumen
 
     decoded = json.loads(raw, object_pairs_hook=unique_object, parse_constant=reject_constant)
     try:
-        return models[name].model_validate(decoded).model_dump()
+        model = models[name]
+        if isinstance(model, dict):
+            from jsonschema import ValidationError as SchemaValidationError
+            from jsonschema.validators import validator_for
+            try:
+                validator_for(model)(model).validate(decoded)
+            except SchemaValidationError as exc:
+                raise ValueError("Invalid tool arguments: JSON Schema validation failed") from exc
+            return decoded
+        return model.model_validate(decoded).model_dump()
     except ValidationError as exc:
         # Return useful field names, never echo arbitrarily large/sensitive input values.
         detail = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['type']}" for e in exc.errors(include_input=False))
@@ -351,15 +402,32 @@ def decode_arguments(raw: str) -> JSON:
     return decoded
 
 
-def validate_arguments(name: str, decoded: JSON, *, extra_models: dict[str, type[Arguments]] | None = None) -> JSON:
+def validate_arguments(name: str, decoded: JSON, *, extra_models: dict[str, type[BaseModel] | JSON] | None = None) -> JSON:
     """Validate already-decoded arguments (used when the mode was stripped first)."""
-    models = dict(ALL_ARGUMENT_MODELS)
+    models: dict[str, type[BaseModel] | JSON] = dict(ALL_ARGUMENT_MODELS)
     if extra_models:
         models.update(extra_models)
     if name not in models:
         raise ValueError("Unknown tool")
     try:
-        return models[name].model_validate(decoded).model_dump()
+        model = models[name]
+        if isinstance(model, dict):
+            from jsonschema import ValidationError as SchemaValidationError
+            from jsonschema.validators import validator_for
+            try:
+                validator_for(model)(model).validate(decoded)
+            except SchemaValidationError as exc:
+                raise ValueError("Invalid tool arguments: JSON Schema validation failed") from exc
+            return decoded
+        return model.model_validate(decoded).model_dump()
     except ValidationError as exc:
         detail = "; ".join(f"{'.'.join(map(str, e['loc']))}: {e['type']}" for e in exc.errors(include_input=False))
         raise ValueError("Invalid tool arguments: " + detail) from exc
+
+
+def _validate_adapter(adapter: ExecutionAdapter) -> None:
+    name = getattr(adapter, "name", None)
+    if not isinstance(name, str) or not name or len(name) > 100:
+        raise ValueError("Adapter name must be a nonempty string of at most 100 characters")
+    if not callable(getattr(adapter, "start", None)) or not callable(getattr(adapter, "status", None)):
+        raise ValueError("Adapter must implement start and status")

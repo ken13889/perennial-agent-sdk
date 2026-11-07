@@ -5,11 +5,23 @@ a durable completion outbox, and per-conversation pending work. It is additive, 
 version-1 database upgrades by creating the new tables without touching old data.
 """
 from sqlalchemy import (
-    JSON, BigInteger, Boolean, Column, Float, ForeignKey, ForeignKeyConstraint,
-    Index, Integer, MetaData, String, Table, Text, UniqueConstraint,
+    JSON,
+    BigInteger,
+    Boolean,
+    Column,
+    Float,
+    ForeignKey,
+    ForeignKeyConstraint,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    UniqueConstraint,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 metadata = MetaData()
 versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
 conversations = Table(
@@ -104,6 +116,7 @@ tool_executions = Table(
     Column("arguments", Text, nullable=False),
     Column("status", String(24), nullable=False),
     Column("result_message_id", BigInteger),
+    Column("job_anchor", JSON),
     Column("error_type", String(100)),
     Column("attempts", Integer, nullable=False, default=0),
     ForeignKeyConstraint(["conversation_id", "assistant_message_id"], ["messages.conversation_id", "messages.id"]),
@@ -169,11 +182,17 @@ async_jobs = Table(
     Column("lease_until", Float, nullable=False, default=0),
     Column("heartbeat_at", Float, nullable=False, default=0),
     Column("attempts", Integer, nullable=False, default=0),
+    # The requested execution budget. `deadline_at` is derived from it at dispatch, not
+    # at registration, so time spent queued does not consume the execution budget.
+    Column("timeout_seconds", Float),
     Column("deadline_at", Float),
     Column("created_at", Float, nullable=False),
     Column("started_at", Float),
     Column("finished_at", Float),
     Column("remote_operation_id", String(256)),
+    # Fencing token for the current claim. Every terminal/progress/lease write must
+    # match it, so a stale claimant cannot overwrite a successor's outcome.
+    Column("claim_generation", Integer, nullable=False, default=0),
     Column("progress", JSON, nullable=False),
     Column("progress_revision", Integer, nullable=False, default=0),
     Column("cancel_requested_at", Float),
@@ -188,10 +207,14 @@ async_jobs = Table(
     Column("is_error", Boolean, nullable=False, default=False),
     Column("result_digest", String(64)),
     Column("transcript_message_id", BigInteger),
+    # True when the operational copy is shorter than the authoritative output. Never set
+    # silently: an oversized result keeps its full text and reports this explicitly.
+    Column("result_truncated", Boolean, nullable=False, default=False),
     Column("retrieved_at", Float),
     Column("retrieved_revision", Integer, nullable=False, default=0),
     Column("archived_at", Float),
     Column("purge_after", Float),
+    Column("archive_revision", Integer, nullable=False, default=0),
     UniqueConstraint("conversation_id", "execution_key", name="uq_async_job_execution"),
     ForeignKeyConstraint(["conversation_id", "transcript_message_id"],
                          ["messages.conversation_id", "messages.id"]),
@@ -219,6 +242,9 @@ async_job_deliveries = Table(
     Column("materialized_at", Float),
     Column("retrieved_at", Float),
     Column("model_request_message_id", BigInteger),
+    Column("request_id", String(64)),
+    Column("content_start", Integer),
+    Column("encoding", String(16), nullable=False, default="plain"),
     UniqueConstraint("job_id", "delivery_key", name="uq_job_delivery_key"),
     ForeignKeyConstraint(["conversation_id", "message_id"],
                          ["messages.conversation_id", "messages.id"]),
@@ -240,6 +266,8 @@ async_job_outbox = Table(
     Column("published_at", Float),
     Column("created_at", Float, nullable=False),
     UniqueConstraint("job_id", "revision", "event_kind", name="uq_job_outbox_event"),
+    Column("owner", String(36)),
+    Column("event_id", BigInteger),
 )
 
 # Coalesced per-conversation wakeup intent. Revisions only ever increase.
@@ -269,4 +297,15 @@ run_async_state = Table(
     Column("created_at", Float, nullable=False),
     Column("updated_at", Float, nullable=False),
     ForeignKeyConstraint(["run_id"], ["runs.id"]),
+)
+
+# Exact result ranges in a submitted prompt. Response and retrieval commit together.
+model_requests = Table(
+    "model_requests", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("conversation_id", ForeignKey("conversations.id"), nullable=False),
+    Column("run_id", ForeignKey("runs.id"), nullable=False),
+    Column("coverage", JSON, nullable=False),
+    Column("response_message_id", BigInteger),
+    Column("created_at", Float, nullable=False),
 )

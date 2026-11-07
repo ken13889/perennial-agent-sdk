@@ -12,16 +12,15 @@ from uuid import uuid4
 import httpx
 import pytest
 import pytest_asyncio
-from sqlalchemy import delete
-
-from continuum_agent import schema as schema
+from sqlalchemy import delete, select
 
 from continuum_agent import AgentSDK, DatabaseConfig, EmbeddingConfig, MemoryConfig, SDKConfig
+from continuum_agent import schema as schema
 from continuum_agent.events import EventBus
 from continuum_agent.memory import Memory
 from continuum_agent.qdrant import QdrantIndex
 from continuum_agent.store import Store
-from continuum_agent.types import Completion
+from continuum_agent.types import Completion, ToolResult
 from tests.conftest import append_messages
 from tests.helpers import FakeEmbedder, ScriptedModel, TestCounter, tool_completion
 
@@ -67,6 +66,9 @@ async def live():
         # unrelated transcripts; no stale jobs from another collection can remain.
         def cleanup(connection):
             prefix = collection + "-"
+            connection.execute(delete(schema.run_async_state).where(
+                schema.run_async_state.c.run_id.in_(select(schema.runs.c.id).where(
+                    schema.runs.c.conversation_id.startswith(prefix, autoescape=True)))))
             for table in reversed(schema.metadata.sorted_tables):
                 if "conversation_id" in table.c:
                     connection.execute(delete(table).where(table.c.conversation_id.startswith(prefix, autoescape=True)))
@@ -162,8 +164,10 @@ async def test_postgres_supervised_execution_persistence(live):
     assert lease is not None
     try:
         run = await store.start_run(lease, conversation, "supervise", "req-jobs")
+        await store.record_completion(lease, conversation, run["id"], tool_completion("run_command", {"command": "x"}))
+        execution = (await store.pending_tools(run["id"]))[0]
         job = await store.register_execution(
-            lease, conversation, run_id=run["id"], execution_key="k1",
+            lease, conversation, run_id=run["id"], execution_key=execution["key"],
             tool_name="run_command", arguments={}, requested_mode="background",
             background_visible=True,
         )
@@ -188,6 +192,8 @@ async def test_postgres_supervised_execution_persistence(live):
             conversation, job["id"], start_char=0, end_char=len("payload"),
             model_message_id=None)
         assert acknowledged["retrieved_at"] is not None
+        await store.finish_tool(lease, execution["key"], ToolResult("payload"))
+        await store.materialize_job_archive(lease, conversation, job["id"])
         archived = await store.archive_jobs(conversation, [job["id"]])
         assert archived["archived"] == [job["id"]]
     finally:

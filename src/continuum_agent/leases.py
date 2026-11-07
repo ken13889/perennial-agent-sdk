@@ -2,16 +2,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from typing import TypeVar
 
 from .errors import ConversationBusy, LeaseLost
 from .store import Store
 from .types import Lease
 
-T = TypeVar("T")
 
-
-async def run_leased(
+async def run_leased[T](
     store: Store,
     resource: str,
     ttl: float,
@@ -43,14 +40,15 @@ async def run_leased(
             except Exception as exc:
                 raise LeaseLost("Lease renewal failed; stopping the operation") from exc
 
-    work = asyncio.create_task(operation(lease), name="continuum-operation")
+    work = asyncio.ensure_future(operation(lease))
     heartbeat = asyncio.create_task(keepalive(), name="continuum-lease-heartbeat")
     try:
         done, _ = await asyncio.wait({work, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
         if heartbeat in done:
             work.cancel()
             await asyncio.gather(work, return_exceptions=True)
-            return await heartbeat  # raises LeaseLost
+            await heartbeat  # raises LeaseLost
+            raise LeaseLost("Heartbeat ended unexpectedly")
         return await work
     finally:
         work.cancel()

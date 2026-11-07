@@ -6,10 +6,22 @@ import json
 import pytest
 
 from continuum_agent import (
-    AgentSDK, Completion, ContextBudgetExceeded, ConversationBusy, PendingRun,
-    RecoveryRequired, ToolResult,
+    AgentSDK,
+    Completion,
+    ContextBudgetExceeded,
+    ConversationBusy,
+    PendingRun,
+    RecoveryRequired,
+    ToolResult,
 )
-from tests.helpers import EchoModel, FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
+from tests.helpers import (
+    EchoModel,
+    FakeEmbedder,
+    FakeIndex,
+    ScriptedModel,
+    TestCounter,
+    tool_completion,
+)
 
 
 def sdk_for(config, model, **kwargs):

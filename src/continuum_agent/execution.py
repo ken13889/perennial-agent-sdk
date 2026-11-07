@@ -22,23 +22,35 @@ import asyncio
 import hashlib
 import inspect
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
+from .async_utils import bounded
 from .config import AgentConfig, AsyncToolConfig
 from .events import EventBus
 from .store import Store
 from .types import (
-    JSON, AsyncJobController, ExecutionAdapter, JobCancelled, Lease, TERMINAL_JOB_STATES,
-    ToolResult, json_text,
+    JSON,
+    TERMINAL_JOB_STATES,
+    AsyncJobController,
+    ExecutionAdapter,
+    JobCancelled,
+    Lease,
+    RemoteOperation,
+    ToolResult,
+    json_text,
 )
 
 logger = logging.getLogger("continuum_agent")
 
-Handler = Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON]]
+Handler = Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON] | ToolResult | str | JSON]
+
+# An adapter may report any of these; every one must survive persistence unchanged.
+OUTCOME_STATES = frozenset({"completed", "failed", "cancelled", "uncertain"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +64,35 @@ class ExecutionTarget:
     backend: str = "inprocess"
     handler_version: str = "1"
     timeout_seconds: float | None = None
+    # A foreground-only capability must never be handed off: the caller was promised a
+    # bounded synchronous call, so exceeding the threshold waits instead of promoting.
+    background_supported: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionOutcome:
+    """A typed terminal result.
+
+    Keeping state and certainty separate from ``is_error`` is what lets an adapter's
+    ``uncertain`` or ``cancelled`` verdict reach the database without being collapsed
+    into ``failed`` (which would falsely assert that effects did not happen).
+    """
+
+    content: str = ""
+    is_error: bool = False
+    state: str = "completed"
+    side_effects_certain: bool = True
+    error_type: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.state not in OUTCOME_STATES:
+            raise ValueError(f"Unknown execution state {self.state!r}")
+
+    @classmethod
+    def from_value(cls, value: ToolResult | str | JSON) -> ExecutionOutcome:
+        result = ToolResult.from_value(value)
+        return cls(result.content, result.is_error,
+                   "failed" if result.is_error else "completed")
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,13 +110,24 @@ class DispatchOutcome:
 
 @dataclass
 class _Running:
-    """Strong reference to a live execution task plus its controller."""
+    """Strong reference to a live execution task plus its control handles."""
 
     job_id: str
-    task: asyncio.Task[None] = field(default=None)  # type: ignore[assignment]
+    conversation_id: str = ""
+    task: asyncio.Task[None] = field(init=False)
     controller: AsyncJobController | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
     outcome: ToolResult | None = None
+    heartbeat: asyncio.Task[None] | None = None
+    operation: Any = None
+    adapter: ExecutionAdapter | None = None
+    cancel_forwarded: bool = False
+    settled: bool = False
+    # The claim this task holds. Shutdown settlement must present it, or the fence
+    # rejects the write and the job stays `running` instead of becoming `uncertain`.
+    generation: int = 0
+    adapter_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    cancel_outcome: ExecutionOutcome | None = None
 
 
 class ExecutionSupervisor:
@@ -94,6 +146,14 @@ class ExecutionSupervisor:
         self._running: dict[str, _Running] = {}
         self._progress_buckets: dict[str, int] = {}
         self._stop = asyncio.Event()
+        # Fair, advancing retention pagination: a permanently unread prefix must not
+        # starve every other conversation's eligible records.
+        self.retention_cursor: tuple[float, str] | None = None
+        # Names the supervisor may relaunch during recovery, registered by the SDK.
+        self.launch_targets: dict[str, ExecutionTarget] = {}
+        self.target_resolver: Callable[[JSON], Awaitable[ExecutionTarget | None]] | None = None
+        self._progress_at: dict[str, float] = {}
+        self._progress_pending: dict[str, tuple[str | None, float | None, int]] = {}
 
     # -- capacity ---------------------------------------------------------
     @property
@@ -101,7 +161,7 @@ class ExecutionSupervisor:
         return self.config.enabled
 
     async def admission_error(self, conversation_id: str,
-                              timeout: float | None = None) -> str | None:
+                              timeout: float | None = None) -> str | None:  # noqa: ASYNC109 -- bounded public wait API
         """Return a capacity refusal message, or ``None`` when admission is allowed."""
         counts = await self.store.running_job_counts(conversation_id)
         if counts["running"] >= self.config.max_running_jobs:
@@ -129,6 +189,15 @@ class ExecutionSupervisor:
                 f"(limit {self.config.max_retained_jobs_per_conversation}). Read and clean "
                 "up finished jobs before starting more work."
             )
+        # The result copy is authoritative and never truncated, so storage growth is
+        # bounded by refusing new work rather than by silently dropping output.
+        retained_bytes = await self.store.retained_result_bytes(conversation_id)
+        if retained_bytes >= self.config.max_retained_result_bytes:
+            return (
+                f"Capacity: {retained_bytes} bytes of finished results are retained "
+                f"(limit {self.config.max_retained_result_bytes}). Clean up read results "
+                "before starting more work."
+            )
         if timeout is not None and timeout <= 0:
             return "Execution deadline must be positive"
         return None
@@ -152,22 +221,26 @@ class ExecutionSupervisor:
             return DispatchOutcome(result=ToolResult(refusal, True))
 
         explicit_background = mode == "background"
-        job = await self.store.register_execution(
-            lease, conversation_id,
-            run_id=run_id,
-            execution_key=execution_key,
-            tool_name=target.tool_name,
-            skill_name=target.skill_name,
-            arguments=arguments,
-            requested_mode=mode,
-            backend=target.backend,
-            handler_version=target.handler_version,
-            background_visible=explicit_background,
-            deadline_seconds=target.timeout_seconds or self.config.execution_timeout_seconds,
-        )
+        try:
+            job = await self.store.register_execution(
+                lease, conversation_id,
+                run_id=run_id,
+                execution_key=execution_key,
+                tool_name=target.tool_name,
+                skill_name=target.skill_name,
+                arguments=arguments,
+                requested_mode=mode,
+                backend=target.backend,
+                handler_version=target.handler_version,
+                background_visible=explicit_background,
+                timeout_seconds=target.timeout_seconds or self.config.execution_timeout_seconds,
+                limits=self.config,
+            )
+        except ValueError as exc:
+            return DispatchOutcome(result=ToolResult(str(exc), True))
         if job["state"] in {"completed", "failed", "cancelled", "uncertain"}:
             # A recovered tool journal entry can point at an already-resolved job.
-            return DispatchOutcome(result=self._result_from_job(job), job_id=job["id"])
+            return DispatchOutcome(result=result_from_job(job), job_id=job["id"])
         if job["cancel_requested_at"] is not None:
             return DispatchOutcome(
                 result=ToolResult("Execution was cancelled before it started.", True),
@@ -181,25 +254,31 @@ class ExecutionSupervisor:
             run_id, lease=lease,
         )
 
+        if explicit_background:
+            await self.store.commit_background_reply(lease, job, self.envelope(job, reason="requested"))
         claimed = await self.store.claim_job(job["id"], self.owner, self._lease_ttl())
         if claimed is None:
             current = await self.store.get_job(conversation_id, job["id"]) or job
             if current["state"] in {"completed", "failed", "cancelled", "uncertain"}:
-                return DispatchOutcome(result=self._result_from_job(current), job_id=job["id"])
+                return DispatchOutcome(result=result_from_job(current), job_id=job["id"])
             # Another supervisor owns it. Treat it like a handoff rather than failing.
             return DispatchOutcome(
                 envelope=self.envelope(current, reason="already_running"), job_id=job["id"]
             )
 
-        running = _Running(job_id=job["id"])
+        running = _Running(job_id=job["id"], conversation_id=conversation_id,
+                           adapter=target.adapter,
+                           generation=int(claimed["claim_generation"] or 0))
         running.controller = AsyncJobController(
             claimed["id"], execution_key, int(claimed["attempts"]),
-            deadline=claimed["deadline_at"],
-            reporter=self._progress_reporter(claimed["id"], conversation_id),
+            deadline=None,  # a monotonic deadline is established inside _supervise
+            reporter=self._progress_reporter(
+                claimed["id"], conversation_id, int(claimed["claim_generation"] or 0)),
         )
         running.task = asyncio.create_task(
             self._supervise(claimed, arguments, target, running), name=f"job-{job['id'][:8]}"
         )
+        running.task.add_done_callback(_consume_task)
         # Keep a strong reference: a bare task can be garbage collected mid-flight.
         self._running[job["id"]] = running
 
@@ -218,19 +297,27 @@ class ExecutionSupervisor:
                 envelope=self.envelope(current, reason="requested"), job_id=job["id"]
             )
 
-        finished = await self._wait_foreground(running)
+        finished = await self._wait_foreground(running, target)
         if finished:
+            return DispatchOutcome(result=running.outcome, job_id=job["id"])
+        if not target.background_supported:
+            # Foreground-only capability: never outlive the promised caller lifetime by
+            # silently promoting to background. The call stays synchronous but bounded.
+            await _wait_event(running.done, max(0.1, target.timeout_seconds
+                                                or self.config.execution_timeout_seconds))
             return DispatchOutcome(result=running.outcome, job_id=job["id"])
         # Threshold reached: hand off in the same transaction that made the job visible.
         handed = await self.store.promote_to_background(
-            job["id"], self.owner, reason="foreground_wait_exceeded"
+            job["id"], self.owner, int(claimed["claim_generation"] or 0),
+            reason="foreground_wait_exceeded",
         )
         current = handed or await self.store.get_job(conversation_id, job["id"]) or claimed
-        if current.get("state") in TERMINAL_JOB_STATES:
+        if current.get("state") in TERMINAL_JOB_STATES or current.get("state") == "uncertain":
             # The task settled between the threshold expiring and the promotion. Reporting
             # a handoff here would tell the model to go and collect work that is already
             # in hand, and its `job_handoff` event would contradict the stored state.
-            await asyncio.wait_for(running.done.wait(), timeout=1.0)
+            if running.outcome is None:
+                await _wait_event(running.done, 1.0)
             return DispatchOutcome(result=running.outcome, job_id=job["id"])
         await self.events.emit(
             conversation_id, "job_handoff",
@@ -239,138 +326,313 @@ class ExecutionSupervisor:
              "reason": "foreground_wait_exceeded"},
             run_id, lease=lease,
         )
-        return DispatchOutcome(
-            envelope=self.envelope(current, reason="foreground_wait_exceeded"),
-            job_id=job["id"],
-        )
+        envelope = self.envelope(current, reason="foreground_wait_exceeded")
+        await self.store.commit_background_reply(lease, current, envelope)
+        return DispatchOutcome(envelope=envelope, job_id=job["id"])
 
-    async def _wait_foreground(self, running: _Running) -> bool:
+    async def _wait_foreground(self, running: _Running, target: ExecutionTarget) -> bool:
         """Wait up to the threshold without cancelling the work."""
-        threshold = self.config.foreground_yield_after_seconds
-        try:
-            await asyncio.wait_for(running.done.wait(), timeout=threshold)
-            return True
-        except asyncio.TimeoutError:
-            return False
+        if not target.background_supported:
+            # Promotion is impossible, so waiting the threshold would only delay a reply
+            # that must be synchronous anyway. The execution deadline still applies.
+            return running.done.is_set()
+        return await _wait_event(running.done,
+                                 self.config.foreground_yield_after_seconds)
 
     async def _supervise(self, job: JSON, arguments: JSON, target: ExecutionTarget,
                          running: _Running) -> None:
         job_id = job["id"]
         conversation_id = job["conversation_id"]
-        began = time.monotonic()
-        deadline = float(job["deadline_at"] or 0) or None
-        timeout = (deadline - began) if deadline else self.config.execution_timeout_seconds
-        outcome: ToolResult
+        generation = int(job["claim_generation"] or 0)
+        # One clock domain: the stored deadline is database epoch seconds, so the local
+        # budget is derived from it and then enforced with the monotonic clock. Mixing
+        # `time.monotonic()` with an epoch timestamp produced an enormous timeout.
+        deadline_at = job.get("deadline_at")
+        remaining = ((float(deadline_at) - time.time()) if deadline_at
+                     else self.config.execution_timeout_seconds)
+        remaining = max(0.0, remaining)
+        if running.controller is not None:
+            running.controller._deadline = time.monotonic() + remaining
+        running.heartbeat = asyncio.create_task(
+            self._heartbeat(job_id, generation, running), name=f"job-heartbeat-{job_id[:8]}"
+        )
+        outcome = ToolResult("Execution settlement is unresolved; reconcile before retrying.", True)
         try:
-            async with asyncio.timeout(max(0.1, timeout)):
-                outcome = await self._invoke(target, arguments, running.controller, job)
+            async with asyncio.timeout(remaining):
+                settlement = await self._invoke(target, arguments, running, job)
         except asyncio.CancelledError:
             # Local cancellation of the SDK: the external effect may continue.
-            await self._settle_cancel(job_id, certain=False)
+            await self._settle(job_id, generation, ExecutionOutcome(
+                "Execution was interrupted; the external outcome is unknown.",
+                True, "uncertain", False, "Cancelled"))
+            outcome = ToolResult("Execution was interrupted; outcome unknown.", True)
             raise
         except TimeoutError:
-            await self._settle_uncertain(job_id, "ExecutionTimeout")
+            await self._settle(job_id, generation, ExecutionOutcome(
+                "Execution exceeded its deadline; the outcome is uncertain.",
+                True, "uncertain", False, "ExecutionTimeout"))
             outcome = ToolResult("Execution exceeded its deadline; the outcome is uncertain.", True)
         except JobCancelled:
-            await self._settle_cancel(job_id, certain=True)
+            # Only certain when the backend confirmed termination (see _invoke_adapter).
+            await self._settle(job_id, generation, ExecutionOutcome(
+                "Execution was cancelled.", True, "cancelled", True))
             outcome = ToolResult("Execution was cancelled.", True)
         except Exception as exc:
-            await self.stream_failure(conversation_id, job_id, exc)
+            # An exception after an external effect is not evidence that the effect did
+            # not happen, so certainty is only claimed for the pre-effect error classes.
+            certain = False
+            state = "uncertain"
+            await self._settle(job_id, generation, ExecutionOutcome(
+                f"Execution failed: {type(exc).__name__}", True, state, certain,
+                type(exc).__name__))
+            await self._emit_failure(conversation_id, job_id, exc)
             outcome = ToolResult(f"Execution failed: {type(exc).__name__}", True)
         else:
-            await self._settle_success(job_id, conversation_id, outcome)
-        running.outcome = outcome
-        running.done.set()
-        self._running.pop(job_id, None)
+            authoritative = await self._settle(job_id, generation, settlement)
+            outcome = result_from_job(authoritative) if authoritative else outcome
+        finally:
+            # Waiter completion must never depend on the terminal SQL write succeeding:
+            # a foreground caller would otherwise wait for an event that never arrives.
+            running.outcome = outcome
+            running.settled = True
+            running.done.set()
+            self._running.pop(job_id, None)
+            self._progress_buckets.pop(job_id, None)
+            self._progress_at.pop(job_id, None)
+            self._progress_pending.pop(job_id, None)
+            heartbeat = running.heartbeat
+            if heartbeat is not None and not heartbeat.done():
+                heartbeat.cancel()
+                try:
+                    await bounded(asyncio.gather(heartbeat, return_exceptions=True), 0.1)
+                except TimeoutError:
+                    pass
+
+    async def _heartbeat(self, job_id: str, generation: int, running: _Running) -> None:
+        """Renew ownership, and observe durable cancellation requests.
+
+        Without this the job lease simply expires after its TTL, so a second SDK
+        instance would classify live work as abandoned. It also carries cancellation
+        across processes: a request written by another instance reaches this owner.
+        """
+        interval = max(0.05, self.config.heartbeat_seconds)
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                alive = await self.store.job_heartbeat(
+                    job_id, self.owner, generation, self._lease_ttl())
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("job_heartbeat_failed", extra={"job_id": job_id})
+                continue
+            if not alive:
+                # Ownership was taken away: stop writing, and let reconciliation decide.
+                logger.warning("job_ownership_lost", extra={"job_id": job_id})
+                if running.controller is not None:
+                    running.controller.request_cancel()
+                return
+            try:
+                control = await self.store.job_control(job_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                continue
+            if control and control.get("cancel_requested_at") and running.controller is not None:
+                running.controller.request_cancel()
+                await self._forward_cancel(job_id, generation, running)
+
+    async def _forward_cancel(self, job_id: str, generation: int,
+                              running: _Running) -> ExecutionOutcome | None:
+        if running.adapter is None or running.operation is None:
+            return None
+        async with running.adapter_lock:
+            if running.cancel_forwarded:
+                return running.cancel_outcome
+            cancel = getattr(running.adapter, "cancel", None)
+            if not callable(cancel):
+                return None
+            running.cancel_forwarded = True
+            try:
+                status = await bounded(cancel(running.operation),
+                    max(0.05, min(1.0, self.config.shutdown_grace_seconds)))
+                if status is not None and status.state in OUTCOME_STATES:
+                    running.cancel_outcome = self._adapter_outcome(status)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                running.cancel_outcome = ExecutionOutcome(
+                    "Backend cancellation could not be confirmed.", True,
+                    "uncertain", False, type(exc).__name__)
+            return running.cancel_outcome
 
     async def _invoke(self, target: ExecutionTarget, arguments: JSON,
-                      controller: AsyncJobController, job: JSON) -> ToolResult:
+                      running: _Running, job: JSON) -> ExecutionOutcome:
+        controller = running.controller
+        assert controller is not None
         if target.adapter is not None:
-            return await self._invoke_adapter(target.adapter, arguments, controller)
+            return await self._invoke_adapter(target.adapter, arguments, running, job)
         handler = target.handler
         if handler is None:
-            return ToolResult("No handler is configured for this execution.", True)
+            return ExecutionOutcome("No handler is configured for this execution.", True, "failed")
+        value: Any
         if inspect.iscoroutinefunction(handler):
-            value = await handler(arguments, controller)
+            value = handler(arguments, controller)
         else:
             # Blocking work must not occupy the event loop: the threshold, heartbeats
             # and lease renewal all depend on the loop staying responsive.
             value = await asyncio.to_thread(handler, arguments, controller)
-        return ToolResult.from_value(value)
+        if inspect.isawaitable(value):
+            value = await value
+        return ExecutionOutcome.from_value(value)
 
     async def _invoke_adapter(self, adapter: ExecutionAdapter, arguments: JSON,
-                              controller: AsyncJobController) -> ToolResult:
-        operation = await adapter.start(arguments, controller)
+                              running: _Running, job: JSON) -> ExecutionOutcome:
+        """Start the backend, then poll it while honouring cancellation requests.
+
+        A cancellation request must reach ``adapter.cancel``; confirming a cancellation
+        merely because a local token was set would be a false assurance that external
+        work stopped.
+        """
+        generation = int(job["claim_generation"] or 0)
+        assert running.controller is not None
+        operation = running.operation or await adapter.start(arguments, running.controller)
+        running.operation = operation
+        operation_id = getattr(operation, "operation_id", None)
+        if operation_id:
+            await self.store.set_remote_operation(job["id"], self.owner, generation,
+                                                 str(operation_id))
         poll = max(0.05, min(1.0, self.config.scheduler_poll_seconds))
         while True:
-            controller.raise_if_cancelled()
-            status = await adapter.status(operation)
-            if status.state in {"completed", "failed", "cancelled"}:
-                return ToolResult(status.content or "", status.is_error or status.state != "completed")
-            if status.state == "uncertain":
-                return ToolResult(status.content or "External outcome uncertain.", True)
+            if running.controller is not None and running.controller.cancel_requested:
+                verdict = await self._forward_cancel(job["id"], generation, running)
+                if verdict is not None:
+                    return verdict
+                return await self._await_adapter_cancellation(adapter, operation, poll)
+            async with running.adapter_lock:
+                if running.cancel_outcome is not None:
+                    return running.cancel_outcome
+                status = await adapter.status(operation)
+            if status.state in OUTCOME_STATES:
+                return self._adapter_outcome(status)
             await asyncio.sleep(poll)
 
+    async def _await_adapter_cancellation(self, adapter: ExecutionAdapter, operation: Any,
+                                          poll: float) -> ExecutionOutcome:
+        """Poll until termination is observable, or report honestly that it is unknown."""
+        cancel = getattr(adapter, "cancel", None)
+        if not callable(cancel):
+            # No termination capability: the outcome cannot be confirmed.
+            return ExecutionOutcome(
+                "Cancellation requested, but this backend cannot confirm termination; "
+                "the external outcome is uncertain.",
+                True, "uncertain", False, "CancelUnconfirmed")
+        budget = time.monotonic() + max(1.0, min(30.0, self.config.heartbeat_seconds * 6))
+        while time.monotonic() < budget:
+            status = await adapter.status(operation)
+            if status.state in OUTCOME_STATES:
+                # A backend that finished before the cancellation landed reports its real
+                # outcome; only an observed `cancelled` confirms termination.
+                return self._adapter_outcome(status)
+            await asyncio.sleep(poll)
+        return ExecutionOutcome(
+            "Cancellation was requested but termination could not be confirmed; the "
+            "external outcome is uncertain.",
+            True, "uncertain", False, "CancelUnconfirmed")
+
+    @staticmethod
+    def _adapter_outcome(status: Any) -> ExecutionOutcome:
+        """Preserve the backend's own verdict; never reinterpret it as a failure.
+
+        A confirmed cancellation is *known* (we established that work stopped), while an
+        uncertain verdict is the only state that means we do not know what happened.
+        """
+        return ExecutionOutcome(
+            status.content or "",
+            bool(status.is_error) or status.state != "completed",
+            status.state,
+            status.state != "uncertain",
+            status.state if status.state in {"uncertain", "cancelled"} else None,
+        )
+
     # -- terminal writes ---------------------------------------------------
-    async def _settle_success(self, job_id: str, conversation_id: str,
-                              outcome: ToolResult) -> None:
-        job = await self.store.complete_job(
-            job_id, self.owner, result=outcome.content, is_error=outcome.is_error,
+    async def _settle(self, job_id: str, generation: int,
+                      outcome: ExecutionOutcome | None) -> JSON | None:
+        """Commit exactly one terminal outcome under the current claim generation."""
+        if self._stop.is_set() and job_id not in self._running:
+            return None
+        pending_progress = self._progress_pending.pop(job_id, None)
+        if pending_progress:
+            try:
+                await self.store.report_job_progress(job_id, self.owner, pending_progress[2],
+                    message=pending_progress[0], fraction=pending_progress[1],
+                    max_bytes=self.config.max_progress_bytes)
+            except Exception:
+                logger.warning("final_progress_write_failed", extra={"job_id": job_id})
+        if outcome is None:
+            outcome = ExecutionOutcome("Execution produced no result.", True, "failed")
+        if len(outcome.content.encode("utf-8")) > self.config.max_result_bytes:
+            outcome = ExecutionOutcome(
+                "ResultTooLarge: output exceeded the configured result limit. "
+                "The execution may have completed; use the backend's durable artifact "
+                "contract to retrieve oversized output.", True, "failed",
+                outcome.side_effects_certain, "ResultTooLarge")
+        job = await self.store.settle_job(
+            job_id, self.owner, generation,
+            state=outcome.state, content=outcome.content, is_error=outcome.is_error,
+            side_effects_certain=outcome.side_effects_certain,
+            error_type=outcome.error_type,
         )
         if job is None:
-            logger.debug("job_completion_ignored", extra={"job_id": job_id})
-            return
-        await self._check_result_size(job)
-        await self.events.emit(
-            conversation_id, "job_completed",
-            {"job_id": job_id, "state": job["state"], "is_error": job["is_error"],
-             "result_bytes": job["result_bytes"]},
-            job["run_id"],
-        )
+            logger.debug("job_settlement_ignored", extra={"job_id": job_id})
+            return None
+        # Observability publication is independent of successful durable settlement.
+        return job
 
-    async def _check_result_size(self, job: JSON) -> None:
-        if job["result_bytes"] > self.config.max_result_bytes:
-            # Bound storage: the transcript keeps the original tool reply, and the
-            # operational record refuses to retain an oversized copy.
-            await self.store.trim_job_result(
-                job["id"], self.config.max_result_bytes,
-                marker="\n[Result larger than the operational limit; see the transcript.]",
-            )
-
-    async def _settle_cancel(self, job_id: str, *, certain: bool) -> None:
-        await self.store.confirm_job_cancelled(job_id, self.owner, certain=certain)
-
-    async def _settle_uncertain(self, job_id: str, error_type: str) -> None:
-        await self.store.mark_job_uncertain(job_id, self.owner, error_type)
-
-    async def stream_failure(self, conversation_id: str, job_id: str, exc: BaseException) -> None:
-        await self.store.fail_job(
-            job_id, self.owner, error_type=type(exc).__name__,
-            side_effects_certain=not isinstance(exc, (TimeoutError, OSError)),
-        )
+    async def _emit_failure(self, conversation_id: str, job_id: str,
+                            exc: BaseException) -> None:
+        try:
+            await self.events.emit(conversation_id, "job_exception", {
+                "job_id": job_id, "error_type": type(exc).__name__,
+                "message": str(exc)[:200],
+            })
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Observability failure must never prevent settlement.
+            logger.warning("job_exception_emit_failed", extra={"job_id": job_id})
 
     # -- helpers -----------------------------------------------------------
     def _lease_ttl(self) -> float:
         # Two heartbeats of slack so a stalled loop does not lose ownership instantly.
         return max(self.config.heartbeat_seconds * 3, 15.0)
 
-    def _progress_reporter(self, job_id: str, conversation_id: str | None = None):
+    def _progress_reporter(self, job_id: str, conversation_id: str | None = None,
+                           generation: int = 0):
         async def report(message: str | None, fraction: float | None) -> None:
+            now = time.monotonic()
+            self._progress_pending[job_id] = (message, fraction, generation)
+            if message != "done" and fraction != 1.0 and now - self._progress_at.get(job_id, -1e9) < 0.1:
+                return
+            self._progress_at[job_id] = now
+            self._progress_pending.pop(job_id, None)
             revision = await self.store.report_job_progress(
-                job_id, self.owner, message=message, fraction=fraction,
+                job_id, self.owner, generation, message=message, fraction=fraction,
                 max_bytes=self.config.max_progress_bytes,
             )
+            if revision <= 0:
+                return
             # Progress events are throttled to whole 10% steps: a chatty handler must not
             # turn observability into a write-amplification problem.
-            if conversation_id and revision > 0:
+            if conversation_id:
                 bucket = int((fraction or 0) * 10)
                 previous = self._progress_buckets.get(job_id, -1)
-                if bucket > previous or message in {None, "done"}:
+                if bucket > previous or message == "done":
                     self._progress_buckets[job_id] = bucket
                     await self.events.emit(
                         conversation_id, "job_progress",
-                        {"job_id": job_id, "fraction": fraction, "message": (message or "")[:120],
-                         "revision": revision},
+                        {"job_id": job_id, "fraction": fraction,
+                         "message": (message or "")[:120], "revision": revision},
                     )
         return report
 
@@ -401,29 +663,13 @@ class ExecutionSupervisor:
         end = finished or time.time()
         return round(max(0.0, float(end) - float(started)), 2)
 
-    @staticmethod
-    def _result_from_job(job: JSON) -> ToolResult:
-        content = job.get("result")
-        if content is None:
-            if job["state"] == "uncertain":
-                return ToolResult(
-                    f"Execution {job['id']} has an uncertain outcome "
-                    f"({job.get('error_type') or 'unknown'}); it must be reconciled before retrying.",
-                    True,
-                )
-            return ToolResult(f"Execution {job['id']} ended in state {job['state']}.", True)
-        return ToolResult(str(content), bool(job.get("is_error")))
-
     # -- wait / observe ----------------------------------------------------
     async def wait_for_job(self, conversation_id: str, job_id: str,
-                           timeout: float) -> JSON | None:
+                           timeout: float) -> JSON | None:  # noqa: ASYNC109 -- bounded public wait API
         """Block until the job is terminal or the timeout expires. Never cancels work."""
         running = self._running.get(job_id)
         if running is not None:
-            try:
-                await asyncio.wait_for(running.done.wait(), timeout=timeout)
-            except asyncio.TimeoutError:
-                pass
+            await _wait_event(running.done, timeout)
             return await self.store.get_job(conversation_id, job_id)
         deadline = time.monotonic() + timeout
         poll = max(0.05, min(1.0, self.config.scheduler_poll_seconds))
@@ -444,8 +690,11 @@ class ExecutionSupervisor:
         requested = await self.store.request_job_cancel(job_id, reason)
         running = self._running.get(job_id)
         if running is not None and running.controller is not None:
-            # Cooperative local cancellation; a terminable adapter is asked first.
             running.controller.request_cancel()
+            # A terminable adapter is asked immediately rather than waiting for the next
+            # heartbeat tick; the confirmation still requires observed termination.
+            await self._forward_cancel(
+                job_id, int(requested["claim_generation"] or 0), running)
         await self.events.emit(
             conversation_id,
             "job_cancelled" if requested["state"] == "cancelled" else "job_cancel_requested",
@@ -463,9 +712,9 @@ class ExecutionSupervisor:
     async def reconcile_expired(self) -> JSON:
         """Resolve work whose owner disappeared.
 
-        A job that was never dispatched can be picked up again. A job that had already
-        started may have produced side effects, so its outcome becomes `uncertain` and
-        waits for the host; it is never silently re-run.
+        A job that was never dispatched can be picked up again by this supervisor. A job
+        that had already started may have produced side effects, so its outcome becomes
+        `uncertain` and waits for the host; it is never silently re-run.
         """
         expired = await self.store.expired_jobs(limit=self.config.cleanup_batch_size)
         recovered: list[str] = []
@@ -473,85 +722,191 @@ class ExecutionSupervisor:
         for job in expired:
             if job["id"] in self._running:
                 continue
-            if job["started_at"] is None and job["attempts"] == 0:
+            if job["started_at"] is None and int(job["attempts"] or 0) == 0:
+                target = (await self.target_resolver(job) if self.target_resolver
+                          else self.launch_targets.get(job["tool_name"]))
+                if target is None or not target.background_supported:
+                    continue
                 claimed = await self.store.claim_next_queued(
-                    self.owner, self._lease_ttl(), conversation_id=job["conversation_id"]
+                    self.owner, self._lease_ttl(), conversation_id=job["conversation_id"],
+                    job_id=job["id"],
                 )
                 if claimed is not None and claimed["id"] == job["id"]:
                     recovered.append(job["id"])
+                    self._resume_claimed(claimed, target)
                     continue
-            await self.store.mark_job_uncertain(job["id"], None, "OwnerLost")
-            uncertain.append(job["id"])
-        if uncertain:
+            target = (await self.target_resolver(job) if self.target_resolver
+                      else self.launch_targets.get(job["tool_name"]))
+            reconnect = getattr(target.adapter, "reconnect", None) if target else None
+            if target and job.get("remote_operation_id") and callable(reconnect):
+                try:
+                    operation = await bounded(reconnect(RemoteOperation(job["remote_operation_id"])),
+                                              min(1.0, self.config.heartbeat_seconds))
+                    if operation:
+                        claimed = await self.store.reclaim_remote_job(job, self.owner, self._lease_ttl())
+                        if claimed:
+                            self._resume_claimed(claimed, target, operation=operation)
+                            recovered.append(job["id"])
+                            continue
+                except Exception:
+                    logger.warning("job_reconnect_failed", extra={"job_id": job["id"]})
+            marked = await self.store.mark_job_uncertain(
+                job["id"], None, "OwnerLost",
+                expected_generation=int(job["claim_generation"] or 0))
+            if marked is not None:
+                uncertain.append(job["id"])
+        if uncertain or recovered:
             # Durable, not just a log line: `manage jobs reconcile` and the report both
             # need this to be observable after the fact.
-            conversations = {job["conversation_id"] for job in expired
-                             if job["id"] in uncertain}
-            for conversation_id in conversations:
+            for conversation_id in {job["conversation_id"] for job in expired}:
                 await self.events.emit(
                     conversation_id, "jobs_reconciled",
                     {"uncertain": [i for i in uncertain
                                    if any(j["id"] == i and j["conversation_id"] == conversation_id
                                           for j in expired)],
-                     "recovered": recovered},
+                     "recovered": [i for i in recovered
+                                   if any(j["id"] == i and j["conversation_id"] == conversation_id
+                                          for j in expired)]},
                 )
         return {"recovered": recovered, "uncertain": uncertain}
+
+    def _resume_claimed(self, job: JSON, target: ExecutionTarget | None = None, *, operation: Any = None) -> None:
+        """Restart a never-started job we just re-claimed, through the registered target."""
+        target = target or self.launch_targets.get(job["tool_name"])
+        if target is None:
+            # No local target for this name: leave it running under our ownership so the
+            # next sweep treats it as expired rather than silently dropping it.
+            logger.warning("recovered_job_without_target", extra={"job_id": job["id"]})
+            return
+        running = _Running(job_id=job["id"], conversation_id=job["conversation_id"],
+                           adapter=target.adapter, operation=operation,
+                           generation=int(job["claim_generation"] or 0))
+        generation = int(job["claim_generation"] or 0)
+        running.controller = AsyncJobController(
+            job["id"], job["execution_key"], int(job["attempts"]),
+            reporter=self._progress_reporter(job["id"], job["conversation_id"], generation),
+        )
+        running.task = asyncio.create_task(
+            self._supervise(job, job["arguments"], target, running),
+            name=f"job-recovered-{job['id'][:8]}")
+        running.task.add_done_callback(_consume_task)
+        self._running[job["id"]] = running
 
     async def run_retention(self) -> JSON:
         """Periodic maintenance: archive eligible jobs, then purge expired archives.
 
         Neither step deletes transcript history. Cleanup only removes operational
-        records whose result the model has already read.
+        records whose result the model has already read completely.
         """
         archived: list[str] = []
         seconds = max(0.0, self.config.retrieved_retention_seconds)
-        touched: dict[str, list[str]] = {}
-        for conversation_id in await self.store.conversations_with_terminal_jobs(
-            limit=self.config.cleanup_batch_size
-        ):
+        sessions, next_cursor = await self.store.conversations_with_eligible_jobs(
+            older_than_seconds=seconds, cursor=self.retention_cursor,
+            limit=self.config.cleanup_batch_size,
+        )
+        # Wrap around at the end of the list. Keeping the final cursor forever would make
+        # every later conversation invisible to retention.
+        self.retention_cursor = (next_cursor if len(sessions) >= self.config.cleanup_batch_size
+                                else None)
+        for conversation_id in sessions:
             outcome = await self.store.archive_eligible_jobs(
                 conversation_id, older_than_seconds=seconds,
                 batch_size=self.config.cleanup_batch_size,
             )
             batch = outcome.get("archived") or []
             if batch:
-                touched[conversation_id] = batch
                 archived.extend(batch)
-                await self.events.emit(
-                    conversation_id, "jobs_archived", {"archived": batch},
-                )
+                await self.events.emit(conversation_id, "jobs_archived", {"archived": batch})
         purged = await self.store.purge_archived_jobs(
             older_than_seconds=self.config.archived_retention_seconds,
             batch_size=self.config.cleanup_batch_size,
         )
-        if purged.get("count"):
-            for conversation_id in touched or {"_global"}:
-                if conversation_id == "_global":
-                    break
-                await self.events.emit(
-                    conversation_id, "jobs_purged", {"purged": purged.get("count", 0)},
-                )
+        # Attribute each purge to its own conversation: a single global count told the
+        # wrong conversation that its records had been deleted.
+        for conversation_id, count in (purged.get("by_conversation") or {}).items():
+            await self.events.emit(conversation_id, "jobs_purged", {"purged": count})
         return {"archived": archived, "purged": purged.get("purged") or []}
+
+    # -- outbox publication ------------------------------------------------
+    async def publish_outbox(self) -> int:
+        published = 0
+        for row in await self.store.claim_outbox(self.owner, limit=self.config.cleanup_batch_size):
+            try:
+                event = await self.store.publish_outbox_event(row)
+                if event:
+                    await self.events.notify(event)
+                    published += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self.store.retry_outbox(row, type(exc).__name__)
+        return published
 
     # -- shutdown ----------------------------------------------------------
     async def close(self) -> None:
-        """Bounded shutdown: request cancellation, then confirm or mark uncertain."""
+        try:
+            await self._drain_close()
+        finally:
+            self.abandon_local()
+
+    def abandon_local(self) -> None:
+        self._stop.set()
+        for item in list(self._running.values()):
+            if item.heartbeat:
+                item.heartbeat.cancel()
+            if item.task:
+                item.task.cancel()
+                item.task.add_done_callback(_consume_task)
+            item.outcome = item.outcome or ToolResult("Execution abandoned; outcome unknown.", True)
+            item.done.set()
+        self._running.clear()
+        self._progress_at.clear()
+        self._progress_pending.clear()
+        self._progress_buckets.clear()
+
+    async def _drain_close(self) -> None:
         self._stop.set()
         running = list(self._running.values())
+        deadline = time.monotonic() + max(0.0, self.config.shutdown_grace_seconds) + 0.15
         for item in running:
-            if item.controller is not None:
+            if item.controller:
                 item.controller.request_cancel()
-        if not running:
-            return
-        try:
-            async with asyncio.timeout(self.config.shutdown_grace_seconds or 0.1):
-                await asyncio.gather(*(item.done.wait() for item in running),
-                                     return_exceptions=True)
-        except (asyncio.TimeoutError, TimeoutError):
-            for item in running:
+            try:
+                await bounded(self._forward_cancel(item.job_id, item.generation, item),
+                              max(0, (deadline - time.monotonic()) / 3))
+            except TimeoutError:
+                pass
+        if running:
+            await asyncio.wait([item.task for item in running if item.task],
+                               timeout=max(0, min(self.config.shutdown_grace_seconds / 2,
+                                                  (deadline - time.monotonic()) / 3)))
+        for item in running:
+            if item.done.is_set():
+                continue
+            if item.heartbeat:
+                item.heartbeat.cancel()
+            if item.task:
                 item.task.cancel()
-            await asyncio.gather(*(item.task for item in running), return_exceptions=True)
-        self._running.clear()
+                item.task.add_done_callback(_consume_task)
+            try:
+                await bounded(self._settle(item.job_id, item.generation,
+                    ExecutionOutcome("Shutdown interrupted execution; outcome unknown.",
+                                     True, "uncertain", False, "Shutdown")),
+                              max(0, deadline - time.monotonic()))
+            except Exception:
+                logger.warning("close_settlement_pending", extra={"job_id": item.job_id})
+            item.outcome = item.outcome or ToolResult("Execution interrupted; outcome unknown.", True)
+            item.done.set()
+            self._running.pop(item.job_id, None)
+            self._progress_buckets.pop(item.job_id, None)
+            self._progress_at.pop(item.job_id, None)
+            self._progress_pending.pop(item.job_id, None)
+
+
+def _consume_task(task: asyncio.Future) -> None:
+    if not task.cancelled():
+        task.exception()
+
 
 
 def job_delivery_key(job_id: str, revision: int, kind: str, start: int, end: int) -> str:
@@ -567,6 +922,31 @@ def page_result(content: str, *, offset: int, max_chars: int) -> tuple[str, int 
     end = min(len(content), offset + max_chars)
     text = content[offset:end]
     return text, (end if end < len(content) else None)
+
+
+async def _wait_event(event: asyncio.Event, timeout: float) -> bool:  # noqa: ASYNC109 -- bounded public wait API
+    """Wait for an event, treating a zero timeout as an immediate non-blocking check."""
+    if timeout <= 0:
+        return event.is_set()
+    try:
+        await asyncio.wait_for(event.wait(), timeout=timeout)
+        return True
+    except TimeoutError:
+        return False
+
+
+def result_from_job(job: JSON) -> ToolResult:
+    """The tool reply for a job whose outcome is already settled."""
+    content = job.get("result")
+    if job.get("state") == "uncertain" or content is None:
+        if job["state"] == "uncertain":
+            return ToolResult(
+                f"Execution {job['id']} has an uncertain outcome "
+                f"({job.get('error_type') or 'unknown'}); it must be reconciled before retrying.",
+                True,
+            )
+        return ToolResult(f"Execution {job['id']} ended in state {job['state']}.", True)
+    return ToolResult(str(content), bool(job.get("is_error")))
 
 
 def job_summary(job: JSON, *, preview_chars: int | None = None) -> JSON:
@@ -592,27 +972,71 @@ def job_summary(job: JSON, *, preview_chars: int | None = None) -> JSON:
         summary["skill"] = job["skill_name"]
     if job.get("error_type"):
         summary["error_type"] = job["error_type"]
+    if job.get("result_truncated"):
+        summary["result_truncated"] = True
     if preview_chars and job.get("result"):
         text = str(job["result"])
         summary["result_preview"] = text[:preview_chars]
-        summary["result_truncated"] = len(text) > preview_chars
+        summary["result_has_more"] = len(text) > preview_chars
     return summary
 
 
-def encode_cursor(job: JSON | None) -> str | None:
-    if not job:
+# -- cursors ---------------------------------------------------------------- #
+# Two different orderings need two different cursors, and a float formatted to six
+# decimal places does not round-trip: rounding up skipped rows that shared a
+# timestamp and rounding down repeated them. `repr` preserves the exact value.
+_JOB_CURSOR = "j:"
+_OFFSET_CURSOR = "o:"
+
+
+def encode_cursor(cursor: tuple[float, str] | JSON | None) -> str | None:
+    if not cursor:
         return None
-    return f"{float(job['created_at']):.6f}|{job['id']}"
+    if isinstance(cursor, tuple):
+        created, identifier = cursor
+    else:
+        created, identifier = cursor["created_at"], cursor["id"]
+    value = float(created)
+    if not math.isfinite(value):
+        return None
+    return f"{_JOB_CURSOR}{value!r}|{identifier}"
 
 
 def decode_cursor(value: str | None) -> tuple[float, str] | None:
-    if not value:
+    """Parse a job cursor, returning ``None`` for anything malformed."""
+    if not value or not isinstance(value, str) or not value.startswith(_JOB_CURSOR):
         return None
-    created, _, identifier = value.partition("|")
+    created, _, identifier = value[len(_JOB_CURSOR):].partition("|")
     try:
-        return float(created), identifier
+        stamp = float(created)
     except ValueError:
         return None
+    if not math.isfinite(stamp) or not identifier:
+        return None
+    return stamp, identifier
+
+
+def encode_offset_cursor(offset: int, *, job_id: str | None = None, revision: int | None = None) -> str:
+    if job_id is not None:
+        return f"{_OFFSET_CURSOR}{job_id}:{revision}:{int(offset)}"
+    return f"{_OFFSET_CURSOR}{int(offset)}"
+
+
+def decode_offset_cursor(value: str | None, *, job_id: str | None = None, revision: int | None = None) -> int:
+    """Parse a result-offset cursor; a malformed value is offset zero, never an error."""
+    if not value or not isinstance(value, str) or not value.startswith(_OFFSET_CURSOR):
+        return 0
+    raw = value[len(_OFFSET_CURSOR):]
+    if job_id is not None:
+        prefix = f"{job_id}:{revision}:"
+        if not raw.startswith(prefix):
+            return 0
+        raw = raw[len(prefix):]
+    try:
+        offset = int(raw)
+    except ValueError:
+        return 0
+    return offset if offset >= 0 else 0
 
 
 def dump(value: Any) -> str:

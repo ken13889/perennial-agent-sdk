@@ -1,8 +1,18 @@
 # Implementation plan: supervised tool and skill execution
 
-Status: **implemented, opt-in** (`SDKConfig.async_tools.enabled`, default `false`, so
-legacy behavior is unchanged until enabled). Deferred items are listed in §2.
-Updated: 2026-11-07.
+Status: implemented, opt-in (`SDKConfig.async_tools.enabled=False` by default).
+Schema version: **4**. Updated: 2026-11-07.
+
+The second-audit remediation adds durable consuming-request coverage, permanent
+result archives anchored in the execution journal, fenced SQL lifecycle operations,
+transactional admission, bounded cancellation/shutdown, and fair maintenance.
+See `FIX_REPORT.md` for the finding-by-finding implementation and verification.
+The historical `plan_fix.md` and `plan_fix2.md` describe the earlier revisions.
+
+Before deploying v4, stop older workers and run `python -m continuum_agent.manage migrate`.
+The v3-to-v4 migration conservatively invalidates legacy retrieval/archival eligibility
+because v3 acknowledgements were not bound to successful consuming requests. Outputs
+already lost by an earlier purge cannot be reconstructed by this migration.
 
 ## 1. Objective and agreed behavior
 
@@ -457,7 +467,7 @@ Artifact authorization, durability, and retention are part of that adapter contr
 
 ## 9. Storage and migration
 
-Bump schema version 1 to 2 with ordered, restart-safe migrations for PostgreSQL
+Migrate schema versions 1 through 4 with ordered, restart-safe migrations for PostgreSQL
 and SQLite. `check_schema()` continues to reject unsupported versions; document
 the explicit `python -m continuum_agent.manage migrate` deployment step.
 

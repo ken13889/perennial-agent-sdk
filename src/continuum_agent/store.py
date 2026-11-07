@@ -2,23 +2,46 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any, TypeVar
 from uuid import uuid4
 
-from sqlalchemy import and_, create_engine, delete, event, func, insert, or_, select, update
+from sqlalchemy import (
+    and_,
+    create_engine,
+    delete,
+    event,
+    func,
+    insert,
+    inspect,
+    or_,
+    select,
+    true,
+    update,
+)
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
 from . import schema as s
-from .config import DatabaseConfig
+from .config import AsyncToolConfig, DatabaseConfig
 from .errors import ConfigurationError, LeaseLost, PendingRun, ProtocolError
-from .types import Chunk, Completion, Event, JSON, Lease, Message, ToolResult, json_text
-from .types import TERMINAL_JOB_STATES
+from .types import (
+    JSON,
+    TERMINAL_JOB_STATES,
+    Chunk,
+    Completion,
+    Event,
+    Lease,
+    Message,
+    ToolResult,
+    json_text,
+)
 
 T = TypeVar("T")
-SCHEMA_VERSION = 2
+# Single source of truth. Two copies of this constant drifted once already, which made a
+# freshly created database report the previous version to `check_schema`.
+SCHEMA_VERSION = s.SCHEMA_VERSION
 
 
 class Store:
@@ -49,11 +72,16 @@ class Store:
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.execute("PRAGMA synchronous=FULL")
                 cursor.close()
+        self._closing = False
         self._slots = asyncio.Semaphore(config.workers)
         self._inflight: set[asyncio.Task[Any]] = set()
 
     async def call(self, fn: Callable[[Connection], T], *, write: bool = True) -> T:
+        if self._closing:
+            raise RuntimeError("Store is closing")
         async with self._slots:
+            if self._closing:
+                raise RuntimeError("Store is closing")
             task = asyncio.create_task(asyncio.to_thread(self._transaction, fn, write))
             self._inflight.add(task)
             task.add_done_callback(self._inflight.discard)
@@ -81,6 +109,11 @@ class Store:
             except BaseException:
                 conn.rollback()
                 raise
+            finally:
+                if self._closing:
+                    # Disposal can race an already checked-out connection. Close it
+                    # explicitly rather than returning it into a detached old pool.
+                    conn.invalidate()
 
     def _insert_ignore(self, table: Any, values: JSON) -> Any:
         constructor = sqlite_insert if self.sqlite else pg_insert
@@ -88,7 +121,10 @@ class Store:
 
     def _now(self, conn: Connection) -> float:
         expr = (func.julianday("now") - 2440587.5) * 86400 if self.sqlite else func.extract("epoch", func.clock_timestamp())
-        return float(conn.scalar(select(expr)))
+        value = conn.scalar(select(expr))
+        if value is None:
+            raise RuntimeError("Database did not return its clock")
+        return float(value)
 
     async def migrate(self) -> None:
         def operation(conn: Connection) -> None:
@@ -102,12 +138,66 @@ class Store:
                 s.metadata.create_all(conn)
                 conn.execute(insert(s.versions).values(version=SCHEMA_VERSION))
                 return
-            # v1 -> v2 is additive: only new tables. `create_all` with checkfirst is
-            # idempotent, so an interrupted migration is safe to re-run.
+            # Each step is additive and re-runnable, so an interrupted migration is safe.
             if current < 2:
                 s.metadata.create_all(conn, checkfirst=True)
                 conn.execute(insert(s.versions).values(version=2))
+                current = 2
+            if current < 3:
+                self._migrate_v3(conn)
+                conn.execute(insert(s.versions).values(version=3))
+                current = 3
+            if current < 4:
+                self._migrate_v4(conn)
+                conn.execute(insert(s.versions).values(version=4))
         await self.call(operation)
+
+    def _migrate_v3(self, conn: Connection) -> None:
+        """v2 -> v3: fencing, dispatch-anchored deadlines, honest result accounting.
+
+        `create_all(checkfirst=True)` only creates missing *tables*, so the new columns
+        need explicit ADD COLUMN statements on an already-v2 database. Every statement
+        is guarded by an existence check, which makes a partially applied migration
+        safe to re-run.
+        """
+        s.metadata.create_all(conn, checkfirst=True)
+        inspector = inspect(conn)
+        additions = {
+            "async_jobs": [
+                ("timeout_seconds", "FLOAT"),
+                ("claim_generation", "INTEGER NOT NULL DEFAULT 0"),
+                ("result_truncated", "BOOLEAN NOT NULL DEFAULT 0" if self.sqlite
+                 else "BOOLEAN NOT NULL DEFAULT FALSE"),
+            ],
+            "async_job_deliveries": [("request_id", "VARCHAR(64)")],
+        }
+        for table, columns in additions.items():
+            if not inspector.has_table(table):
+                continue
+            existing = {column["name"] for column in inspect(conn).get_columns(table)}
+            for name, ddl in columns:
+                if name in existing:
+                    continue
+                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+
+    def _migrate_v4(self, conn: Connection) -> None:
+        additions = {
+            "async_jobs": [("archive_revision", "INTEGER NOT NULL DEFAULT 0")],
+            "tool_executions": [("job_anchor", "JSON")],
+            "async_job_deliveries": [("content_start", "INTEGER"),
+                                      ("encoding", "VARCHAR(16) NOT NULL DEFAULT 'plain'")],
+            "async_job_outbox": [("owner", "VARCHAR(36)"), ("event_id", "BIGINT")],
+        }
+        for table, columns in additions.items():
+            existing = {c["name"] for c in inspect(conn).get_columns(table)}
+            for name, ddl in columns:
+                if name not in existing:
+                    conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
+        s.metadata.create_all(conn, checkfirst=True)
+        # v3 acknowledgement was not tied to a committed consuming request. Re-read
+        # terminal output conservatively; never preserve unsafe purge eligibility.
+        conn.execute(update(s.async_jobs).where(s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)))
+                     .values(retrieved_at=None, retrieved_revision=0, archived_at=None))
 
     async def check_schema(self) -> None:
         try:
@@ -118,9 +208,17 @@ class Store:
             raise ConfigurationError("Database schema version mismatch; run the migration command")
 
     async def close(self) -> None:
+        self._closing = True
+        # Start native disposal immediately and shield it from a caller's wait timeout.
+        # Checked-out transactions invalidate their own connection on return.
+        task = getattr(self, "_close_task", None)
+        if task is None:
+            task = asyncio.create_task(asyncio.to_thread(self.engine.dispose),
+                                       name="continuum-store-dispose")
+            self._close_task = task
+        await asyncio.shield(task)
         if self._inflight:
             await asyncio.gather(*tuple(self._inflight), return_exceptions=True)
-        await asyncio.to_thread(self.engine.dispose)
 
     async def acquire(self, resource: str, ttl: float) -> Lease | None:
         owner = str(uuid4())
@@ -199,7 +297,7 @@ class Store:
         ).returning(s.conversations.c.next_message_id))
         if next_id is None:
             raise KeyError("Unknown conversation")
-        values = dict(conversation_id=conversation_id, id=int(next_id) - 1, role=role, content=content,
+        values: JSON = dict(conversation_id=conversation_id, id=int(next_id) - 1, role=role, content=content,
                       reasoning=reasoning, tool_calls=tool_calls or [], tool_call_id=tool_call_id,
                       name=name, raw=raw or {}, created_at=self._now(conn), run_id=run_id, finish_reason=finish_reason)
         conn.execute(insert(s.messages).values(**values))
@@ -236,7 +334,7 @@ class Store:
         next_id = conn.scalar(update(s.conversations).where(s.conversations.c.id == conversation_id).values(**changes).returning(s.conversations.c.next_event_id))
         if next_id is None:
             raise KeyError("Unknown conversation")
-        values = dict(conversation_id=conversation_id, id=int(next_id) - 1, kind=kind,
+        values: JSON = dict(conversation_id=conversation_id, id=int(next_id) - 1, kind=kind,
                       data=data, run_id=run_id, created_at=self._now(conn))
         conn.execute(insert(s.events).values(**values))
         return Event(**values)
@@ -283,7 +381,7 @@ class Store:
     async def get_run(self, run_id: str) -> JSON:
         return await self.call(lambda c: dict(c.execute(select(s.runs).where(s.runs.c.id == run_id)).mappings().one()), write=False)
 
-    async def record_completion(self, lease: Lease, conversation_id: str, run_id: str, completion: Completion) -> Message:
+    async def record_completion(self, lease: Lease, conversation_id: str, run_id: str, completion: Completion, *, request_id: str | None = None) -> Message:
         def operation(conn: Connection) -> Message:
             self._assert_scope(conn, lease, conversation_id)
             run_conversation = conn.scalar(select(s.runs.c.conversation_id).where(s.runs.c.id == run_id))
@@ -299,6 +397,21 @@ class Store:
                     arguments=call["function"]["arguments"], status="prepared", attempts=0,
                 ))
             conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(steps=s.runs.c.steps + 1))
+            if request_id:
+                request = conn.execute(select(s.model_requests).where(
+                    s.model_requests.c.id == request_id,
+                    s.model_requests.c.conversation_id == conversation_id,
+                    s.model_requests.c.run_id == run_id,
+                ).with_for_update()).mappings().one()
+                if request["response_message_id"] is not None:
+                    raise ProtocolError("Model request already has a response")
+                for item in request["coverage"]:
+                    self._acknowledge_range(conn, conversation_id, item["job_id"],
+                        start_char=item["start"], end_char=item["end"],
+                        model_message_id=message.id, kind="model", request_id=request_id,
+                        expected_revision=item["revision"])
+                conn.execute(update(s.model_requests).where(s.model_requests.c.id == request_id)
+                             .values(response_message_id=message.id))
             return message
         return await self.call(operation)
 
@@ -328,7 +441,7 @@ class Store:
             ))
         await self.call(operation)
 
-    async def finish_tool(self, lease: Lease, key: str, result: ToolResult) -> Message:
+    async def finish_tool(self, lease: Lease, key: str, result: ToolResult, *, spans: list[JSON] | None = None) -> Message:
         def operation(conn: Connection) -> Message:
             self._assert_lease(conn, lease)
             tool = conn.execute(select(s.tool_executions).where(s.tool_executions.c.key == key)).mappings().one()
@@ -347,7 +460,7 @@ class Store:
             if pending_before:
                 raise ProtocolError("Resolve tool executions in their original order")
             message = self._append(conn, tool["conversation_id"], role="tool", content=result.content,
-                                   tool_call_id=tool["call_id"], name=tool["name"], raw={"is_error": result.is_error}, run_id=tool["run_id"])
+                                   tool_call_id=tool["call_id"], name=tool["name"], raw={"is_error": result.is_error, "result_spans": spans or []}, run_id=tool["run_id"])
             conn.execute(update(s.tool_executions).where(s.tool_executions.c.key == key).values(status="completed", result_message_id=message.id))
             return message
         return await self.call(operation)
@@ -558,26 +671,33 @@ class Store:
 
     def _bump_work(self, conn: Connection, conversation_id: str, *, run_id: str | None,
                    now: float) -> int:
-        """Coalesced wakeup intent. Revisions only ever increase."""
-        row = conn.execute(select(s.conversation_work).where(
-            s.conversation_work.c.conversation_id == conversation_id)).mappings().first()
-        if row is None:
-            conn.execute(insert(s.conversation_work).values(
-                conversation_id=conversation_id, pending_revision=1, handled_revision=0,
-                eligible_run_id=run_id, claim_generation=0, claim_until=0, attempts=0,
-                retry_at=0, updated_at=now,
-            ))
-            return 1
-        revision = int(row["pending_revision"]) + 1
+        """Coalesced wakeup intent. Revisions only ever increase.
+
+        The increment must happen *in SQL*. Reading the revision and writing a literal
+        ``+1`` loses a concurrent completion's bump on PostgreSQL: two writers read the
+        same value and one increment disappears, which is an invisible lost wakeup.
+        """
+        conn.execute(self._insert_ignore(s.conversation_work, {
+            "conversation_id": conversation_id, "pending_revision": 1,
+            "handled_revision": 0, "eligible_run_id": run_id,
+            "claim_generation": 0, "claim_until": 0, "attempts": 0,
+            "retry_at": 0, "updated_at": now,
+        }))
         # Clearing retry_at matters: a deferral recorded for an older revision must not
-        # hide this new intent. Without it, a completion that lands while the run is
-        # still live is deferred for a full retry interval and then never re-examined
-        # until the timer expires, which is indistinguishable from a lost wakeup.
+        # hide this new intent, which would be indistinguishable from a lost wakeup.
+        values: JSON = {
+            "pending_revision": s.conversation_work.c.pending_revision + 1,
+            "retry_at": 0,
+            "updated_at": now,
+        }
+        if run_id is not None:
+            values["eligible_run_id"] = run_id
         conn.execute(update(s.conversation_work).where(
             s.conversation_work.c.conversation_id == conversation_id,
-        ).values(pending_revision=revision, retry_at=0,
-                 eligible_run_id=run_id or row["eligible_run_id"], updated_at=now))
-        return revision
+        ).values(**values))
+        revision = conn.scalar(select(s.conversation_work.c.pending_revision).where(
+            s.conversation_work.c.conversation_id == conversation_id))
+        return int(revision or 1)
 
     async def register_execution(
         self,
@@ -593,7 +713,8 @@ class Store:
         backend: str = "inprocess",
         handler_version: str = "1",
         background_visible: bool = False,
-        deadline_seconds: float | None = None,
+        timeout_seconds: float | None = None,
+        limits: AsyncToolConfig | None = None,
     ) -> JSON:
         """Create (or locate) the execution record before any side effect."""
         def operation(conn: Connection) -> JSON:
@@ -605,6 +726,24 @@ class Store:
             )).mappings().first()
             if existing is not None:
                 return dict(existing)
+            if limits:
+                if not self.sqlite:
+                    conn.exec_driver_sql("SELECT pg_advisory_xact_lock(478614838)")
+                active = s.async_jobs.c.state.in_(["queued", "running", "awaiting_external"])
+                total = conn.scalar(select(func.count()).select_from(s.async_jobs).where(active)) or 0
+                local = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
+                    active, s.async_jobs.c.conversation_id == conversation_id)) or 0
+                queued = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
+                    s.async_jobs.c.state == "queued")) or 0
+                if total >= limits.max_running_jobs or local >= limits.max_running_jobs_per_conversation or queued >= limits.max_queued_jobs:
+                    raise ValueError("Capacity: execution reservations are exhausted; retry later.")
+                retained = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
+                    s.async_jobs.c.conversation_id == conversation_id,
+                    s.async_jobs.c.archived_at.is_(None))) or 0
+                used = conn.scalar(select(func.sum(s.async_jobs.c.result_bytes)).where(
+                    s.async_jobs.c.conversation_id == conversation_id)) or 0
+                if retained >= limits.max_retained_jobs_per_conversation or used + (local + 1) * limits.max_result_bytes > limits.max_retained_result_bytes:
+                    raise ValueError("Capacity: retained output reservations are exhausted.")
             job_id = str(uuid4())
             values = dict(
                 id=job_id, conversation_id=conversation_id, run_id=run_id,
@@ -613,26 +752,29 @@ class Store:
                 requested_mode=requested_mode, background_visible=background_visible,
                 background_reason="requested" if requested_mode == "background" else None,
                 state="queued", state_revision=1, generation=1, owner=None,
-                lease_until=0, heartbeat_at=0, attempts=0,
-                deadline_at=(now + deadline_seconds) if deadline_seconds else None,
+                lease_until=0, heartbeat_at=0, attempts=0, claim_generation=0,
+                # The budget is recorded now but `deadline_at` is only set at claim time,
+                # so time spent queued does not consume the execution allowance.
+                timeout_seconds=timeout_seconds, deadline_at=None,
                 created_at=now, progress={}, progress_revision=0,
                 side_effects_certain=True, result_bytes=0, result_revision=0,
-                is_error=False, retrieved_revision=0,
+                is_error=False, retrieved_revision=0, result_truncated=False,
             )
             conn.execute(insert(s.async_jobs).values(**values))
             return dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id)).mappings().one())
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
         return await self.call(operation)
 
     async def claim_job(self, job_id: str, owner: str, ttl: float) -> JSON | None:
         """Start a queued job, or take over an expired never-started attempt.
 
-        An expired attempt that already started is never restarted: it may have had
-        side effects, so the caller must mark it uncertain instead.
+        The returned row carries the new ``claim_generation`` fencing token: every later
+        terminal, progress, and lease write must present it, so a stale claimant can
+        never overwrite a successor's outcome.
         """
         def operation(conn: Connection) -> JSON | None:
             now = self._now(conn)
-            row = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id)).mappings().one()
+            row = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id).with_for_update()).mappings().one()
             started = row["started_at"] is not None
             claimable = row["state"] == "queued" or (
                 row["state"] in {"running", "awaiting_external"}
@@ -640,48 +782,91 @@ class Store:
             )
             if not claimable:
                 return None
-            conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job_id).values(
+            budget = row["timeout_seconds"]
+            conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.state.in_(["queued", "running", "awaiting_external"]),
+            ).values(
                 state="running", owner=owner, lease_until=now + ttl, heartbeat_at=now,
                 attempts=s.async_jobs.c.attempts + 1, started_at=now,
+                claim_generation=s.async_jobs.c.claim_generation + 1,
+                deadline_at=(now + float(budget)) if budget else None,
                 state_revision=s.async_jobs.c.state_revision + 1,
             ))
             return dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id)).mappings().one())
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
         return await self.call(operation)
 
-    async def job_heartbeat(self, job_id: str, owner: str, ttl: float) -> bool:
+    async def job_heartbeat(self, job_id: str, owner: str, generation: int,
+                            ttl: float) -> bool:
+        """Renew the lease of the *current* claim only."""
         def operation(conn: Connection) -> bool:
             now = self._now(conn)
             result = conn.execute(update(s.async_jobs).where(
                 s.async_jobs.c.id == job_id, s.async_jobs.c.owner == owner,
+                s.async_jobs.c.claim_generation == generation,
+                s.async_jobs.c.lease_until > now,
                 s.async_jobs.c.state.in_(["running", "awaiting_external"]),
             ).values(lease_until=now + ttl, heartbeat_at=now))
             return bool(result.rowcount)
         return await self.call(operation)
 
-    async def report_job_progress(self, job_id: str, owner: str, *, message: str | None,
+    async def job_control(self, job_id: str) -> JSON | None:
+        """Minimal control view polled by a live owner's heartbeat task."""
+        row = await self.call(lambda c: c.execute(select(
+            s.async_jobs.c.state, s.async_jobs.c.cancel_requested_at,
+            s.async_jobs.c.cancel_confirmed_at, s.async_jobs.c.owner,
+            s.async_jobs.c.claim_generation,
+        ).where(s.async_jobs.c.id == job_id).with_for_update()).mappings().first(), write=False)
+        return dict(row) if row else None
+
+    async def set_remote_operation(self, job_id: str, owner: str, generation: int,
+                                   operation_id: str) -> None:
+        """Persist the backend handle before polling it, so recovery can reattach."""
+        def operation(conn: Connection) -> None:
+            conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job_id, s.async_jobs.c.owner == owner,
+                s.async_jobs.c.claim_generation == generation,
+                s.async_jobs.c.lease_until > self._now(conn),
+                s.async_jobs.c.state.in_(["running", "awaiting_external"]),
+            ).values(remote_operation_id=operation_id[:256]))
+        await self.call(operation)
+
+    async def report_job_progress(self, job_id: str, owner: str, generation: int, *,
+                                  message: str | None,
                                   fraction: float | None, max_bytes: int = 4096) -> int:
+        """Fenced progress write. Bytes are checked, not characters."""
         def operation(conn: Connection) -> int:
-            row = conn.execute(select(s.async_jobs.c.progress, s.async_jobs.c.progress_revision,
-                                      s.async_jobs.c.owner).where(
-                s.async_jobs.c.id == job_id)).mappings().first()
-            if row is None or row["owner"] != owner:
+            now = self._now(conn)
+            row = conn.execute(select(s.async_jobs.c.progress, s.async_jobs.c.progress_revision).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.owner == owner,
+                s.async_jobs.c.claim_generation == generation,
+                s.async_jobs.c.lease_until > now,
+                s.async_jobs.c.state.in_(["running", "awaiting_external"]),
+            ).with_for_update()).mappings().first()
+            if row is None:
                 return -1
             payload = dict(row["progress"] or {})
+            payload["updated_at"] = now
             if message is not None:
                 payload["message"] = message[:500]
             if fraction is not None:
                 payload["fraction"] = round(float(fraction), 4)
-            if len(json_text(payload)) > max_bytes:
+            if len(json_text(payload).encode()) > max_bytes:
                 payload.pop("message", None)
             revision = int(row["progress_revision"]) + 1
             conn.execute(update(s.async_jobs).where(
                 s.async_jobs.c.id == job_id, s.async_jobs.c.owner == owner,
-            ).values(progress=payload, progress_revision=revision))
+                s.async_jobs.c.claim_generation == generation,
+                s.async_jobs.c.lease_until > now,
+                s.async_jobs.c.state.in_(["running", "awaiting_external"]),
+            ).values(progress=payload, progress_revision=s.async_jobs.c.progress_revision + 1,
+                     heartbeat_at=self._now(conn)))
             return revision
         return await self.call(operation)
 
-    def _job_outbox(self, conn: Connection, job: JSON, kind: str, payload: JSON,
+    def _job_outbox(self, conn: Connection, job: Mapping[str, Any], kind: str, payload: JSON,
                     revision: int, now: float) -> None:
         conn.execute(self._insert_ignore(s.async_job_outbox, {
             "id": str(uuid4()), "conversation_id": job["conversation_id"],
@@ -690,136 +875,177 @@ class Store:
             "published_at": None, "created_at": now,
         }))
 
-    async def complete_job(self, job_id: str, owner: str, *, result: str, is_error: bool,
-                           transcript_message_id: int | None = None,
-                           notify: bool = True) -> JSON | None:
-        """Commit an outcome, its outbox event, and pending work atomically.
+    async def settle_job(self, job_id: str, owner: str, generation: int | None, *,
+                         state: str, content: str = "", is_error: bool = False,
+                         side_effects_certain: bool = True,
+                         error_type: str | None = None,
+                         transcript_message_id: int | None = None,
+                         notify: bool = True) -> JSON | None:
+        """Commit exactly one terminal outcome, fenced by owner and claim generation.
 
-        Returns the updated row, or ``None`` when the caller no longer owns the job
-        (a stale generation cannot overwrite a newer attempt or a host resolution).
-        ``notify=False`` is used for a foreground result that was already returned in
-        its own tool reply: no wakeup is owed for a call the model has already read.
+        One operation replaces four separate settlement paths, so the stored state, the
+        payload, the digest, the error flag, the revision, and the outbox event can never
+        disagree. Returning ``None`` means the caller is no longer the current claimant
+        and must not claim a successful local settlement.
         """
+        if state not in TERMINAL_JOB_STATES and state != "uncertain":
+            raise ValueError(f"Unsupported settlement state {state!r}")
+
         def operation(conn: Connection) -> JSON | None:
             now = self._now(conn)
-            job = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id)).mappings().first()
+            job = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().first()
             if job is None:
                 return None
             if job["state"] in TERMINAL_JOB_STATES or job["state"] == "uncertain":
                 # Idempotent replay: a duplicate or late completion returns the committed
                 # outcome instead of overwriting it.
                 return dict(job)
-            if job["owner"] != owner:
+            if job["owner"] != owner or float(job["lease_until"] or 0) <= now:
+                return None
+            if generation is not None and int(job["claim_generation"] or 0) != generation:
+                # A successor claimed the job after this attempt expired.
                 return None
             revision = int(job["result_revision"]) + 1
-            state = "failed" if is_error else "completed"
-            payload = {"job_id": job_id, "state": state, "is_error": bool(is_error),
-                       "result_revision": revision, "result_bytes": len(result.encode())}
+            payload = {
+                "job_id": job_id, "state": state, "is_error": bool(is_error),
+                "result_revision": revision, "result_bytes": len(content.encode()),
+                "side_effects_certain": side_effects_certain,
+            }
+            values: JSON = dict(
+                state=state, result_revision=revision,
+                side_effects_certain=side_effects_certain,
+                finished_at=now, owner=None, lease_until=0,
+                state_revision=s.async_jobs.c.state_revision + 1,
+            )
+            # The operational copy is authoritative: a failure carries its explanation
+            # rather than discarding the payload and leaving only a state name.
+            values.update(result=content, result_bytes=len(content.encode()),
+                          result_digest=hashlib.sha256(content.encode()).hexdigest(),
+                          is_error=bool(is_error))
+            if error_type:
+                values["error_type"] = error_type[:100]
+            if transcript_message_id is not None:
+                values["transcript_message_id"] = transcript_message_id
+            if state in TERMINAL_JOB_STATES and job["cancel_requested_at"] is not None:
+                values["cancel_reason"] = "completion_won" if state != "cancelled" else job["cancel_reason"]
+            if state == "cancelled":
+                existing = job["cancel_requested_at"]
+                values["cancel_requested_at"] = existing if existing is not None else now
+                values["cancel_confirmed_at"] = now
             conn.execute(update(s.async_jobs).where(
-                s.async_jobs.c.id == job_id, s.async_jobs.c.owner == owner,
-            ).values(state=state, result=result, result_bytes=len(result.encode()),
-                     result_revision=revision, is_error=bool(is_error),
-                     result_digest=hashlib.sha256(result.encode()).hexdigest(),
-                     transcript_message_id=transcript_message_id,
-                     finished_at=now, owner=None, lease_until=0,
-                     state_revision=s.async_jobs.c.state_revision + 1))
-            self._job_outbox(conn, job, "job_completed", payload, revision, now)
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.owner == owner,
+                s.async_jobs.c.claim_generation == job["claim_generation"],
+                s.async_jobs.c.lease_until > now,
+                s.async_jobs.c.state.in_(["running", "awaiting_external"]),
+            ).values(**values))
+            event = {"completed": "job_completed", "failed": "job_failed",
+                     "cancelled": "job_cancelled", "uncertain": "job_uncertain"}[state]
+            self._job_outbox(conn, dict(job), event, payload, revision, now)
             if notify:
                 self._bump_work(conn, job["conversation_id"], run_id=job["run_id"], now=now)
             return dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id)).mappings().one())
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
         return await self.call(operation)
 
-    async def promote_to_background(self, job_id: str, owner: str, *, reason: str) -> JSON | None:
+    async def complete_job(self, job_id: str, owner: str, *, result: str, is_error: bool,
+                           transcript_message_id: int | None = None,
+                           notify: bool = True,
+                           generation: int | None = None) -> JSON | None:
+        """Compatibility wrapper over :meth:`settle_job`."""
+        return await self.settle_job(
+            job_id, owner, generation,
+            state="failed" if is_error else "completed",
+            content=result, is_error=is_error,
+            transcript_message_id=transcript_message_id, notify=notify,
+        )
+
+    async def promote_to_background(self, job_id: str, owner: str, generation: int | None = None,
+                                    *, reason: str) -> JSON | None:
         """Make a running foreground job background-visible at the handoff threshold."""
         def operation(conn: Connection) -> JSON | None:
-            job = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id)).mappings().first()
+            job = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id).with_for_update()).mappings().first()
             if job is None:
                 return None
             if job["state"] in TERMINAL_JOB_STATES or job["state"] == "uncertain":
                 return dict(job)
             if job["owner"] != owner:
                 return None
+            if generation is not None and int(job["claim_generation"] or 0) != generation:
+                return None
             conn.execute(update(s.async_jobs).where(
                 s.async_jobs.c.id == job_id, s.async_jobs.c.owner == owner,
             ).values(background_visible=True, background_reason=reason[:48],
                      state_revision=s.async_jobs.c.state_revision + 1))
+            # The journal and the job record must change together: a reader of either
+            # must not see a foreground call that is secretly running in the background.
             conn.execute(update(s.tool_executions).where(
                 s.tool_executions.c.conversation_id == job["conversation_id"],
                 s.tool_executions.c.key == job["execution_key"],
             ).values(status="background"))
             return dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id)).mappings().one())
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
         return await self.call(operation)
-
-    async def trim_job_result(self, job_id: str, max_bytes: int, *, marker: str) -> None:
-        """Bound operational storage; the transcript keeps the authoritative copy."""
-        def operation(conn: Connection) -> None:
-            row = conn.execute(select(s.async_jobs.c.result).where(
-                s.async_jobs.c.id == job_id)).mappings().first()
-            if row is None or row["result"] is None:
-                return
-            text = str(row["result"])
-            budget = max(0, max_bytes - len(marker.encode()))
-            trimmed = text.encode()[:budget].decode("utf-8", "ignore") + marker
-            conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job_id).values(
-                result=trimmed, result_bytes=len(trimmed.encode()),
-                result_digest=hashlib.sha256(text.encode()).hexdigest(),
-            ))
-        await self.call(operation)
 
     async def fail_job(self, job_id: str, owner: str, *, error_type: str,
-                       side_effects_certain: bool = True) -> JSON | None:
-        def operation(conn: Connection) -> JSON | None:
-            now = self._now(conn)
-            job = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id)).mappings().first()
-            if job is None or job["owner"] != owner:
-                return None
-            if job["state"] in TERMINAL_JOB_STATES or job["state"] == "uncertain":
-                return dict(job)
-            state = "failed" if side_effects_certain else "uncertain"
-            revision = int(job["result_revision"]) + 1
-            conn.execute(update(s.async_jobs).where(
-                s.async_jobs.c.id == job_id, s.async_jobs.c.owner == owner,
-            ).values(state=state, error_type=error_type[:100],
-                     side_effects_certain=side_effects_certain, finished_at=now,
-                     owner=None, lease_until=0,
-                     state_revision=s.async_jobs.c.state_revision + 1))
-            payload = {"job_id": job_id, "state": state, "error_type": error_type[:100],
-                       "side_effects_certain": side_effects_certain}
-            self._job_outbox(conn, job, "job_failed", payload, revision, now)
-            self._bump_work(conn, job["conversation_id"], run_id=job["run_id"], now=now)
-            return dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id)).mappings().one())
-        return await self.call(operation)
+                       side_effects_certain: bool = True,
+                       generation: int | None = None) -> JSON | None:
+        """A failure with unknown external effects is recorded as uncertain, not failed."""
+        return await self.settle_job(
+            job_id, owner, generation,
+            state="failed" if side_effects_certain else "uncertain",
+            content=f"Execution failed: {error_type}",
+            is_error=True, side_effects_certain=side_effects_certain,
+            error_type=error_type,
+        )
 
-    async def mark_job_uncertain(self, job_id: str, owner: str | None, error_type: str) -> JSON | None:
+    async def mark_job_uncertain(self, job_id: str, owner: str | None, error_type: str,
+                                 expected_generation: int | None = None) -> JSON | None:
+        """Record an unknown outcome.
+
+        ``owner=None`` is the reconciliation path: the caller does not own the job and
+        must present the generation it examined, or it could overwrite a job that a new
+        owner legitimately renewed after an earlier expiry scan.
+        """
         def operation(conn: Connection) -> JSON | None:
             now = self._now(conn)
-            job = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id)).mappings().first()
+            job = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id).with_for_update()).mappings().first()
             if job is None:
                 return None
             if owner is not None and job["owner"] not in {None, owner}:
                 return None
             if job["state"] in TERMINAL_JOB_STATES or job["state"] == "uncertain":
                 return dict(job)
-            conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job_id).values(
+            if owner is None:
+                # Only an *expired* claim may be swept, and only the exact one examined.
+                if expected_generation is not None and \
+                        int(job["claim_generation"] or 0) != expected_generation:
+                    return None
+                if float(job["lease_until"] or 0) > now:
+                    return None
+            conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.claim_generation == job["claim_generation"],
+                s.async_jobs.c.lease_until <= now if owner is None else s.async_jobs.c.owner == owner,
+                s.async_jobs.c.state.notin_(list(TERMINAL_JOB_STATES) + ["uncertain"]),
+            ).values(
                 state="uncertain", error_type=error_type[:100], side_effects_certain=False,
                 finished_at=now, owner=None, lease_until=0,
                 state_revision=s.async_jobs.c.state_revision + 1,
             ))
-            self._job_outbox(conn, job, "job_uncertain",
+            self._job_outbox(conn, dict(job), "job_uncertain",
                              {"job_id": job_id, "error_type": error_type[:100]}, 0, now)
             self._bump_work(conn, job["conversation_id"], run_id=job["run_id"], now=now)
             return dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id)).mappings().one())
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
         return await self.call(operation)
 
     async def request_job_cancel(self, job_id: str, reason: str | None) -> JSON:
         """Durable cancellation request; also revokes dispatch for a queued job."""
         def operation(conn: Connection) -> JSON:
             now = self._now(conn)
-            job = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id)).mappings().one()
+            job = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id).with_for_update()).mappings().one()
             if job["state"] in TERMINAL_JOB_STATES or job["state"] == "uncertain":
                 return dict(job)
             if job["state"] == "queued":
@@ -831,7 +1057,7 @@ class Store:
                          finished_at=now, side_effects_certain=True,
                          state_revision=s.async_jobs.c.state_revision + 1))
                 payload = {"job_id": job_id, "state": "cancelled", "confirmed": True}
-                self._job_outbox(conn, job, "job_cancelled", payload, 0, now)
+                self._job_outbox(conn, dict(job), "job_cancelled", payload, 0, now)
                 self._bump_work(conn, job["conversation_id"], run_id=job["run_id"], now=now)
             else:
                 conn.execute(update(s.async_jobs).where(
@@ -840,29 +1066,20 @@ class Store:
                          cancel_reason=(reason or "requested")[:200],
                          state_revision=s.async_jobs.c.state_revision + 1))
             return dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id)).mappings().one())
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
         return await self.call(operation)
 
-    async def confirm_job_cancelled(self, job_id: str, owner: str, *, certain: bool) -> JSON | None:
-        def operation(conn: Connection) -> JSON | None:
-            now = self._now(conn)
-            job = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id)).mappings().first()
-            if job is None or job["owner"] != owner:
-                return None
-            if job["state"] in TERMINAL_JOB_STATES:
-                return dict(job)
-            state = "cancelled" if certain else "uncertain"
-            conn.execute(update(s.async_jobs).where(
-                s.async_jobs.c.id == job_id, s.async_jobs.c.owner == owner,
-            ).values(state=state, cancel_confirmed_at=now if certain else None,
-                     side_effects_certain=certain, finished_at=now, owner=None,
-                     lease_until=0, state_revision=s.async_jobs.c.state_revision + 1))
-            self._job_outbox(conn, job, "job_cancelled",
-                             {"job_id": job_id, "state": state, "confirmed": certain}, 0, now)
-            self._bump_work(conn, job["conversation_id"], run_id=job["run_id"], now=now)
-            return dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id)).mappings().one())
-        return await self.call(operation)
+    async def confirm_job_cancelled(self, job_id: str, owner: str, *, certain: bool,
+                                    generation: int | None = None) -> JSON | None:
+        """Confirm termination only when the backend established it."""
+        return await self.settle_job(
+            job_id, owner, generation,
+            state="cancelled" if certain else "uncertain",
+            content="Execution was cancelled." if certain
+            else "Execution was interrupted; the external outcome is unknown.",
+            is_error=True, side_effects_certain=certain,
+            error_type=None if certain else "CancelUnconfirmed",
+        )
 
     async def resolve_uncertain_job(self, conversation_id: str, job_id: str, *,
                                     result: str, is_error: bool) -> JSON | None:
@@ -872,7 +1089,7 @@ class Store:
             job = conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.id == job_id,
                 s.async_jobs.c.conversation_id == conversation_id,
-            )).mappings().first()
+            ).with_for_update()).mappings().first()
             if job is None or job["state"] != "uncertain":
                 return None
             revision = int(job["result_revision"]) + 1
@@ -884,11 +1101,11 @@ class Store:
                      result_digest=hashlib.sha256(result.encode()).hexdigest(),
                      side_effects_certain=True, finished_at=now,
                      state_revision=s.async_jobs.c.state_revision + 1))
-            self._job_outbox(conn, job, "job_reconciled",
+            self._job_outbox(conn, dict(job), "job_reconciled",
                              {"job_id": job_id, "state": state}, revision, now)
             self._bump_work(conn, conversation_id, run_id=job["run_id"], now=now)
             return dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id)).mappings().one())
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
         return await self.call(operation)
 
     async def get_job(self, conversation_id: str, job_id: str) -> JSON | None:
@@ -922,7 +1139,7 @@ class Store:
     async def list_jobs(self, conversation_id: str, *, view: str = "active",
                         cursor: tuple[float, str] | None = None,
                         limit: int = 50) -> tuple[list[JSON], tuple[float, str] | None]:
-        """Keyset pagination ordered by (created_at, id) — stable under concurrent writes."""
+        """Keyset pagination ordered by (created_at, id) â€” stable under concurrent writes."""
         def operation(conn: Connection) -> tuple[list[JSON], tuple[float, str] | None]:
             query = select(s.async_jobs).where(s.async_jobs.c.conversation_id == conversation_id)
             if view == "active":
@@ -962,7 +1179,7 @@ class Store:
 
         PLAN §6.2 requires materialization and its job-to-delivery links to commit
         together. Two independent store calls leave a window where the transcript
-        shows a result while no delivery row exists — a reader can therefore see a
+        shows a result while no delivery row exists â€” a reader can therefore see a
         payload that is not yet accounted for, and recovery cannot tell whether it was
         already materialized.
         """
@@ -992,6 +1209,13 @@ class Store:
                     materialized_at=now, retrieved_at=None,
                     model_request_message_id=None,
                 ))
+                # The transcript anchor belongs to the same transaction: a message that
+                # carries a payload without a pointer would look "never announced" to
+                # completion gating and get delivered again.
+                conn.execute(update(s.async_jobs).where(
+                    s.async_jobs.c.id == entry["job_id"],
+                    s.async_jobs.c.transcript_message_id.is_(None),
+                ).values(transcript_message_id=message.id))
             return message
         return await self.call(operation)
 
@@ -1025,58 +1249,99 @@ class Store:
             return delivery_id
         return await self.call(operation)
 
+    def _acknowledge_range(self, conn: Connection, conversation_id: str, job_id: str, *,
+                           start_char: int, end_char: int, model_message_id: int | None,
+                           kind: str = "host", request_id: str | None = None,
+                           expected_revision: int | None = None) -> JSON:
+        now = self._now(conn)
+        job = conn.execute(select(s.async_jobs).where(
+            s.async_jobs.c.id == job_id,
+            s.async_jobs.c.conversation_id == conversation_id,
+        )).mappings().one()
+        revision = int(job["result_revision"])
+        if expected_revision is not None and revision != expected_revision:
+            return dict(job)
+        total = len(str(job["result"] or ""))
+        # Bound the range to the immutable revision length. An offset past the end
+        # must not be able to manufacture complete coverage.
+        if start_char < 0 or end_char > total or start_char > end_char:
+            raise ProtocolError(
+                f"Delivery range [{start_char},{end_char}) is outside the "
+                f"{total}-character result")
+        if model_message_id is not None:
+            exists = conn.scalar(select(s.messages.c.id).where(
+                s.messages.c.id == model_message_id,
+                s.messages.c.conversation_id == conversation_id,
+            ))
+            if exists is None:
+                raise ProtocolError("Acknowledged response does not belong to this conversation")
+        key = hashlib.sha256(
+            f"{job_id}:{revision}:{kind}:{start_char}:{end_char}".encode()).hexdigest()[:64]
+        existing = conn.scalar(select(s.async_job_deliveries.c.id).where(
+            s.async_job_deliveries.c.job_id == job_id,
+            s.async_job_deliveries.c.delivery_key == key,
+        ))
+        if existing is None:
+            conn.execute(insert(s.async_job_deliveries).values(
+                id=str(uuid4()), conversation_id=conversation_id, job_id=job_id,
+                result_revision=revision, kind=kind, start_char=start_char,
+                end_char=end_char, delivery_key=key, message_id=None,
+                materialized_at=now, retrieved_at=None, model_request_message_id=None,
+                request_id=request_id,
+            ))
+        conn.execute(update(s.async_job_deliveries).where(
+            s.async_job_deliveries.c.job_id == job_id,
+            s.async_job_deliveries.c.delivery_key == key,
+        ).values(retrieved_at=now, model_request_message_id=model_message_id,
+                 request_id=request_id))
+        # Coverage must be a contiguous union for THIS revision. Notices carry
+        # [-1,-1) and never constitute a payload read, so they are excluded here; an
+        # old revision's ranges say nothing about the current payload.
+        rows = conn.execute(select(
+            s.async_job_deliveries.c.start_char, s.async_job_deliveries.c.end_char,
+        ).where(
+            s.async_job_deliveries.c.job_id == job_id,
+            s.async_job_deliveries.c.result_revision == revision,
+            s.async_job_deliveries.c.retrieved_at.is_not(None),
+            s.async_job_deliveries.c.kind.notin_(["notice"]),
+        ).order_by(s.async_job_deliveries.c.start_char)).all()
+        covered = 0
+        for start, end in rows:
+            if int(start) > covered:
+                break
+            covered = max(covered, int(end))
+        # Delivery ranges are *character* offsets, so coverage must be compared with
+        # the character length, not with UTF-8 bytes. Mixing them silently left any
+        # result containing multi-byte characters permanently "unretrieved".
+        complete = total == 0 or covered >= total
+        if complete and job["state"] in TERMINAL_JOB_STATES:
+            conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job_id).values(
+                retrieved_at=now, retrieved_revision=revision))
+        if complete and job["state"] in TERMINAL_JOB_STATES:
+            state = conn.execute(select(s.run_async_state).where(
+                s.run_async_state.c.run_id == job["run_id"])).mappings().first()
+            if state:
+                conn.execute(update(s.run_async_state).where(
+                    s.run_async_state.c.run_id == job["run_id"]).values(
+                    required_jobs=[j for j in state["required_jobs"] if j != job_id]))
+        return dict(conn.execute(select(s.async_jobs).where(
+            s.async_jobs.c.id == job_id)).mappings().one())
+
     async def acknowledge_retrieval(self, conversation_id: str, job_id: str, *,
                                     start_char: int, end_char: int,
                                     model_message_id: int | None,
-                                    kind: str = "tool_result") -> JSON:
-        """Record the delivered range and mark it retrieved in one transaction.
+                                    kind: str = "host", request_id: str | None = None) -> JSON:
+        # Explicit host-consumer API. Model consumption uses record_completion atomically.
+        return await self.call(lambda conn: self._acknowledge_range(
+            conn, conversation_id, job_id, start_char=start_char, end_char=end_char,
+            model_message_id=model_message_id, kind=kind, request_id=request_id))
 
-        A range is acknowledged only after the durable thing that carried it — a tool
-        reply or a model response — has been committed by the caller. Creating the
-        delivery row here keeps a foreground result (whose channel is its own tool
-        reply) in the same accounting as a background batch.
-        """
-        def operation(conn: Connection) -> JSON:
-            now = self._now(conn)
-            job = conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id,
-                s.async_jobs.c.conversation_id == conversation_id,
-            )).mappings().one()
-            revision = int(job["result_revision"])
-            key = hashlib.sha256(
-                f"{job_id}:{revision}:{kind}:{start_char}:{end_char}".encode()).hexdigest()[:64]
-            existing = conn.scalar(select(s.async_job_deliveries.c.id).where(
-                s.async_job_deliveries.c.job_id == job_id,
-                s.async_job_deliveries.c.delivery_key == key,
-            ))
-            if existing is None:
-                conn.execute(insert(s.async_job_deliveries).values(
-                    id=str(uuid4()), conversation_id=conversation_id, job_id=job_id,
-                    result_revision=revision, kind=kind, start_char=start_char,
-                    end_char=end_char, delivery_key=key, message_id=None,
-                    materialized_at=now, retrieved_at=None, model_request_message_id=None,
-                ))
-            conn.execute(update(s.async_job_deliveries).where(
-                s.async_job_deliveries.c.job_id == job_id,
-                s.async_job_deliveries.c.delivery_key == key,
-            ).values(retrieved_at=now, model_request_message_id=model_message_id))
-            covered = conn.execute(select(
-                func.min(s.async_job_deliveries.c.start_char),
-                func.max(s.async_job_deliveries.c.end_char),
-            ).where(s.async_job_deliveries.c.job_id == job_id,
-                    s.async_job_deliveries.c.retrieved_at.is_not(None))).one()
-            # Delivery ranges are *character* offsets, so coverage must be compared with
-            # the character length, not with UTF-8 bytes. Mixing them silently left any
-            # result containing multi-byte characters permanently "unretrieved".
-            total = len(str(job["result"] or ""))
-            complete = total == 0 or (covered[0] == 0 and covered[1] is not None
-                                      and int(covered[1]) >= total)
-            if complete and job["state"] in TERMINAL_JOB_STATES:
-                conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job_id).values(
-                    retrieved_at=now, retrieved_revision=int(job["result_revision"])))
-            return dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id)).mappings().one())
-        return await self.call(operation)
+    async def set_transcript_pointer(self, job_id: str, message_id: int) -> None:
+        """Anchor a job's payload to the permanent transcript message that carries it."""
+        def operation(conn: Connection) -> None:
+            conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job_id).values(
+                transcript_message_id=message_id))
+        await self.call(operation)
 
     async def archive_jobs(self, conversation_id: str, job_ids: list[str],
                            *, batch_size: int = 100) -> JSON:
@@ -1092,7 +1357,7 @@ class Store:
                 if job is None:
                     skipped.append({"job_id": job_id, "reason": "not_found"})
                     continue
-                reason = self._archive_blocker(job)
+                reason = self._archive_blocker(dict(job))
                 if reason:
                     skipped.append({"job_id": job_id, "reason": reason})
                     continue
@@ -1114,10 +1379,12 @@ class Store:
                 s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)),
                 s.async_jobs.c.retrieved_at.is_not(None),
                 s.async_jobs.c.retrieved_at <= cutoff,
+                s.async_jobs.c.transcript_message_id.is_not(None),
+                s.async_jobs.c.archive_revision == s.async_jobs.c.result_revision,
             ).order_by(s.async_jobs.c.retrieved_at).limit(batch_size)).mappings()]
             archived: list[str] = []
             for job in rows:
-                if self._archive_blocker(job):
+                if self._archive_blocker(dict(job)):
                     continue
                 conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job["id"]).values(
                     archived_at=now))
@@ -1126,16 +1393,18 @@ class Store:
         return await self.call(operation)
 
     @staticmethod
-    def _archive_blocker(job: JSON) -> str | None:
+    def _archive_blocker(job: Mapping[str, Any]) -> str | None:
         if job["archived_at"] is not None:
             return "already_archived"
         if job["state"] not in TERMINAL_JOB_STATES:
             return f"state_{job['state']}"
         if job["retrieved_at"] is None:
             return "not_retrieved"
-        if job["cancel_requested_at"] is not None and job["cancel_confirmed_at"] is None \
-                and job["state"] != "cancelled":
-            return "cancel_unresolved"
+        if int(job["retrieved_revision"] or 0) != int(job["result_revision"]):
+            return "stale_retrieval"
+        if not job["transcript_message_id"] or int(job["archive_revision"] or 0) != int(job["result_revision"]):
+            return "no_permanent_copy"
+
         return None
 
     async def pending_work(self, conversation_id: str) -> JSON | None:
@@ -1160,37 +1429,66 @@ class Store:
         ).mappings()], write=False)
 
     async def claim_work(self, conversation_id: str, *, generation_window: float,
-                         revision: int) -> bool:
-        """Take the wakeup for exactly one revision, without clearing newer arrivals."""
-        def operation(conn: Connection) -> bool:
+                         revision: int) -> JSON | None:
+        """Take the wakeup for exactly one revision, returning a fencing token.
+
+        The token matters: without it an expired scheduler could acknowledge or defer a
+        successor's claim, which silently discards a newer completion.
+        """
+        def operation(conn: Connection) -> JSON | None:
             now = self._now(conn)
             row = conn.execute(select(s.conversation_work).where(
                 s.conversation_work.c.conversation_id == conversation_id)).mappings().first()
             if row is None or int(row["pending_revision"]) <= int(row["handled_revision"]):
-                return False
+                return None
+            if int(row["pending_revision"]) < revision:
+                return None
             result = conn.execute(update(s.conversation_work).where(
                 s.conversation_work.c.conversation_id == conversation_id,
                 s.conversation_work.c.claim_until <= now,
+                s.conversation_work.c.pending_revision > s.conversation_work.c.handled_revision,
+                s.conversation_work.c.pending_revision >= revision,
             ).values(claim_generation=s.conversation_work.c.claim_generation + 1,
                      claim_until=now + generation_window,
                      attempts=s.conversation_work.c.attempts + 1))
-            return bool(result.rowcount)
+            if not result.rowcount:
+                return None
+            current = conn.execute(select(s.conversation_work).where(
+                s.conversation_work.c.conversation_id == conversation_id,
+            )).mappings().one()
+            return {"conversation_id": conversation_id,
+                    "generation": int(current["claim_generation"]),
+                    "revision": int(current["pending_revision"]),
+                    "eligible_run_id": current["eligible_run_id"]}
         return await self.call(operation)
 
-    async def ack_work(self, conversation_id: str, revision: int) -> None:
+    async def ack_work(self, conversation_id: str, revision: int,
+                       generation: int | None = None) -> None:
+        """Mark handled, but only while this claimant is still the current one."""
         def operation(conn: Connection) -> None:
-            conn.execute(update(s.conversation_work).where(
-                s.conversation_work.c.conversation_id == conversation_id,
-                s.conversation_work.c.handled_revision < revision,
-            ).values(handled_revision=revision, claim_until=0, attempts=0))
+            conditions = [s.conversation_work.c.conversation_id == conversation_id,
+                          s.conversation_work.c.handled_revision < revision]
+            if generation is not None:
+                conditions.extend([s.conversation_work.c.claim_generation == generation,
+                                   s.conversation_work.c.claim_until > self._now(conn)])
+            conn.execute(update(s.conversation_work).where(*conditions).values(
+                handled_revision=revision, claim_until=0, attempts=0))
         await self.call(operation)
 
-    async def defer_work(self, conversation_id: str, *, retry_in: float) -> None:
+    async def defer_work(self, conversation_id: str, *, retry_in: float,
+                         generation: int | None = None, revision: int | None = None) -> None:
+        """Back off, but never install a delay over a newer unhandled revision."""
         def operation(conn: Connection) -> None:
             now = self._now(conn)
-            conn.execute(update(s.conversation_work).where(
-                s.conversation_work.c.conversation_id == conversation_id,
-            ).values(retry_at=now + retry_in, claim_until=0))
+            conditions = [s.conversation_work.c.conversation_id == conversation_id]
+            if generation is not None:
+                # A stale scheduler must not push a successor's work into the future.
+                conditions.extend([s.conversation_work.c.claim_generation == generation,
+                                   s.conversation_work.c.claim_until > now])
+            if revision is not None:
+                conditions.append(s.conversation_work.c.pending_revision == revision)
+            conn.execute(update(s.conversation_work).where(*conditions).values(
+                retry_at=now + retry_in, claim_until=0, updated_at=now))
         await self.call(operation)
 
     async def rearm_work(self, conversation_id: str) -> int:
@@ -1209,8 +1507,9 @@ class Store:
                 return self._bump_work(conn, conversation_id, run_id=None, now=now)
             conn.execute(update(s.conversation_work).where(
                 s.conversation_work.c.conversation_id == conversation_id,
-            ).values(retry_at=0, updated_at=now))
-            return int(row["pending_revision"])
+            ).values(retry_at=0, updated_at=now,
+                     pending_revision=max(int(row["pending_revision"]), int(row["handled_revision"]) + 1)))
+            return max(int(row["pending_revision"]), int(row["handled_revision"]) + 1)
         return await self.call(operation)
 
     async def set_run_waiting(self, lease: Lease, run_id: str, *, reason: str | None,
@@ -1253,6 +1552,46 @@ class Store:
             s.run_async_state.c.run_id == run_id)).mappings().first(), write=False)
         return dict(row) if row else None
 
+    async def conversations_with_eligible_jobs(self, *, older_than_seconds: float,
+                                              cursor: tuple[float, str] | None = None,
+                                              limit: int = 100) -> tuple[list[str],
+                                                                          tuple[float, str] | None]:
+        """Conversations holding archive-eligible records, with an advancing cursor.
+
+        Selecting "the first N conversations" on every sweep made a permanently
+        unread/blocked prefix starve every other conversation's eligible records, so the
+        cursor advances by the youngest eligible timestamp examined.
+        """
+        def operation(conn: Connection) -> tuple[list[str], tuple[float, str] | None]:
+            now = self._now(conn)
+            cutoff = now - older_than_seconds
+            query = select(s.async_jobs.c.conversation_id,
+                           func.min(s.async_jobs.c.retrieved_at).label("seen_at")).where(
+                s.async_jobs.c.archived_at.is_(None),
+                s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)),
+                s.async_jobs.c.retrieved_at.is_not(None),
+                s.async_jobs.c.retrieved_at <= cutoff,
+            )
+            if cursor is not None:
+                seen, identifier = cursor
+                query = query.having(or_(
+                    func.min(s.async_jobs.c.retrieved_at) > seen,
+                    and_(func.min(s.async_jobs.c.retrieved_at) == seen,
+                         s.async_jobs.c.conversation_id > identifier),
+                ))
+            rows = conn.execute(
+                query.group_by(s.async_jobs.c.conversation_id)
+                .order_by(func.min(s.async_jobs.c.retrieved_at),
+                          s.async_jobs.c.conversation_id)
+                .limit(limit + 1)
+            ).all()
+            next_cursor = None
+            if len(rows) > limit:
+                rows = rows[:limit]
+                next_cursor = (float(rows[-1][1]), rows[-1][0])
+            return [row[0] for row in rows], next_cursor
+        return await self.call(operation, write=False)
+
     async def conversations_with_terminal_jobs(self, limit: int = 100) -> list[str]:
         """Conversations that still hold unarchived terminal job records."""
         return await self.call(lambda c: list(c.scalars(
@@ -1262,11 +1601,46 @@ class Store:
             ).distinct().limit(limit)
         )), write=False)
 
+    async def conversations_with_work(self, limit: int = 100, *, after: str | None = None) -> list[str]:
+        """Every conversation with an unarchived operational record.
+
+        A conversation whose work is exclusively queued or running was previously
+        invisible to `jobs status`, so an operator could see "nothing to report" while
+        work was stuck.
+        """
+        return await self.call(lambda c: list(c.scalars(
+            select(s.async_jobs.c.conversation_id).where(
+                s.async_jobs.c.archived_at.is_(None),
+                s.async_jobs.c.conversation_id > after if after is not None else true(),
+            ).distinct().order_by(s.async_jobs.c.conversation_id).limit(limit)
+        )), write=False)
+
+    async def list_eligible_for_archive(self, conversation_id: str, *,
+                                        older_than_seconds: float, limit: int = 100) -> list[JSON]:
+        def operation(conn: Connection) -> list[JSON]:
+            return [dict(r) for r in conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.conversation_id == conversation_id,
+                s.async_jobs.c.archived_at.is_(None),
+                s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)),
+                s.async_jobs.c.retrieved_at <= self._now(conn) - older_than_seconds,
+                s.async_jobs.c.transcript_message_id.is_not(None),
+                s.async_jobs.c.archive_revision == s.async_jobs.c.result_revision,
+            ).order_by(s.async_jobs.c.retrieved_at).limit(limit)).mappings()]
+        return await self.call(operation, write=False)
+
     async def retained_job_count(self, conversation_id: str) -> int:
         def operation(conn: Connection) -> int:
             return int(conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                 s.async_jobs.c.conversation_id == conversation_id,
                 s.async_jobs.c.archived_at.is_(None),
+            )) or 0)
+        return await self.call(operation, write=False)
+
+    async def retained_result_bytes(self, conversation_id: str) -> int:
+        """Physical retained payload, including archived rows whose blobs still exist."""
+        def operation(conn: Connection) -> int:
+            return int(conn.scalar(select(func.sum(s.async_jobs.c.result_bytes)).where(
+                s.async_jobs.c.conversation_id == conversation_id,
             )) or 0)
         return await self.call(operation, write=False)
 
@@ -1281,20 +1655,101 @@ class Store:
         def operation(conn: Connection) -> JSON:
             now = self._now(conn)
             cutoff = now - older_than_seconds
-            rows = [dict(r) for r in conn.execute(select(s.async_jobs.c.id).where(
+            rows = [dict(r) for r in conn.execute(select(
+                s.async_jobs.c.id, s.async_jobs.c.conversation_id).where(
                 s.async_jobs.c.archived_at.is_not(None),
                 s.async_jobs.c.archived_at <= cutoff,
+                s.async_jobs.c.archive_revision == s.async_jobs.c.result_revision,
+                s.async_jobs.c.retrieved_revision == s.async_jobs.c.result_revision,
+                s.async_jobs.c.transcript_message_id.is_not(None),
+                # Never purge a job that still owes an unpublished event: the outbox row
+                # is durable intent and the FK would cascade it away with the job.
+                ~select(s.async_job_outbox.c.id).where(
+                    s.async_job_outbox.c.job_id == s.async_jobs.c.id,
+                    s.async_job_outbox.c.published_at.is_(None),
+                ).exists(),
             ).order_by(s.async_jobs.c.archived_at).limit(batch_size)).mappings()]
             if not rows:
-                return {"purged": [], "count": 0}
+                return {"purged": [], "count": 0, "by_conversation": {}}
             ids = [row["id"] for row in rows]
+            by_conversation: dict[str, int] = {}
+            for row in rows:
+                by_conversation[row["conversation_id"]] = \
+                    by_conversation.get(row["conversation_id"], 0) + 1
+            # Never erase an owed event: an unpublished outbox row is durable intent, and
+            # deleting it would lose the observer notification the outcome promised.
             conn.execute(delete(s.async_job_deliveries).where(
                 s.async_job_deliveries.c.job_id.in_(ids)))
             conn.execute(delete(s.async_job_outbox).where(
-                s.async_job_outbox.c.job_id.in_(ids)))
+                s.async_job_outbox.c.job_id.in_(ids),
+                s.async_job_outbox.c.published_at.is_not(None),
+            ))
             conn.execute(delete(s.async_jobs).where(s.async_jobs.c.id.in_(ids)))
-            return {"purged": ids, "count": len(ids)}
+            return {"purged": ids, "count": len(ids), "by_conversation": by_conversation}
         return await self.call(operation)
+
+    # -- outbox ------------------------------------------------------------
+    async def claim_outbox(self, owner: str, *, limit: int = 100) -> list[JSON]:
+        def operation(conn: Connection) -> list[JSON]:
+            now = self._now(conn)
+            rows = [dict(r) for r in conn.execute(select(s.async_job_outbox).where(
+                s.async_job_outbox.c.published_at.is_(None),
+                s.async_job_outbox.c.retry_at <= now,
+            ).order_by(s.async_job_outbox.c.created_at).limit(limit)
+             .with_for_update(skip_locked=True)).mappings()]
+            claimed = []
+            for row in rows:
+                generation = int(row["claim_generation"]) + 1
+                result = conn.execute(update(s.async_job_outbox).where(
+                    s.async_job_outbox.c.id == row["id"],
+                    s.async_job_outbox.c.retry_at <= now,
+                    s.async_job_outbox.c.published_at.is_(None),
+                ).values(owner=owner, claim_generation=generation,
+                         attempts=s.async_job_outbox.c.attempts + 1, retry_at=now + 30))
+                if result.rowcount:
+                    claimed.append({**row, "owner": owner, "claim_generation": generation})
+            return claimed
+        return await self.call(operation)
+
+    async def publish_outbox_event(self, row: JSON) -> Event | None:
+        def operation(conn: Connection) -> Event | None:
+            now = self._now(conn)
+            current = conn.execute(select(s.async_job_outbox).where(
+                s.async_job_outbox.c.id == row["id"],
+                s.async_job_outbox.c.owner == row["owner"],
+                s.async_job_outbox.c.claim_generation == row["claim_generation"],
+                s.async_job_outbox.c.retry_at > now,
+                s.async_job_outbox.c.published_at.is_(None),
+            ).with_for_update()).mappings().first()
+            if not current:
+                return None
+            job = conn.execute(select(s.async_jobs.c.run_id).where(
+                s.async_jobs.c.id == current["job_id"])).first()
+            event = self._event(conn, current["conversation_id"], current["event_kind"],
+                {**current["payload"], "logical_event_id": current["id"]},
+                job[0] if job else None)
+            conn.execute(update(s.async_job_outbox).where(
+                s.async_job_outbox.c.id == current["id"]).values(
+                    event_id=event.id, published_at=now))
+            return event
+        return await self.call(operation)
+
+    async def mark_outbox_published(self, outbox_id: str) -> None:
+        # Compatibility for operational callers: still creates the permanent event.
+        rows = await self.call(lambda conn: [dict(r) for r in conn.execute(
+            select(s.async_job_outbox).where(s.async_job_outbox.c.id == outbox_id)).mappings()], write=False)
+        if rows:
+            await self.publish_outbox_event(rows[0])
+
+    async def retry_outbox(self, row: JSON, error_type: str) -> None:
+        def operation(conn: Connection) -> None:
+            conn.execute(update(s.async_job_outbox).where(
+                s.async_job_outbox.c.id == row["id"],
+                s.async_job_outbox.c.owner == row["owner"],
+                s.async_job_outbox.c.claim_generation == row["claim_generation"],
+                s.async_job_outbox.c.published_at.is_(None),
+            ).values(retry_at=self._now(conn) + min(300, 2 ** min(8, row["attempts"] + 1))))
+        await self.call(operation)
 
     async def job_stats(self, conversation_id: str) -> JSON:
         def operation(conn: Connection) -> JSON:
@@ -1314,7 +1769,6 @@ class Store:
             )) or 0
             bytes_retained = conn.scalar(select(func.sum(s.async_jobs.c.result_bytes)).where(
                 s.async_jobs.c.conversation_id == conversation_id,
-                s.async_jobs.c.archived_at.is_(None),
             )) or 0
             work = conn.execute(select(s.conversation_work.c.updated_at,
                                        s.conversation_work.c.pending_revision,
@@ -1354,30 +1808,162 @@ class Store:
         return await self.call(operation, write=False)
 
     async def claim_next_queued(self, owner: str, ttl: float, *, conversation_id: str | None = None,
-                                deadline: float | None = None) -> JSON | None:
-        """Pick up a registered-but-never-dispatched job (crash recovery)."""
+                                job_id: str | None = None) -> JSON | None:
+        """Pick up a registered-but-never-dispatched job (crash recovery).
+
+        ``job_id`` narrows the claim to the exact record a caller examined, so a
+        recovery sweep cannot silently adopt a different conversation's work.
+        """
         def operation(conn: Connection) -> JSON | None:
             now = self._now(conn)
             query = select(s.async_jobs).where(s.async_jobs.c.state == "queued")
             if conversation_id:
                 query = query.where(s.async_jobs.c.conversation_id == conversation_id)
-            row = conn.execute(query.order_by(s.async_jobs.c.created_at).limit(1)).mappings().first()
+            if job_id:
+                query = query.where(s.async_jobs.c.id == job_id)
+            row = conn.execute(query.order_by(s.async_jobs.c.created_at).limit(1).with_for_update(skip_locked=True)).mappings().first()
             if row is None:
                 return None
-            conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == row["id"]).values(
+            budget = row["timeout_seconds"]
+            changed = conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == row["id"], s.async_jobs.c.state == "queued",
+            ).values(
                 state="running", owner=owner, lease_until=now + ttl, heartbeat_at=now,
                 attempts=s.async_jobs.c.attempts + 1, started_at=now,
+                claim_generation=s.async_jobs.c.claim_generation + 1,
+                deadline_at=(now + float(budget)) if budget else None,
                 state_revision=s.async_jobs.c.state_revision + 1,
             ))
+            if not changed.rowcount:
+                return None
             return dict(conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.id == row["id"])).mappings().one())
         return await self.call(operation)
 
-    async def expired_jobs(self, *, limit: int = 50) -> list[JSON]:
+    async def expired_jobs(self, *, limit: int = 50, conversation_id: str | None = None) -> list[JSON]:
+        """Work whose owner disappeared, plus records that were never dispatched.
+
+        A `queued` row has no lease at all, so a lease-expiry query would never return
+        it and a crash before dispatch would strand it forever.
+        """
         def operation(conn: Connection) -> list[JSON]:
             now = self._now(conn)
             return [dict(r) for r in conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.state.in_(["running", "awaiting_external"]),
-                s.async_jobs.c.lease_until <= now,
-            ).order_by(s.async_jobs.c.lease_until).limit(limit)).mappings()]
+                s.async_jobs.c.conversation_id == conversation_id if conversation_id else true(),
+                or_(
+                    and_(s.async_jobs.c.state.in_(["running", "awaiting_external"]),
+                         s.async_jobs.c.lease_until <= now),
+                    and_(s.async_jobs.c.state == "queued",
+                         ~select(s.leases.c.resource).where(
+                             s.leases.c.resource == "run:" + s.async_jobs.c.conversation_id,
+                             s.leases.c.expires_at > now).exists()),
+                ),
+            ).order_by(s.async_jobs.c.created_at).limit(limit)).mappings()]
         return await self.call(operation, write=False)
+
+
+    async def prepare_model_request(self, lease: Lease, conversation_id: str,
+                                    run_id: str, coverage: list[JSON]) -> str:
+        def operation(conn: Connection) -> str:
+            self._assert_scope(conn, lease, conversation_id)
+            request_id = str(uuid4())
+            conn.execute(insert(s.model_requests).values(
+                id=request_id, conversation_id=conversation_id, run_id=run_id,
+                coverage=coverage, created_at=self._now(conn)))
+            return request_id
+        return await self.call(operation)
+
+    async def materialize_job_archive(self, lease: Lease, conversation_id: str,
+                                      job_id: str) -> int | None:
+        """Retain a complete immutable result without adding it to model context."""
+        def operation(conn: Connection) -> int | None:
+            self._assert_scope(conn, lease, conversation_id)
+            job = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.conversation_id == conversation_id).with_for_update()).mappings().first()
+            if not job or job["state"] not in TERMINAL_JOB_STATES:
+                return None
+            if job["archive_revision"] == job["result_revision"] and job["transcript_message_id"]:
+                return int(job["transcript_message_id"])
+            journal = conn.execute(select(s.tool_executions).where(
+                s.tool_executions.c.key == job["execution_key"],
+                s.tool_executions.c.conversation_id == conversation_id)).mappings().first()
+            if journal is None:
+                return None
+            message = self._append(conn, job["conversation_id"], role="user", run_id=job["run_id"],
+                content=job["result"] or "",
+                raw={"sdk_generated": "background_result_archive", "context_hidden": True,
+                     "job_id": job_id, "revision": job["result_revision"],
+                     "digest": job["result_digest"]})
+            anchor = {"job_id": job_id, "state": job["state"],
+                      "revision": job["result_revision"], "generation": job["claim_generation"],
+                      "digest": job["result_digest"], "message_id": message.id}
+            conn.execute(update(s.tool_executions).where(
+                s.tool_executions.c.key == job["execution_key"]).values(job_anchor=anchor))
+            conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job_id).values(
+                transcript_message_id=message.id, archive_revision=job["result_revision"]))
+            return message.id
+        return await self.call(operation)
+
+    async def historical_job(self, conversation_id: str, job_id: str) -> JSON | None:
+        def operation(conn: Connection) -> JSON | None:
+            row = conn.execute(select(s.tool_executions.c.job_anchor).where(
+                s.tool_executions.c.conversation_id == conversation_id,
+                s.tool_executions.c.job_anchor["job_id"].as_string() == job_id)).first()
+            if not row:
+                return None
+            return {**row[0], "expired": True, "history_message_id": row[0]["message_id"]}
+        return await self.call(operation, write=False)
+
+    async def commit_background_reply(self, lease: Lease, job: JSON, envelope: JSON) -> None:
+        """Commit ordered response and dependency before dispatch or handoff."""
+        def operation(conn: Connection) -> None:
+            self._assert_scope(conn, lease, job["conversation_id"])
+            tool = conn.execute(select(s.tool_executions).where(
+                s.tool_executions.c.key == job["execution_key"])).mappings().one()
+            if tool["status"] == "completed":
+                return
+            earlier = conn.scalar(select(func.count()).select_from(s.tool_executions).where(
+                s.tool_executions.c.run_id == job["run_id"],
+                s.tool_executions.c.status != "completed",
+                or_(s.tool_executions.c.assistant_message_id < tool["assistant_message_id"],
+                    and_(s.tool_executions.c.assistant_message_id == tool["assistant_message_id"],
+                         s.tool_executions.c.ordinal < tool["ordinal"]))))
+            if earlier:
+                raise ProtocolError("Resolve tool executions in original order")
+            message = self._append(conn, job["conversation_id"], role="tool",
+                content=json_text(envelope), tool_call_id=tool["call_id"], name=tool["name"],
+                raw={"is_error": False}, run_id=job["run_id"])
+            conn.execute(update(s.tool_executions).where(
+                s.tool_executions.c.key == tool["key"]).values(
+                    status="completed", result_message_id=message.id))
+            state = conn.execute(select(s.run_async_state).where(
+                s.run_async_state.c.run_id == job["run_id"])).mappings().first()
+            required = list(state["required_jobs"] if state else [])
+            if job["id"] not in required:
+                required.append(job["id"])
+            if state:
+                conn.execute(update(s.run_async_state).where(
+                    s.run_async_state.c.run_id == job["run_id"]).values(required_jobs=required))
+            else:
+                now = self._now(conn)
+                conn.execute(insert(s.run_async_state).values(run_id=job["run_id"],
+                    required_jobs=required, created_at=now, updated_at=now))
+        await self.call(operation)
+
+
+    async def reclaim_remote_job(self, examined: JSON, owner: str, ttl: float) -> JSON | None:
+        """Reattach only to the exact expired attempt, without restarting its effect."""
+        def operation(conn: Connection) -> JSON | None:
+            now = self._now(conn)
+            row = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == examined["id"]).with_for_update()).mappings().first()
+            if not row or row["state"] not in {"running", "awaiting_external"} or row["lease_until"] > now:
+                return None
+            if row["claim_generation"] != examined["claim_generation"] or not row["remote_operation_id"]:
+                return None
+            conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == row["id"]).values(
+                owner=owner, claim_generation=s.async_jobs.c.claim_generation + 1,
+                attempts=s.async_jobs.c.attempts + 1, lease_until=now + ttl, heartbeat_at=now))
+            return dict(conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == row["id"])).mappings().one())
+        return await self.call(operation)

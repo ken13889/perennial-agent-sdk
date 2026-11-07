@@ -7,6 +7,7 @@ import tempfile
 
 from continuum_agent.config import DatabaseConfig
 from continuum_agent.store import Store
+from continuum_agent.types import Completion
 
 
 async def main() -> int:
@@ -21,38 +22,51 @@ async def main() -> int:
     lease = await store.acquire("run:" + conv, 60)
     run = await store.start_run(lease, conv, "do work", "req-1")
 
+    await store.record_completion(lease, conv, run["id"], Completion("", tool_calls=[{
+        "id": "lab-job", "type": "function", "function": {
+            "name": "fetch_report", "arguments": '{"target":"x"}'}}]))
+    execution_key = (await store.pending_tools(run["id"]))[0]["key"]
+
     # --- registration -----------------------------------------------------
     job = await store.register_execution(
-        lease, conv, run_id=run["id"], execution_key="key-1", tool_name="fetch_report",
+        lease, conv, run_id=run["id"], execution_key=execution_key, tool_name="fetch_report",
         arguments={"target": "x"}, requested_mode="background", background_visible=True,
-        deadline_seconds=60,
+        timeout_seconds=60,
     )
     cases.append(("registered queued", job["state"] == "queued"))
+    cases.append(("deadline starts at dispatch", job["deadline_at"] is None))
     cases.append(("background visible", job["background_visible"] is True))
     cases.append(("background reason recorded", job["background_reason"] == "requested"))
 
     again = await store.register_execution(
-        lease, conv, run_id=run["id"], execution_key="key-1", tool_name="fetch_report",
+        lease, conv, run_id=run["id"], execution_key=execution_key, tool_name="fetch_report",
         arguments={"target": "x"}, requested_mode="background", background_visible=True,
     )
     cases.append(("registration is idempotent", again["id"] == job["id"]))
 
     # --- claim / heartbeat / progress -------------------------------------
     claimed = await store.claim_job(job["id"], "worker-a", 30)
+    generation = int(claimed["claim_generation"] or 0)
     cases.append(("claim moves to running", claimed is not None and claimed["state"] == "running"))
     cases.append(("claim records attempt", claimed["attempts"] == 1))
+    cases.append(("claim sets a deadline", claimed["deadline_at"] is not None))
     cases.append(("second claim refused", await store.claim_job(job["id"], "worker-b", 30) is None))
-    cases.append(("heartbeat by owner", await store.job_heartbeat(job["id"], "worker-a", 30)))
+    cases.append(("heartbeat by owner",
+                  await store.job_heartbeat(job["id"], "worker-a", generation, 30)))
     cases.append(("heartbeat by stranger refused",
-                  await store.job_heartbeat(job["id"], "worker-b", 30) is False))
-    revision = await store.report_job_progress(job["id"], "worker-a", message="half", fraction=0.5)
+                  await store.job_heartbeat(job["id"], "worker-b", generation, 30) is False))
+    cases.append(("heartbeat with stale generation refused",
+                  await store.job_heartbeat(job["id"], "worker-a", generation + 5, 30) is False))
+    revision = await store.report_job_progress(job["id"], "worker-a", generation,
+                                              message="half", fraction=0.5)
     cases.append(("progress revision increments", revision == 1))
     cases.append(("progress by stranger ignored",
-                  await store.report_job_progress(job["id"], "worker-b", message="x",
-                                                  fraction=None) == -1))
+                  await store.report_job_progress(job["id"], "worker-b", generation,
+                                                  message="x", fraction=None) == -1))
 
     # --- completion --------------------------------------------------------
-    done = await store.complete_job(job["id"], "worker-a", result="hello", is_error=False)
+    done = await store.complete_job(job["id"], "worker-a", result="hello", is_error=False,
+                                    generation=generation)
     cases.append(("completion terminal", done["state"] == "completed"))
     cases.append(("completion records bytes", done["result_bytes"] == 5))
     cases.append(("completion clears owner", done["owner"] is None))
@@ -89,7 +103,12 @@ async def main() -> int:
         lease, conv, run_id=run["id"], execution_key="key-2", tool_name="fetch_report",
         arguments={}, requested_mode="background", background_visible=True,
     )
+    await store.materialize_job_archive(lease, conv, job["id"])
+    retained_before_archive = (await store.job_stats(conv))["retained_result_bytes"]
     archived = await store.archive_jobs(conv, [job["id"], active_job["id"], "missing"])
+    # Archived operational rows retain their physical bytes until purge.
+    retained_after_archive = (await store.job_stats(conv))["retained_result_bytes"]
+    archive_freed_bytes = retained_before_archive - retained_after_archive
     cases.append(("retrieved job archived", job["id"] in archived["archived"]))
     reasons = {s["job_id"]: s["reason"] for s in archived["skipped"]}
     cases.append(("queued job skipped", reasons.get(active_job["id"]) == "state_queued"))
@@ -139,6 +158,10 @@ async def main() -> int:
         lease, conv, run_id=run["id"], execution_key="key-5", tool_name="fetch_report",
         arguments={}, requested_mode="background", background_visible=True,
     )
+    cases.append(("live registration not adopted",
+                  not any(row["id"] == orphan["id"] for row in
+                          await store.expired_jobs(conversation_id=conv))))
+    await store.release(lease)
     picked = await store.claim_next_queued("recovery", 30, conversation_id=conv)
     cases.append(("never-dispatched job is recoverable",
                   picked is not None and picked["id"] == orphan["id"]))
@@ -155,7 +178,8 @@ async def main() -> int:
     # --- stats -------------------------------------------------------------
     stats = await store.job_stats(conv)
     cases.append(("stats count uncertain", stats["uncertain"] == 1))
-    cases.append(("stats exclude archived bytes", stats["retained_result_bytes"] == 0))
+    # Archived rows remain in the physical budget until purge.
+    cases.append(("stats retain archived bytes until purge", archive_freed_bytes == 0))
 
     await store.release(lease)
     await store.close()

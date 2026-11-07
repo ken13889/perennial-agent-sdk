@@ -12,8 +12,11 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
 
 ## What is implemented
 
-- An autonomous tool-calling loop with exactly `search_history`, `read_history`,
-  `run_command`, and `execute_skill`. External tools are async application callbacks.
+- An autonomous tool-calling loop with four default tools: `search_history`,
+  `read_history`, `run_command`, and `execute_skill`. External execution is supplied
+  by application callbacks. Opt-in supervised execution adds registered tools/skills,
+  agent-selected foreground/background calls, job management, and automatic handoff
+  after a configurable 30 seconds. See [the execution API](docs/api.md#supervised-execution-foreground-and-background).
 - Automatic **pause -> index -> summarize -> commit -> continue** compaction.
   Original system instructions and the latest complete tool round are retained;
   full summarization falls back to upstream-style simplified history.

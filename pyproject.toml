@@ -14,13 +14,14 @@ dependencies = [
   "httpx>=0.28.1,<0.29",
   "pydantic>=2.11,<3",
   "SQLAlchemy>=2.0.40,<2.1",
+  "jsonschema>=4.23,<5",
 ]
 
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2,<4"]
 tokenizer = ["transformers>=4.51,<6"]
 test = ["pytest>=8.3,<10", "pytest-asyncio>=1.0,<2", "pytest-cov>=6,<8", "PyYAML>=6,<7"]
-dev = ["ruff>=0.11,<1", "mypy>=1.15,<2", "build>=1.2,<2"]
+dev = ["ruff>=0.11,<1", "mypy>=1.15,<2", "build>=1.2,<2", "types-jsonschema"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -56,3 +57,7 @@ ignore = ["E501"]
 python_version = "3.12"
 check_untyped_defs = true
 warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = ["transformers", "jsonschema", "jsonschema.*"]
+ignore_missing_imports = true

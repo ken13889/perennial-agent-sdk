@@ -94,18 +94,40 @@ from the transcript. The defaults are deliberately conservative:
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `max_retained_jobs_per_conversation` | 10 000 | admission is refused past this, never silently truncated |
+| `max_retained_result_bytes` | 256 MB | physical payload budget; admission is refused past this |
+| `max_result_bytes` | 1 MB | larger output fails with ResultTooLarge; use a durable manifest |
 | `retrieved_retention_seconds` | 7 d | when a fully read result becomes archivable |
 | `archived_retention_seconds` | 30 d | when an archived record may be purged |
 | `cleanup_batch_size` | 100 | bounded work per sweep |
+| `max_concurrent_resumes` | 4 | wakeups run per-conversation so one slow model call cannot stall the rest |
+| `heartbeat_seconds` | 5 | live job lease renewal and cross-process cancellation polling |
+| `unread_grace_turns` | 2 | reminders allowed before a run pauses with unread results |
 
-Two sweeps run inside a live client (`reconcile_interval_seconds`, default 30 s):
+Operational settings are readable from the environment (`ASYNC_*`) so the CLI and a
+running service agree on retention, budgets, and publish cadence. Anything not listed
+is constructor-only.
+
+Reconciliation and retention use `reconcile_interval_seconds` (default 30 s); outbox publication has its own `outbox_publish_seconds` (default 5 s):
 
 * **reconcile** marks jobs whose owner disappeared as `uncertain`. A job that never
   dispatched can be claimed again; a job that had started is never replayed, because
-  its side effect may already have happened.
-* **retention** archives eligible terminal jobs and purges expired archives. Neither
-  step touches `messages`, summaries, or Qdrant history, so a purged job is still
-  readable through `read_history`.
+  its side effect may already have happened. A sweep only touches the exact claim
+  generation it examined, so it cannot overwrite a job that was legitimately renewed.
+* **retention** archives eligible terminal jobs and purges expired archives. Candidates
+  are selected with an advancing cursor, so a permanently unread prefix cannot starve
+  other conversations. Neither step touches `messages`, summaries, or Qdrant history,
+  so a purged job is still readable through `read_history`.
+* **outbox** publishes committed job events to observers at least once. Purge refuses a
+  row that still owes an unpublished event; a failure backs off with jitter-free
+  exponential delay instead of dropping the event.
+
+A live execution is guarded by its own heartbeat/control task, independent of model
+turns: it renews the lease for the current generation only, observes cancellation
+requests written by another process, and stops writing as soon as ownership is lost.
+
+Shutdown is bounded at every stage. A handler that suppresses cancellation is reported
+as `uncertain` rather than blocking the process, because cancelling an `await` cannot
+stop a Python thread.
 
 Diagnostics use the same code paths as the agent tools:
 
@@ -177,3 +199,17 @@ Python dependency ranges are bounded but this is not a complete transitive lock.
 Generate a deployment lock/image digest under your own dependency-update process,
 then run the test suite. Docker base images use explicit major/minor tags, not
 immutable digests. No claim of offline-reproducible image builds is made.
+
+
+## Upgrading supervised execution to schema v4
+
+Stop older workers, run `python -m continuum_agent.manage migrate`, then restart.
+v3 retrieval/archival flags are cleared conservatively so unsafe old acknowledgement
+cannot authorize purge. Existing transcript history is retained. Previously destroyed
+outputs cannot be restored; reconcile those with the external backend if available.
+
+Full result archives are created under the conversation run lease. Operational purge
+requires the complete archive and published outbox event, and retains the journal
+lookup pointer. `jobs reconcile` reports queued rows as `recoverable`, not as dispatched;
+a live SDK with the matching registry performs the actual recovery. Status includes
+queued/running-only conversations, and scope is applied before reconciliation limits.

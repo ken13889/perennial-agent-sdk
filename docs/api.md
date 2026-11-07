@@ -28,9 +28,11 @@ has a fresh per-invocation step allowance. Operational failures raise typed erro
 and persist the run's state.
 
 A host call made while this instance's own background scheduler is driving the same
-conversation waits for that automatic resume instead of raising. Two *host* calls
-remain mutually exclusive: the second raises `ConversationBusy`, and so does a
-separate process holding the lease.
+conversation waits for that automatic resume instead of raising — but only for
+`resume()`, which is the same request. `run(conversation, new_message)` is a
+*different* request: it raises `ConversationBusy` rather than returning another
+request's result. Two host calls remain mutually exclusive, and so does a separate
+process holding the lease.
 
 Tool callbacks have the signature:
 
@@ -40,11 +42,23 @@ async def callback(arguments: dict, context: ToolContext) -> ToolResult | str | 
 ```
 
 `ToolContext` includes conversation ID, run ID, assistant message ID, tool-call ID,
-and a stable idempotency key. A dict is serialized as JSON; use
-`ToolResult(text, is_error=True)` for a **known, completed** command/skill failure.
-Raise an exception for an unknown outcome; the SDK conservatively marks external
-execution uncertain. Do not hide an unknown remote side effect as a normal error
-result merely to keep the loop running.
+and a stable idempotency key. It is deliberately **plain data**: hosts log and
+serialize it, so nothing live is ever placed inside it.
+
+A callback that wants progress reporting or cancellation observation declares an
+**optional third parameter** and receives the execution controller:
+
+```python
+async def callback(arguments, context, controller) -> ToolResult | str | dict:
+    await controller.report_progress(message="half", fraction=0.5)
+    controller.raise_if_cancelled()
+    ...
+```
+
+A dict is serialized as JSON; use `ToolResult(text, is_error=True)` for a **known,
+completed** command/skill failure. Raise an exception for an unknown outcome; the SDK
+conservatively marks external execution uncertain. Do not hide an unknown remote side
+effect as a normal error result merely to keep the loop running.
 
 ## Model-facing tools
 
@@ -147,42 +161,84 @@ older_than_seconds?)`. Cancel and cleanup can be withheld from the model with
 ### Completion, retrieval, and continuation
 
 A completion commits atomically: outcome, durable outbox event, and a pending-work
-revision. A scheduler then wakes the conversation. If the model produced a final
-answer while required work was still outstanding, that answer is a **draft** and the
-run pauses with `reason="awaiting_background_jobs"`; only that reason is resumed
-automatically, and an automatic resume does not reset the step budget. A resume
-consumes the draft marker and issues a model request, so a host `resume()` always
-gives the model a turn — the draft is never mistaken for the run's final answer.
-Only work that is still in flight (queued, running or `uncertain`) keeps a run
-paused; work that already reached a terminal state does not re-pause it.
+revision. A publisher then delivers the event to observers (at least once), so a crash
+between the outcome commit and the notification cannot lose it.
+
+A scheduler then wakes the conversation. If the model produced a final answer while
+required work was still outstanding, that answer is a **draft** and the run pauses
+with `reason="awaiting_background_jobs"`; only that reason is resumed automatically,
+and an automatic resume does not reset the step budget. A resume consumes the draft
+marker and issues a model request, so a host `resume()` always gives the model a turn
+— the draft is never mistaken for the run's final answer.
+
+Three outcomes are distinguished, because they need different handling:
+
+| Situation | Behaviour |
+| --- | --- |
+| Required work still in flight | pause `awaiting_background_jobs`, auto-resumable |
+| Required work `uncertain` | pause `awaiting_reconciliation`, **never** auto-resumed |
+| Required work finished but not fully retrieved | up to `unread_grace_turns` reminders, then pause `awaiting_result_read` |
 
 Delivery is `automatic` by default: finished outcomes are materialized as one
 SDK-generated `role="user"` data message at a safe inference boundary (never inside
-a tool round). Retrieval is acknowledged only after the durable thing that carried
-the range — a tool reply or a model response — commits, and only for the ranges
-actually supplied.
+a tool round). Model retrieval is acknowledged when the successful response commits
+with the persisted request's final rendered coverage. Creating a tool reply alone
+does not count as consumption. Only ranges actually supplied to that request count. Coverage must be a **contiguous union from offset 0** of the
+current result revision; two disjoint reads are not full retrieval, and a notice or a
+status listing never counts.
 
 | Mode | What the model receives | Counts as retrieval? |
 | --- | --- | --- |
-| `automatic` | the payloads, batched (≤4 jobs, per-job preview bounded) | yes, after the response commits |
+| `automatic` | the payloads, batched (≤4 jobs, per-job preview bounded), **once per revision** | the rendered characters only |
 | `notifications` | a compact "these finished, read them" notice, sent once per result revision | **no** — the model must call `get_background_job` |
 | `manual` | nothing; only get/wait return data | only through that call |
 
 A batch that exceeds four ready jobs is paginated and the message states how many
-were omitted, so a burst of large results cannot overflow the context window.
+were omitted, so a burst of large results cannot overflow the context window. The
+unrendered tail of a previewed result stays unread, so it is never cleanup-eligible
+until it has actually been delivered.
+
+Results within `max_result_bytes` are retained in full. An oversized output produces an
+explicit `ResultTooLarge` contract failure, with honest side-effect certainty; use a
+bounded durable artifact manifest for larger output. Admission reserves running slots
+and output capacity transactionally. It never deletes unread data to make room.
+
+Required results remain blocking in every delivery mode, including manual. A preview
+or availability notice is not consumption of its unread tail. Empty terminal results
+have an explicit zero-length acknowledgement. Host-only consumers may explicitly call
+`acknowledge_job_result` after retrieving the complete result.
+
+### Reading results
+
+`get_background_job(job_id, cursor?, max_chars?)` and the host
+`get_job(conversation_id, job_id, cursor?, max_chars?)` both return bounded pages with
+an opaque `next_cursor`. Cursors are versioned and validated: a malformed or
+cross-result cursor is offset zero, never a crash.
 
 ### Backends that need hard termination
 
 Thread execution supports cooperative cancellation only. An application that must
 actually stop work supplies an `ExecutionAdapter` with `start`/`status`/`cancel` and
-an optional `reconnect`. A terminable adapter confirms `cancelled`; one that cannot
-confirm termination must report `uncertain`, because a local await cancellation is not
-remote termination.
+an optional `reconnect`.
+
+A cancellation is honest only when it is observed:
+
+* `sdk.cancel_job()` / `cancel_background_job` write a durable request **and** call
+  `adapter.cancel(operation)`.
+* The job becomes `cancelled` only after the backend reports termination.
+* An adapter with no `cancel` capability, or one that cannot confirm termination,
+  yields `uncertain` — never a false confirmation that external work stopped.
+* The backend handle is persisted (`remote_operation_id`) before polling, so recovery
+  can reattach instead of guessing.
+
+A backend that finished before the cancellation landed reports its real outcome; the
+cancellation does not rewrite it.
 
 `examples/subprocess_adapter.py` is a complete reference implementation (argv-only,
-no shell, reaps the process tree, `taskkill /T` on Windows / `killpg` elsewhere). It
-lives in `examples/` on purpose: importing `continuum_agent` must never spawn a
-process, and `tests/test_distribution.py` enforces that.
+no shell, drains output concurrently so a chatty child cannot deadlock on its pipe,
+reaps the process tree, `taskkill /T` on Windows / `killpg` elsewhere). It lives in
+`examples/` on purpose: importing `continuum_agent` must never spawn a process, and
+`tests/test_distribution.py` enforces that.
 
 ### Host APIs and states
 
@@ -206,9 +262,12 @@ States: `queued → running → completed | failed | cancelled | uncertain`, plu
 termination is confirmed. `uncertain` means the external effect may have happened: it
 is never cleanup-eligible and is never resumed automatically.
 
-`cleanup` archives a job only when it is terminal, fully retrieved, not awaiting
-cancellation, and not required by a run. Archived jobs disappear from operational
-lists; permanent transcript history is untouched.
+`cleanup` archives only terminal, fully retrieved results with a complete immutable
+transcript copy. That copy is hidden from ordinary model context and remains readable
+through history; its digest/pointer are anchored in the permanent execution journal.
+Purged IDs resolve to an `expired` record with `history_message_id`. Model retrieval
+discharges run dependencies atomically. A completion-won cancellation request does
+not falsely confirm termination or prevent cleanup forever.
 
 ### Schema migration
 
@@ -266,3 +325,23 @@ Event kinds include `run_started_or_resumed`, `model_request`, `model_response`,
 Callbacks are awaited with a timeout. Their errors are logged but do not undo
 committed work. Event rows are authoritative; a process can die between saving an
 event and delivering it to an observer. Poll with a saved cursor for recovery.
+
+
+### Registration and backend capabilities
+
+`ToolSpec.arguments` supports a Pydantic model or a validated object JSON Schema.
+`execution_mode` is reserved, including serialized aliases. Tool/skill time limits
+must be finite. Adapter-only tools use `handler=None`. A registered `version` and
+adapter `name` identify recovery targets; change the version when execution semantics
+change. Missing/mismatched targets remain unstarted rather than being blindly invoked.
+
+`ExecutionAdapter` requires `name`, `start`, and `status`. Optional capability protocols
+`CancellableExecutionAdapter` and `ReconnectableExecutionAdapter` add `cancel` and
+`reconnect`. An expired remote attempt can reattach to its persisted operation ID;
+reconnection never calls `start` again. Reconciliation does not adopt a queued record
+while its originating run lease is live. SDK callbacks can accept an optional third
+controller parameter; `ToolContext` remains plain serializable data.
+
+Shutdown uses a total wait budget. Uncooperative external work may remain uncertain;
+a local timeout does not prove it stopped. A closed store rejects new calls, and
+already-running database transactions are drained before connection disposal.

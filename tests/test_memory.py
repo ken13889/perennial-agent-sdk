@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import update
 
-from continuum_agent import IndexUnavailable, Message, ProtocolError
+from continuum_agent import IndexUnavailable, Message
 from continuum_agent import schema as s
 from continuum_agent.memory import chunk_messages
 from tests.conftest import append_messages
@@ -22,7 +21,7 @@ def test_chunk_overlap_unicode_boundaries_and_channels():
         parts = [c for c in chunks if c.channel == channel]
         assert parts[0].start_char == 0 and parts[-1].end_char == len(original)
         assert all(c.text == original[c.start_char:c.end_char] for c in parts)
-        for left, right in zip(parts, parts[1:]):
+        for left, right in zip(parts, parts[1:], strict=False):
             assert right.start_char <= left.end_char
             assert left.end_char - right.start_char == 20
 

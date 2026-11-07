@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 
 class FrozenConfig(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
 
 class EndpointConfig(FrozenConfig):
@@ -95,7 +95,14 @@ class AsyncToolConfig(FrozenConfig):
     wait_default_seconds: float = Field(default=30, gt=0)
     wait_max_seconds: float = Field(default=60, gt=0)
     result_preview_chars: int = Field(default=12000, ge=256)
+    # The operational copy is authoritative. An oversized result is stored in full and
+    # reported honestly rather than silently replaced, so this bound throttles *growth*
+    # (new work is refused) instead of truncating existing output.
     max_result_bytes: int = Field(default=1_000_000, ge=1024)
+    max_retained_result_bytes: int = Field(default=256_000_000, ge=1024)
+    # A run that finished its answer while required results are still unread gets this
+    # many extra model turns to fetch them before the run pauses explicitly.
+    unread_grace_turns: int = Field(default=2, ge=0, le=10)
     max_progress_bytes: int = Field(default=4096, ge=64)
     max_retained_jobs_per_conversation: int = Field(default=10000, ge=1)
     cleanup_batch_size: int = Field(default=100, ge=1, le=1000)
@@ -103,6 +110,10 @@ class AsyncToolConfig(FrozenConfig):
     archived_retention_seconds: float = Field(default=30 * 86400, ge=0)
     scheduler_poll_seconds: float = Field(default=1, gt=0)
     reconcile_interval_seconds: float = Field(default=30, gt=0)
+    # Wakeups are dispatched per conversation so one blocked model call cannot delay
+    # every other conversation's resume, reconciliation, or retention.
+    max_concurrent_resumes: int = Field(default=4, ge=1, le=64)
+    outbox_publish_seconds: float = Field(default=5, gt=0)
     shutdown_grace_seconds: float = Field(default=10, ge=0)
     expose_job_tools: bool = True
     allow_model_cancel: bool = True
@@ -111,6 +122,8 @@ class AsyncToolConfig(FrozenConfig):
 
     @model_validator(mode="after")
     def validate_async(self) -> AsyncToolConfig:
+        if self.max_result_bytes > self.max_retained_result_bytes:
+            raise ValueError("max_result_bytes cannot exceed max_retained_result_bytes")
         if self.wait_default_seconds > self.wait_max_seconds:
             raise ValueError("wait_default_seconds cannot exceed wait_max_seconds")
         if self.max_running_jobs_per_conversation > self.max_running_jobs:
@@ -136,6 +149,12 @@ class AgentConfig(FrozenConfig):
     compaction_ratio: float = Field(default=0.75, gt=0, lt=1)
     max_steps: int = Field(default=100, ge=1)
     max_tool_calls_per_response: int = Field(default=16, ge=1, le=128)
+    # Consecutive unusable responses (truncated and empty) before pausing for the host.
+    # A reasoning model legitimately returns `length` with no content while it spends its
+    # budget on reasoning, so the bound must be a safety valve rather than a fast path:
+    # a live run paused after only 3, on legitimate traffic. It still stops the pathology
+    # the lab found (518 continuation prompts in one run) because it caps the streak.
+    max_stalled_responses: int = Field(default=8, ge=1, le=100)
     max_tool_context_chars: int = Field(default=12000, ge=128)
     lease_ttl: float = Field(default=90, ge=1)
     tool_timeout_seconds: float = Field(default=300, gt=0)
@@ -232,5 +251,24 @@ class SDKConfig(FrozenConfig):
                 archived_retention_seconds=float(
                     os.getenv("ASYNC_ARCHIVED_RETENTION_SECONDS", str(30 * 86400))),
                 cleanup_batch_size=int(os.getenv("ASYNC_CLEANUP_BATCH_SIZE", "100")),
+                # Operational controls that must match between the CLI and the service.
+                max_queued_jobs=int(os.getenv("ASYNC_MAX_QUEUED_JOBS", "128")),
+                result_preview_chars=int(os.getenv("ASYNC_RESULT_PREVIEW_CHARS", "12000")),
+                max_result_bytes=int(os.getenv("ASYNC_MAX_RESULT_BYTES", "1000000")),
+                max_retained_result_bytes=int(
+                    os.getenv("ASYNC_MAX_RETAINED_RESULT_BYTES", "256000000")),
+                max_retained_jobs_per_conversation=int(
+                    os.getenv("ASYNC_MAX_RETAINED_JOBS", "10000")),
+                unread_grace_turns=int(os.getenv("ASYNC_UNREAD_GRACE_TURNS", "2")),
+                scheduler_poll_seconds=float(os.getenv("ASYNC_SCHEDULER_POLL_SECONDS", "1")),
+                reconcile_interval_seconds=float(
+                    os.getenv("ASYNC_RECONCILE_INTERVAL_SECONDS", "30")),
+                max_concurrent_resumes=int(os.getenv("ASYNC_MAX_CONCURRENT_RESUMES", "4")),
+                heartbeat_seconds=float(os.getenv("ASYNC_HEARTBEAT_SECONDS", "5")),
+                shutdown_grace_seconds=float(os.getenv("ASYNC_SHUTDOWN_GRACE_SECONDS", "10")),
+                expose_job_tools=os.getenv("ASYNC_EXPOSE_JOB_TOOLS", "true").lower() == "true",
+                allow_model_cancel=os.getenv("ASYNC_ALLOW_MODEL_CANCEL", "true").lower() == "true",
+                allow_model_cleanup=(
+                    os.getenv("ASYNC_ALLOW_MODEL_CLEANUP", "true").lower() == "true"),
             ),
         )

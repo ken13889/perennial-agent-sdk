@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 
 import pytest
 from pydantic import ValidationError
@@ -55,10 +54,13 @@ async def test_lease_heartbeat_and_cancellation_releases(store):
     started=asyncio.Event()
     async def work(lease):
         started.set()
-        await asyncio.sleep(.15)
+        # Several renewal intervals, with margin: a tight 0.15/0.09 ratio flaked under
+        # full-suite load, and the assertion this test makes is "renewals keep it alive",
+        # not "the scheduler is precise to 60ms".
+        await asyncio.sleep(.5)
         return lease.fence
     # TTL is intentionally small to prove multiple renewals keep it alive.
-    assert await run_leased(store,"resource",.09,work)==1
+    assert await run_leased(store,"resource",.15,work)==1
     assert (await store.acquire("resource",10)).fence==2
 
 

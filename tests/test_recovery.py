@@ -36,7 +36,7 @@ async def test_async_worker_processes_and_restarts_persisted_jobs(config):
     after.start_workers()
     try:
         async with asyncio.timeout(3):
-            while (await store.memory_stats("c"))["dense_ready"] != 1:
+            while (await store.memory_stats("c"))["dense_ready"] != 1:  # noqa: ASYNC110 -- poll durable state across worker tasks
                 await asyncio.sleep(.01)
     finally:
         await after.close()
@@ -75,7 +75,7 @@ async def test_worker_failure_does_not_kill_background_loop(memory,store,monkeyp
     await memory.archive("c",messages,"r")
     memory.start_workers()
     async with asyncio.timeout(3):
-        while (await store.memory_stats("c"))["dense_ready"]!=1:
+        while (await store.memory_stats("c"))["dense_ready"]!=1:  # noqa: ASYNC110 -- poll durable state across worker tasks
             await asyncio.sleep(.01)
     assert calls>=2
 

@@ -5,11 +5,22 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from continuum_agent import Completion, CompactionError, ContextBudgetExceeded, IndexUnavailable, Message, ProtocolError, ToolResult
+from continuum_agent import (
+    CompactionError,
+    Completion,
+    IndexUnavailable,
+    Message,
+    ProtocolError,
+    ToolResult,
+)
 from continuum_agent import schema as s
 from continuum_agent.compaction import (
-    SUMMARY_PROMPT, Compactor, append_transcript_hint, extract_summary, render_context,
-    select_boundary, validate_tool_pairs,
+    SUMMARY_PROMPT,
+    Compactor,
+    extract_summary,
+    render_context,
+    select_boundary,
+    validate_tool_pairs,
 )
 from continuum_agent.events import EventBus
 from tests.helpers import SUMMARY, ScriptedModel, TestCounter, call, tool_completion

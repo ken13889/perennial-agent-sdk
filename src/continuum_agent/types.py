@@ -258,6 +258,11 @@ class ExecutionAdapter(Protocol):
 
     async def status(self, operation: RemoteOperation) -> AdapterStatus: ...
 
+
+
+class CancellableExecutionAdapter(ExecutionAdapter, Protocol):
     async def cancel(self, operation: RemoteOperation) -> AdapterStatus | None: ...
 
+
+class ReconnectableExecutionAdapter(ExecutionAdapter, Protocol):
     async def reconnect(self, operation: RemoteOperation) -> RemoteOperation | None: ...

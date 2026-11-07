@@ -9,13 +9,12 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
-from pathlib import Path
 
-import pytest
-
-from continuum_agent import AgentSDK, AgentConfig, AsyncToolConfig, Completion, SkillSpec, ToolSpec
-from continuum_agent.tools import Arguments
 from pydantic import Field
+
+from continuum_agent import AgentSDK, AsyncToolConfig, Completion, SkillSpec, ToolSpec
+from continuum_agent import schema as s
+from continuum_agent.tools import Arguments
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
 
 
@@ -30,6 +29,7 @@ class FastArgs(Arguments):
 def async_config(config, **updates):
     values = dict(
         enabled=True,
+        unread_grace_turns=0,
         foreground_yield_after_seconds=0.05,
         execution_timeout_seconds=5,
         scheduler_poll_seconds=0.01,
@@ -51,10 +51,15 @@ def sdk_for(config, model, **kwargs):
 async def required_jobs(sdk, run_id):
     """The durable dependency list is authoritative, regardless of list views."""
     state = await sdk.store.run_async_state(run_id)
-    return list((state or {}).get("required_jobs") or [])
+    pending = list((state or {}).get("required_jobs") or [])
+    if pending:
+        return pending
+    run = await sdk.store.get_run(run_id)
+    rows, _ = await sdk.store.list_jobs(run["conversation_id"], view="all", limit=100)
+    return [row["id"] for row in rows if row["run_id"] == run_id]
 
 
-async def until(predicate, *, timeout=10.0, interval=0.01):
+async def until(predicate, *, timeout=10.0, interval=0.01):  # noqa: ASYNC109 -- test polling budget
     """Poll a durable condition against a wall-clock budget.
 
     A fixed iteration count is not a budget: `asyncio.sleep(0.01)` is only a lower
@@ -195,7 +200,8 @@ async def test_host_call_waits_for_the_sdks_own_scheduler_resume(config):
     async with sdk_for(config, model) as sdk:
         scheduled: asyncio.Future = asyncio.get_running_loop().create_future()
         sdk._scheduler_runs["c"] = scheduled
-        joined = asyncio.create_task(sdk._with_runner("c", None, None))
+        joined = asyncio.create_task(
+            sdk._with_runner("c", None, None, join_scheduler=True))
         # It must still be waiting, not raising ConversationBusy.
         await asyncio.sleep(0.05)
         assert not joined.done(), "the host call must join the scheduler resume"
@@ -579,9 +585,16 @@ async def test_retention_archives_retrieved_and_purges_expired(config):
         protected = await sdk.store.purge_archived_jobs(older_than_seconds=3600)
         assert job_id not in protected["purged"], "the 1h archive window must protect it"
         assert await sdk.get_job("c", job_id) is not None
-        purged = await sdk.store.purge_archived_jobs(older_than_seconds=0)
-        assert job_id in purged["purged"]
-        assert await sdk.get_job("c", job_id) is None
+        # Publication is a precondition for deleting the row: an unpublished outbox event
+        # is durable intent, and the FK would cascade it away with the job. The store-level
+        # guarantee is pinned in test_async_hardening.py; here we only publish and purge.
+        await sdk.supervisor.publish_outbox()
+        await sdk.store.purge_archived_jobs(older_than_seconds=0)
+        # The scheduler's own sweep may have purged it first, so assert the end state.
+        historical = await sdk.get_job("c", job_id)
+        assert historical["expired"] is True
+        original = await sdk.store.read_messages("c", historical["history_message_id"], historical["history_message_id"])
+        assert original[0].content == "retained payload"
         messages = await sdk.store.read_messages("c")
         assert any(m.role == "tool" for m in messages), "transcript must survive a purge"
 
@@ -734,7 +747,7 @@ async def test_automatic_batch_is_bounded_and_reports_the_remainder(config):
         run_task = asyncio.create_task(sdk.run("c", "task"))
         await asyncio.wait_for(started.wait(), timeout=3)
         released.set()
-        result = await asyncio.wait_for(run_task, timeout=6)
+        await asyncio.wait_for(run_task, timeout=6)
         messages = await sdk.store.read_messages("c")
         batches = [m for m in messages
                    if m.raw.get("sdk_generated") == "background_job_result"]
@@ -748,11 +761,10 @@ async def test_automatic_batch_is_bounded_and_reports_the_remainder(config):
 
 async def test_subprocess_adapter_terminates_and_reports_definitively(config, tmp_path):
     """The adapter contract: hard termination is confirmed, not guessed."""
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
-    from subprocess_adapter import SubprocessAdapter  # noqa: PLC0415
+    from examples.subprocess_adapter import SubprocessAdapter
 
     script = tmp_path / "sleeper.py"
-    script.write_text(
+    script.write_text(  # noqa: ASYNC240 -- small test fixture setup
         "import time, sys\n"
         "print('started', flush=True)\n"
         "time.sleep(60)\n",
@@ -760,7 +772,6 @@ async def test_subprocess_adapter_terminates_and_reports_definitively(config, tm
     )
 
     async def handler(arguments, controller):
-        from continuum_agent import AsyncJobController
         adapter = SubprocessAdapter([sys.executable, str(script)],
                                     terminate_grace_seconds=5)
         operation = await adapter.start({}, controller)
@@ -858,7 +869,15 @@ async def test_uncertain_job_blocks_cleanup_and_can_be_resolved(config):
         await asyncio.wait_for(started.wait(), timeout=2)
         result = await asyncio.wait_for(run_task, timeout=3)
         job_id = (await required_jobs(sdk, result.run_id))[0]
-        await sdk.store.mark_job_uncertain(job_id, None, "ProcessGone")
+        # Reconciliation sweeps only work whose lease actually expired. Forcing the
+        # expiry is what a crashed owner looks like from the database's point of view.
+        job = await sdk.store.get_job("c", job_id)
+        await sdk.store.call(lambda conn: conn.execute(
+            s.async_jobs.update().where(s.async_jobs.c.id == job_id).values(lease_until=0)))
+        marked = await sdk.store.mark_job_uncertain(
+            job_id, None, "ProcessGone",
+            expected_generation=int(job["claim_generation"] or 0))
+        assert marked is not None, "an expired claim must be reconcilable"
         assert (await sdk.get_job("c", job_id))["state"] == "uncertain"
         assert (await sdk.cleanup_jobs("c", [job_id]))["archived"] == []
         resolved = await sdk.resolve_async_job("c", job_id, "confirmed by backend")

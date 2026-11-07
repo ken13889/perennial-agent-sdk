@@ -14,7 +14,7 @@ from .events import EventBus
 from .leases import run_leased
 from .qdrant import HistoryIndex
 from .store import Store
-from .types import Chunk, Embedder, JSON, Lease, Message, json_text
+from .types import JSON, Chunk, Embedder, Lease, Message, json_text
 
 logger = logging.getLogger("continuum_agent")
 
@@ -116,9 +116,9 @@ class Memory:
             await self.index.delete(conversation_id, batch)
             await self.store.purge_evicted(lease, batch)
         for offset in range(0, len(pending), 64):
-            batch = pending[offset:offset + 64]
-            await self.index.upsert_lexical(conversation_id, batch)
-            await self.store.mark_lexical_ready(lease, [row["id"] for row in batch])
+            chunk_batch = pending[offset:offset + 64]
+            await self.index.upsert_lexical(conversation_id, chunk_batch)
+            await self.store.mark_lexical_ready(lease, [row["id"] for row in chunk_batch])
 
     async def reconcile(self, conversation_id: str) -> JSON:
         """Repair retained-index drift after an outage/restore; never touches the transcript."""

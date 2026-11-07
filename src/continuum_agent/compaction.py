@@ -12,7 +12,7 @@ from .events import EventBus
 from .memory import Memory
 from .store import Store
 from .tools import TOOL_SCHEMAS
-from .types import ChatModel, JSON, Lease, Message, TokenCounter, json_text
+from .types import JSON, ChatModel, Lease, Message, TokenCounter
 
 SUMMARY_PROMPT = files("continuum_agent").joinpath("prompts/vscode_summary.txt").read_text(encoding="utf-8")
 SECTIONS = (
@@ -120,7 +120,7 @@ def render_context(system_prompt: str, summary: str | None, messages: list[Messa
         # Upstream renders the handoff as a user/history message, not system policy.
         result.append({"role": "user", "content": "<conversation-summary>\n" + summary + "\n</conversation-summary>"})
     result.extend(message.wire(max_tool_chars=config.max_tool_context_chars,
-                               reasoning_field=config.replay_reasoning_field) for message in messages)
+                               reasoning_field=config.replay_reasoning_field) for message in messages if not message.raw.get("context_hidden"))
     return result
 
 

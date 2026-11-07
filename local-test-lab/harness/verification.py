@@ -6,6 +6,7 @@ reported without failing the lab.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from collections import Counter
@@ -47,15 +48,39 @@ MATERIALIZED_KINDS = ("background_job_result", "background_job_notice")
 
 async def _delivery_accounting(store: Any, conversation_id: str,
                                messages: list[Any]) -> tuple[int, int]:
-    """Count SDK data messages that have at least one delivery row, and how many exist."""
+    """Verify live delivery accounting and permanent archives after purge."""
     materialized = [m for m in messages if m.raw.get("sdk_generated") in MATERIALIZED_KINDS]
     if not materialized:
         return 0, 0
-    ids = {m.id for m in materialized}
     rows = await _rows(store, s.async_job_deliveries,
                        s.async_job_deliveries.c.conversation_id == conversation_id)
-    accounted = {row["message_id"] for row in rows if row["message_id"] in ids}
-    return len(accounted), len(materialized)
+    live_jobs = {row["id"] for row in await _rows(
+        store, s.async_jobs, s.async_jobs.c.conversation_id == conversation_id)}
+    accounted = {row["message_id"] for row in rows if row["message_id"] is not None}
+    verifiable = 0
+    matched = 0
+    for message in materialized:
+        job_ids = message.raw.get("job_ids") or []
+        verifiable += 1
+        purged = [job_id for job_id in job_ids if job_id not in live_jobs]
+        archives_valid = True
+        for job_id in purged:
+            anchor = await store.historical_job(conversation_id, job_id)
+            if not anchor:
+                archives_valid = False
+                break
+            archive = await store.read_messages(conversation_id,
+                anchor["history_message_id"], anchor["history_message_id"])
+            if (len(archive) != 1
+                    or archive[0].raw.get("job_id") != job_id
+                    or archive[0].raw.get("revision") != anchor["revision"]
+                    or hashlib.sha256(archive[0].content.encode()).hexdigest() != anchor["digest"]):
+                archives_valid = False
+                break
+        has_live_jobs = any(job_id in live_jobs for job_id in job_ids)
+        if archives_valid and (not has_live_jobs and bool(purged) or message.id in accounted):
+            matched += 1
+    return matched, verifiable
 
 
 def _pair_error(messages: list[Any]) -> str | None:
@@ -173,6 +198,17 @@ async def build_report(
             task_complete_seen or cancelled
         )
         stop_detail = f"mode=task_complete accepted={task_complete_seen}"
+        # A model that keeps returning an unusable response now pauses with an explicit
+        # `model_stalled` reason instead of being prompted forever. That is the SDK
+        # behaving correctly, so it must not be reported as a lifecycle defect — the
+        # task still failed, and `task_ok` stays false because no completion was claimed.
+        if stop_reason == "model_stalled":
+            stop_ok = conversation["status"] == "paused"
+            stop_detail = (
+                "mode=task_complete: the run paused at `model_stalled` after repeated "
+                "unusable model responses; the SDK bounded the loop instead of prompting "
+                "forever"
+            )
     _check(
         checks,
         "stop_condition",

@@ -6,6 +6,7 @@ import json
 import logging
 import signal
 import sys
+from typing import Any
 
 from sqlalchemy.exc import OperationalError
 
@@ -43,37 +44,67 @@ async def jobs_command(config: SDKConfig, arguments: list[str]) -> dict[str, obj
     store = Store(config.database)
     try:
         await store.check_schema()
+        async def inventory():
+            found = []
+            after = None
+            while True:
+                page = await store.conversations_with_work(limit=500, after=after)
+                found.extend(page)
+                if len(page) < 500:
+                    return found
+                after = page[-1]
         if subcommand == "status":
-            targets = [conversation] if conversation else await store.conversations_with_terminal_jobs(limit=500)
+            targets = [conversation] if conversation else await inventory()
             report: dict[str, object] = {}
             for target in targets:
                 report[target] = await store.job_stats(target)
             return {"command": "jobs status", "conversations": report}
 
         if subcommand == "reconcile":
-            expired = await store.expired_jobs(limit=config.async_tools.cleanup_batch_size)
-            outcome = {"examined": len(expired), "uncertain": [], "recovered": []}
+            expired = await store.expired_jobs(limit=config.async_tools.cleanup_batch_size,
+                                               conversation_id=conversation)
+            if conversation:
+                # Scope before mutating: an operator targeting one conversation must not
+                # change another conversation's job state.
+                expired = [job for job in expired if job["conversation_id"] == conversation]
+            outcome: dict[str, Any] = {"examined": len(expired), "uncertain": [], "recovered": [], "recoverable": []}
             for job in expired:
-                if job["started_at"] is None and job["attempts"] == 0:
-                    outcome["recovered"].append(job["id"])
+                if job["started_at"] is None and int(job["attempts"] or 0) == 0:
+                    outcome["recoverable"].append(job["id"])
                     continue
                 # A started attempt may have had side effects; it is never replayed.
                 if dry_run:
                     outcome["uncertain"].append(job["id"])
-                elif await store.mark_job_uncertain(job["id"], None, "OwnerLost"):
+                elif await store.mark_job_uncertain(
+                    job["id"], None, "OwnerLost",
+                    expected_generation=int(job["claim_generation"] or 0),
+                ):
                     outcome["uncertain"].append(job["id"])
             return {"command": "jobs reconcile", "dry_run": dry_run, **outcome}
 
-        targets = [conversation] if conversation else await store.conversations_with_terminal_jobs(limit=500)
+        targets = [conversation] if conversation else await inventory()
         archived: list[str] = []
         skipped: list[dict[str, object]] = []
         for target in targets:
             if dry_run:
-                rows, _ = await store.list_jobs(target, view="terminal", limit=100)
+                # Apply the *real* retention cutoff so a dry run predicts the actual
+                # candidates instead of listing everything terminal.
+                cutoff = await store.call(
+                    lambda conn: store._now(conn) - config.async_tools.retrieved_retention_seconds,
+                    write=False)
+                rows = await store.list_eligible_for_archive(
+                    target,
+                    older_than_seconds=config.async_tools.retrieved_retention_seconds,
+                    limit=config.async_tools.cleanup_batch_size)
                 for job in rows:
                     reason = store._archive_blocker(job)
+                    if reason is None:
+                        retrieved = job["retrieved_at"]
+                        if retrieved is None or float(retrieved) > float(cutoff):
+                            reason = "retention_window"
                     if reason:
-                        skipped.append({"job_id": job["id"], "conversation_id": target, "reason": reason})
+                        skipped.append({"job_id": job["id"], "conversation_id": target,
+                                        "reason": reason})
                     else:
                         archived.append(job["id"])
                 continue

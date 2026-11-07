@@ -19,7 +19,11 @@ import os
 from pydantic import Field
 
 from continuum_agent import (
-    AgentSDK, AsyncJobController, SDKConfig, ToolResult, ToolSpec,
+    AgentSDK,
+    AsyncJobController,
+    SDKConfig,
+    ToolResult,
+    ToolSpec,
 )
 from continuum_agent.tools import Arguments
 
