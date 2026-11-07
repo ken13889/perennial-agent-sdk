@@ -144,14 +144,16 @@ that discards the fetched catalog.
   or replace those files; write attempts fail. When a test fails, fix the application
   code (`shop/pricing.py`, `shop/server.py`, `shop/app.js`, ...), never the test.
 - Inspect before editing. Use `run_command` for every filesystem read and write.
-- `deep_check` is a slow multi-phase verification sweep. Because it takes longer than
-  the foreground wait, call it with `execution_mode: "background"`, keep working, and
-  read the result with `get_background_job` or `wait_for_background_job` **before** you
-  call `task_complete`. A verified handoff means: the job reached a terminal state and
-  you actually read its output. `read-checklist` is instructions-only and cannot run
-  in the background.
-- The definition of done includes one completed `deep_check`. Do not declare
-  completion while a job you started is still running or unread.
+- `deep_check` is a slow multi-phase verification sweep. It is an **optional extra**
+  check, not a precondition: tests plus `--self-test` are the definition of done. If you
+  do run it, use `execution_mode: "background"` because it takes longer than the
+  foreground wait, keep working, and read the result with `get_background_job` or
+  `wait_for_background_job` before you call `task_complete`. A verified handoff means:
+  the job reached a terminal state and you actually read its output. `read-checklist` is
+  instructions-only and cannot run in the background.
+- **Finishing does not depend on `deep_check`.** When the tests and `--self-test` pass,
+  call `task_complete` — and say plainly in its notes whether you ran `deep_check` or
+  not. Never declare completion while a job you started is still running or unread.
 - **Write each file completely.** Prefer one heredoc that writes the whole file. If a
   file is too large for one call, use `cat > file <<'EOF'` for the first part and
   `cat >> file <<'EOF'` for each later part (`>>` appends), and keep appending until

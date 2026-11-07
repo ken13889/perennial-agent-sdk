@@ -460,53 +460,126 @@ async def test_uncertain_outcome_is_notified_once_and_pauses_for_the_host(config
         result = await sdk.run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         assert await until(state_is(sdk, job_id, "uncertain"))
-        # Let the scheduler have several chances to loop.
-        await asyncio.sleep(0.4)
+
+        async def settled() -> bool:
+            # "Settled" means the wakeup was retired, not merely that it is not due yet:
+            # a deferred retry is absent from the due list while still being owed.
+            current = await sdk.store.conversation("c")
+            work = await sdk.store.pending_work("c")
+            retired = (work is None
+                       or int(work["pending_revision"]) <= int(work["handled_revision"]))
+            return current["status"] == "paused" and retired
+
+        assert await until(settled, timeout=20), (
+            "uncertain work must settle rather than stay auto-resumable")
         messages = await sdk.store.read_messages("c")
-        uncertainty_messages = [m for m in messages
-                                if m.raw.get("sdk_generated") == "background_job_result"]
-        assert len(uncertainty_messages) <= 1, (
-            "an uncertain outcome must be announced once, not every boundary")
+        announcements = [
+            m for m in messages
+            if m.raw.get("sdk_generated") == "background_job_result"
+            and job_id in (m.raw.get("job_ids") or [])
+        ]
+        assert len(announcements) == 1, (
+            f"an uncertain outcome must be announced exactly once, got {len(announcements)}")
         conversation = await sdk.store.conversation("c")
-        state = await sdk.store.run_async_state(conversation["active_run_id"]) \
-            if conversation["active_run_id"] else None
-        if state is not None:
-            assert state["waiting_reason"] != "awaiting_background_jobs", (
-                "uncertain work must not be auto-resumable")
+        assert conversation["status"] == "paused"
 
 
-async def test_consecutive_unusable_responses_pause_instead_of_looping(config):
+@pytest.mark.parametrize("finish_reason,expected,usage", [
+    ("length", "output_budget_exhausted", {"completion_tokens": 4096}),
+    ("length", "model_stalled", None),
+    ("stop", "model_stalled", None),
+])
+async def test_consecutive_unusable_responses_pause_instead_of_looping(
+        config, finish_reason, expected, usage):
     """A looping model must not be prompted forever.
 
-    The live lab produced 518 continuation prompts in one run: every unusable response
-    appended a reminder and asked again. Bounded progress means pausing with a reason.
+    Three shapes matter and they need different handling. A truncated response that
+    *reports* spending its output budget means the budget is too small. An empty `length`
+    with no reported usage is what a front end returns when it answers on the model's
+    behalf (the lab gateway does exactly this), and an empty `stop` is a hosted-endpoint
+    glitch. The live lab produced 518 continuation prompts from a looping model, and a
+    single empty `stop` killed a 30-step build before these were bounded. None may fail
+    the run outright, none may loop without a bound, and the reason must name the cause: a
+    host that retries `model_stalled` when the budget is the problem burns the same
+    generations again, while stopping early on a synthetic continuation aborts healthy
+    work.
     """
-    truncated = [Completion("", finish_reason="length") for _ in range(10)]
-    model = ScriptedModel(truncated)
+    unusable = [Completion("", finish_reason=finish_reason, usage=usage) for _ in range(10)]
+    model = ScriptedModel(unusable)
     tuned = config.model_copy(update={
-        "agent": config.agent.model_copy(update={"max_stalled_responses": 2})})
+        "agent": config.agent.model_copy(update={"max_stalled_responses": 2,
+                                                 "max_truncated_responses": 2})})
     async with sdk_for(tuned, model) as sdk:
         # A distinct conversation: the system prompt is a function of the enabled tool
         # surface, so reusing another test's id would be rejected by design.
-        result = await sdk.run("stalled", "task")
+        result = await sdk.run(f"stalled-{finish_reason}-{expected}", "task")
     assert result.status == "paused"
-    assert result.reason == "model_stalled", (
-        f"a looping model must pause with an explicit reason, got {result.reason!r}")
+    assert result.reason == expected, (
+        f"a looping model must pause with the cause, got {result.reason!r}")
+
+
+async def test_truncation_streak_is_bounded_tighter_than_empty_responses(config):
+    """A truncation that spent the budget costs a full generation, so its bound bites first.
+
+    The live variant run produced eight consecutive 8192-token generations that emitted
+    nothing before the generic bound fired. The default truncation bound is deliberately
+    lower than the empty-response bound, and the reminder must name the output limit
+    instead of suggesting an unspecified "different action".
+    """
+    spent = {"completion_tokens": config.agent.max_output_tokens}
+    model = ScriptedModel([Completion("", finish_reason="length", usage=spent)
+                           for _ in range(10)])
+    async with sdk_for(config, model) as sdk:
+        result = await sdk.run("truncated-bound", "task")
+        assert result.reason == "output_budget_exhausted"
+        assert len(model.calls) == config.agent.max_truncated_responses, (
+            f"expected {config.agent.max_truncated_responses} attempts, got {len(model.calls)}")
+        assert (config.agent.max_truncated_responses
+                < config.agent.max_stalled_responses), "the truncation bound must be tighter"
+        messages = await sdk.store.read_messages("truncated-bound")
+    reminders = [m for m in messages
+                 if m.raw.get("sdk_generated") == "truncated_response_continuation"]
+    assert reminders, "a truncation stall must be told the output limit was hit"
+    assert "output limit" in reminders[0].content
+
+
+async def test_unreported_output_usage_is_not_called_a_truncation(config):
+    """A `length` turn with no reported usage must not be diagnosed as truncation.
+
+    This is the exact shape a lab gateway returns for a synthetic continuation: empty
+    content, `finish_reason="length"`, usage zeros. Counting it as budget exhaustion
+    stopped a healthy run after three nudges — the expensive direction of this guess.
+    """
+    model = ScriptedModel([Completion("", finish_reason="length") for _ in range(10)])
+    async with sdk_for(config, model) as sdk:
+        result = await sdk.run("unknown-usage", "task")
+        assert result.reason == "model_stalled"
+        assert len(model.calls) == config.agent.max_stalled_responses
+        messages = await sdk.store.read_messages("unknown-usage")
+    kinds = {m.raw.get("sdk_generated") for m in messages}
+    assert "truncated_response_continuation" not in kinds
 
 
 # -- F17: an automatic resume revalidates under the lease --------------------- #
-async def test_automatic_resume_refuses_a_run_paused_for_another_reason(config):
+@pytest.mark.parametrize("pause_reason", ["step_limit", "awaiting_reconciliation",
+                                          "awaiting_result_read"])
+async def test_automatic_resume_refuses_a_run_paused_for_another_reason(config, pause_reason):
+    """Only a background wait is auto-resumable.
+
+    A step limit, an unknown external outcome, and unread required results all need the
+    host: auto-resuming would reset the budget, retry an unknown side effect, or keep
+    prompting past work the model already ignored.
+    """
     model = ScriptedModel([])
     async with sdk_for(async_config(config), model) as sdk:
         await sdk.store.create_conversation("c", sdk._system_prompt())
         lease = await sdk.store.acquire("run:c", 30)
         run = await sdk.store.start_run(lease, "c", "task", "req-1")
-        await sdk.store.set_run_waiting(lease, run["id"], reason="step_limit",
+        await sdk.store.set_run_waiting(lease, run["id"], reason=pause_reason,
                                         required_jobs=[])
-        await sdk.store.set_run_status(lease, run["id"], "paused", reason="step_limit")
+        await sdk.store.set_run_status(lease, run["id"], "paused", reason=pause_reason)
         await sdk.store.release(lease)
-        # A wakeup that arrives after the run changed reason must not resume it: the
-        # step budget was exhausted, and an automatic resume would reset it.
+        # A wakeup that arrives after the run changed reason must not resume it.
         result = await sdk._with_runner("c", None, None, automatic=True)
         assert result.status == "paused"
         assert result.reason in {"not_resumable", "not_paused"}

@@ -495,6 +495,82 @@ observable at all.
 Both were only visible in a live run with a real model: one needed an application that
 serializes the context, the other needed a model that repeats itself.
 
+### The history-search variant (`--no-history-search`)
+
+`LAB_HISTORY_SEARCH=false` (or `live.py up --no-history-search`) runs the same shop
+task with the per-conversation retrieval opt-out: no chunking, no BM25, no embedding
+jobs, and `search_history`/`read_history` absent from the model's surface. Running it
+exposed two defects that the always-on configuration could not:
+
+32. **One empty `stop` response destroyed a 30-step run.** A hosted endpoint
+    occasionally returns `finish_reason="stop"` with no content and no tool calls. That
+    was treated as a protocol violation and failed the whole run. It is now
+    bounded-retried like a truncated response, and only repeated unusable responses
+    pause the run (`model_stalled`).
+33. **A deferred wakeup could be stranded for a full lease.** `defer_work` bundled
+    "release the claim" and "set a retry delay" into one conditional update. When a
+    newer revision arrived the predicate failed and *neither* happened, so the row
+    stayed claimed for the whole lease — up to a minute of apparent lost wakeup. The
+    claim is now always released; only the delay is generation-guarded.
+
+The variant's own verification is the absence of work: `no_history_index_built`,
+`no_embedding_jobs`, and `history_tools_absent` are `required`, so a run that quietly
+indexed anyway would fail rather than pass.
+
+34. **An empty `length` turn was diagnosed as truncation when it was not.** The gateway
+    answers on the model's behalf when the model emits no tool call: it returns
+    `content=""`, `finish_reason="length"`, usage zeros, and relies on the SDK's
+    continuation path. The SDK counted those as truncated responses, so a *healthy* run
+    paused after three nudges with `output_budget_exhausted`. The two shapes are now
+    separated by evidence: only an endpoint that *reports* spending the budget
+    (`completion_tokens` at `max_output_tokens`) counts as output-budget exhaustion and
+    uses the tighter bound; an unreported empty `length` stays on the generic
+    `model_stalled` path. Tests cover both, plus the lab-side fix below.
+35. **The loop guard manufactured the stall it was meant to prevent.** It refused the
+    model's third `wc -l shop/*.py ...`, redirected it into a directive it never
+    followed, and the model then returned empty `stop` turns until the SDK paused.
+    Repeating a read is harmless and is how a model re-checks its own edit, so
+    read-only inspection rounds (`wc/ls/find/grep/head/tail/cat/sed/…` with no output
+    redirect) are never refused and get exactly one redirect if the streak is long. The
+    counter `inspection_loops_broken` makes those redirects visible.
+36. **The task text and the grader disagreed, so an honest model refused to finish.** Run
+    `20261107-211353-128e` built the whole shop, passed 17/17 tests and `--self-test`,
+    then answered "I still need to complete the required `deep_check` before I can
+    declare the task finished" **forty times** without ever calling a tool. `TASK.md`
+    called one completed `deep_check` part of the definition of done; the verification
+    treats it as optional. The model behaved correctly and the run failed anyway. The
+    task text now says plainly that `deep_check` is an optional extra and that finishing
+    depends on the tests plus `--self-test` — and that the completion notes must state
+    whether it was run.
+37. **A green suite with a narrating model got "run the tests" nudges.** The
+    green-suite push toward `task_complete` only existed on the tool-call path, so a
+    model that stopped calling tools while every test passed was nudged back into the
+    loop it was stuck in. That path now receives a completion directive, bounded by
+    `completion_prompt_turns` because it does not consume the `nudges` budget.
+38. **`jobs cleanup --dry-run` hid the rows an operator most needs named.** The dry run
+    asked for "eligible" rows and then explained why each was blocked, but the query
+    itself required `retrieved_at <= cutoff`, and that comparison is false for NULL. A
+    job that had never been retrieved produced `{"archived": [], "skipped": []}` — no
+    output at all, which reads as "nothing to do". The dry run now classifies *every*
+    terminal unarchived job (`include_blocked=True`) and reports `not_retrieved`,
+    `stale_retrieval`, or `no_permanent_copy`.
+39. **The retention chaos probe was failing for a bad reason.** Its seeded job had no
+    `transcript_message_id` and `retrieved_revision = 0`, so it was never archivable:
+    the scenario named "archive requires retrieval" could not reach the archive step at
+    all. The seed now inserts the message its `transcript_message_id` points at (a
+    composite foreign key, not a bare integer) and sets the revisions consistently, so
+    failure 38 and 39 are now separately observable — the dry run names the blocker, and
+    the real sweep archives once the row is genuinely eligible.
+
+**Final variant result.** `20261107-212518-ef1c`, `--no-history-search`, 16k output
+tokens, 134 s: `status=passed task_ok=true`, all five opt-out checks green
+(`history_search_disabled`, `no_history_index_built`, `no_embedding_jobs`,
+`history_tools_absent`, `indexing_skipped_event_observed`), plus `required_files_present`,
+`implementation_markers`, `smoke_test`, and `async_results_retrieved`. The remaining
+non-ok entries are the `task_complete`-mode compaction warnings, which that mode does not
+require by design.
+
+
 ## Resume on step-limit pauses
 
 A 200-step limit pauses a long build rather than finishing it. The runner now calls

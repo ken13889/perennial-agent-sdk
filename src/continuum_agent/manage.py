@@ -95,7 +95,11 @@ async def jobs_command(config: SDKConfig, arguments: list[str]) -> dict[str, obj
                 rows = await store.list_eligible_for_archive(
                     target,
                     older_than_seconds=config.async_tools.retrieved_retention_seconds,
-                    limit=config.async_tools.cleanup_batch_size)
+                    limit=config.async_tools.cleanup_batch_size,
+                    # Every terminal job must appear in one of the two lists. Filtering by
+                    # eligibility first hid never-retrieved jobs entirely, which is the
+                    # one case an operator most needs named.
+                    include_blocked=True)
                 for job in rows:
                     reason = store._archive_blocker(job)
                     if reason is None:

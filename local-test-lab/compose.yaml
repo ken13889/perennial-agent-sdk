@@ -207,6 +207,9 @@ services:
       LAB_COMPLETION_VERIFY: ${LAB_COMPLETION_VERIFY:-python -m pytest -q -p no:cacheprovider shop/tests && python shop/server.py --self-test}
       LAB_MAX_WALL_SECONDS: ${LAB_MAX_WALL_SECONDS:-3600}
       LAB_RESET_WORKSPACE: ${LAB_RESET_WORKSPACE:-true}
+      # Set to false to run the same task with the per-conversation retrieval opt-out:
+      # no chunking, no BM25, no embedding jobs, and no history tools on the surface.
+      LAB_HISTORY_SEARCH: ${LAB_HISTORY_SEARCH:-true}
       LAB_STRICT: ${LAB_STRICT:-true}
       LAB_REQUIRED_FILES: ${LAB_REQUIRED_FILES:-TASK.md,README.md,shop/pricing.py,shop/server.py,shop/index.html,shop/styles.css,shop/app.js,shop/tests/test_shop.py}
       LAB_SMOKE_TEST: ${LAB_SMOKE_TEST:-python -m pytest -q shop/tests && python shop/server.py --self-test}

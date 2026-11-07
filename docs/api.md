@@ -15,8 +15,9 @@ instances per application process. Do not share it across independent event loop
 
 ## Agent methods
 
-- `await run(conversation_id, user_message, request_id=None) -> RunResult`
+- `await run(conversation_id, user_message, request_id=None, history_search=None) -> RunResult`
 - `await resume(conversation_id) -> RunResult`
+- `await reconfigure_history_search(conversation_id, enabled) -> dict`
 - `await resolve_tool(conversation_id, execution_key, result) -> int`
 - `await status(conversation_id) -> dict`
 - `events(conversation_id, after=0, follow=True) -> AsyncIterator[Event]`
@@ -27,12 +28,52 @@ A `max_steps` limit pauses rather than silently ending the task; the next resume
 has a fresh per-invocation step allowance. Operational failures raise typed errors
 and persist the run's state.
 
+A model that keeps returning nothing usable also pauses instead of being re-prompted
+forever, and the reason names the cause:
+
+| Pause reason | Cause | What the host should do |
+| --- | --- | --- |
+| `model_stalled` | `max_stalled_responses` consecutive empty `stop` responses | inspect the endpoint; a hosted glitch usually clears on retry |
+| `output_budget_exhausted` | `max_truncated_responses` consecutive `length` finishes that reported spending the whole output budget with no content and no tool calls | raise `max_output_tokens` (or lower the model's reasoning effort); retrying the same budget cannot succeed |
+
 A host call made while this instance's own background scheduler is driving the same
 conversation waits for that automatic resume instead of raising — but only for
 `resume()`, which is the same request. `run(conversation, new_message)` is a
 *different* request: it raises `ConversationBusy` rather than returning another
 request's result. Two host calls remain mutually exclusive, and so does a separate
 process holding the lease.
+
+### Per-conversation history search
+
+Retrieval over a conversation's own history — chunking, BM25 indexing and embedding
+jobs — is the most expensive part of compaction. A conversation can opt out:
+
+```python
+await sdk.run("batch-job-42", task, history_search=False)
+```
+
+When disabled for a conversation, three things follow from one decision:
+
+| Effect | Why |
+| --- | --- |
+| `search_history` and `read_history` are **not** in that conversation's tool list | the model is never offered a tool whose index nobody builds |
+| the system prompt states no history tools exist | instructing an unavailable call invites invented citations |
+| compaction skips chunking, BM25, and embedding enqueueing | the cost is avoided, not merely hidden |
+| the summary handoff does not tell the model to search | same reason as the prompt |
+
+The setting is durable, because the persisted system prompt and the tool list must
+agree. `history_search=None` (the default) uses `config.memory.history_search` for a
+new conversation and the stored value for an existing one. Passing a *different*
+value for an existing conversation raises `ConfigurationError` instead of drifting;
+change it deliberately with:
+
+```python
+await sdk.reconfigure_history_search("batch-job-42", True)
+```
+
+A runtime allowlist enforces the same surface: if history is off and a model still
+emits a `search_history` call, it is answered with a normal "not available" tool
+result and nothing is indexed or read.
 
 Tool callbacks have the signature:
 

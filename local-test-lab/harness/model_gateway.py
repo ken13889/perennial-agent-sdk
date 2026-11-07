@@ -237,6 +237,9 @@ _RECENT_CALLS: deque[str] = deque(maxlen=64)
 # commands could never recover even after the model changed behaviour. Exhaustion is a
 # property of one repeated command, not of the run.
 _LOOP_HITS: dict[str, int] = {}
+# Inspection signatures already redirected once. A read loop gets exactly one nudge: it is
+# harmless to repeat, so refusing it again would manufacture the stall it prevents.
+_INSPECTION_REDIRECTED: set[str] = set()
 _UPSTREAM_HEALTH = {"checked": 0.0, "ok": False}
 
 APP = FastAPI(title="Continuum Lab Model Gateway", version="1.0")
@@ -944,6 +947,49 @@ def identical_streak() -> int:
     return streak
 
 
+# Commands that only read the workspace. Repeating one is cheap and is how a model
+# re-checks what it just wrote, so the loop guard must not refuse them: the live variant
+# run was blocked on its third `wc -l shop/*.py ...`, redirected into a directive it never
+# followed, and then went silent — the guard caused the stall it was meant to prevent.
+_INSPECTION_COMMANDS = frozenset({
+    "wc", "ls", "find", "grep", "rg", "head", "tail", "cat", "stat", "du", "tree",
+    "sed", "awk", "md5sum", "sha256sum", "diff", "file", "pwd", "which",
+})
+
+
+def is_read_only_inspection(calls: list) -> bool:
+    """Whether every call in the round only inspects the workspace.
+
+    A round is inspection only when *all* of its calls are `run_command` invocations of
+    read-only utilities. One write, one test run, or an application tool makes the round
+    a progress attempt, which the loop guard must keep judging normally.
+    """
+    if not calls:
+        return False
+    for call in calls:
+        function = call.get("function") if isinstance(call, dict) else {}
+        if not isinstance(function, dict):
+            return False
+        if str(function.get("name", "")) != "run_command":
+            return False
+        try:
+            arguments = json.loads(function.get("arguments") or "{}")
+        except (TypeError, ValueError):
+            return False
+        command = str((arguments or {}).get("command", "")).strip()
+        if not command:
+            return False
+        head = command.split()[0]
+        # `python -m pytest`/`node`/`npm` are not inspection: they can mutate and they
+        # are the run's progress signal.
+        if head not in _INSPECTION_COMMANDS:
+            return False
+        if ">" in command or ">>" in command:
+            # A redirect writes, even when the base command only reads.
+            return False
+    return True
+
+
 LOOP_REDIRECTS = (
     "STOP. You have repeated the same command {streak} times (looping by changing numbers "
     "does not count as progress). Do something different on this turn:\n"
@@ -1033,7 +1079,7 @@ def nudge_completion(reason: str) -> dict:
     attempt = int(STATE.get("consecutive_no_tool", 0))
     steps = (
         "Run this now with run_command: `python -m pytest -q shop/tests 2>&1 | tail -20`",
-        "Run this now with run_command: `wc -l shop/*.py shop/*.js shop/*.html shop/*.css`",
+        "Run this now with run_command: `python shop/server.py --self-test 2>&1 | tail -5`",
         "Write the missing code now with run_command (heredoc), then run the tests.",
     )
     queue_directive(steps[min(attempt, len(steps) - 1)])
@@ -1395,10 +1441,21 @@ async def handle_agent(body: dict) -> dict:
         # (sometimes varying numbers, which is why the signature is normalised).
         signature = _call_signature(calls)
         if signature:
+            inspection = is_read_only_inspection(calls)
             _RECENT_CALLS.append(signature)
             streak = identical_streak()
             STATE["max_identical_streak"] = max(int(STATE.get("max_identical_streak", 0)), streak)
             hits = _LOOP_HITS.get(signature, 0)
+            if inspection:
+                # Reads are never refused and never redirected twice. A long inspection
+                # streak is still worth one redirect, because it burns the wall clock.
+                if streak >= SETTINGS.loop_threshold + 3 and signature not in _INSPECTION_REDIRECTED:
+                    _INSPECTION_REDIRECTED.add(signature)
+                    _RECENT_CALLS.clear()
+                    bump("inspection_loops_broken")
+                    log.info("inspection_loop_redirected streak=%s", streak)
+                    return loop_break_completion(streak, signature)
+                return sane
             if hits > SETTINGS.loop_hard_limit:
                 # The same call has survived every redirect. Stop the run rather than
                 # replay it until the wall clock runs out.
@@ -1467,6 +1524,17 @@ async def handle_agent(body: dict) -> dict:
         )
 
     if SETTINGS.nudge_on_no_tool and int(STATE.get("nudges", 0)) < SETTINGS.max_nudges:
+        passing = pytest_passing_count(messages)
+        green_nudges = int(STATE.get("green_nudges", 0))
+        if passing and green_nudges < SETTINGS.completion_prompt_turns:
+            # The suite is verifiably green and the model is narrating instead of acting.
+            # A generic "run the tests" nudge keeps it in the loop — a live variant run
+            # answered "I still need to complete the required deep_check" forty times
+            # while every test passed, without ever calling a tool. Say it is done, but
+            # only a bounded number of times: this path does not consume `nudges`, so an
+            # unbounded version would remove the loop's only stop.
+            STATE["green_nudges"] = green_nudges + 1
+            return completion_directive(passing)
         return nudge_completion("upstream returned no tool call")
 
     # Optional deterministic fallback, disabled by default in live-model runs.

@@ -1,13 +1,19 @@
 # Implementation plan: supervised tool and skill execution
 
 Status: implemented, opt-in (`SDKConfig.async_tools.enabled=False` by default).
-Schema version: **4**. Updated: 2026-11-07.
+Schema version: **5**. Updated: 2026-11-07.
 
 The second-audit remediation adds durable consuming-request coverage, permanent
 result archives anchored in the execution journal, fenced SQL lifecycle operations,
 transactional admission, bounded cancellation/shutdown, and fair maintenance.
 See `FIX_REPORT.md` for the finding-by-finding implementation and verification.
 The historical `plan_fix.md` and `plan_fix2.md` describe the earlier revisions.
+
+v5 adds the per-conversation `history_search` flag: a conversation can skip chunking,
+BM25 and embedding work entirely and is then never offered `search_history` /
+`read_history`. The migration backfills `TRUE`, so existing conversations keep the
+behaviour they had. All steps are additive and re-runnable; run
+`python -m continuum_agent.manage migrate` before deploying.
 
 Before deploying v4, stop older workers and run `python -m continuum_agent.manage migrate`.
 The v3-to-v4 migration conservatively invalidates legacy retrieval/archival eligibility

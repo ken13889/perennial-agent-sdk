@@ -136,6 +136,10 @@ class Store:
                 raise ConfigurationError("Database schema is newer than this SDK")
             if current == 0:
                 s.metadata.create_all(conn)
+                # `create_all` never adds a column to an existing table, so a database
+                # whose version stamp was lost still needs the additive steps. Every one
+                # of them is guarded by an existence check, so this is safe to re-run.
+                self._migrate_v5(conn)
                 conn.execute(insert(s.versions).values(version=SCHEMA_VERSION))
                 return
             # Each step is additive and re-runnable, so an interrupted migration is safe.
@@ -150,6 +154,10 @@ class Store:
             if current < 4:
                 self._migrate_v4(conn)
                 conn.execute(insert(s.versions).values(version=4))
+                current = 4
+            if current < 5:
+                self._migrate_v5(conn)
+                conn.execute(insert(s.versions).values(version=5))
         await self.call(operation)
 
     def _migrate_v3(self, conn: Connection) -> None:
@@ -198,6 +206,22 @@ class Store:
         # terminal output conservatively; never preserve unsafe purge eligibility.
         conn.execute(update(s.async_jobs).where(s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)))
                      .values(retrieved_at=None, retrieved_revision=0, archived_at=None))
+
+    def _migrate_v5(self, conn: Connection) -> None:
+        """v4 -> v5: per-conversation history-search opt-out.
+
+        Existing conversations keep history search, which is their current behaviour, so
+        the default backfill is ``TRUE`` and no data is reinterpreted.
+        """
+        default = "1" if self.sqlite else "TRUE"
+        inspector = inspect(conn)
+        if inspector.has_table("conversations"):
+            existing = {c["name"] for c in inspect(conn).get_columns("conversations")}
+            if "history_search" not in existing:
+                conn.exec_driver_sql(
+                    f"ALTER TABLE conversations ADD COLUMN history_search "
+                    f"BOOLEAN NOT NULL DEFAULT {default}")
+        s.metadata.create_all(conn, checkfirst=True)
 
     async def check_schema(self) -> None:
         try:
@@ -269,18 +293,51 @@ class Store:
                     "fence": row["fence"] if row else None}
         return await self.call(operation, write=False)
 
-    async def create_conversation(self, conversation_id: str, system_prompt: str) -> None:
+    async def create_conversation(self, conversation_id: str, system_prompt: str, *,
+                                  history_search: bool = True) -> None:
+        """Create the conversation, or verify it matches the requested configuration.
+
+        Both the system prompt and the history-search flag are durable: the prompt text
+        and the exposed tool list must agree, so silently changing either on an existing
+        conversation would leave the model with instructions for tools it cannot call.
+        """
         if not conversation_id or len(conversation_id) > 128:
             raise ValueError("conversation_id must contain 1..128 characters")
+        if not isinstance(history_search, bool):
+            raise TypeError("history_search must be a boolean")
         def operation(conn: Connection) -> None:
             conn.execute(self._insert_ignore(s.conversations, {
                 "id": conversation_id, "system_prompt": system_prompt, "next_message_id": 1,
-                "next_event_id": 1, "summary_until": 0, "status": "idle", "created_at": self._now(conn),
+                "next_event_id": 1, "summary_until": 0, "status": "idle",
+                "history_search": history_search, "created_at": self._now(conn),
             }))
-            existing = conn.scalar(select(s.conversations.c.system_prompt).where(s.conversations.c.id == conversation_id))
-            if existing != system_prompt:
+            existing = conn.execute(select(
+                s.conversations.c.system_prompt, s.conversations.c.history_search,
+            ).where(s.conversations.c.id == conversation_id)).mappings().first()
+            if existing is None:
+                raise KeyError("Unknown conversation")
+            if existing["system_prompt"] != system_prompt:
                 raise ConfigurationError("A conversation's persisted system prompt cannot change implicitly")
+            if bool(existing["history_search"]) != history_search:
+                raise ConfigurationError(
+                    "A conversation's history-search setting cannot change implicitly; "
+                    "call reconfigure_history_search() to change it explicitly")
         await self.call(operation)
+
+    async def reconfigure_history_search(self, conversation_id: str, *, history_search: bool,
+                                         system_prompt: str) -> JSON:
+        """Explicitly change history search, updating the persisted prompt with it."""
+        if not isinstance(history_search, bool):
+            raise TypeError("history_search must be a boolean")
+        def operation(conn: Connection) -> JSON:
+            updated = conn.execute(update(s.conversations).where(
+                s.conversations.c.id == conversation_id,
+            ).values(history_search=history_search, system_prompt=system_prompt))
+            if not updated.rowcount:
+                raise KeyError("Unknown conversation")
+            return dict(conn.execute(select(s.conversations).where(
+                s.conversations.c.id == conversation_id)).mappings().one())
+        return await self.call(operation)
 
     async def conversation(self, conversation_id: str) -> JSON:
         def operation(conn: Connection) -> JSON:
@@ -1187,6 +1244,27 @@ class Store:
             self._assert_lease(conn, lease)
             if lease.resource != "run:" + conversation_id:
                 raise LeaseLost("Wrong conversation lease for delivery materialization")
+            # Idempotency: if every requested delivery already exists AND already carries
+            # a message, this is a retried boundary and appending again would duplicate
+            # the payload in the transcript. The delivery keys are the dedup identity, so
+            # they decide whether a new message is warranted at all.
+            resolved = conn.execute(select(
+                s.async_job_deliveries.c.delivery_key,
+                s.async_job_deliveries.c.message_id,
+            ).where(
+                s.async_job_deliveries.c.job_id.in_([e["job_id"] for e in deliveries]),
+                s.async_job_deliveries.c.delivery_key.in_([e["delivery_key"]
+                                                          for e in deliveries]),
+            )).all() if deliveries else []
+            previous = {row[0]: row[1] for row in resolved if row[1] is not None}
+            if deliveries and all(e["delivery_key"] in previous for e in deliveries):
+                existing_message_id = previous[deliveries[0]["delivery_key"]]
+                existing = conn.execute(select(s.messages).where(
+                    s.messages.c.id == existing_message_id,
+                    s.messages.c.conversation_id == conversation_id,
+                )).mappings().first()
+                if existing is not None:
+                    return Message(**dict(existing))
             message = self._append(conn, conversation_id, role="user", content=content,
                                    raw=raw, run_id=run_id)
             now = self._now(conn)
@@ -1477,18 +1555,31 @@ class Store:
 
     async def defer_work(self, conversation_id: str, *, retry_in: float,
                          generation: int | None = None, revision: int | None = None) -> None:
-        """Back off, but never install a delay over a newer unhandled revision."""
+        """Back off and release the claim.
+
+        Two separate effects, deliberately not one conditional update:
+
+        * Releasing the claim (`claim_until = 0`) is always safe — it can only make work
+          eligible sooner — so it must never be skipped. Bundling it into the same
+          predicate meant that when a newer revision arrived the whole update was a
+          no-op and the row stayed claimed for the full lease, which is indistinguishable
+          from a lost wakeup and stalled the run for up to a minute.
+        * Installing a delay is *not* safe for a stale claimer: it would push a
+          successor's work into the future. So the delay is guarded by the claim
+          generation and the exact revision it examined.
+        """
         def operation(conn: Connection) -> None:
             now = self._now(conn)
+            conn.execute(update(s.conversation_work).where(
+                s.conversation_work.c.conversation_id == conversation_id,
+            ).values(claim_until=0, updated_at=now))
             conditions = [s.conversation_work.c.conversation_id == conversation_id]
             if generation is not None:
-                # A stale scheduler must not push a successor's work into the future.
-                conditions.extend([s.conversation_work.c.claim_generation == generation,
-                                   s.conversation_work.c.claim_until > now])
+                conditions.append(s.conversation_work.c.claim_generation == generation)
             if revision is not None:
                 conditions.append(s.conversation_work.c.pending_revision == revision)
             conn.execute(update(s.conversation_work).where(*conditions).values(
-                retry_at=now + retry_in, claim_until=0, updated_at=now))
+                retry_at=now + retry_in))
         await self.call(operation)
 
     async def rearm_work(self, conversation_id: str) -> int:
@@ -1616,16 +1707,33 @@ class Store:
         )), write=False)
 
     async def list_eligible_for_archive(self, conversation_id: str, *,
-                                        older_than_seconds: float, limit: int = 100) -> list[JSON]:
+                                        older_than_seconds: float, limit: int = 100,
+                                        include_blocked: bool = False) -> list[JSON]:
+        """Terminal unarchived jobs, or only those actually eligible for archiving.
+
+        `include_blocked=True` deliberately drops the retrieval/retention/transcript
+        predicates so a caller can classify *every* candidate with `_archive_blocker`.
+        Without it, `jobs cleanup --dry-run` reported an empty `skipped` list for a job
+        that had never been retrieved: `retrieved_at <= cutoff` is false for NULL, so the
+        row vanished from the report instead of being explained. An operator reading
+        "nothing archived, nothing skipped" cannot tell which job is stuck or why.
+        """
         def operation(conn: Connection) -> list[JSON]:
-            return [dict(r) for r in conn.execute(select(s.async_jobs).where(
+            query = select(s.async_jobs).where(
                 s.async_jobs.c.conversation_id == conversation_id,
                 s.async_jobs.c.archived_at.is_(None),
                 s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)),
-                s.async_jobs.c.retrieved_at <= self._now(conn) - older_than_seconds,
-                s.async_jobs.c.transcript_message_id.is_not(None),
-                s.async_jobs.c.archive_revision == s.async_jobs.c.result_revision,
-            ).order_by(s.async_jobs.c.retrieved_at).limit(limit)).mappings()]
+            )
+            if not include_blocked:
+                query = query.where(
+                    s.async_jobs.c.retrieved_at.is_not(None),
+                    s.async_jobs.c.retrieved_at <= self._now(conn) - older_than_seconds,
+                    s.async_jobs.c.transcript_message_id.is_not(None),
+                    s.async_jobs.c.archive_revision == s.async_jobs.c.result_revision,
+                )
+            return [dict(r) for r in conn.execute(
+                query.order_by(s.async_jobs.c.retrieved_at, s.async_jobs.c.created_at)
+                .limit(limit)).mappings()]
         return await self.call(operation, write=False)
 
     async def retained_job_count(self, conversation_id: str) -> int:

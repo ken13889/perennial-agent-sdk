@@ -175,6 +175,10 @@ async def build_report(
     # required in `compactions` mode, which is the experiment that exercises them.
     memory_stage_required = settings.stop_mode == "compactions"
     memory_stage = "required" if memory_stage_required else "warning"
+    # The agent's own pause reason, which is distinct from the lab's stop decision. A
+    # bounded `model_stalled` pause is the SDK working as designed, so it must be
+    # reported as such rather than as a lifecycle defect.
+    run_reason = ((agent_result or {}).get("reason") or "") if agent_result else ""
 
     # --- lifecycle ---------------------------------------------------------
     _check(
@@ -202,10 +206,13 @@ async def build_report(
         # `model_stalled` reason instead of being prompted forever. That is the SDK
         # behaving correctly, so it must not be reported as a lifecycle defect — the
         # task still failed, and `task_ok` stays false because no completion was claimed.
-        if stop_reason == "model_stalled":
+        # `output_budget_exhausted` is the same bounded stop with a sharper cause: the
+        # model spent the whole output budget on reasoning and emitted nothing, so the
+        # remedy is a larger MODEL_OUTPUT_TOKENS, not another retry.
+        if run_reason in {"model_stalled", "output_budget_exhausted"}:
             stop_ok = conversation["status"] == "paused"
             stop_detail = (
-                "mode=task_complete: the run paused at `model_stalled` after repeated "
+                f"mode=task_complete: the run paused at `{run_reason}` after repeated "
                 "unusable model responses; the SDK bounded the loop instead of prompting "
                 "forever"
             )
@@ -395,62 +402,107 @@ async def build_report(
     memory = await sdk.store.memory_stats(conversation_id)
     qdrant_points: int | None = None
     qdrant_error: str | None = None
-    try:
-        points = await sdk.index.point_ids(conversation_id)
-        qdrant_points = len(points)
-    except Exception as exc:
-        qdrant_error = f"{type(exc).__name__}: {exc}"
-    _check(
-        checks,
-        "lexical_index_ready",
-        int(memory.get("lexical_ready", 0)) > 0,
-        memory_stage,
-        f"lexical_ready={memory.get('lexical_ready')}, chunks={memory.get('chunks')}, "
-        f"qdrant_points={qdrant_points}, error={qdrant_error}",
-    )
-    _check(
-        checks,
-        "dense_index_progress",
-        int(memory.get("dense_ready", 0)) > 0,
-        "warning",
-        f"dense_ready={memory.get('dense_ready')}, jobs={memory.get('jobs')}",
-    )
-    _check(
-        checks,
-        "qdrant_count_matches",
-        qdrant_points is not None and qdrant_points == int(memory.get("chunks", 0)),
-        "warning",
-        f"qdrant_points={qdrant_points}, active_chunks={memory.get('chunks')}, error={qdrant_error}",
-    )
-    # Real embeddings make dense retrieval part of the contract, so prove it works
-    # by running an actual hybrid search and rejecting any BM25-only degradation.
-    dense_ok = int(memory.get("dense_ready", 0)) > 0 and int(memory.get("chunks", 0)) > 0
-    dense_ratio = (
-        int(memory.get("dense_ready", 0)) / max(1, int(memory.get("chunks", 0)))
-    )
-    _check(
-        checks,
-        "dense_index_complete",
-        dense_ok and dense_ratio > 0.99,
-        memory_stage,
-        f"dense_ready={memory.get('dense_ready')}/{memory.get('chunks')} "
-        f"({dense_ratio:.0%}), jobs={memory.get('jobs')}",
-    )
-    search_probe: dict[str, Any] = {}
-    try:
-        search_probe = await sdk.memory.search(conversation_id, "cart total tax shipping", limit=5)
-    except Exception as exc:
-        search_probe = {"error": f"{type(exc).__name__}: {exc}"}
-    probe_mode = search_probe.get("mode")
-    probe_degraded = search_probe.get("degraded_reason")
-    _check(
-        checks,
-        "semantic_search_live",
-        probe_mode == "hybrid" and not probe_degraded,
-        memory_stage,
-        f"mode={probe_mode}, degraded_reason={probe_degraded}, "
-        f"hits={len(search_probe.get('hits') or [])}",
-    )
+    if settings.history_search:
+        try:
+            points = await sdk.index.point_ids(conversation_id)
+            qdrant_points = len(points)
+        except Exception as exc:
+            qdrant_error = f"{type(exc).__name__}: {exc}"
+        _check(
+            checks,
+            "lexical_index_ready",
+            int(memory.get("lexical_ready", 0)) > 0,
+            memory_stage,
+            f"lexical_ready={memory.get('lexical_ready')}, chunks={memory.get('chunks')}, "
+            f"qdrant_points={qdrant_points}, error={qdrant_error}",
+        )
+        _check(
+            checks,
+            "dense_index_progress",
+            int(memory.get("dense_ready", 0)) > 0,
+            "warning",
+            f"dense_ready={memory.get('dense_ready')}, jobs={memory.get('jobs')}",
+        )
+        _check(
+            checks,
+            "qdrant_count_matches",
+            qdrant_points is not None and qdrant_points == int(memory.get("chunks", 0)),
+            "warning",
+            f"qdrant_points={qdrant_points}, active_chunks={memory.get('chunks')}, error={qdrant_error}",
+        )
+        # Real embeddings make dense retrieval part of the contract, so prove it works
+        # by running an actual hybrid search and rejecting any BM25-only degradation.
+        dense_ok = int(memory.get("dense_ready", 0)) > 0 and int(memory.get("chunks", 0)) > 0
+        dense_ratio = (
+            int(memory.get("dense_ready", 0)) / max(1, int(memory.get("chunks", 0)))
+        )
+        _check(
+            checks,
+            "dense_index_complete",
+            dense_ok and dense_ratio > 0.99,
+            memory_stage,
+            f"dense_ready={memory.get('dense_ready')}/{memory.get('chunks')} "
+            f"({dense_ratio:.0%}), jobs={memory.get('jobs')}",
+        )
+        search_probe: dict[str, Any] = {}
+        try:
+            search_probe = await sdk.memory.search(conversation_id, "cart total tax shipping", limit=5)
+        except Exception as exc:
+            search_probe = {"error": f"{type(exc).__name__}: {exc}"}
+        probe_mode = search_probe.get("mode")
+        probe_degraded = search_probe.get("degraded_reason")
+        _check(
+            checks,
+            "semantic_search_live",
+            probe_mode == "hybrid" and not probe_degraded,
+            memory_stage,
+            f"mode={probe_mode}, degraded_reason={probe_degraded}, "
+            f"hits={len(search_probe.get('hits') or [])}",
+        )
+    else:
+        # The retrieval opt-out must remove the cost, not merely hide the result. So the
+        # assertion is the absence of work: no chunks, no index points, no embedding
+        # jobs, and never a history tool on the model's surface.
+        _check(
+            checks,
+            "history_search_disabled",
+            True,
+            "task",
+            "history search disabled for this conversation by configuration",
+        )
+        _check(
+            checks,
+            "no_history_index_built",
+            int(memory.get("chunks", 0)) == 0
+            and int(memory.get("lexical_ready", 0)) == 0,
+            "required",
+            f"chunks={memory.get('chunks')}, lexical_ready={memory.get('lexical_ready')} "
+            f"(a disabled conversation must not pay for indexing)",
+        )
+        _check(
+            checks,
+            "no_embedding_jobs",
+            not (memory.get("jobs") or {}),
+            "required",
+            f"jobs={memory.get('jobs')} (an empty index owes no embeddings)",
+        )
+        history_calls = [t for t in tools if t["name"] in {"search_history", "read_history"}]
+        _check(
+            checks,
+            "history_tools_absent",
+            not history_calls,
+            "required",
+            f"history tool executions={len(history_calls)} "
+            "(the tools must not be offered, so the model cannot call them)",
+        )
+        skip_events = kinds.get("history_indexing_skipped", 0)
+        _check(
+            checks,
+            "indexing_skipped_event_observed",
+            skip_events > 0 or completed == 0,
+            "warning",
+            f"history_indexing_skipped={skip_events}, compactions={completed}",
+        )
 
     # --- workspace / task --------------------------------------------------
     files, total_bytes = _workspace_snapshot(settings.workspace_dir)
@@ -649,6 +701,7 @@ async def build_report(
         "ok": required_ok,
         "task_ok": task_ok,
         "modes": {"model": settings.model_mode, "summary": settings.summary_mode},
+        "history_search": settings.history_search,
         "started_at": started_at,
         "finished_at": time.time(),
         "duration_seconds": duration,

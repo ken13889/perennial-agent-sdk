@@ -829,6 +829,8 @@ def command_up(args: argparse.Namespace) -> int:
         "--overlap-chars", str(args.overlap_chars),
         "--no-open",
     ]
+    if not args.history_search:
+        launch_command.append("--no-history-search")
     if args.keep_workspace:
         launch_command.append("--keep-workspace")
     completed = subprocess.run(launch_command, cwd=LAB, text=True)
@@ -1004,6 +1006,10 @@ def build_parser() -> argparse.ArgumentParser:
                         default=int(os.getenv("LAB_CHUNK_CHARS", "800")))
     parser.add_argument("--overlap-chars", type=int,
                         default=int(os.getenv("LAB_OVERLAP_CHARS", "120")))
+    parser.add_argument("--no-history-search", dest="history_search", action="store_false",
+                        default=True,
+                        help="run this conversation without history retrieval: no chunking, "
+                             "no BM25, no embedding jobs, and no history tools offered.")
     parser.add_argument("--wait", type=float, default=600, help="model health timeout in seconds")
     parser.add_argument("--restart", action="store_true",
                         help="restart an existing loopback-only llama-server without asking")

@@ -74,6 +74,27 @@ outcome is **known** or **unknown**, and never assert that a job succeeded, fail
 was cancelled unless its result was read. A summary is the durable record of what the
 run still owes, so a dropped job id or an invented outcome is unrecoverable.
 
+## Conversations without history search
+
+Step 4 above is the expensive part: it chunks the compacted prefix and synchronizes
+BM25. A conversation may opt out (`run(..., history_search=False)`), because not every
+workload benefits from retrieval over its own history. The opt-out is one durable flag
+with four coordinated consequences, never a partial one:
+
+* `memory.archive()` returns before chunking, so no chunks, BM25 points, or embedding
+  jobs are created. It emits `history_indexing_skipped` so the absence is observable
+  rather than looking like a stalled index.
+* The conversation's model-facing schema excludes `search_history` and `read_history`,
+  and the runtime allowlist agrees: a call the model should not have been able to make
+  is answered with a normal error and performs nothing.
+* The persisted system prompt says so explicitly. Telling a model to search when it has
+  no search tool is an instruction it cannot follow, which invites invented citations.
+* The summary handoff omits the retrieval hint for the same reason.
+
+The flag is stored because the prompt is stored: a prompt describing tools the model
+does not have is a configuration bug, so an implicit change is refused and
+`reconfigure_history_search()` is the only way to change it.
+
 ## Search representation
 
 All conversations use one collection. A point contains `conversation_id`,
@@ -200,10 +221,22 @@ Writing rules that the code enforces:
   call in one conversation cannot delay another's resume, reconciliation, or retention.
   The resume revalidates the run's status and permitted reason *under* the lease, so a
   step-limit or host pause that happened after the claim is never overridden.
-* Consecutive unusable model responses are bounded (`max_stalled_responses`). A model
-  that keeps returning a truncated, empty response pauses the run with reason
-  `model_stalled`; the live lab produced 518 continuation prompts before this bound
-  existed.
+* Consecutive unusable model responses are bounded, and the two shapes are reported
+  separately because they need different fixes. An empty `stop` (a hosted-endpoint
+  glitch) pauses with `model_stalled` after `max_stalled_responses`. A `length` finish
+  that carries no content and no tool calls means the model spent the entire output
+  budget on reasoning; that streak is bounded much tighter
+  (`max_truncated_responses`, default 3) and pauses with `output_budget_exhausted`,
+  because repeating the identical request costs a full generation each time and cannot
+  succeed. The diagnosis requires evidence: an empty `length` counts as truncation only
+  when the endpoint reports it consumed the budget (`completion_tokens` at
+  `max_output_tokens`). An empty `length` with no reported usage is what a front end
+  returns when it answers on the model's behalf, and guessing that shape as truncation
+  stopped a healthy lab run after three synthetic continuations. The live lab hit exactly this: eight consecutive 8192-token generations that
+  emitted nothing, reported as `model_stalled`, which names the wrong cause. The
+  continuation reminder for a truncation now names the output limit and asks for one
+  tool call, rather than suggesting an unspecified "different action". The 518
+  continuation prompts that motivated the original bound are still capped.
 * A host call waits for this instance's own scheduler resume rather than reporting
   `ConversationBusy` for an internal race, while two host calls stay mutually
   exclusive. Sharing the outcome with a second host call would silently convert a

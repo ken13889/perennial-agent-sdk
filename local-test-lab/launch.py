@@ -256,6 +256,7 @@ def command_up(args: argparse.Namespace) -> int:
         "EMBEDDING_UPSTREAM_URL": _url_for_container(args.embedding_url),
         "LAB_CHUNK_CHARS": str(args.chunk_chars),
         "LAB_OVERLAP_CHARS": str(args.overlap_chars),
+        "LAB_HISTORY_SEARCH": "true" if args.history_search else "false",
         "QDRANT_COLLECTION": args.qdrant_collection,
         "LAB_STRICT": "true" if args.strict else "false",
         "LAB_LOG_LEVEL": args.log_level,
@@ -379,6 +380,17 @@ def build_parser() -> argparse.ArgumentParser:
     up.add_argument("--qdrant-collection", default="agent_history_lab_minilm")
     up.add_argument("--chunk-chars", type=int, default=800)
     up.add_argument("--overlap-chars", type=int, default=120)
+    up.add_argument(
+        "--history-search",
+        dest="history_search",
+        action="store_true",
+        default=True,
+        help="index history for BM25/embedding retrieval and expose the history tools "
+             "(default). Use --no-history-search to skip that cost for this conversation.",
+    )
+    up.add_argument("--no-history-search", dest="history_search", action="store_false",
+                    help="disable per-conversation history search: no chunking, no BM25, no "
+                         "embedding jobs, and no history tools offered to the model.")
     up.add_argument("--ui-port", type=int, default=0)
     up.add_argument("--stop-after", type=int, default=2)
     up.add_argument("--stop-mode", choices=["task_complete", "compactions"], default="task_complete")

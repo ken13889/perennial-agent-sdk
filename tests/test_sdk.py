@@ -316,8 +316,13 @@ async def test_history_failure_is_a_tool_error_not_external_recovery(config, mon
         assert (await sdk.status("c"))["status"] == "completed"
 
 
-@pytest.mark.parametrize("response", [Completion("",finish_reason="content_filter"), Completion("")])
+@pytest.mark.parametrize("response", [Completion("",finish_reason="content_filter")])
 async def test_invalid_model_response_rejected(config,response):
+    """An unsupported finish reason is a protocol violation, not a transient glitch.
+
+    An empty `stop` is different: hosted endpoints do that transiently, so it is
+    bounded-retried (see tests/test_async_hardening.py) instead of failing the run.
+    """
     from continuum_agent import ProtocolError
     async with sdk_for(config,ScriptedModel([response])) as sdk:
         with pytest.raises(ProtocolError):

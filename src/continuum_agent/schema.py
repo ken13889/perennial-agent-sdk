@@ -1,8 +1,10 @@
-"""Schema version 2. All IDs exposed to the model are conversation-local integers.
+"""Schema version 5. All IDs exposed to the model are conversation-local integers.
 
-Version 2 adds supervised tool execution: operational job records, delivery ranges,
-a durable completion outbox, and per-conversation pending work. It is additive, so a
-version-1 database upgrades by creating the new tables without touching old data.
+Version 2 added supervised tool execution (job records, delivery ranges, a durable
+completion outbox, per-conversation pending work). Version 5 adds the per-conversation
+`history_search` toggle: a conversation that opts out never indexes its history and is
+never offered the history tools, which removes the BM25/embedding cost from its
+compaction path. Every step is additive, so older databases upgrade in place.
 """
 from sqlalchemy import (
     JSON,
@@ -21,7 +23,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 metadata = MetaData()
 versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
 conversations = Table(
@@ -34,6 +36,11 @@ conversations = Table(
     Column("summary_id", String(36)),
     Column("active_run_id", String(36)),
     Column("status", String(40), nullable=False, default="idle"),
+    # Whether this conversation indexes its history for BM25/embedding retrieval.
+    # Disabling it removes the history tools from the model's registry and skips the
+    # indexing work entirely, which is the expensive part of compaction. The value is
+    # durable because the persisted system prompt and the tool list must agree.
+    Column("history_search", Boolean, nullable=False, default=True),
     Column("created_at", Float, nullable=False),
 )
 leases = Table(

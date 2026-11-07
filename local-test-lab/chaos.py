@@ -169,16 +169,27 @@ async def scenario_retention() -> list[tuple[str, bool]]:
          f"values ('{run_id}', '{conversation}', 'chaos', 'x', 'running', 0, extract(epoch from clock_timestamp())) "
          f"on conflict (id) do nothing")
     job_id = "00000000-0000-4000-8000-000000000022"
+    # Archiving requires a permanent copy, and `transcript_message_id` is a composite
+    # foreign key to `messages`. The seeded job therefore needs a real message row;
+    # without it the row is not merely "not yet eligible", it is unarchivable, and the
+    # scenario would pass or fail for the wrong reason.
+    psql(
+        "insert into messages (conversation_id, id, run_id, role, content, reasoning, "
+        "tool_calls, raw, created_at) values "
+        f"('{conversation}', 1, '{run_id}', 'tool', 'kept-payload', '', '[]', '{{}}', "
+        "extract(epoch from clock_timestamp())) "
+        "on conflict (conversation_id, id) do nothing"
+    )
     psql(
         "insert into async_jobs (id, conversation_id, run_id, execution_key, tool_name, backend, "
         "handler_version, arguments, requested_mode, background_visible, state, state_revision, "
         "generation, lease_until, heartbeat_at, attempts, created_at, finished_at, progress, "
         "progress_revision, side_effects_certain, result, result_bytes, result_revision, is_error, "
-        "retrieved_revision) values "
+        "retrieved_revision, transcript_message_id, archive_revision) values "
         f"('{job_id}', '{conversation}', '{run_id}', 'ret-key', 'deep_check', 'inprocess', '1', "
         "'{}', 'background', true, 'completed', 3, 1, 0, 0, 1, "
         "extract(epoch from clock_timestamp()) - 30, extract(epoch from clock_timestamp()) - 30, "
-        "'{}', 0, true, 'kept-payload', 12, 1, false, 0) "
+        "'{}', 0, true, 'kept-payload', 12, 1, false, 1, 1, 1) "
         f"on conflict (id) do nothing"
     )
     dry = in_lab(["-m", "continuum_agent.manage", "jobs", "cleanup", "--dry-run",

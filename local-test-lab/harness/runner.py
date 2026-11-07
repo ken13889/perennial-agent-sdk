@@ -587,6 +587,7 @@ async def amain() -> int:
         "summary_output_tokens": settings.summary_output_tokens,
         "compaction_ratio": settings.compaction_ratio,
         "safety_tokens": settings.safety_tokens,
+        "history_search": settings.history_search,
         "required_files": list(settings.required_files),
     }
     _write_json(settings.metadata_file, metadata)
@@ -668,7 +669,8 @@ async def amain() -> int:
             await writer.write({"type": "phase", "phase": "agent_starting"})
             task_text = settings.task_file.read_text(encoding="utf-8")
             agent_task = asyncio.create_task(
-                sdk.run(settings.conversation_id, task_text, request_id=settings.run_id),
+                sdk.run(settings.conversation_id, task_text, request_id=settings.run_id,
+                        history_search=settings.history_search),
                 name="agent-run",
             )
             stop_wait = asyncio.create_task(state.stop_requested.wait(), name="stop-wait")

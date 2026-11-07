@@ -96,6 +96,9 @@ class LabSettings:
     strict: bool
     smoke_test_command: str
     async_tools_enabled: bool = False
+    # Exercises the per-conversation retrieval opt-out: no chunking, no BM25, no
+    # embedding jobs, and no history tools on the model's surface.
+    history_search: bool = True
     required_files: tuple[str, ...] = field(default_factory=tuple)
 
     @classmethod
@@ -169,6 +172,7 @@ class LabSettings:
             reset_workspace=_bool("LAB_RESET_WORKSPACE", True),
             strict=_bool("LAB_STRICT", True),
             async_tools_enabled=_bool("LAB_ASYNC_TOOLS", False),
+            history_search=_bool("LAB_HISTORY_SEARCH", True),
             smoke_test_command=_env(
                 "LAB_SMOKE_TEST",
                 "python -m pytest -q shop/tests && python shop/server.py --self-test",
@@ -280,6 +284,7 @@ def build_sdk_config(settings: LabSettings) -> SDKConfig:
             # batch near that. 800 chars stays under ~400 tokens even for dense code.
             chunk_chars=settings.chunk_chars,
             overlap_chars=settings.overlap_chars,
+            history_search=settings.history_search,
             embedding_workers=2,
             embedding_batch_size=16,
             embedding_attempts=6,

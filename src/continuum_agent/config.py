@@ -66,6 +66,10 @@ class MemoryConfig(FrozenConfig):
     query_embedding_timeout: float = Field(default=3, gt=0)
     query_cache_size: int = Field(default=128, ge=0)
     qdrant_timeout_seconds: float = Field(default=30, gt=0)
+    # Default for new conversations. A host may override per conversation. When off,
+    # the conversation is never offered search_history/read_history and compaction skips
+    # chunking, BM25 indexing, and embedding enqueueing entirely.
+    history_search: bool = True
 
     @model_validator(mode="after")
     def validate_memory(self) -> MemoryConfig:
@@ -155,6 +159,13 @@ class AgentConfig(FrozenConfig):
     # a live run paused after only 3, on legitimate traffic. It still stops the pathology
     # the lab found (518 continuation prompts in one run) because it caps the streak.
     max_stalled_responses: int = Field(default=8, ge=1, le=100)
+    # A `length` finish that carries no content and no tool calls means the model spent
+    # the entire output budget without emitting an action. Repeating the request is both
+    # identical and expensive (one full generation each), so this streak is bounded much
+    # tighter than an empty `stop`, which is usually a transient endpoint glitch. When the
+    # bound is reached the run pauses with `output_budget_exhausted`: the fix is a larger
+    # max_output_tokens or a less verbose reasoning budget, not another retry.
+    max_truncated_responses: int = Field(default=3, ge=1, le=50)
     max_tool_context_chars: int = Field(default=12000, ge=128)
     lease_ttl: float = Field(default=90, ge=1)
     tool_timeout_seconds: float = Field(default=300, gt=0)
@@ -225,11 +236,17 @@ class SDKConfig(FrozenConfig):
                 # not only through the in-process config object.
                 chunk_chars=int(os.getenv("HISTORY_CHUNK_CHARS", "2400")),
                 overlap_chars=int(os.getenv("HISTORY_OVERLAP_CHARS", "240")),
+                # Default for new conversations; an env-only process (the operational
+                # CLI) must agree with the service about whether retrieval is on.
+                history_search=os.getenv("MEMORY_HISTORY_SEARCH", "true").lower() == "true",
             ),
             agent=AgentConfig(
                 context_window=int(os.getenv("MODEL_CONTEXT_WINDOW", "32768")),
                 max_output_tokens=int(os.getenv("MODEL_OUTPUT_TOKENS", "4096")),
                 summary_output_tokens=int(os.getenv("SUMMARY_OUTPUT_TOKENS", "4096")),
+                max_stalled_responses=int(os.getenv("AGENT_MAX_STALLED_RESPONSES", "8")),
+                max_truncated_responses=int(
+                    os.getenv("AGENT_MAX_TRUNCATED_RESPONSES", "3")),
                 skills_directory=os.getenv("SKILLS_DIRECTORY", "/skills"),
             ),
             async_tools=AsyncToolConfig(

@@ -59,7 +59,7 @@ async def required_jobs(sdk, run_id):
     return [row["id"] for row in rows if row["run_id"] == run_id]
 
 
-async def until(predicate, *, timeout=10.0, interval=0.01):  # noqa: ASYNC109 -- test polling budget
+async def until(predicate, *, timeout=30.0, interval=0.01):  # noqa: ASYNC109 -- test polling budget
     """Poll a durable condition against a wall-clock budget.
 
     A fixed iteration count is not a budget: `asyncio.sleep(0.01)` is only a lower

@@ -96,7 +96,15 @@ class Memory:
         await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
 
-    async def archive(self, conversation_id: str, messages: list[Message], run_id: str) -> None:
+    async def archive(self, conversation_id: str, messages: list[Message], run_id: str,
+                      *, enabled: bool = True) -> None:
+        if not enabled:
+            # History search is off for this conversation, so chunking, BM25 indexing and
+            # embedding enqueueing are pure cost with no consumer. Skip them and say so,
+            # rather than leaving a silent gap in the observability stream.
+            await self.events.emit(conversation_id, "history_indexing_skipped",
+                                   {"reason": "history_search_disabled"}, run_id)
+            return
         # Do not materialize thousands of chunks which are going to be evicted immediately.
         newest = list(deque(chunk_messages(messages, self.config.chunk_chars, self.config.overlap_chars),
                             maxlen=self.config.max_chunks_per_conversation))

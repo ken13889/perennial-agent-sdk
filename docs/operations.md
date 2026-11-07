@@ -149,6 +149,14 @@ log has no `scheduler_iteration_failed` entries.
 `--dry-run` never mutates. `reconcile` without it does mutate, because resolving an
 abandoned job is the whole point of the command.
 
+`jobs cleanup --dry-run` accounts for **every** terminal, unarchived job: each one
+appears either in `archived` (what the real sweep would take) or in `skipped` with the
+reason it cannot be archived yet — `not_retrieved`, `stale_retrieval`,
+`no_permanent_copy`, `retention_window`, or a non-terminal state. A job that silently
+disappears from both lists is a reporting bug, not a clean bill of health: the field
+that decides eligibility (`retrieved_at`) is NULL for a result nobody has read, and a
+NULL comparison is not a match.
+
 ### What a job record can and cannot guarantee
 
 An in-process execution is not restartable merely because its row is durable. After
@@ -181,6 +189,35 @@ The supplied Compose file is a local development deployment. It is not TLS,
 RBAC, a production secrets manager, a cluster, or a sandbox. Add your deployment's
 network/authentication controls. `run_command` and `execute_skill` remain entirely
 your responsibility, as requested.
+
+## Conversations without history search
+
+`ASYNC_TOOLS_ENABLED` is not the only per-conversation economy. A conversation can
+disable retrieval over its own history, which removes the chunking, BM25 and
+embedding work from its compaction path:
+
+```python
+await sdk.run(conversation_id, task, history_search=False)
+```
+
+`MEMORY_HISTORY_SEARCH=false` makes that the default for new conversations. The
+setting is recorded on the conversation row and cannot be changed by passing a
+different value to a later `run()` — use `reconfigure_history_search()` — because the
+persisted system prompt and the exposed tool list must stay consistent.
+
+Operationally, the difference is visible without reading logs:
+
+| Signal | Search on | Search off |
+| --- | --- | --- |
+| `memory_stats(conversation)["chunks"]` | > 0 after a compaction | `0` always |
+| `history_lexical_ready` event | emitted after compaction | never |
+| `history_indexing_skipped` event | never | emitted once per compaction |
+| model tool list | includes `search_history`/`read_history` | excludes them |
+
+A conversation with search disabled still compacts and still produces summaries; it
+simply has no retrieval index, so earlier detail survives only in the summary. Choose
+it for short-lived or single-pass workloads, not for long builds that need to recall
+exact commands from hundreds of messages ago.
 
 ## Backups and upgrades
 
