@@ -69,6 +69,11 @@ class DatabaseConfig(FrozenConfig):
     url: str = "postgresql+psycopg://agent:agent@127.0.0.1:5432/agent"
     workers: int = Field(default=8, ge=1, le=128)
     auto_migrate: bool = False
+    # A bounded Python wait cannot stop a hung database thread, so the engine itself
+    # needs deadlines. PostgreSQL applies these to every connection; SQLite already has
+    # a 30 s busy timeout and WAL.
+    connect_timeout_seconds: float = Field(default=10, gt=0, le=300)
+    statement_timeout_seconds: float = Field(default=30, ge=0.001, le=3600)
 
 
 class MemoryConfig(FrozenConfig):
@@ -265,6 +270,10 @@ class SDKConfig(FrozenConfig):
                 url=os.getenv("DATABASE_URL", DatabaseConfig().url),
                 workers=int(os.getenv("DATABASE_WORKERS", "8")),
                 auto_migrate=os.getenv("AUTO_MIGRATE", "false").lower() == "true",
+                connect_timeout_seconds=float(
+                    os.getenv("DATABASE_CONNECT_TIMEOUT_SECONDS", "10")),
+                statement_timeout_seconds=float(
+                    os.getenv("DATABASE_STATEMENT_TIMEOUT_SECONDS", "30")),
             ),
             model=EndpointConfig(
                 base_url=os.getenv("MODEL_BASE_URL", "http://127.0.0.1:8000/v1"),

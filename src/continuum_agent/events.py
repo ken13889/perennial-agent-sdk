@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 
+from .async_utils import WaitBudgetExceeded, bounded
 from .store import Store
 from .types import JSON, Event, EventCallback, Lease
 
@@ -30,10 +31,14 @@ class EventBus:
         }})
         if self.callback:
             try:
-                async with asyncio.timeout(self.callback_timeout):
-                    await self.callback(event)
+                # `bounded` is a hard bound even if the observer suppresses the
+                # cancellation delivered at the timeout; the SDK cannot stop arbitrary
+                # application code, but it will not wait on it indefinitely.
+                await bounded(self.callback(event), self.callback_timeout)
             except asyncio.CancelledError:
                 raise
+            except WaitBudgetExceeded:
+                logger.warning("agent_event_callback_timed_out", extra={"event_id": event.id})
             except Exception:
                 # Observer failures cannot turn a successfully committed action into a retry.
                 logger.warning("agent_event_callback_failed", extra={"event_id": event.id})

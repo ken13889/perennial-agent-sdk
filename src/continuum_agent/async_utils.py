@@ -7,6 +7,10 @@ from collections.abc import Awaitable
 _abandoned: set[asyncio.Future[object]] = set()
 
 
+class WaitBudgetExceeded(TimeoutError):
+    """The wrapper's wait expired, as distinct from a TimeoutError in user code."""
+
+
 async def bounded[T](awaitable: Awaitable[T], seconds: float) -> T:
     task = asyncio.ensure_future(awaitable)
     try:
@@ -18,7 +22,7 @@ async def bounded[T](awaitable: Awaitable[T], seconds: float) -> T:
     if not done:
         task.cancel()
         _retain(task)
-        raise TimeoutError("Operation exceeded its wait budget")
+        raise WaitBudgetExceeded("Operation exceeded its wait budget")
     return task.result()
 
 

@@ -61,6 +61,18 @@ class ProtocolError(AgentError):
     pass
 
 
+class ExecutionIdentityError(AgentError, ValueError):
+    """The current registry no longer matches the identity a job was registered with.
+
+    The durable row records which backend, handler version, tool/skill identity and
+    argument contract were authorized. Relaunching through a different one would run
+    business logic the original request never authorized, so the job is left unstarted
+    and the mismatch is reported instead of being silently relabelled.
+    """
+
+    code = "ExecutionIdentityMismatch"
+
+
 class RecoveryRequired(AgentError):
     def __init__(self, execution_key: str) -> None:
         self.execution_key = execution_key

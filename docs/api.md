@@ -10,8 +10,20 @@ the storage services and integrate the SDK into your own process.
 Constructor injection points: `run_command`, `execute_skill`,
 `idempotent_executors`, `on_event`, `token_counter`, `model`, `embedder`, and `index`.
 Injected model/embedder/index clients remain caller-owned. SDK-created clients
-are closed on exit. Share one instance on one asyncio event loop; create distinct
+are closed on exit. Tool and skill adapters follow the same rule: an injected
+adapter is caller-owned and is **not** closed by `AgentSDK.close()` unless the
+registration sets `own_adapter=True`, which transfers ownership and closes it
+exactly once. Caller-owned adapters may be shared. An adapter transferred to one
+SDK must not be shared with another independent lifetime.
+Share one instance on one asyncio event loop; create distinct
 instances per application process. Do not share it across independent event loops.
+
+Registry identity mismatches raise `ExecutionIdentityError` and leave the original
+pending execution intact. The run enters `needs_recovery`; restore its original
+tool/skill version and argument contract, then call `resume()`. Never-started jobs
+remain queued with a refusal diagnostic. Already-started mismatches remain uncertain
+and require host reconciliation. Pre-v8 jobs have no argument-contract digest, so
+their fallback checks only the identity labels recorded by that older schema.
 
 ## Agent methods
 
@@ -331,8 +343,9 @@ await sdk.acknowledge_job_result(conversation_id, job_id)
 ```
 
 Every job operation is conversation-scoped; a job ID is not an access capability.
-`status()` additionally reports `jobs.by_state`, `unretrieved`,
-`retained_result_bytes`, `oldest_running_age_seconds`, `local_running`, and the run's
+`status()` additionally reports `jobs.by_state`, `unretrieved`, `retained_jobs`
+(physical: `active_jobs` + `archived_jobs`, both until purge), `retained_result_bytes`,
+`oldest_running_age_seconds`, `local_running`, and the run's
 `waiting_reason` / `draft_message_id`.
 
 States: `queued → running → completed | failed | cancelled | uncertain`, plus

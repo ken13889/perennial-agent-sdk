@@ -29,9 +29,11 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
-from .async_utils import bounded
+from .async_utils import WaitBudgetExceeded, bounded
 from .config import AgentConfig, AsyncToolConfig
+from .errors import ExecutionIdentityError
 from .events import EventBus
+from .json_logging import safe_error_metadata
 from .store import Store
 from .types import (
     JSON,
@@ -64,9 +66,29 @@ class ExecutionTarget:
     backend: str = "inprocess"
     handler_version: str = "1"
     timeout_seconds: float | None = None
+    # Digest of the business argument contract. Together with tool/skill identity,
+    # backend and handler version it forms the immutable identity that recovery must
+    # match before claiming work.
+    arguments_contract: str = "1"
     # A foreground-only capability must never be handed off: the caller was promised a
     # bounded synchronous call, so exceeding the threshold waits instead of promoting.
     background_supported: bool = True
+
+    @property
+    def identity_hash(self) -> str:
+        return execution_identity(self)
+
+
+def execution_identity(target: ExecutionTarget) -> str:
+    """Stable digest of what was authorized to run. Never includes call arguments."""
+    raw = json_text({
+        "tool": target.tool_name,
+        "skill": target.skill_name,
+        "backend": target.backend,
+        "handler_version": target.handler_version,
+        "arguments_contract": target.arguments_contract,
+    })
+    return hashlib.sha256(raw.encode()).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +150,10 @@ class _Running:
     generation: int = 0
     adapter_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cancel_outcome: ExecutionOutcome | None = None
+    # Set when renewal can no longer be confirmed before the granted lease elapses.
+    authority_expired: bool = False
+    authority_until: float | None = None
+    cancel_task: asyncio.Task[ExecutionOutcome | None] | None = None
 
 
 class ExecutionSupervisor:
@@ -232,10 +258,18 @@ class ExecutionSupervisor:
                 requested_mode=mode,
                 backend=target.backend,
                 handler_version=target.handler_version,
+                identity_hash=target.identity_hash,
                 background_visible=explicit_background,
                 timeout_seconds=target.timeout_seconds or self.config.execution_timeout_seconds,
                 limits=self.config,
             )
+        except ExecutionIdentityError as exc:
+            # The durable journal and the live registry disagree. Never dispatch the
+            # replacement handler: the reply names the mismatch and the job stays queued.
+            logger.warning("execution_identity_mismatch", extra={
+                "job_execution_key": execution_key, "error_type": type(exc).__name__,
+                "error_code": exc.code})
+            raise
         except ValueError as exc:
             return DispatchOutcome(result=ToolResult(str(exc), True))
         if job["state"] in {"completed", "failed", "cancelled", "uncertain"}:
@@ -268,7 +302,8 @@ class ExecutionSupervisor:
 
         running = _Running(job_id=job["id"], conversation_id=conversation_id,
                            adapter=target.adapter,
-                           generation=int(claimed["claim_generation"] or 0))
+                           generation=int(claimed["claim_generation"] or 0),
+                           authority_until=claimed.get("_lease_monotonic"))
         running.controller = AsyncJobController(
             claimed["id"], execution_key, int(claimed["attempts"]),
             deadline=None,  # a monotonic deadline is established inside _supervise
@@ -344,45 +379,61 @@ class ExecutionSupervisor:
         job_id = job["id"]
         conversation_id = job["conversation_id"]
         generation = int(job["claim_generation"] or 0)
-        # One clock domain: the stored deadline is database epoch seconds, so the local
-        # budget is derived from it and then enforced with the monotonic clock. Mixing
-        # `time.monotonic()` with an epoch timestamp produced an enormous timeout.
-        deadline_at = job.get("deadline_at")
-        remaining = ((float(deadline_at) - time.time()) if deadline_at
-                     else self.config.execution_timeout_seconds)
-        remaining = max(0.0, remaining)
+        # One clock domain. `deadline_remaining` was computed by the database in the same
+        # transaction that set `deadline_at`; subtracting the host clock from a database
+        # epoch timestamp let clock drift extend or truncate the budget. The resulting
+        # duration is then enforced with the local monotonic clock.
+        remaining = job.get("deadline_remaining")
+        if remaining is None:
+            # A deadline with no database remainder cannot be reconstructed safely, and
+            # granting a fresh full budget would extend an already-running execution.
+            remaining = (self.config.execution_timeout_seconds
+                         if job.get("deadline_at") is None else 0.0)
+        remaining = max(0.0, float(remaining))
+        local_deadline = job.get("_deadline_monotonic")
+        if local_deadline is not None:
+            remaining = min(remaining, max(0.0, float(local_deadline) - time.monotonic()))
         if running.controller is not None:
             running.controller._deadline = time.monotonic() + remaining
         running.heartbeat = asyncio.create_task(
             self._heartbeat(job_id, generation, running), name=f"job-heartbeat-{job_id[:8]}"
         )
         outcome = ToolResult("Execution settlement is unresolved; reconcile before retrying.", True)
+        authoritative: JSON | None = None
         try:
-            async with asyncio.timeout(remaining):
-                settlement = await self._invoke(target, arguments, running, job)
+            # `bounded()` establishes a hard bound on *this supervisor's* wait. A handler
+            # that catches `CancelledError` and keeps running can no longer hold the job
+            # in `running` forever: its task is cancelled, retained, and settlement is
+            # written independently. That is not a claim that Python stopped the handler.
+            if remaining <= 0:
+                raise WaitBudgetExceeded
+            settlement = await bounded(self._invoke(target, arguments, running, job), remaining)
         except asyncio.CancelledError:
+            self._request_stop(running)
             # Local cancellation of the SDK: the external effect may continue.
-            await self._settle(job_id, generation, ExecutionOutcome(
+            authoritative = await self._settle(job_id, generation, ExecutionOutcome(
                 "Execution was interrupted; the external outcome is unknown.",
                 True, "uncertain", False, "Cancelled"))
             outcome = ToolResult("Execution was interrupted; outcome unknown.", True)
             raise
-        except TimeoutError:
-            await self._settle(job_id, generation, ExecutionOutcome(
+        except WaitBudgetExceeded:
+            self._request_stop(running)
+            authoritative = await self._settle(job_id, generation, ExecutionOutcome(
                 "Execution exceeded its deadline; the outcome is uncertain.",
                 True, "uncertain", False, "ExecutionTimeout"))
             outcome = ToolResult("Execution exceeded its deadline; the outcome is uncertain.", True)
         except JobCancelled:
             # Only certain when the backend confirmed termination (see _invoke_adapter).
-            await self._settle(job_id, generation, ExecutionOutcome(
+            authoritative = await self._settle(job_id, generation, ExecutionOutcome(
                 "Execution was cancelled.", True, "cancelled", True))
             outcome = ToolResult("Execution was cancelled.", True)
         except Exception as exc:
+            self._request_stop(running)
             # An exception after an external effect is not evidence that the effect did
             # not happen, so certainty is only claimed for the pre-effect error classes.
             certain = False
             state = "uncertain"
-            await self._settle(job_id, generation, ExecutionOutcome(
+            authoritative = await self._settle(job_id, generation, ExecutionOutcome(
                 f"Execution failed: {type(exc).__name__}", True, state, certain,
                 type(exc).__name__))
             await self._emit_failure(conversation_id, job_id, exc)
@@ -393,6 +444,8 @@ class ExecutionSupervisor:
         finally:
             # Waiter completion must never depend on the terminal SQL write succeeding:
             # a foreground caller would otherwise wait for an event that never arrives.
+            if authoritative is not None:
+                outcome = result_from_job(authoritative)
             running.outcome = outcome
             running.settled = True
             running.done.set()
@@ -414,61 +467,131 @@ class ExecutionSupervisor:
         Without this the job lease simply expires after its TTL, so a second SDK
         instance would classify live work as abandoned. It also carries cancellation
         across processes: a request written by another instance reaches this owner.
+
+        Renewal *failure* is not just a log line: local authority is derived from the
+        last confirmed renewal and its granted duration, on the monotonic clock. Once
+        that bound passes, the owner revokes local work even if every write kept failing.
+        Continuing to run without a cancellation signal while another process is
+        entitled to reconcile is not a recoverable state.
         """
         interval = max(0.05, self.config.heartbeat_seconds)
+        loop = asyncio.get_running_loop()
+        ttl = self._lease_ttl()
+        # A write that never returns must not silently outlive the granted lease: bound
+        # each renewal/control round trip, then apply the same authority deadline.
+        round_trip_budget = max(0.05, min(ttl, interval * 3))
+        authority_until = running.authority_until or (loop.time() + ttl)
         while True:
-            await asyncio.sleep(interval)
-            try:
-                alive = await self.store.job_heartbeat(
-                    job_id, self.owner, generation, self._lease_ttl())
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.warning("job_heartbeat_failed", extra={"job_id": job_id})
-                continue
-            if not alive:
-                # Ownership was taken away: stop writing, and let reconciliation decide.
-                logger.warning("job_ownership_lost", extra={"job_id": job_id})
-                if running.controller is not None:
-                    running.controller.request_cancel()
+            await asyncio.sleep(min(interval, max(0.0, authority_until - loop.time())))
+            if loop.time() >= authority_until:
+                await self._revoke_authority(running, "heartbeat_lease_expired")
                 return
+            sent_at = loop.time()
             try:
-                control = await self.store.job_control(job_id)
+                alive: bool | None = await bounded(
+                    self.store.job_heartbeat(job_id, self.owner, generation, ttl),
+                    min(round_trip_budget, max(0.0, authority_until - loop.time())))
             except asyncio.CancelledError:
                 raise
+            except TimeoutError:
+                alive = None
             except Exception:
+                alive = None
+            if alive is False:
+                # Ownership was taken away: stop writing and stop local work, and let
+                # reconciliation decide the unresolved outcome.
+                logger.warning("job_ownership_lost", extra={
+                    "job_execution_key": running.job_id, "error_type": "lease_rejected"})
+                await self._revoke_authority(running, "lease_rejected")
+                return
+            if alive:
+                authority_until = sent_at + ttl
+                if loop.time() >= authority_until:
+                    await self._revoke_authority(running, "late_renewal")
+                    return
+                try:
+                    control = await bounded(
+                        self.store.job_control(job_id),
+                        min(round_trip_budget, max(0.0, authority_until - loop.time())))
+                except asyncio.CancelledError:
+                    raise
+                except TimeoutError:
+                    control = None
+                except Exception:
+                    control = None
+                if control and control.get("cancel_requested_at") \
+                        and running.controller is not None:
+                    running.controller.request_cancel()
+                    self._request_stop(running)
                 continue
-            if control and control.get("cancel_requested_at") and running.controller is not None:
-                running.controller.request_cancel()
-                await self._forward_cancel(job_id, generation, running)
+            # The write raised or exceeded its round-trip budget. Authority is derived
+            # from the last *confirmed* renewal; when that window passes, local work stops.
+            logger.warning("job_heartbeat_failed", extra={
+                "job_execution_key": running.job_id, "error_type": "heartbeat_write"})
+            if loop.time() >= authority_until:
+                await self._revoke_authority(running, "heartbeat_write_failed")
+                return
+
+    async def _revoke_authority(self, running: _Running, reason: str) -> None:
+        """Stop local work once the claim can no longer be confirmed.
+
+        Requests cooperative cancellation, gives a terminable backend a bounded window
+        to confirm, then cancels the supervisor task so a cancellation-resistant handler
+        cannot keep acting as an apparently healthy owner. The terminal write remains
+        fenced: an expired owner cannot overwrite a successor's outcome.
+        """
+        if running.authority_expired:
+            return
+        running.authority_expired = True
+        logger.warning("job_authority_revoked", extra={
+            "job_execution_key": running.job_id, "reason": reason})
+        self._request_stop(running)
+        task = running.task
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _request_stop(self, running: _Running) -> None:
+        if running.controller is not None:
+            running.controller.request_cancel()
+        if (running.adapter is not None and running.operation is not None
+                and (running.cancel_task is None or running.cancel_task.done())):
+            forward = asyncio.create_task(
+                self._forward_cancel(running.job_id, running.generation, running),
+                name=f"job-cancel-{running.job_id[:8]}")
+            running.cancel_task = forward
+            forward.add_done_callback(_consume_task)
 
     async def _forward_cancel(self, job_id: str, generation: int,
                               running: _Running) -> ExecutionOutcome | None:
         if running.adapter is None or running.operation is None:
             return None
-        async with running.adapter_lock:
-            if running.cancel_forwarded:
-                return running.cancel_outcome
-            cancel = getattr(running.adapter, "cancel", None)
-            if not callable(cancel):
-                return None
-            running.cancel_forwarded = True
-            try:
-                # Give the adapter a real window to confirm termination. An implicit
-                # one-second cap made any backend with a longer terminate grace report
-                # `uncertain` for a cancellation it had actually completed, which is the
-                # opposite of the honesty this path exists to provide.
-                status = await bounded(cancel(running.operation),
-                    max(0.05, self.config.cancel_confirm_seconds))
+
+        async def send() -> ExecutionOutcome | None:
+            # The wait for this lock is part of the cancellation budget too. A stuck
+            # status() call must not make public cancellation hang indefinitely.
+            async with running.adapter_lock:
+                if running.cancel_forwarded:
+                    return running.cancel_outcome
+                cancel = getattr(running.adapter, "cancel", None)
+                if not callable(cancel):
+                    return None
+                running.cancel_forwarded = True
+                status = await cancel(running.operation)
                 if status is not None and status.state in OUTCOME_STATES:
                     running.cancel_outcome = self._adapter_outcome(status)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                running.cancel_outcome = ExecutionOutcome(
-                    "Backend cancellation could not be confirmed.", True,
-                    "uncertain", False, type(exc).__name__)
-            return running.cancel_outcome
+                return running.cancel_outcome
+
+        try:
+            return await bounded(send(), self.config.cancel_confirm_seconds)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            outcome = ExecutionOutcome(
+                "Backend cancellation could not be confirmed.", True,
+                "uncertain", False, type(exc).__name__)
+            if running.cancel_forwarded:
+                running.cancel_outcome = outcome
+            return outcome
 
     async def _invoke(self, target: ExecutionTarget, arguments: JSON,
                       running: _Running, job: JSON) -> ExecutionOutcome:
@@ -500,14 +623,21 @@ class ExecutionSupervisor:
         """
         generation = int(job["claim_generation"] or 0)
         assert running.controller is not None
+        if running.controller.cancel_requested:
+            return ExecutionOutcome("Execution stopped before backend dispatch.", True,
+                                    "uncertain", False, "Cancelled")
         operation = running.operation or await adapter.start(arguments, running.controller)
         running.operation = operation
         operation_id = getattr(operation, "operation_id", None)
         if operation_id:
             await self.store.set_remote_operation(job["id"], self.owner, generation,
-                                                 str(operation_id))
+                                                 operation_id)
         poll = max(0.05, min(1.0, self.config.scheduler_poll_seconds))
         while True:
+            if running.settled or running.authority_expired or self._stop.is_set():
+                self._request_stop(running)
+                return ExecutionOutcome("Execution ownership ended; reconcile the backend.",
+                                        True, "uncertain", False, "OwnerLost")
             if running.controller is not None and running.controller.cancel_requested:
                 verdict = await self._forward_cancel(job["id"], generation, running)
                 if verdict is not None:
@@ -595,16 +725,18 @@ class ExecutionSupervisor:
 
     async def _emit_failure(self, conversation_id: str, job_id: str,
                             exc: BaseException) -> None:
+        # Only allowlisted metadata enters the durable event journal. An exception string
+        # can carry SQL parameters, prompt fragments, or tool output, and durable events
+        # are a second retention surface that must obey the same metadata-only rule.
+        payload = safe_error_metadata(exc, operation="job_execution")
+        payload["job_id"] = job_id
         try:
-            await self.events.emit(conversation_id, "job_exception", {
-                "job_id": job_id, "error_type": type(exc).__name__,
-                "message": str(exc)[:200],
-            })
+            await self.events.emit(conversation_id, "job_exception", payload)
         except asyncio.CancelledError:
             raise
         except Exception:
             # Observability failure must never prevent settlement.
-            logger.warning("job_exception_emit_failed", extra={"job_id": job_id})
+            logger.warning("job_exception_emit_failed", extra={"job_execution_key": job_id})
 
     # -- helpers -----------------------------------------------------------
     def _lease_ttl(self) -> float:
@@ -664,7 +796,9 @@ class ExecutionSupervisor:
         finished = job.get("finished_at")
         if not started:
             return 0.0
-        end = finished or time.time()
+        # `db_now` comes from the same clock domain that wrote `started_at`; falling back
+        # to the host clock would report skips when the two machines disagree.
+        end = finished or job.get("db_now") or time.time()
         return round(max(0.0, float(end) - float(started)), 2)
 
     # -- wait / observe ----------------------------------------------------
@@ -713,6 +847,15 @@ class ExecutionSupervisor:
         return sorted(self._running)
 
     # -- recovery and retention -------------------------------------------
+    async def _resolve_target(self, job: JSON) -> tuple[ExecutionTarget | None, str | None]:
+        """Resolve the live target and separate "unavailable" from "identity changed"."""
+        try:
+            target = (await self.target_resolver(job) if self.target_resolver
+                      else self.launch_targets.get(job["tool_name"]))
+            return target, None
+        except ExecutionIdentityError:
+            return None, "ExecutionIdentityMismatch"
+
     async def reconcile_expired(self) -> JSON:
         """Resolve work whose owner disappeared.
 
@@ -723,12 +866,24 @@ class ExecutionSupervisor:
         expired = await self.store.expired_jobs(limit=self.config.cleanup_batch_size)
         recovered: list[str] = []
         uncertain: list[str] = []
+        refused: list[str] = []
         for job in expired:
             if job["id"] in self._running:
                 continue
+            target, refusal = await self._resolve_target(job)
+            if refusal is not None:
+                if job["started_at"] is None and int(job["attempts"] or 0) == 0:
+                    if await self.store.record_execution_refusal(
+                            job["id"], int(job["claim_generation"] or 0), refusal):
+                        refused.append(job["id"])
+                    continue
+                marked = await self.store.mark_job_uncertain(
+                    job["id"], None, refusal,
+                    expected_generation=int(job["claim_generation"] or 0))
+                if marked is not None:
+                    uncertain.append(job["id"])
+                continue
             if job["started_at"] is None and int(job["attempts"] or 0) == 0:
-                target = (await self.target_resolver(job) if self.target_resolver
-                          else self.launch_targets.get(job["tool_name"]))
                 if target is None or not target.background_supported:
                     continue
                 claimed = await self.store.claim_next_queued(
@@ -739,8 +894,6 @@ class ExecutionSupervisor:
                     recovered.append(job["id"])
                     self._resume_claimed(claimed, target)
                     continue
-            target = (await self.target_resolver(job) if self.target_resolver
-                      else self.launch_targets.get(job["tool_name"]))
             reconnect = getattr(target.adapter, "reconnect", None) if target else None
             if target and job.get("remote_operation_id") and callable(reconnect):
                 try:
@@ -753,26 +906,30 @@ class ExecutionSupervisor:
                             recovered.append(job["id"])
                             continue
                 except Exception:
-                    logger.warning("job_reconnect_failed", extra={"job_id": job["id"]})
+                    logger.warning("job_reconnect_failed", extra={
+                        "job_execution_key": job["id"], "error_type": "reconnect"})
             marked = await self.store.mark_job_uncertain(
                 job["id"], None, "OwnerLost",
                 expected_generation=int(job["claim_generation"] or 0))
             if marked is not None:
                 uncertain.append(job["id"])
-        if uncertain or recovered:
+        if uncertain or recovered or refused:
             # Durable, not just a log line: `manage jobs reconcile` and the report both
             # need this to be observable after the fact.
             for conversation_id in {job["conversation_id"] for job in expired}:
                 await self.events.emit(
                     conversation_id, "jobs_reconciled",
-                    {"uncertain": [i for i in uncertain
+                    {"refused": [i for i in refused
+                                 if any(j["id"] == i and j["conversation_id"] == conversation_id
+                                        for j in expired)],
+                     "uncertain": [i for i in uncertain
                                    if any(j["id"] == i and j["conversation_id"] == conversation_id
                                           for j in expired)],
                      "recovered": [i for i in recovered
                                    if any(j["id"] == i and j["conversation_id"] == conversation_id
                                           for j in expired)]},
                 )
-        return {"recovered": recovered, "uncertain": uncertain}
+        return {"recovered": recovered, "uncertain": uncertain, "refused": refused}
 
     def _resume_claimed(self, job: JSON, target: ExecutionTarget | None = None, *, operation: Any = None) -> None:
         """Restart a never-started job we just re-claimed, through the registered target."""
@@ -784,7 +941,8 @@ class ExecutionSupervisor:
             return
         running = _Running(job_id=job["id"], conversation_id=job["conversation_id"],
                            adapter=target.adapter, operation=operation,
-                           generation=int(job["claim_generation"] or 0))
+                           generation=int(job["claim_generation"] or 0),
+                           authority_until=job.get("_lease_monotonic"))
         generation = int(job["claim_generation"] or 0)
         running.controller = AsyncJobController(
             job["id"], job["execution_key"], int(job["attempts"]),
@@ -856,6 +1014,7 @@ class ExecutionSupervisor:
     def abandon_local(self) -> None:
         self._stop.set()
         for item in list(self._running.values()):
+            self._request_stop(item)
             if item.heartbeat:
                 item.heartbeat.cancel()
             if item.task:

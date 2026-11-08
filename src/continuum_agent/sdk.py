@@ -19,6 +19,7 @@ from .errors import (
     ConfigurationError,
     ContextBudgetExceeded,
     ConversationBusy,
+    ExecutionIdentityError,
     PendingRun,
     ProtocolError,
     ProviderContextOverflow,
@@ -37,6 +38,7 @@ from .execution import (
     page_result,
     result_from_job,
 )
+from .json_logging import safe_error_metadata
 from .leases import run_leased
 from .memory import Memory
 from .providers import ConservativeTokenCounter, OpenAICompatible
@@ -46,6 +48,8 @@ from .tools import (
     EXECUTION_MODE_FIELD,
     EXECUTOR_TOOL_SCHEMAS,
     LEGACY_TOOL_SCHEMAS,
+    ExecuteSkillArgs,
+    RunCommandArgs,
     SkillSpec,
     ToolSpec,
     decode_arguments,
@@ -87,6 +91,12 @@ RESUMABLE_WAIT_REASONS = frozenset({"awaiting_background_jobs"})
 # Pause reasons produced by context recovery. They are deliberately *not* resumable: the
 # limit is a deployment property, so an automatic retry would repeat the same rejection.
 CONTEXT_PAUSE_REASONS = frozenset({"context_configuration_required"})
+
+
+def _arguments_contract(arguments: Any) -> str:
+    """Stable digest of a business argument contract (never of a call's values)."""
+    payload = arguments if isinstance(arguments, dict) else arguments.model_json_schema()
+    return hashlib.sha256(json_text(payload).encode()).hexdigest()
 
 
 def _reported_completion_tokens(usage: object) -> int | None:
@@ -302,6 +312,11 @@ class AgentSDK:
         self.supervisor.abandon_local()
         closed_adapters = set()
         for spec in (*self.tool_specs, *self.skill_specs):
+            # Injected adapters remain caller-owned unless ownership was explicitly
+            # transferred. Closing a shared backend would break another SDK still using
+            # it; job cancellation is separate from destroying a backend client.
+            if not getattr(spec, "own_adapter", False):
+                continue
             adapter = getattr(spec, "adapter", None)
             if adapter is not None and id(adapter) not in closed_adapters:
                 closed_adapters.add(id(adapter))
@@ -572,7 +587,7 @@ class AgentSDK:
             raise
         except Exception as exc:
             if run:
-                status = "needs_recovery" if isinstance(exc, RecoveryRequired) else "failed"
+                status = "needs_recovery" if isinstance(exc, (RecoveryRequired, ExecutionIdentityError)) else "failed"
                 await self._mark_interrupted(lease, conversation_id, run["id"], status, type(exc).__name__)
             raise
 
@@ -1158,6 +1173,7 @@ class AgentSDK:
             backend=("tool:" + spec.adapter.name if spec.adapter else "tool"),
             timeout_seconds=spec.execution_timeout_seconds,
             background_supported=spec.background_supported, handler_version=spec.version,
+            arguments_contract=_arguments_contract(spec.arguments),
         )
 
     def _execution_target(self, name: str, business: JSON, mode: str,
@@ -1170,6 +1186,7 @@ class AgentSDK:
                 tool_name=name, skill_name=None,
                 handler=_callback_handler(callback, context),
                 backend="application-callback",
+                arguments_contract=_arguments_contract(RunCommandArgs),
                 # An external executor owns its own lifetime, so it may hand off.
                 background_supported=True,
             )
@@ -1194,6 +1211,7 @@ class AgentSDK:
                 adapter=spec.adapter if spec else None,
                 backend=("skill:" + spec.adapter.name if spec and spec.adapter else "skill"),
                 timeout_seconds=spec.execution_timeout_seconds if spec else None,
+                arguments_contract=_arguments_contract(ExecuteSkillArgs),
                 handler_version=spec.version if spec else "1",
                 # A skill without an executable capability may still be foreground-only.
                 background_supported=(spec.background_supported if spec is not None
@@ -1631,11 +1649,10 @@ class AgentSDK:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                # Include the message: an observer-only warning that hides the cause is
-                # useless when the scheduler is the thing that is broken.
+                # Safe metadata only: an ORM/provider exception may embed SQL parameters
+                # or prompt content, and truncating it does not sanitize it.
                 logger.warning("scheduler_iteration_failed",
-                               extra={"error_type": type(exc).__name__,
-                                      "agent_event": {"error": str(exc)[:300]}})
+                               extra=safe_error_metadata(exc, operation="scheduler"))
             await asyncio.sleep(poll)
 
     async def _guarded_work(self, row: JSON) -> None:
@@ -1646,8 +1663,8 @@ class AgentSDK:
             raise
         except Exception as exc:
             logger.warning("background_resume_failed",
-                           extra={"error_type": type(exc).__name__,
-                                  "agent_event": {"error": str(exc)[:200]}})
+                           extra={**safe_error_metadata(exc, operation="background_resume"),
+                                  "agent_event": {"conversation_id": conversation_id}})
         finally:
             current = asyncio.current_task()
             if self._resume_tasks.get(conversation_id) is current:
@@ -1676,9 +1693,8 @@ class AgentSDK:
             # the row said "claimed" while nothing was running, so the schedule waited
             # out the lease before retrying.
             logger.warning("background_resume_failed",
-                           extra={"error_type": type(exc).__name__,
-                                  "agent_event": {"conversation_id": conversation_id,
-                                                  "error": str(exc)[:200]}})
+                           extra={**safe_error_metadata(exc, operation="background_resume"),
+                                  "agent_event": {"conversation_id": conversation_id}})
             await self.store.defer_work(
                 conversation_id,
                 retry_in=max(1.0, self.config.async_tools.scheduler_poll_seconds),
@@ -1932,6 +1948,25 @@ class AgentSDK:
                                          job["requested_mode"], context)
         if not isinstance(target, ExecutionTarget):
             return None
-        if target.backend != job["backend"] or target.handler_version != job["handler_version"]:
-            return None
+        stored = job.get("identity_hash")
+        if stored:
+            matches = stored == target.identity_hash
+        else:
+            # A pre-v8 row has no digest; compare the identity labels it does record.
+            matches = (
+                target.backend == job["backend"]
+                and target.handler_version == job["handler_version"]
+                and (target.skill_name or None) == (job.get("skill_name") or None)
+            )
+        if not matches:
+            # The journal authorized a different identity. Returning `None` here would
+            # silently leave the job claimed forever, so the refusal is explicit and the
+            # caller decides to keep it unstarted.
+            raise ExecutionIdentityError(
+                "ExecutionIdentityMismatch: recovery refused to relaunch "
+                f"execution {job['id']} because the registered tool/skill identity, "
+                "backend, handler version, or argument contract has changed. The "
+                "execution was left unstarted; restore the original registration or "
+                "resolve the job explicitly."
+            )
         return target

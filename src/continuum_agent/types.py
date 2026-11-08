@@ -266,6 +266,10 @@ class ExecutionAdapter(Protocol):
 
     ``cancel`` and ``reconnect`` are optional. A backend that cannot be terminated
     must leave the outcome `uncertain` rather than claim a clean cancellation.
+
+    Ownership: an adapter passed to a tool/skill specification remains caller-owned
+    unless ``own_adapter=True`` explicitly transfers it. The SDK's ``close()`` then
+    closes it exactly once; a shared backend is never closed implicitly.
     """
 
     name: str

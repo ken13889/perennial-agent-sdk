@@ -5,17 +5,64 @@ import asyncio
 import threading
 
 import pytest
-from sqlalchemy import delete, event, update
+from sqlalchemy import delete, event, inspect, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.schema import DropTable
 
 from continuum_agent import schema as s
-from continuum_agent.store import Store
+from continuum_agent.config import DatabaseConfig
+from continuum_agent.errors import ExecutionIdentityError, ProtocolError
+from continuum_agent.store import MAX_REMOTE_OPERATION_ID, Store
 from continuum_agent.types import Completion
 from tests.integration.test_live_services import live as live
 from tests.test_context_hardening import verify_v7_migration
 from tests.test_fix2_regressions import registered
 
 pytestmark = pytest.mark.integration
+
+
+async def test_postgres_v7_to_v8_widens_real_legacy_column_and_keeps_job(live):
+    config, store, _, _ = live
+    conversation = config.memory.collection + "-v8"
+    lease, _, job = await registered(store, conversation, finish=False)
+    await store.release(lease)
+
+    def rewind(conn):
+        conn.exec_driver_sql("ALTER TABLE async_jobs ALTER COLUMN remote_operation_id TYPE VARCHAR(256)")
+        conn.exec_driver_sql("ALTER TABLE async_jobs DROP COLUMN identity_hash")
+        conn.execute(delete(s.versions))
+        conn.execute(s.versions.insert().values(version=7))
+
+    await store.call(rewind)
+    await store.migrate()
+    await store.migrate()
+    await store.check_schema()
+    current = await store.get_job(conversation, job["id"])
+    assert current["identity_hash"] is None
+    claim = await store.claim_job(job["id"], "owner", 30)
+    handle = "opaque-" + "é" * 400
+    await store.set_remote_operation(job["id"], "owner", claim["claim_generation"], handle)
+    columns = await store.call(lambda conn: {c["name"]: c for c in inspect(conn).get_columns("async_jobs")},
+                               write=False)
+    assert columns["remote_operation_id"]["type"].length is None
+    other = Store(config.database)
+    try:
+        assert (await other.get_job(conversation, job["id"]))["remote_operation_id"] == handle
+    finally:
+        await other.close()
+
+
+async def test_postgres_statement_deadline_interrupts_native_work_and_connection_recovers(live):
+    config, _, _, _ = live
+    store = Store(DatabaseConfig(url=config.database.url, statement_timeout_seconds=0.05))
+    try:
+        with pytest.raises(DBAPIError) as error:
+            await store.call(lambda conn: conn.exec_driver_sql("SELECT pg_sleep(0.2)"))
+        assert error.value.orig.sqlstate == "57014"
+        assert await store.call(lambda conn: conn.exec_driver_sql("SELECT 1").scalar()) == 1
+        assert store.pending_native_operations == 0
+    finally:
+        await store.close()
 
 
 async def test_postgres_v6_migration_allows_same_boundary_refinement(live):
@@ -128,3 +175,41 @@ async def test_postgres_v3_migration_preserves_result_and_revokes_unsafe_ack(liv
     assert current["result"] == "payload"
     assert current["retrieved_at"] is None
     assert current["archived_at"] is None
+
+
+async def test_postgres_remote_handle_round_trips_exactly(live):
+    """An opaque backend handle must survive the v8 TEXT column unchanged."""
+    config, store, _, _ = live
+    conversation = config.memory.collection + "-handle"
+    lease, _, job = await registered(store, conversation, finish=False)
+    try:
+        claim = await store.claim_job(job["id"], "owner", 30)
+        handle = "op-" + "h" * 310 + "-tail-\u00e9"
+        await store.set_remote_operation(job["id"], "owner",
+                                         claim["claim_generation"], handle)
+        current = await store.get_job(conversation, job["id"])
+        assert current["remote_operation_id"] == handle
+        with pytest.raises(ProtocolError):
+            await store.set_remote_operation(job["id"], "owner",
+                                             claim["claim_generation"],
+                                             "x" * (MAX_REMOTE_OPERATION_ID + 1))
+    finally:
+        await store.release(lease)
+
+
+async def test_postgres_identity_mismatch_is_refused(live):
+    """Re-registering the same journal entry with another identity must not relabel it."""
+    config, store, _, _ = live
+    conversation = config.memory.collection + "-identity"
+    lease, run, job = await registered(store, conversation, finish=False)
+    try:
+        with pytest.raises(ExecutionIdentityError):
+            await store.register_execution(
+                lease, conversation, run_id=run["id"],
+                execution_key=job["execution_key"], tool_name="job", arguments={},
+                requested_mode="background", backend="different-backend")
+        current = await store.get_job(conversation, job["id"])
+        assert current["backend"] == job["backend"]
+        assert current["state"] == "queued"
+    finally:
+        await store.release(lease)

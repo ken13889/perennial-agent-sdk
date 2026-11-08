@@ -212,6 +212,11 @@ class ToolSpec:
     execution_timeout_seconds: float | None = None
     adapter: ExecutionAdapter | None = None
     version: str = "1"
+    # Injected adapters are caller-owned by default, consistent with injected model,
+    # embedder, and index clients. Set this only when the SDK should close it on exit;
+    # closing a shared backend would invalidate another SDK's operations. Kept after
+    # `version` so existing positional registrations keep their meaning.
+    own_adapter: bool = False
 
     def __post_init__(self) -> None:
         # Provider-facing names are restricted: a Unicode or overlong identifier is
@@ -282,6 +287,8 @@ class SkillSpec:
     execution_timeout_seconds: float | None = None
     foreground_only_reason: str = "this skill has no executable handler"
     version: str = "1"
+    # See ToolSpec.own_adapter: caller-owned unless ownership is explicitly transferred.
+    own_adapter: bool = False
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():

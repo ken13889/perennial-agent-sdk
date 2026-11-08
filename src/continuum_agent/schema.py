@@ -1,4 +1,4 @@
-"""Schema version 6. All IDs exposed to the model are conversation-local integers.
+"""Schema version 8. All IDs exposed to the model are conversation-local integers.
 
 Version 2 added supervised tool execution (job records, delivery ranges, a durable
 completion outbox, per-conversation pending work). Version 5 adds the per-conversation
@@ -6,9 +6,12 @@ completion outbox, per-conversation pending work). Version 5 adds the per-conver
 never offered the history tools, which removes the BM25/embedding cost from its
 compaction path. Version 6 adds `context_checkpoints`: the effective capacity a
 conversation learned from real endpoint rejections, plus the request/usage metadata
-needed to rebuild a recovery decision after a restart. The immutable transcript stays the
-source of truth; a checkpoint stores no prompt text. Every step is additive, so older
-databases upgrade in place.
+needed to rebuild a recovery decision after a restart. Version 8 widens
+`async_jobs.remote_operation_id` so an opaque backend handle round-trips exactly, and
+adds `async_jobs.identity_hash`: the immutable identity (tool/skill, backend, handler
+version, argument contract) a job was authorized with, which recovery must match. The
+immutable transcript stays the source of truth; a checkpoint stores no prompt text.
+Every step is additive, so older databases upgrade in place.
 """
 from sqlalchemy import (
     JSON,
@@ -27,7 +30,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 metadata = MetaData()
 versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
 conversations = Table(
@@ -199,7 +202,13 @@ async_jobs = Table(
     Column("created_at", Float, nullable=False),
     Column("started_at", Float),
     Column("finished_at", Float),
-    Column("remote_operation_id", String(256)),
+    # Opaque backend identity. It is deliberately *not* length-bounded to the SQL type's
+    # historical 256 characters: truncating an opaque handle silently addressed a
+    # different (or nonexistent) operation after a restart.
+    Column("remote_operation_id", Text),
+    # Digest of the authorized execution identity (tool/skill, backend, handler version,
+    # argument contract). Recovery refuses to run a different identity.
+    Column("identity_hash", String(64)),
     # Fencing token for the current claim. Every terminal/progress/lease write must
     # match it, so a stale claimant cannot overwrite a successor's outcome.
     Column("claim_generation", Integer, nullable=False, default=0),

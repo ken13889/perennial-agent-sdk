@@ -2,10 +2,28 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from typing import Any
 
+from .async_utils import bounded
 from .errors import ConversationBusy, LeaseLost
 from .store import Store
 from .types import Lease
+
+# Every cleanup wait is bounded. Detaching an operation is not proof that it stopped,
+# but it must never prevent the caller from learning that ownership was lost.
+_DRAIN_SECONDS = 1.0
+
+
+async def _drain(*futures: asyncio.Future[Any], seconds: float = _DRAIN_SECONDS) -> None:
+    pending = [future for future in futures if not future.done()]
+    if not pending:
+        return
+    try:
+        await bounded(asyncio.gather(*pending, return_exceptions=True), seconds)
+    except TimeoutError:
+        # Cancellation-resistant work is retained by `bounded`; it is not confirmed
+        # terminated, and the ownership failure is still reported promptly.
+        pass
 
 
 async def run_leased[T](
@@ -30,11 +48,21 @@ async def run_leased[T](
         raise ConversationBusy("Resource is owned by another live operation")
 
     async def keepalive() -> None:
+        loop = asyncio.get_running_loop()
+        authority_until = loop.time() + ttl
         while True:
-            await asyncio.sleep(ttl / 3)
+            await asyncio.sleep(min(ttl / 3, max(0.0, authority_until - loop.time())))
+            remaining = authority_until - loop.time()
+            if remaining <= 0:
+                raise LeaseLost("Lease renewal authority expired")
+            sent_at = loop.time()
             try:
-                if not await store.renew(lease):
+                if not await bounded(store.renew(lease), remaining):
                     raise LeaseLost("Lease renewal was rejected")
+                # The grant begins at the database, not when a delayed reply arrives.
+                authority_until = sent_at + ttl
+                if loop.time() >= authority_until:
+                    raise LeaseLost("Lease renewal response arrived after authority expired")
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -46,16 +74,18 @@ async def run_leased[T](
         done, _ = await asyncio.wait({work, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
         if heartbeat in done:
             work.cancel()
-            await asyncio.gather(work, return_exceptions=True)
+            # Bounded: a cancellation-resistant operation must not hide the ownership
+            # failure from the caller.
+            await _drain(work)
             await heartbeat  # raises LeaseLost
             raise LeaseLost("Heartbeat ended unexpectedly")
         return await work
     finally:
         work.cancel()
         heartbeat.cancel()
-        await asyncio.gather(work, heartbeat, return_exceptions=True)
+        await _drain(work, heartbeat)
         try:
-            await asyncio.shield(store.release(lease))
+            await bounded(asyncio.shield(store.release(lease)), _DRAIN_SECONDS)
         except Exception:
             # Expiry still permits takeover if the database is unavailable at shutdown.
             pass

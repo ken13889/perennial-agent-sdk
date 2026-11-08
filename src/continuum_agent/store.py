@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
+import logging
+import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from typing import Any, TypeVar
 from uuid import uuid4
 
@@ -25,8 +30,9 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.schema import CreateTable
 
 from . import schema as s
+from .async_utils import bounded
 from .config import AsyncToolConfig, DatabaseConfig
-from .errors import ConfigurationError, LeaseLost, PendingRun, ProtocolError
+from .errors import ConfigurationError, ExecutionIdentityError, LeaseLost, PendingRun, ProtocolError
 from .types import (
     JSON,
     TERMINAL_JOB_STATES,
@@ -39,6 +45,7 @@ from .types import (
     json_text,
 )
 
+logger = logging.getLogger("continuum_agent")
 T = TypeVar("T")
 # Single source of truth. Two copies of this constant drifted once already, which made a
 # freshly created database report the previous version to `check_schema`.
@@ -46,6 +53,51 @@ SCHEMA_VERSION = s.SCHEMA_VERSION
 # Distinguishes "the caller did not supply a CAS target" from an explicit ``None``, which
 # is a meaningful target (the first summary in a conversation).
 _UNSET: Any = object()
+# The durable handle contract. It is far larger than any supported backend ID but is
+# explicit: values beyond it raise instead of being truncated into a different identity.
+MAX_REMOTE_OPERATION_ID = 8192
+
+
+def _assert_identity(existing: Mapping[str, Any], *, tool_name: str,
+                     skill_name: str | None, backend: str, handler_version: str,
+                     identity_hash: str | None) -> None:
+    """Refuse to run a different identity than the one the journal authorized.
+
+    Only identity *labels* are compared here; arguments and results never enter the
+    message because they are transcript content. A pre-v8 row has no digest, so its
+    explicit identity columns are compared instead of being relabelled.
+    """
+    stored_hash = existing.get("identity_hash")
+    if stored_hash:
+        # A caller that cannot state an identity cannot prove it is the authorized one.
+        matches = identity_hash is not None and stored_hash == identity_hash
+    else:
+        matches = (
+            existing.get("tool_name") == tool_name
+            and existing.get("skill_name") == skill_name
+            and existing.get("backend") == backend
+            and existing.get("handler_version") == handler_version
+        )
+    if matches:
+        return
+    raise ExecutionIdentityError(
+        "ExecutionIdentityMismatch: the registry no longer matches the identity this "
+        "execution was authorized with (tool, skill, backend, handler version, or "
+        "argument contract). The execution was left unstarted; register the original "
+        "version or resolve the job explicitly."
+    )
+
+
+def _with_remaining(job: JSON, db_now: float, observed_at: float) -> JSON:
+    """Attach the database-clock remainder so the caller never mixes two clocks."""
+    deadline = job.get("deadline_at")
+    job["db_now"] = float(db_now)
+    job["deadline_remaining"] = (max(0.0, float(deadline) - db_now)
+                                 if deadline is not None else None)
+    if deadline is not None:
+        job["_deadline_monotonic"] = observed_at + job["deadline_remaining"]
+    job["_lease_monotonic"] = observed_at + max(0.0, float(job.get("lease_until") or 0) - db_now)
+    return job
 
 
 class Store:
@@ -66,6 +118,16 @@ class Store:
         options: JSON = {"pool_pre_ping": True, "pool_size": config.workers, "max_overflow": 0}
         if self.sqlite:
             options["connect_args"] = {"check_same_thread": False, "timeout": 30}
+        else:
+            # Bounded Python waits cannot terminate a database thread, so the connection
+            # itself carries hard deadlines. Without these a hung statement holds a slot
+            # (and shutdown wait) indefinitely.
+            statement_ms = int(config.statement_timeout_seconds * 1000)
+            options["connect_args"] = {
+                "connect_timeout": max(1, int(config.connect_timeout_seconds)),
+                "options": (f"-c statement_timeout={statement_ms} "
+                            f"-c lock_timeout={statement_ms}"),
+            }
         self.engine = create_engine(config.url, **options)
         if self.sqlite:
             @event.listens_for(self.engine, "connect")
@@ -76,29 +138,56 @@ class Store:
                 cursor.execute("PRAGMA journal_mode=WAL")
                 cursor.execute("PRAGMA synchronous=FULL")
                 cursor.close()
+        # Tool callbacks use the loop's default executor. Keep database work on
+        # its own bounded pool so blocking tools cannot starve lease renewals.
+        self._executor = ThreadPoolExecutor(max_workers=config.workers,
+                                            thread_name_prefix="continuum-db")
         self._closing = False
         self._slots = asyncio.Semaphore(config.workers)
         self._inflight: set[asyncio.Task[Any]] = set()
 
     async def call(self, fn: Callable[[Connection], T], *, write: bool = True) -> T:
+        """Run one short transaction on a database thread.
+
+        Semaphore ownership belongs to *native completion*, not to the awaiting
+        coroutine. Python cannot stop a thread that is already running, so a caller
+        cancellation must never release the slot or forget the operation: the done
+        callback releases exactly once, however many times the waiter is cancelled.
+        The task itself is always shielded, so a second cancellation cannot cancel the
+        task wrapper while the thread continues.
+        """
         if self._closing:
             raise RuntimeError("Store is closing")
-        async with self._slots:
-            if self._closing:
-                raise RuntimeError("Store is closing")
-            task = asyncio.create_task(asyncio.to_thread(self._transaction, fn, write))
-            self._inflight.add(task)
-            task.add_done_callback(self._inflight.discard)
-            try:
-                # Python cannot cancel a database thread. Wait for the short transaction
-                # before releasing the concurrency slot, even when the caller is cancelled.
-                return await asyncio.shield(task)
-            except asyncio.CancelledError:
-                try:
-                    await task
-                except Exception:
-                    pass
-                raise
+        await self._slots.acquire()
+        if self._closing:
+            self._slots.release()
+            raise RuntimeError("Store is closing")
+        try:
+            task = asyncio.create_task(self._native(self._transaction, fn, write))
+        except BaseException:
+            self._slots.release()
+            raise
+        self._inflight.add(task)
+
+        def completed(future: asyncio.Task[Any]) -> None:
+            # Exactly-once slot release and inflight removal, owned by the native task.
+            self._inflight.discard(future)
+            self._slots.release()
+            if not future.cancelled():
+                future.exception()
+
+        task.add_done_callback(completed)
+        return await asyncio.shield(task)
+
+    async def _native(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> T:
+        context = contextvars.copy_context()
+        return await asyncio.get_running_loop().run_in_executor(
+            self._executor, context.run, partial(fn, *args, **kwargs))
+
+    @property
+    def pending_native_operations(self) -> int:
+        """Native database calls whose thread has not finished yet."""
+        return len(self._inflight)
 
     def _transaction(self, fn: Callable[[Connection], T], write: bool) -> T:
         with self.engine.connect() as conn:
@@ -130,6 +219,12 @@ class Store:
             raise RuntimeError("Database did not return its clock")
         return float(value)
 
+    def _job_snapshot(self, conn: Connection, job: JSON) -> JSON:
+        # Sample the process monotonic clock before the database round trip. The
+        # resulting deadline cannot be extended by query/commit/dispatch latency.
+        observed_at = time.monotonic()
+        return _with_remaining(job, self._now(conn), observed_at)
+
     async def migrate(self) -> None:
         def operation(conn: Connection) -> None:
             if not self.sqlite:
@@ -146,6 +241,7 @@ class Store:
                 self._migrate_v5(conn)
                 self._migrate_v6(conn)
                 self._migrate_v7(conn)
+                self._migrate_v8(conn)
                 conn.execute(insert(s.versions).values(version=SCHEMA_VERSION))
                 return
             # Each step is additive and re-runnable, so an interrupted migration is safe.
@@ -172,6 +268,10 @@ class Store:
             if current < 7:
                 self._migrate_v7(conn)
                 conn.execute(insert(s.versions).values(version=7))
+                current = 7
+            if current < 8:
+                self._migrate_v8(conn)
+                conn.execute(insert(s.versions).values(version=8))
         await self.call(operation)
 
     def _migrate_v3(self, conn: Connection) -> None:
@@ -269,6 +369,29 @@ class Store:
         for index in s.summaries.indexes:
             index.create(conn, checkfirst=True)
 
+    def _migrate_v8(self, conn: Connection) -> None:
+        """v7 -> v8: lossless remote handles and an immutable execution identity.
+
+        `remote_operation_id` was a VARCHAR(256) and was silently sliced to fit. On
+        PostgreSQL the column is widened to TEXT; SQLite does not enforce the length,
+        but the fresh-table definition is widened for consistency. `identity_hash` is
+        additive and stays NULL for pre-existing rows, which are compared field by field
+        (tool/skill/backend/handler version) instead of being relabelled.
+        """
+        s.metadata.create_all(conn, checkfirst=True)
+        inspector = inspect(conn)
+        if not inspector.has_table("async_jobs"):
+            return
+        columns = {column["name"]: column for column in inspector.get_columns("async_jobs")}
+        if "identity_hash" not in columns:
+            conn.exec_driver_sql("ALTER TABLE async_jobs ADD COLUMN identity_hash VARCHAR(64)")
+        if not self.sqlite:
+            remote = columns.get("remote_operation_id")
+            length = getattr(remote["type"], "length", None) if remote else None
+            if length is not None:
+                conn.exec_driver_sql(
+                    "ALTER TABLE async_jobs ALTER COLUMN remote_operation_id TYPE TEXT")
+
     async def check_schema(self) -> None:
         try:
             version = await self.call(lambda c: c.scalar(select(func.max(s.versions.c.version))), write=False)
@@ -279,16 +402,31 @@ class Store:
 
     async def close(self) -> None:
         self._closing = True
-        # Start native disposal immediately and shield it from a caller's wait timeout.
-        # Checked-out transactions invalidate their own connection on return.
+        deadline = asyncio.get_running_loop().time() + max(1.0, self.config.statement_timeout_seconds + 1)
         task = getattr(self, "_close_task", None)
         if task is None:
-            task = asyncio.create_task(asyncio.to_thread(self.engine.dispose),
-                                       name="continuum-store-dispose")
+            # Disposal must not queue behind occupied DB workers or blocking tools.
+            # Checked-out connections invalidate themselves when their native work ends.
+            disposal_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="continuum-db-close")
+
+            async def dispose() -> None:
+                try:
+                    await asyncio.get_running_loop().run_in_executor(disposal_pool, self.engine.dispose)
+                finally:
+                    self._executor.shutdown(wait=False)
+                    disposal_pool.shutdown(wait=False)
+            task = asyncio.create_task(dispose(), name="continuum-store-dispose")
+            task.add_done_callback(lambda future: future.cancelled() or future.exception())
             self._close_task = task
-        await asyncio.shield(task)
-        if self._inflight:
-            await asyncio.gather(*tuple(self._inflight), return_exceptions=True)
+        try:
+            await bounded(asyncio.shield(task), max(0.0, deadline - asyncio.get_running_loop().time()))
+            if self._inflight:
+                await bounded(asyncio.gather(*(asyncio.shield(task) for task in tuple(self._inflight)),
+                                             return_exceptions=True),
+                              max(0.0, deadline - asyncio.get_running_loop().time()))
+        except TimeoutError:
+            logger.warning("store_close_native_pending", extra={
+                "operation": "store_close", "error_type": "NativeOperationPending"})
 
     async def acquire(self, resource: str, ttl: float) -> Lease | None:
         owner = str(uuid4())
@@ -889,11 +1027,18 @@ class Store:
         skill_name: str | None = None,
         backend: str = "inprocess",
         handler_version: str = "1",
+        identity_hash: str | None = None,
         background_visible: bool = False,
         timeout_seconds: float | None = None,
         limits: AsyncToolConfig | None = None,
     ) -> JSON:
-        """Create (or locate) the execution record before any side effect."""
+        """Create (or locate) the execution record before any side effect.
+
+        Locating an existing record is not enough: the caller must be about to run the
+        same identity that was authorized. A version-2 handler must not execute a job
+        the journal recorded against version 1, so a mismatch raises
+        :class:`ExecutionIdentityError` and leaves the row untouched.
+        """
         def operation(conn: Connection) -> JSON:
             self._assert_scope(conn, lease, conversation_id)
             now = self._now(conn)
@@ -902,7 +1047,10 @@ class Store:
                 s.async_jobs.c.execution_key == execution_key,
             )).mappings().first()
             if existing is not None:
-                return dict(existing)
+                _assert_identity(dict(existing), tool_name=tool_name, skill_name=skill_name,
+                                 backend=backend, handler_version=handler_version,
+                                 identity_hash=identity_hash)
+                return {**dict(existing), "db_now": now}
             if limits:
                 if not self.sqlite:
                     conn.exec_driver_sql("SELECT pg_advisory_xact_lock(478614838)")
@@ -915,8 +1063,7 @@ class Store:
                 if total >= limits.max_running_jobs or local >= limits.max_running_jobs_per_conversation or queued >= limits.max_queued_jobs:
                     raise ValueError("Capacity: execution reservations are exhausted; retry later.")
                 retained = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
-                    s.async_jobs.c.conversation_id == conversation_id,
-                    s.async_jobs.c.archived_at.is_(None))) or 0
+                    s.async_jobs.c.conversation_id == conversation_id)) or 0
                 used = conn.scalar(select(func.sum(s.async_jobs.c.result_bytes)).where(
                     s.async_jobs.c.conversation_id == conversation_id)) or 0
                 if retained >= limits.max_retained_jobs_per_conversation or used + (local + 1) * limits.max_result_bytes > limits.max_retained_result_bytes:
@@ -925,7 +1072,8 @@ class Store:
             values = dict(
                 id=job_id, conversation_id=conversation_id, run_id=run_id,
                 execution_key=execution_key, tool_name=tool_name, skill_name=skill_name,
-                backend=backend, handler_version=handler_version, arguments=arguments,
+                backend=backend, handler_version=handler_version,
+                identity_hash=identity_hash, arguments=arguments,
                 requested_mode=requested_mode, background_visible=background_visible,
                 background_reason="requested" if requested_mode == "background" else None,
                 state="queued", state_revision=1, generation=1, owner=None,
@@ -965,13 +1113,18 @@ class Store:
                 s.async_jobs.c.state.in_(["queued", "running", "awaiting_external"]),
             ).values(
                 state="running", owner=owner, lease_until=now + ttl, heartbeat_at=now,
+                error_type=None,
                 attempts=s.async_jobs.c.attempts + 1, started_at=now,
                 claim_generation=s.async_jobs.c.claim_generation + 1,
                 deadline_at=(now + float(budget)) if budget else None,
                 state_revision=s.async_jobs.c.state_revision + 1,
             ))
-            return dict(conn.execute(select(s.async_jobs).where(
+            claimed = dict(conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
+            # The remainder is computed against the *database* clock, in the transaction
+            # that set the deadline. Subtracting a host wall clock from a database epoch
+            # timestamp let clock drift extend or truncate the execution budget.
+            return self._job_snapshot(conn, claimed)
         return await self.call(operation)
 
     async def job_heartbeat(self, job_id: str, owner: str, generation: int,
@@ -999,15 +1152,47 @@ class Store:
 
     async def set_remote_operation(self, job_id: str, owner: str, generation: int,
                                    operation_id: str) -> None:
-        """Persist the backend handle before polling it, so recovery can reattach."""
+        """Persist the backend handle exactly, before polling it.
+
+        The handle is opaque: slicing it to fit an old column produced a different (or
+        nonexistent) remote identity after a restart. It is stored verbatim; a value
+        beyond the documented contract raises instead of being normalized, so an already
+        started backend is reported as uncertain rather than silently re-addressed.
+        """
+        if not isinstance(operation_id, str) or not operation_id:
+            raise ProtocolError("Remote operation handle must be a nonempty string")
+        if len(operation_id) > MAX_REMOTE_OPERATION_ID:
+            raise ProtocolError(
+                "Remote operation handle exceeds the supported durable length; the "
+                "outcome must be reconciled with the backend")
         def operation(conn: Connection) -> None:
+            # A handle is append-only evidence, not a renewal or result write. The
+            # originating generation may publish it after expiry until a successor
+            # takes over; otherwise a slow start can lose its only recovery identity.
+            active = and_(s.async_jobs.c.owner == owner,
+                          s.async_jobs.c.state.in_(["running", "awaiting_external"]))
+            unresolved = and_(s.async_jobs.c.state == "uncertain",
+                              s.async_jobs.c.owner.is_(None))
             conn.execute(update(s.async_jobs).where(
-                s.async_jobs.c.id == job_id, s.async_jobs.c.owner == owner,
+                s.async_jobs.c.id == job_id,
                 s.async_jobs.c.claim_generation == generation,
-                s.async_jobs.c.lease_until > self._now(conn),
-                s.async_jobs.c.state.in_(["running", "awaiting_external"]),
-            ).values(remote_operation_id=operation_id[:256]))
+                s.async_jobs.c.remote_operation_id.is_(None),
+                or_(active, unresolved),
+            ).values(remote_operation_id=operation_id))
         await self.call(operation)
+
+    async def record_execution_refusal(self, job_id: str, generation: int,
+                                       error_type: str) -> bool:
+        """Record a registry mismatch without consuming a never-started execution."""
+        def operation(conn: Connection) -> bool:
+            return bool(conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.claim_generation == generation,
+                s.async_jobs.c.state == "queued", s.async_jobs.c.started_at.is_(None),
+                or_(s.async_jobs.c.error_type.is_(None), s.async_jobs.c.error_type != error_type),
+            ).values(error_type=error_type,
+                     state_revision=s.async_jobs.c.state_revision + 1)).rowcount)
+        return await self.call(operation)
 
     async def report_job_progress(self, job_id: str, owner: str, generation: int, *,
                                   message: str | None,
@@ -1161,8 +1346,9 @@ class Store:
                 s.tool_executions.c.conversation_id == job["conversation_id"],
                 s.tool_executions.c.key == job["execution_key"],
             ).values(status="background"))
-            return dict(conn.execute(select(s.async_jobs).where(
+            promoted = dict(conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
+            return self._job_snapshot(conn, promoted)
         return await self.call(operation)
 
     async def fail_job(self, job_id: str, owner: str, *, error_type: str,
@@ -1286,18 +1472,26 @@ class Store:
         return await self.call(operation)
 
     async def get_job(self, conversation_id: str, job_id: str) -> JSON | None:
-        row = await self.call(lambda c: c.execute(select(s.async_jobs).where(
-            s.async_jobs.c.id == job_id,
-            s.async_jobs.c.conversation_id == conversation_id,
-        )).mappings().first(), write=False)
-        return dict(row) if row else None
+        def operation(conn: Connection) -> JSON | None:
+            row = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.conversation_id == conversation_id,
+            )).mappings().first()
+            if row is None:
+                return None
+            return self._job_snapshot(conn, dict(row))
+        return await self.call(operation, write=False)
 
     async def get_job_by_execution_key(self, conversation_id: str, execution_key: str) -> JSON | None:
-        row = await self.call(lambda c: c.execute(select(s.async_jobs).where(
-            s.async_jobs.c.conversation_id == conversation_id,
-            s.async_jobs.c.execution_key == execution_key,
-        )).mappings().first(), write=False)
-        return dict(row) if row else None
+        def operation(conn: Connection) -> JSON | None:
+            row = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.conversation_id == conversation_id,
+                s.async_jobs.c.execution_key == execution_key,
+            )).mappings().first()
+            if row is None:
+                return None
+            return self._job_snapshot(conn, dict(row))
+        return await self.call(operation, write=False)
 
     async def running_job_counts(self, conversation_id: str) -> JSON:
         def operation(conn: Connection) -> JSON:
@@ -1857,11 +2051,29 @@ class Store:
         return await self.call(operation, write=False)
 
     async def retained_job_count(self, conversation_id: str) -> int:
+        """Physical operational rows, including archived rows that are not purged.
+
+        Archived rows still occupy storage until purge, so excluding them let repeated
+        small results grow the physical inventory past the documented count bound.
+        """
         def operation(conn: Connection) -> int:
             return int(conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                 s.async_jobs.c.conversation_id == conversation_id,
+            )) or 0)
+        return await self.call(operation, write=False)
+
+    async def retained_job_breakdown(self, conversation_id: str) -> JSON:
+        """Distinguish active, archived, and physically retained inventory."""
+        def operation(conn: Connection) -> JSON:
+            active = int(conn.scalar(select(func.count()).select_from(s.async_jobs).where(
+                s.async_jobs.c.conversation_id == conversation_id,
                 s.async_jobs.c.archived_at.is_(None),
             )) or 0)
+            archived = int(conn.scalar(select(func.count()).select_from(s.async_jobs).where(
+                s.async_jobs.c.conversation_id == conversation_id,
+                s.async_jobs.c.archived_at.is_not(None),
+            )) or 0)
+            return {"active": active, "archived": archived, "retained": active + archived}
         return await self.call(operation, write=False)
 
     async def retained_result_bytes(self, conversation_id: str) -> int:
@@ -2012,7 +2224,10 @@ class Store:
             ))
             retained = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                 s.async_jobs.c.conversation_id == conversation_id,
-                s.async_jobs.c.archived_at.is_(None),
+            )) or 0
+            archived_jobs = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
+                s.async_jobs.c.conversation_id == conversation_id,
+                s.async_jobs.c.archived_at.is_not(None),
             )) or 0
             cleanup_backlog = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                 s.async_jobs.c.conversation_id == conversation_id,
@@ -2028,6 +2243,8 @@ class Store:
                 "unretrieved": int(unretrieved),
                 "retained_result_bytes": int(bytes_retained),
                 "retained_jobs": int(retained),
+                "active_jobs": int(retained) - int(archived_jobs),
+                "archived_jobs": int(archived_jobs),
                 "cleanup_backlog": int(cleanup_backlog),
                 "oldest_running_age_seconds": round(now - float(oldest), 1) if oldest else None,
                 "pending_wakeup_age_seconds": wakeup_age,
@@ -2057,6 +2274,7 @@ class Store:
                 s.async_jobs.c.id == row["id"], s.async_jobs.c.state == "queued",
             ).values(
                 state="running", owner=owner, lease_until=now + ttl, heartbeat_at=now,
+                error_type=None,
                 attempts=s.async_jobs.c.attempts + 1, started_at=now,
                 claim_generation=s.async_jobs.c.claim_generation + 1,
                 deadline_at=(now + float(budget)) if budget else None,
@@ -2064,8 +2282,9 @@ class Store:
             ))
             if not changed.rowcount:
                 return None
-            return dict(conn.execute(select(s.async_jobs).where(
+            claimed = dict(conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.id == row["id"])).mappings().one())
+            return self._job_snapshot(conn, claimed)
         return await self.call(operation)
 
     async def expired_jobs(self, *, limit: int = 50, conversation_id: str | None = None) -> list[JSON]:
@@ -2208,5 +2427,8 @@ class Store:
             conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == row["id"]).values(
                 owner=owner, claim_generation=s.async_jobs.c.claim_generation + 1,
                 attempts=s.async_jobs.c.attempts + 1, lease_until=now + ttl, heartbeat_at=now))
-            return dict(conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == row["id"])).mappings().one())
+            claimed = dict(conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == row["id"])).mappings().one())
+            # A reconnect keeps the *original* deadline; it must not get a fresh budget.
+            return self._job_snapshot(conn, claimed)
         return await self.call(operation)

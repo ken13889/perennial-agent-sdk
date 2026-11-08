@@ -19,6 +19,12 @@ For local SQLite use `DatabaseConfig(url="sqlite:////absolute/path/agent.db",
 auto_migrate=True)`. Do not use SQLite on a shared/network filesystem, or a shared
 in-memory connection. SQLite writes serialize even though its public API is async.
 
+PostgreSQL connections carry `connect_timeout_seconds` (default 10) and
+`statement_timeout_seconds` (default 30, also used as `lock_timeout`) from
+`DATABASE_CONNECT_TIMEOUT_SECONDS` / `DATABASE_STATEMENT_TIMEOUT_SECONDS`. A bounded
+Python wait cannot terminate a database thread, so these engine-level deadlines are
+what actually bound a hung statement. SQLite keeps its 30 s busy timeout and WAL.
+
 Environment settings are explicitly loaded with `SDKConfig.from_env()`. Advanced
 options use validated config constructors:
 
@@ -93,7 +99,7 @@ from the transcript. The defaults are deliberately conservative:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `max_retained_jobs_per_conversation` | 10 000 | admission is refused past this, never silently truncated |
+| `max_retained_jobs_per_conversation` | 10 000 | admission is refused past this; the count is physical (active **and** archived rows until purge), never silently truncated |
 | `max_retained_result_bytes` | 256 MB | physical payload budget; admission is refused past this |
 | `max_result_bytes` | 1 MB | larger output fails with ResultTooLarge; use a durable manifest |
 | `retrieved_retention_seconds` | 7 d | when a fully read result becomes archivable |
@@ -125,10 +131,22 @@ Reconciliation and retention use `reconcile_interval_seconds` (default 30 s); ou
 A live execution is guarded by its own heartbeat/control task, independent of model
 turns: it renews the lease for the current generation only, observes cancellation
 requests written by another process, and stops writing as soon as ownership is lost.
+Authority is derived from the last confirmed renewal on the monotonic clock. If a
+renewal is rejected, raises, or exceeds its bounded round-trip budget until that window
+passes, the owner stops local work (cooperative cancellation plus task cancellation)
+and asks a terminable backend for a bounded, best-effort cancellation. That is not a
+claim that external effects were forcibly stopped; unanswered outcomes remain
+`uncertain` and fenced.
 
 Shutdown is bounded at every stage. A handler that suppresses cancellation is reported
 as `uncertain` rather than blocking the process, because cancelling an `await` cannot
-stop a Python thread.
+stop a Python thread. Execution deadlines use the same bound: the remaining budget is
+computed by the database against its own clock, then enforced with the monotonic clock.
+Observer callbacks are bounded too; a callback that suppresses cancellation cannot hold
+a committed event's caller indefinitely. Native database work owns its concurrency
+slot until the thread actually finishes, so repeated caller cancellation neither frees
+a slot early nor loses the completion reference. PostgreSQL connections carry connect,
+statement, and lock deadlines; SQLite keeps its busy timeout and WAL.
 
 Diagnostics use the same code paths as the agent tools:
 
@@ -141,9 +159,11 @@ python -m continuum_agent.manage jobs cleanup --conversation kiosk-shop-1
 ```
 
 `status` reports per conversation: state counts, `active`, `uncertain`,
-`unretrieved`, `retained_jobs`, `retained_result_bytes`, `cleanup_backlog`,
-`oldest_running_age_seconds`, `pending_wakeup_age_seconds`, and
-`oldest_cancel_age_seconds`. A growing `pending_wakeup_age_seconds` means wakeups
+`unretrieved`, `retained_jobs`, `active_jobs`, `archived_jobs`,
+`retained_result_bytes`, `cleanup_backlog`, `oldest_running_age_seconds`,
+`pending_wakeup_age_seconds`, and `oldest_cancel_age_seconds`. `retained_jobs` is the
+physical inventory: `active_jobs + archived_jobs`, both counted until purge. A growing
+`pending_wakeup_age_seconds` means wakeups
 are not being consumed: check that a live client is running, and that the scheduler
 log has no `scheduler_iteration_failed` entries.
 
@@ -293,3 +313,33 @@ summary attempts remain intact. No production migration is performed by the test
 The experimental `context_recovery_promote_after` / `AGENT_CONTEXT_PROMOTE_AFTER` setting
 has been removed: repeated small successes do not justify increasing a rejected budget.
 Use `context_recovery_memory_seconds` to control when learned limits expire.
+
+## Upgrading to schema v8
+
+Stop older workers and run `python -m continuum_agent.manage migrate`. The step is
+additive and re-runnable:
+
+* `async_jobs.remote_operation_id` is widened to `TEXT` on PostgreSQL so opaque backend
+  handles round-trip exactly. A value longer than the documented contract
+  (`MAX_REMOTE_OPERATION_ID`) raises instead of being truncated.
+* `async_jobs.identity_hash` records the immutable execution identity (tool/skill,
+  backend, handler version, argument contract). Pre-v8 rows have `NULL`; their explicit
+  identity columns are compared instead of being relabelled.
+
+Recovery refuses a job whose current registry no longer matches that identity and leaves
+it unstarted. A never-started mismatch stays `queued` with
+`error_type="ExecutionIdentityMismatch"`; restoring the original registry permits
+recovery without inventing an outcome. Foreground mismatch raises
+`ExecutionIdentityError` and leaves the pending tool journal intact; the run enters
+`needs_recovery`. A mismatch on an already-started attempt remains `uncertain`.
+
+Database work uses a dedicated executor bounded by `database.workers`, separate from
+blocking tool callbacks. Native completion owns capacity release, including when
+shutdown or its caller is cancelled. PostgreSQL statement deadlines must be at least
+one millisecond, so they cannot round down to the server's disabled value.
+
+Execution and ownership deadlines carry process-monotonic snapshots taken alongside
+the database clock; queue, commit, and dispatch latency do not grant a fresh budget.
+A late remote handle from the same unresolved claim may be retained for host
+reconciliation, but cannot replace an existing handle, cross claim generations, or
+restart polling after supervision ends.

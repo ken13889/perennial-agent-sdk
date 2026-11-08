@@ -14,6 +14,7 @@ from .errors import (
     ConfigurationError,
     ContextBudgetExceeded,
     ConversationBusy,
+    ExecutionIdentityError,
     IndexUnavailable,
     LeaseLost,
     PendingRun,
@@ -57,7 +58,8 @@ __all__ = [
     "AsyncJobController", "JobCancelled", "ExecutionAdapter", "RemoteOperation",
     "AdapterStatus", "OpenAICompatible", "ConservativeTokenCounter",
     "HuggingFaceTokenCounter", "AgentError", "CompactionError", "ConfigurationError",
-    "ContextBudgetExceeded", "ConversationBusy", "IndexUnavailable", "LeaseLost",
+    "ContextBudgetExceeded", "ConversationBusy", "ExecutionIdentityError",
+    "IndexUnavailable", "LeaseLost",
     "PendingRun", "ProtocolError", "ProviderContextOverflow", "ProviderError",
     "RecoveryRequired",
 ]
