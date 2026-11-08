@@ -1,5 +1,127 @@
 # Public integration API
 
+## Generation hooks
+
+Pass `generation_hooks=GenerationHooks(...)` to `AgentSDK` to intercept each SDK
+chat-model call. There are three independent async callbacks:
+
+```python
+from continuum_agent import (
+    AgentSDK, GenerationHooks, GenerationRequest, GenerationSuccess, GenerationFailure,
+)
+
+async def before_generation(request: GenerationRequest) -> dict | None:
+    # Look up your account using conversation_id/request_id, authorize the request,
+    # and optionally reserve credit. Raising prevents this model call entirely.
+    reservation = await billing.reserve(
+        key=request.generation_id,
+        conversation=request.conversation_id,
+        estimated_input=request.estimated_input_tokens,
+        max_output=request.max_output_tokens,
+    )
+    return {"reservation_id": reservation.id}  # forwarded to the outcome hook
+
+async def after_generation_success(event: GenerationSuccess) -> None:
+    await billing.record_completion(
+        key=event.request.generation_id,
+        reservation=event.request.metadata.get("reservation_id"),
+        usage=event.completion.usage,
+        provider_response_id=event.completion.raw.get("id"),
+    )
+
+async def after_generation_failure(event: GenerationFailure) -> None:
+    await billing.record_failure(
+        key=event.request.generation_id,
+        reservation=event.request.metadata.get("reservation_id"),
+        model_invoked=event.model_invoked,
+        cancelled=event.cancelled,
+        error_type=type(event.error).__name__,
+    )
+
+hooks = GenerationHooks(
+    before_generation=before_generation,
+    after_generation_success=after_generation_success,
+    after_generation_failure=after_generation_failure,
+    timeout_seconds=5,
+    metadata={"application": "my-service"},
+)
+# Include your ordinary model/index/execution configuration as usual.
+# async with AgentSDK(config, generation_hooks=hooks, ...) as sdk: ...
+```
+
+`billing` above is an application service, not part of this SDK. Any callback may
+be omitted. With no hooks supplied, generation follows the normal direct path.
+
+### Scope and correlation
+
+Hooks run for **each `ChatModel.complete` invocation**: normal agent requests,
+summary requests (full/simple/refinement), context-overflow retries, and automatic
+resumes. Every invocation has a fresh `generation_id`. Agent invocation IDs match
+the durable `model_requests.id`; summary invocation IDs are generated separately.
+Completed request-id replays that return an existing answer do not generate again
+and therefore do not fire hooks again. Embeddings, tool execution, and standalone
+`manage probe-model` calls are outside these hooks.
+
+`GenerationRequest` provides:
+
+- `generation_id`, `conversation_id`, `run_id`, and the run's original caller
+  `request_id` (also retained on resume);
+- `kind` (`agent` or `summary`), `step`, recovery `attempt` (one based), and
+  `details`: the effective budget projection, plus agent `automatic` or summary
+  `summary_mode`, `refine`, and `through_message_id`;
+- UTC `started_at`, configured model/endpoint, adapter class, and
+  `model_is_injected`. Configured labels may differ from an injected model's actual
+  endpoint/model; actual provider identity, when supplied, is in `completion.raw`;
+- full rendered `messages`, tool schemas, `max_output_tokens`, the token counter's
+  `estimated_input_tokens`, and `provider_options` (configured extra request body,
+  timeout, and transport retry limit);
+- `metadata`: a detached copy of `GenerationHooks.metadata`, merged with metadata
+  returned by the pre-hook (returned keys win).
+
+Success provides the full `Completion` (content, reasoning, tool calls, finish
+reason, usage including provider-specific cached/reasoning token breakdowns, and
+raw provider response). Both outcomes include UTC `finished_at`, total
+`elapsed_seconds` including the pre-hook, and `model_elapsed_seconds` excluding
+hook time. Failure also provides the original `error`, `phase`
+(`before_generation` or `model`), `model_invoked`, and `cancelled`.
+
+Payloads are detached snapshots; mutating them does not change generation or
+persistence. Credentials from `EndpointConfig.api_key` are not included, and endpoint
+query strings/fragments are removed. Prompts, raw responses, extra request bodies,
+metadata, and original exception objects can still contain sensitive application
+data. Only opt-in callbacks receive these; the SDK does not log these payloads.
+
+### Failure and billing semantics
+
+A pre-hook exception, invalid return value, or timeout prevents model invocation
+and raises `GenerationHookError`; the failure hook receives that error and
+`model_invoked=False`. Cancellation remains `CancelledError`, including while
+waiting on hooks. A denied summary request does not fall back to another summary
+mode. Hook waits are bounded even if the callback suppresses cancellation.
+
+A success hook means **the model returned a completion**, before SDK validation or
+transcript/summary commit. A truncated completion or subsequently rejected summary
+is still a successful model invocation that may have consumed billable tokens.
+Database failures after generation do not turn that invocation into a failure.
+A failure hook covers exceptions and cancellation before a completion is obtained;
+failure usage/cost is **unknown, not zero**. `model_invoked=True` means the adapter
+was called, not proof of a network dispatch or provider charge.
+
+Within a live invocation the SDK selects one outcome callback. Outcome callbacks
+are attempted once with bounded waiting; errors/timeouts emit metadata-only
+`generation_hook_failed` warnings with the generation ID, and do not cause another
+model call or replace the provider outcome. Caller cancellation during outcome
+delivery is deferred for its bounded wait, then re-raised. A timed-out callback may
+continue externally; cancellation does not prove its side effects stopped.
+
+These hooks are **not a durable, exactly-once billing outbox**. Process loss can
+interrupt delivery, and provider adapters may internally retry multiple HTTP
+requests within one invocation. Those internal transport attempts are not separate
+hook events. Use `generation_id` to deduplicate your durable reservation/event sink,
+retain provider response IDs and actual usage, and reconcile unknown outcomes with
+your provider. Token estimates and output limits are reservation inputs, never
+actual charges. This SDK neither computes prices nor performs billing.
+
 ## Lifecycle
 
 `async with AgentSDK(config, ...) as sdk` checks the SQL schema, validates the
@@ -8,7 +130,8 @@ start PostgreSQL, Qdrant, a model server, an editor, or a sandbox. Use Compose f
 the storage services and integrate the SDK into your own process.
 
 Constructor injection points: `run_command`, `execute_skill`,
-`idempotent_executors`, `on_event`, `token_counter`, `model`, `embedder`, and `index`.
+`idempotent_executors`, `on_event`, `generation_hooks`, `token_counter`, `model`,
+`embedder`, and `index`.
 Injected model/embedder/index clients remain caller-owned. SDK-created clients
 are closed on exit. Tool and skill adapters follow the same rule: an injected
 adapter is caller-owned and is **not** closed by `AgentSDK.close()` unless the

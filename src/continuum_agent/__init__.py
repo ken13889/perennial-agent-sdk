@@ -15,6 +15,7 @@ from .errors import (
     ContextBudgetExceeded,
     ConversationBusy,
     ExecutionIdentityError,
+    GenerationHookError,
     IndexUnavailable,
     LeaseLost,
     PendingRun,
@@ -22,6 +23,15 @@ from .errors import (
     ProviderContextOverflow,
     ProviderError,
     RecoveryRequired,
+)
+from .generation import (
+    AfterGenerationFailure,
+    AfterGenerationSuccess,
+    BeforeGeneration,
+    GenerationFailure,
+    GenerationHooks,
+    GenerationRequest,
+    GenerationSuccess,
 )
 from .providers import ConservativeTokenCounter, HuggingFaceTokenCounter, OpenAICompatible
 from .sdk import AgentSDK
@@ -60,4 +70,7 @@ __all__ = [
     "IndexUnavailable", "LeaseLost",
     "PendingRun", "ProtocolError", "ProviderContextOverflow", "ProviderError",
     "RecoveryRequired",
+    "GenerationHooks", "GenerationRequest", "GenerationSuccess", "GenerationFailure",
+    "BeforeGeneration", "AfterGenerationSuccess", "AfterGenerationFailure",
+    "GenerationHookError",
 ]

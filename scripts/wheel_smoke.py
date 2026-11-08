@@ -19,7 +19,14 @@ def main() -> int:
     checkout = args.checkout.resolve()
 
     import continuum_agent
-    from continuum_agent import TOOL_SCHEMAS, AgentConfig, AgentSDK, DatabaseConfig, SDKConfig
+    from continuum_agent import (
+        TOOL_SCHEMAS,
+        AgentConfig,
+        AgentSDK,
+        DatabaseConfig,
+        GenerationHooks,
+        SDKConfig,
+    )
     from continuum_agent.store import Store
 
     origin = pathlib.Path(continuum_agent.__file__).resolve()
@@ -47,7 +54,7 @@ def main() -> int:
                 await store.check_schema()
             finally:
                 await store.close()
-        sdk = AgentSDK(config)
+        sdk = AgentSDK(config, generation_hooks=GenerationHooks())
         try:
             await sdk.close()
         finally:

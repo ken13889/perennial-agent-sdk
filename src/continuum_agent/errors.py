@@ -9,6 +9,14 @@ class ConfigurationError(AgentError):
     pass
 
 
+class GenerationHookError(AgentError):
+    """A pre-generation hook refused or failed; no model call was made."""
+
+    def __init__(self, generation_id: str) -> None:
+        self.generation_id = generation_id
+        super().__init__(f"Pre-generation hook rejected generation {generation_id}")
+
+
 class ConversationBusy(AgentError):
     """Another live runner owns this conversation."""
 

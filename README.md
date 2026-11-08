@@ -137,6 +137,12 @@ message. Many `agent.run(...)` calls for **different conversations** can run
 concurrently. The same conversation admits one live runner. Your app must authorize
 conversation IDs before invoking the SDK; IDs are not authentication credentials.
 
+Pass `generation_hooks=GenerationHooks(...)` to add a pre-generation gate and
+separate success/failure callbacks for future billing or application triggers.
+They receive correlation IDs, request snapshots, timing, and response usage/errors,
+including for summarization and context-recovery retries. See
+[generation hooks](docs/api.md#generation-hooks) for the API and delivery semantics.
+
 ### Recovery and status
 
 ```python

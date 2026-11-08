@@ -9,8 +9,15 @@ from importlib.resources import files
 
 from .config import AgentConfig
 from .context import Projection
-from .errors import CompactionError, ContextBudgetExceeded, ProtocolError, ProviderContextOverflow
+from .errors import (
+    CompactionError,
+    ContextBudgetExceeded,
+    GenerationHookError,
+    ProtocolError,
+    ProviderContextOverflow,
+)
 from .events import EventBus
+from .generation import GenerationLifecycle
 from .memory import Memory
 from .store import Store
 from .tools import TOOL_SCHEMAS
@@ -202,7 +209,8 @@ class Compactor:
     def __init__(self, store: Store, model: ChatModel, memory: Memory, counter: TokenCounter,
                  config: AgentConfig, events: EventBus, *,
                  tool_schemas: list[JSON] | None = None,
-                 preserve_jobs: bool = False) -> None:
+                 preserve_jobs: bool = False,
+                 generation: GenerationLifecycle | None = None) -> None:
         self.store, self.model, self.memory = store, model, memory
         self.counter, self.config, self.events = counter, config, events
         # The effective registry, not the legacy constant: with supervised execution
@@ -213,6 +221,7 @@ class Compactor:
         # A summary that drops an unresolved job id destroys the run's only record of
         # work it still owes, so the constraint is injected into the summarizer.
         self.preserve_jobs = preserve_jobs
+        self.generation = generation
 
     def _system(self, *, history_search: bool = True) -> JSON:
         constraints = (
@@ -467,7 +476,19 @@ class Compactor:
                                            {"mode": mode, "refine": refine,
                                             "projection": budget.as_event()},
                                            run_id, lease=lease)
-                    response = await self.model.complete(prompt, tools=tools, max_output_tokens=budget.max_output_tokens, summarizing=True)
+                    if self.generation is None:
+                        response = await self.model.complete(prompt, tools=tools,
+                            max_output_tokens=budget.max_output_tokens, summarizing=True)
+                    else:
+                        run = await self.store.get_run(run_id)
+                        response = await self.generation.complete(
+                            prompt, tools=tools, max_output_tokens=budget.max_output_tokens,
+                            conversation_id=conversation["id"], run_id=run_id,
+                            request_id=run.get("request_id"), kind="summary",
+                            step=int(run["steps"]) + 1, attempt=budget.attempt + 1,
+                            details={"summary_mode": mode, "refine": refine,
+                                     "through_message_id": through_id,
+                                     "projection": budget.as_event()})
                     raw = response.raw or {"content": response.content, "reasoning": response.reasoning,
                                            "finish_reason": response.finish_reason, "usage": response.usage}
                     if response.tool_calls:
@@ -498,6 +519,10 @@ class Compactor:
                             "usage": response.usage,
                             "projection": budget.as_event()}
                 except asyncio.CancelledError:
+                    raise
+                except GenerationHookError:
+                    # Authorization/reservation failures must not try a cheaper prompt
+                    # or another model call behind the application's back.
                     raise
                 except ProviderContextOverflow as exc:
                     overflow_error = exc

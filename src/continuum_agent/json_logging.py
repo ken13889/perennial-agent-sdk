@@ -17,7 +17,7 @@ _SAFE_SDK_CODES = frozenset({"ExecutionIdentityMismatch"})
 # cannot be correlated with the work it describes.
 _SAFE_FIELDS = ("agent_event", "event_id", "error_type", "error_code", "error_class",
                 "status_code", "sqlstate", "operation", "conversation_id", "run_id",
-                "job_id", "job_execution_key", "reason", "stage")
+                "job_id", "job_execution_key", "reason", "stage", "generation_id")
 
 
 def safe_error_metadata(exc: BaseException, *, operation: str | None = None,

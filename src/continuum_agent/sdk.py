@@ -38,6 +38,7 @@ from .execution import (
     page_result,
     result_from_job,
 )
+from .generation import GenerationHooks, GenerationLifecycle
 from .json_logging import safe_error_metadata
 from .leases import CLEANUP_SECONDS, run_leased
 from .memory import Memory
@@ -166,6 +167,7 @@ class AgentSDK:
         execute_skill: ToolCallback | None = None,
         idempotent_executors: frozenset[str] = frozenset(),
         on_event: EventCallback | None = None,
+        generation_hooks: GenerationHooks | None = None,
         token_counter: TokenCounter | None = None,
         model: ChatModel | None = None,
         embedder: Embedder | None = None,
@@ -185,6 +187,8 @@ class AgentSDK:
         self._owned_embedder = embedder is None
         self._owned_index = index is None
         self.counter = token_counter or ConservativeTokenCounter()
+        self.generation = GenerationLifecycle(self.model, self.counter, config.model,
+            generation_hooks, model_is_injected=model is not None)
         self.memory = Memory(self.store, self.index, self.embedder, config.memory, config.embedding,
                              self.events_bus, config.agent.lease_ttl)
         self.callbacks = {"run_command": run_command, "execute_skill": execute_skill}
@@ -216,7 +220,8 @@ class AgentSDK:
         self._budgets: dict[str, ContextBudgetPolicy] = {}
         self.compactor = Compactor(self.store, self.model, self.memory, self.counter, config.agent,
                                    self.events_bus, tool_schemas=self.tool_schemas,
-                                   preserve_jobs=config.async_tools.enabled)
+                                   preserve_jobs=config.async_tools.enabled,
+                                   generation=self.generation)
         self.supervisor = ExecutionSupervisor(self.store, self.events_bus,
                                               config.async_tools, config.agent)
         # Recovery must relaunch through the same resolved target, so registry identity
@@ -840,7 +845,13 @@ class AgentSDK:
                     lease, conversation_id, run["id"],
                     rendered_coverage(active, projection.max_tool_context_chars))
                 try:
-                    completion = await self.model.complete(prompt, tools=schemas, max_output_tokens=projection.max_output_tokens)
+                    completion = await self.generation.complete(
+                        prompt, tools=schemas, max_output_tokens=projection.max_output_tokens,
+                        conversation_id=conversation_id, run_id=run["id"],
+                        request_id=run.get("request_id"), generation_id=model_request_id,
+                        kind="agent", step=base_steps + generated + 1,
+                        attempt=projection.attempt + 1,
+                        details={"automatic": automatic, "projection": projection.as_event()})
                 except ProviderContextOverflow as exc:
                     # A rejected request consumed nothing: the coverage row is dropped so
                     # no job result is ever acknowledged for a prompt the model never saw.
