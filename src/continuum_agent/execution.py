@@ -172,6 +172,11 @@ class ExecutionSupervisor:
         self._running: dict[str, _Running] = {}
         self._progress_buckets: dict[str, int] = {}
         self._stop = asyncio.Event()
+        # One maintenance writer. The scheduler, a foreground admission retry, and the
+        # close path all need the same outbox/archive/purge cycle; letting two of them
+        # run concurrently let one claim an outbox row while the other tried to purge the
+        # job that owed it, which made capacity recovery depend on timing.
+        self._maintenance_lock = asyncio.Lock()
         # Fair, advancing retention pagination: a permanently unread prefix must not
         # starve every other conversation's eligible records.
         self.retention_cursor: tuple[float, str] | None = None
@@ -257,8 +262,8 @@ class ExecutionSupervisor:
         if refusal is not None and await self.storage_refusal(conversation_id) is not None:
             # Retention can be the only blocker: the rows are fully read and merely
             # awaiting archival/purge. Foreground-only deployments have no background
-            # scheduler doing that, so run one bounded pass and re-check.
-            await self._maintain_storage()
+            # scheduler doing that, so run one complete maintenance cycle and re-check.
+            await self.maintain()
             refusal = await self.admission_error(conversation_id)
         if refusal:
             # A capacity refusal is decided before any side effect.
@@ -356,10 +361,14 @@ class ExecutionSupervisor:
         if not target.background_supported:
             # Foreground-only capability: never outlive the promised caller lifetime by
             # silently promoting to background. The call stays synchronous but bounded.
-            settled = await _wait_event(
-                running.done,
-                max(0.1, target.timeout_seconds or self._execution_timeout()),
-            )
+            #
+            # The supervisor's own bound ends at the execution deadline, and its terminal
+            # write happens *after* that. Waiting exactly one budget would therefore
+            # report "unresolved" for an execution that is settling at that very moment,
+            # so a bounded settlement grace is added. It is a grace, not a retry: nothing
+            # is re-executed, and a genuinely unresolved job still pauses the run.
+            budget = max(0.1, target.timeout_seconds or self._execution_timeout())
+            settled = await _wait_event(running.done, budget + self._settlement_grace())
             if not settled:
                 # The supervisor is still waiting for settlement (for example a delayed
                 # terminal write). A foreground reply must never invent an outcome, and
@@ -786,6 +795,15 @@ class ExecutionSupervisor:
             logger.warning("job_exception_emit_failed", extra={"job_execution_key": job_id})
 
     # -- helpers -----------------------------------------------------------
+    def _settlement_grace(self) -> float:
+        """How long a foreground caller waits for a deadline-triggered terminal write.
+
+        Bounded and derived from existing configuration so it cannot become an unbounded
+        wait. It does not extend the execution budget: the handler has already been
+        stopped by the deadline when this matters.
+        """
+        return max(1.0, min(5.0, float(self.config.cancel_confirm_seconds)))
+
     def _execution_timeout(self) -> float:
         """The one default execution budget for both foreground and background work."""
         if self.config.enabled:
@@ -858,12 +876,19 @@ class ExecutionSupervisor:
     # -- wait / observe ----------------------------------------------------
     async def wait_for_job(self, conversation_id: str, job_id: str,
                            timeout: float) -> JSON | None:  # noqa: ASYNC109 -- bounded public wait API
-        """Block until the job is terminal or the timeout expires. Never cancels work."""
+        """Block until the durable record is terminal, or the timeout expires.
+
+        A local task finishing is not the same event as its terminal write landing: the
+        write can be briefly delayed, or unresolved altogether. Returning immediately on
+        task completion therefore handed callers a non-terminal row while the outcome was
+        still in flight. The remaining part of the caller's own timeout is spent polling
+        the durable row, so "wait" means "wait for the record", as documented.
+        """
+        started = time.monotonic()
         running = self._running.get(job_id)
         if running is not None:
             await _wait_event(running.done, timeout)
-            return await self.store.get_job(conversation_id, job_id)
-        deadline = time.monotonic() + timeout
+        deadline = started + timeout
         poll = max(0.05, min(1.0, self.config.scheduler_poll_seconds))
         while True:
             job = await self.store.get_job(conversation_id, job_id)
@@ -871,9 +896,10 @@ class ExecutionSupervisor:
                 return None
             if job["state"] in {"completed", "failed", "cancelled", "uncertain"}:
                 return job
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 return job
-            await asyncio.sleep(poll)
+            await asyncio.sleep(min(poll, remaining))
 
     async def cancel_job(self, conversation_id: str, job_id: str, reason: str | None) -> JSON | None:
         job = await self.store.get_job(conversation_id, job_id)
@@ -1068,37 +1094,49 @@ class ExecutionSupervisor:
             await self.events.emit(conversation_id, "jobs_purged", {"purged": count})
         return {"archived": archived, "purged": purged.get("purged") or []}
 
-    # -- outbox publication ------------------------------------------------
-    async def publish_outbox(self) -> int:
-        published = 0
-        for row in await self.store.claim_outbox(self.owner, limit=self.config.cleanup_batch_size):
-            try:
-                event = await self.store.publish_outbox_event(row)
-                if event:
-                    await self.events.notify(event)
-                    published += 1
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                await self.store.retry_outbox(row, type(exc).__name__)
-        return published
+    # -- outbox publication and retention ----------------------------------
+    async def maintain(self, *, retention: bool = True) -> JSON:
+        """Run one complete, ordered storage-maintenance cycle.
 
-    async def _maintain_storage(self) -> None:
-        """One bounded hygiene pass that frees retained capacity when it is safe.
-
-        Publication runs before retention because purge refuses a job whose outbox event
-        is still owed, and again afterwards so the events written by this pass are not
-        left for a scheduler that may never run.
+        Order matters and is not an optimization: `purge_archived_jobs` refuses a job
+        whose completion event is still owed, so a retention pass that ran before
+        publication would archive the row and then leave it unreleasable until a later
+        sweep. Every caller shares one lock, so the scheduler and a foreground admission
+        retry cannot each claim half of the same outbox batch.
         """
-        try:
-            await self.publish_outbox()
-            await self.run_retention()
-            await self.publish_outbox()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("storage_maintenance_failed",
-                           extra=safe_error_metadata(exc, operation="storage_maintenance"))
+        result: JSON = {"published": 0}
+        async with self._maintenance_lock:
+            result["published"] = await self.publish_outbox()
+            if retention:
+                result["retention"] = await self.run_retention()
+                # Emit the events this pass produced rather than leaving them for a
+                # scheduler that may never run another tick.
+                result["published"] += await self.publish_outbox()
+        return result
+
+    async def publish_outbox(self) -> int:
+        """Publish every claimable event, not just one batch.
+
+        Retention and admission are driven by the same cycle; stopping after a single
+        batch left later rows unpublished and blocked the purge behind them.
+        """
+        published = 0
+        for _ in range(10):
+            rows = await self.store.claim_outbox(
+                self.owner, limit=self.config.cleanup_batch_size)
+            if not rows:
+                return published
+            for row in rows:
+                try:
+                    event = await self.store.publish_outbox_event(row)
+                    if event:
+                        await self.events.notify(event)
+                        published += 1
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self.store.retry_outbox(row, type(exc).__name__)
+        return published
 
     # -- shutdown ----------------------------------------------------------
     async def close(self) -> None:

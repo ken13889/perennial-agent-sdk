@@ -1667,15 +1667,17 @@ class AgentSDK:
                             self._guarded_work(row), name=f"wakeup-{conversation_id[:12]}")
                         self._resume_tasks[conversation_id] = task
                 now = asyncio.get_running_loop().time()
+                # Publication first, then archival/purge in the same serialized cycle: a
+                # purge refuses a job whose completion event is still unpublished.
+                if now >= next_publish:
+                    next_publish = now + self.config.async_tools.outbox_publish_seconds
+                    await self.supervisor.maintain(retention=False)
                 if now >= next_sweep:
                     next_sweep = now + interval
                     if background:
                         await self.supervisor.reconcile_expired()
                     # Storage hygiene applies to foreground-only deployments too.
-                    await self.supervisor.run_retention()
-                if now >= next_publish:
-                    next_publish = now + self.config.async_tools.outbox_publish_seconds
-                    await self.supervisor.publish_outbox()
+                    await self.supervisor.maintain()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

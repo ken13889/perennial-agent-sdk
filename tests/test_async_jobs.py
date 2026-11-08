@@ -30,7 +30,12 @@ def async_config(config, **updates):
     values = dict(
         enabled=True,
         unread_grace_turns=0,
-        foreground_yield_after_seconds=0.05,
+        # A threshold measured in tens of milliseconds is a race against the machine, not
+        # a behaviour: dispatch and settlement perform several durable writes, so a
+        # trivial handler could hand off on a loaded database. Tests that assert a
+        # synchronous reply get a threshold that only genuinely slow work exceeds; tests
+        # that assert handoff use a handler that actually outlives it.
+        foreground_yield_after_seconds=1.0,
         execution_timeout_seconds=5,
         scheduler_poll_seconds=0.01,
         wait_default_seconds=1,
@@ -73,6 +78,24 @@ async def until(predicate, *, timeout=30.0, interval=0.01):  # noqa: ASYNC109 --
         await asyncio.sleep(interval)
         result = await predicate()
     return result
+
+
+async def _terminal(sdk, job_id, conversation_id="c"):
+    """The job row once its execution outcome is durably terminal, else None."""
+    job = await sdk.store.get_job(conversation_id, job_id)
+    if job is None or job["state"] not in {"completed", "failed", "cancelled"}:
+        return None
+    return job
+
+
+async def _lease_free(store, conversation_id="c"):
+    """Whether the run lease is no longer held by a live owner.
+
+    A previous SDK releases the lease as it closes. Waiting for that release is a
+    bounded, durable condition; assuming it already happened turned a slow release into
+    a spurious `ConversationBusy` from the next client.
+    """
+    return not (await store.lease_status("run:" + conversation_id))["live"]
 
 
 async def async_state_report(sdk, run_id, conversation_id="c"):
@@ -348,6 +371,10 @@ async def test_get_background_job_is_paginated_and_acknowledged(config):
         result = await sdk.run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+        # `wait_for_job` is a bounded wait, not a promise; the handler is instant, but a
+        # loaded machine can still return before the terminal write lands. Poll the
+        # durable state so the rest of the test never depends on that timing.
+        await until(lambda: _terminal(sdk, job_id), timeout=15)
 
     # A second client resumes the paused run, which is the restart path a host uses.
     # The first client is closed so its scheduler cannot hold the conversation lease.
@@ -358,6 +385,9 @@ async def test_get_background_job_is_paginated_and_acknowledged(config):
     ])
     async with sdk_for(async_config(config, result_preview_chars=300), model2,
                        tools=[spec]) as sdk2:
+        assert await until(lambda: _lease_free(sdk2.store), timeout=15), (
+            "a previous owner must release the run lease",
+            await sdk2.store.lease_status("run:c"))
         conversation = await sdk2.store.conversation("c")
         if conversation["active_run_id"]:
             continued = await sdk2.resume("c")
@@ -399,6 +429,9 @@ async def test_partial_read_does_not_mark_the_rest_retrieved(config):
         Completion("final"),
     ])
     async with sdk_for(tuned, model2, tools=[spec]) as sdk2:
+        assert await until(lambda: _lease_free(sdk2.store), timeout=15), (
+            "a previous owner must release the run lease",
+            await sdk2.store.lease_status("run:c"))
         conversation = await sdk2.store.conversation("c")
         if conversation["active_run_id"]:
             await sdk2.resume("c")

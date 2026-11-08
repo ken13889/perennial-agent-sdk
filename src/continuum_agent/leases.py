@@ -12,6 +12,12 @@ from .types import Lease
 # Every cleanup wait is bounded. Detaching an operation is not proof that it stopped,
 # but it must never prevent the caller from learning that ownership was lost.
 _DRAIN_SECONDS = 1.0
+# Releasing the lease is a single-row update, so it gets a wider bound than draining: a
+# busy engine (SQLite write-lock contention, a pooled PostgreSQL writer) can easily take
+# longer than a second, and an abandoned release keeps the resource reserved for the
+# whole TTL. That made a host's next resume fail with ConversationBusy even though the
+# previous owner had finished.
+_RELEASE_SECONDS = 5.0
 
 
 async def _drain(*futures: asyncio.Future[Any], seconds: float = _DRAIN_SECONDS) -> None:
@@ -24,6 +30,72 @@ async def _drain(*futures: asyncio.Future[Any], seconds: float = _DRAIN_SECONDS)
         # Cancellation-resistant work is retained by `bounded`; it is not confirmed
         # terminated, and the ownership failure is still reported promptly.
         pass
+
+
+async def _release(store: Store, lease: Lease, seconds: float = _RELEASE_SECONDS) -> None:
+    """Release a lease even while the caller is being cancelled.
+
+    `bounded()` cancels its inner task when the *outer* wait is cancelled, and shutdown
+    cancels a scheduler task more than once. That turned a release into an abandoned
+    operation, leaving the resource reserved for the whole TTL, so the next owner got
+    `ConversationBusy` for work that had already finished. The release therefore runs in
+    its own task, which callers never cancel, and this wait retries across cancellation
+    for a bounded period. Leaking ownership is worse than a slightly longer shutdown.
+    """
+    task = asyncio.ensure_future(store.release(lease))
+    task.add_done_callback(lambda future: future.cancelled() or future.exception())
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while not task.done():
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return
+        try:
+            await asyncio.wait({task}, timeout=remaining)
+        except asyncio.CancelledError:
+            # Retry: the release task itself is untouched by this cancellation.
+            continue
+
+
+async def _acquire(store: Store, resource: str, ttl: float, wait_seconds: float) -> Lease:
+    """Acquire a lease, and release it if a late grant arrives after cancellation.
+
+    The database write cannot be cancelled, so a shutdown during acquisition can still
+    install a lease whose owner has already been cancelled and will never release it.
+    That leak kept the resource reserved for the full TTL: the next owner saw
+    `ConversationBusy` for work that had already finished.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait_seconds
+    while True:
+        task = asyncio.ensure_future(store.acquire(resource, ttl))
+        try:
+            # `shield` keeps the acquisition alive across cancellation; only a cancelled
+            # *caller* leaves a grant unobserved, and that is the case handled below.
+            lease = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(_release_unobserved_grant(store))
+            raise
+        if lease is not None:
+            return lease
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            raise ConversationBusy("Resource is owned by another live operation")
+        await asyncio.sleep(min(0.1, remaining))
+
+
+def _release_unobserved_grant(store: Store) -> Callable[[asyncio.Future[Any]], None]:
+    """Done-callback factory: release a grant delivered after the caller gave up."""
+    def callback(future: asyncio.Future[Any]) -> None:
+        if future.cancelled() or future.exception() is not None:
+            return
+        granted = future.result()
+        if granted is None:
+            return
+        # A grant that this coroutine never received must not stay reserved.
+        asyncio.get_running_loop().create_task(
+            _release(store, granted), name="continuum-lease-late-release")
+    return callback
 
 
 async def run_leased[T](
@@ -39,13 +111,7 @@ async def run_leased[T](
     SQL writes also check fencing tokens. External callbacks receive idempotency keys,
     since no lease can make an arbitrary remote side effect exactly-once.
     """
-    deadline = asyncio.get_running_loop().time() + wait_seconds
-    lease = await store.acquire(resource, ttl)
-    while lease is None and asyncio.get_running_loop().time() < deadline:
-        await asyncio.sleep(min(0.1, max(0, deadline - asyncio.get_running_loop().time())))
-        lease = await store.acquire(resource, ttl)
-    if lease is None:
-        raise ConversationBusy("Resource is owned by another live operation")
+    lease = await _acquire(store, resource, ttl, wait_seconds)
 
     async def keepalive() -> None:
         loop = asyncio.get_running_loop()
@@ -84,8 +150,4 @@ async def run_leased[T](
         work.cancel()
         heartbeat.cancel()
         await _drain(work, heartbeat)
-        try:
-            await bounded(asyncio.shield(store.release(lease)), _DRAIN_SECONDS)
-        except Exception:
-            # Expiry still permits takeover if the database is unavailable at shutdown.
-            pass
+        await _release(store, lease)

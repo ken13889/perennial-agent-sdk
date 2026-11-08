@@ -372,6 +372,16 @@ If the tool journal already answered (a foreground failure that was committed as
 `host_reconciliation` record and the job is anchored to *that* message and revision.
 The earlier reply is never rewritten, and `archive_revision` always names a revision
 the transcript actually contains.
+
+That record is model visible and carries result spans, so resuming the run:
+
+* shows the confirmed outcome to the model instead of pausing again at
+  `awaiting_result_read` with the result unseen;
+* acknowledges exactly the characters the request carried, which is what lets the job
+  report `retrieved_at` and become archive- and purge-eligible.
+
+A resolved execution that was still pending is answered by its own tool reply, which
+carries result spans for the same reason.
 `status()` additionally reports `jobs.by_state`, `unretrieved`, `retained_jobs`
 (physical: `active_jobs` + `archived_jobs`, both until purge), `retained_result_bytes`,
 `oldest_running_age_seconds`, `local_running`, and the run's

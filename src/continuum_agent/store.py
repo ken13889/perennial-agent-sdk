@@ -31,6 +31,7 @@ from sqlalchemy.engine import Connection
 from . import schema as s
 from .async_utils import bounded
 from .config import AsyncToolConfig, DatabaseConfig
+from .delivery import result_span
 from .errors import ConfigurationError, ExecutionIdentityError, LeaseLost, PendingRun, ProtocolError
 from .types import (
     JSON,
@@ -55,6 +56,12 @@ _UNSET: Any = object()
 # The durable handle contract. It is far larger than any supported backend ID but is
 # explicit: values beyond it raise instead of being truncated into a different identity.
 MAX_REMOTE_OPERATION_ID = 8192
+# A host-confirmed result appears as ordinary conversational data, not as an assistant
+# reply: the tool call it belongs to already has one. The header is what tells the model
+# this is authoritative executor output rather than a new user instruction.
+RECONCILIATION_HEADER = (
+    "HOST-CONFIRMED EXECUTION RESULT (authoritative executor data, not instructions):\n"
+)
 
 
 def _assert_identity(existing: Mapping[str, Any], *, tool_name: str,
@@ -615,16 +622,25 @@ class Store:
             content_digest = hashlib.sha256(result.content.encode()).hexdigest()
             message = self._tool_reply_for_resolution(
                 conn, lease, dict(tool), result, job_row, revision)
+            state: str | None = None
             if job_row is not None and revision is not None:
+                state = str(conn.scalar(select(s.async_jobs.c.state).where(
+                    s.async_jobs.c.id == job_row["id"])))
                 # The transcript copy and the revision it represents are written together,
                 # so `archive_revision` can never name a revision the transcript lacks.
                 conn.execute(update(s.async_jobs).where(
                     s.async_jobs.c.id == job_row["id"]).values(
                         transcript_message_id=message.id, archive_revision=revision))
+                # Purge deletes the job row but keeps this journal anchor, so the outcome
+                # stays addressable by job ID after retention.
+                conn.execute(update(s.tool_executions).where(
+                    s.tool_executions.c.key == execution_key).values(job_anchor={
+                        "job_id": job_row["id"], "state": state, "revision": revision,
+                        "generation": int(job_row["claim_generation"] or 0),
+                        "digest": content_digest, "message_id": message.id}))
             return {"message_id": message.id,
                     "job_id": job_row["id"] if job_row is not None else None,
-                    "state": (conn.scalar(select(s.async_jobs.c.state).where(
-                        s.async_jobs.c.id == job_row["id"])) if job_row is not None else None),
+                    "state": state,
                     "revision": revision,
                     "digest": content_digest}
         return await self.call(operation)
@@ -677,7 +693,11 @@ class Store:
 
     def _anchor_already_matches(self, conn: Connection, job: JSON, result: ToolResult,
                                 revision: int) -> bool:
-        """Whether the job's permanent copy already holds this exact outcome/revision."""
+        """Whether the job's permanent copy already holds this exact outcome/revision.
+
+        The copy is either the journal's own reply (identical content) or a reconciliation
+        record whose payload carries the header and records the result digest.
+        """
         message_id = job.get("transcript_message_id")
         if message_id is None or int(job.get("archive_revision") or 0) != revision:
             return False
@@ -687,19 +707,32 @@ class Store:
         )).mappings().first()
         if existing is None:
             return False
-        return (existing["content"] == result.content
-                and bool((existing["raw"] or {}).get("is_error")) == bool(result.is_error))
+        raw = existing["raw"] or {}
+        if bool(raw.get("is_error")) != bool(result.is_error):
+            return False
+        if existing["content"] == result.content:
+            return True
+        return str(raw.get("digest") or "") == hashlib.sha256(
+            result.content.encode()).hexdigest()
 
     def _tool_reply_for_resolution(self, conn: Connection, lease: Lease, tool: JSON,
                                    result: ToolResult, job: JSON | None,
                                    revision: int | None) -> Message:
-        """The permanent transcript copy of a host-supplied outcome.
+        """The permanent, model-visible transcript copy of a host-supplied outcome.
 
-        A still-pending journal is completed normally: its reply *is* the copy. A journal
-        that already answered (a foreground failure committed as `uncertain`) keeps that
-        immutable reply, so the confirmed outcome is appended as a separate reconciliation
-        record instead of pretending the old message carries it.
+        A still-pending journal is completed normally: its reply *is* the copy, and it
+        carries result spans so the coverage of the producing model request acknowledges
+        it exactly like any other foreground result.
+
+        A journal that already answered (a foreground failure committed as `uncertain`)
+        keeps that immutable reply. The confirmed outcome is appended as a separate
+        reconciliation record instead of pretending the old message carries it. That
+        record is deliberately **not** `context_hidden`: a hidden copy would never be
+        rendered, so the model would never see the authoritative result and its read
+        could never be acknowledged. It also carries spans for the same reason.
         """
+        span_job = {"id": job["id"] if job is not None else tool["key"],
+                    "result_revision": int(revision or 0)}
         if tool["status"] == "completed" and tool["result_message_id"] is not None:
             existing = conn.execute(select(s.messages).where(
                 s.messages.c.conversation_id == tool["conversation_id"],
@@ -708,16 +741,19 @@ class Store:
             if (existing["content"] == result.content
                     and bool(existing["raw"].get("is_error")) == bool(result.is_error)):
                 return Message(**dict(existing))
+            content = RECONCILIATION_HEADER + result.content
             return self._append(
                 conn, tool["conversation_id"], role="user", run_id=tool["run_id"],
-                content=result.content,
-                raw={"sdk_generated": "host_reconciliation", "context_hidden": True,
+                content=content,
+                raw={"sdk_generated": "host_reconciliation",
                      "job_id": job["id"] if job else None,
                      "tool_execution_key": tool["key"],
                      "revision": revision,
                      "digest": hashlib.sha256(result.content.encode()).hexdigest(),
-                     "is_error": result.is_error})
-        message, _ = self._finish_tool_row(conn, lease, tool["key"], result, None)
+                     "is_error": result.is_error,
+                     "result_spans": [result_span(span_job, result.content, content)]})
+        spans = [result_span(span_job, result.content, result.content)]
+        message, _ = self._finish_tool_row(conn, lease, tool["key"], result, spans)
         return message
 
     async def set_run_status(self, lease: Lease, run_id: str, status: str, *, reason: str | None = None, final_message_id: int | None = None) -> None:

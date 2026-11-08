@@ -220,6 +220,12 @@ host answer racing the owner's own terminal write produces two different outcome
 one execution. An expired claim is fenced before the answer lands, so a late settlement
 from that owner is rejected instead of overwriting it.
 
+Outbox publication, archival and purge run as one ordered, serialized cycle: purge
+refuses a job whose completion event is still owed, so publication must come first.
+Foreground deployments run the same cycle even though they never resume a run in the
+background, and an admission refusal caused purely by retained records triggers one
+cycle before the refusal is reported.
+
 ## Data retention and confidentiality
 
 The 1,000-chunk cap bounds the current search index **per conversation**, not the

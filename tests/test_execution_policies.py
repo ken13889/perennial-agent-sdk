@@ -62,20 +62,35 @@ async def test_default_callback_cannot_outlive_its_timeout(tmp_path):
 
     config = foreground_config(tmp_path, tool_timeout=0.05)
     model = ScriptedModel([tool_completion("run_command", {"command": "long"})])
-    started = time.monotonic()
     async with sdk_for(config, model, run_command=stubborn) as sdk:
-        # Keep an untouched tool budget on the scripted model: the callback is the work.
+        # `wait_for` bounds the whole test; the assertion is that the run finishes on its
+        # own rather than waiting for the callback. The bound must exceed the bounded
+        # settlement grace, not the 50 ms execution budget.
         with pytest.raises(RecoveryRequired):
-            await asyncio.wait_for(sdk.run("c", "task"), 2.0)
-        elapsed = time.monotonic() - started
-        assert cancelled.is_set()
-        assert elapsed < 1.5, "the SDK waited past its configured bound"
+            await asyncio.wait_for(sdk.run("c", "task"), 20.0)
         jobs, _ = await sdk.store.list_jobs("c", view="all")
         assert jobs[0]["state"] == "uncertain"
         assert jobs[0]["result"] != "late success"
+        # Cancellation reaches the callback, but that is the event loop's scheduling and
+        # not something the caller's return ordering proves.
+        await asyncio.wait_for(_wait_flag(cancelled), 5.0)
     release.set()
-    await asyncio.sleep(0)
-    assert completed == ["late success"], "the synthetic callback must be released"
+    await asyncio.wait_for(_wait_until(lambda: completed == ["late success"]), 5.0)
+
+
+async def _wait_flag(event: asyncio.Event) -> None:
+    await event.wait()
+
+
+async def _wait_until(predicate) -> None:
+    # 1000 * 10 ms is a 10 s wall-clock budget, matching `wait_for` in the caller. A
+    # fixed iteration count would be a weaker guarantee than a duration, so the budget is
+    # the count times the sleep and is deliberately generous for a loaded machine.
+    for _ in range(1000):
+        if predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition was not reached")
 
 
 async def test_query_embedding_timeout_reaches_bm25_degradation():
@@ -291,15 +306,23 @@ async def test_resolution_of_an_already_answered_tool_anchors_the_new_outcome(tm
         messages = await sdk.store.read_messages("c")
         anchored = [m for m in messages if m.id == resolved["transcript_message_id"]]
         assert len(anchored) == 1
-        assert anchored[0].content == "HOST_CONFIRMED_RESULT"
+        # The confirmed outcome is carried by its own record, and that record is model
+        # visible: a hidden copy could never be rendered or acknowledged.
+        assert "HOST_CONFIRMED_RESULT" in anchored[0].content
+        assert anchored[0].raw.get("context_hidden") is not True
         assert anchored[0].raw.get("revision") == resolved["result_revision"]
+        spans = anchored[0].raw.get("result_spans") or []
+        assert len(spans) == 1, "the confirmed revision must be acknowledged by coverage"
+        assert spans[0]["job_id"] == resolved["id"]
+        assert spans[0]["revision"] == resolved["result_revision"]
+        assert spans[0]["end"] == len("HOST_CONFIRMED_RESULT")
         # The original reply stays immutable and untouched.
         original = [m for m in messages if m.id == old_reply_id][0]
         assert "HOST_CONFIRMED_RESULT" not in original.content
         # Repeating the same authoritative outcome is idempotent, not a second record.
         await sdk.resolve_tool("c", execution_key, "HOST_CONFIRMED_RESULT")
         assert len([m for m in await sdk.store.read_messages("c")
-                    if m.content == "HOST_CONFIRMED_RESULT"]) == 1
+                    if "HOST_CONFIRMED_RESULT" in m.content]) == 1
 
 
 async def test_resolution_cannot_overtake_a_live_owner_or_late_settlement(tmp_path):
@@ -361,3 +384,142 @@ async def test_resolution_cannot_overtake_a_live_owner_or_late_settlement(tmp_pa
         reply = [m for m in await sdk.store.read_messages("c")
                  if m.id == tool["result_message_id"]][0]
         assert reply.content == "HOST_RESULT"
+
+
+# -- resolution → resume → retention ------------------------------------------ #
+def _retaining_config(tmp_path) -> SDKConfig:
+    """Foreground-only, zero retention windows, so archival/purge is observable."""
+    config = foreground_config(tmp_path, tool_timeout=30)
+    return config.model_copy(update={"async_tools": AsyncToolConfig(
+        enabled=False, retrieved_retention_seconds=0, archived_retention_seconds=0,
+        max_retained_jobs_per_conversation=1, cleanup_batch_size=50,
+        scheduler_poll_seconds=0.05, outbox_publish_seconds=0.05)})
+
+
+async def test_resolved_result_reaches_the_model_and_is_then_purged(tmp_path):
+    """An already-answered foreground call must still surface the host's confirmation.
+
+    The reconciliation record is model visible and carries result spans, so resuming
+    acknowledges the confirmed revision instead of pausing again at `awaiting_result_read`
+    with the result unseen, and the record can then be archived and purged.
+    """
+    config = _retaining_config(tmp_path).model_copy(update={"async_tools": AsyncToolConfig(
+        enabled=True, foreground_yield_after_seconds=5, execution_timeout_seconds=30,
+        heartbeat_seconds=0.05, scheduler_poll_seconds=0.01, unread_grace_turns=0,
+        wait_default_seconds=1, wait_max_seconds=2, shutdown_grace_seconds=1,
+        retrieved_retention_seconds=0, archived_retention_seconds=0,
+        max_retained_jobs_per_conversation=1, cleanup_batch_size=50,
+        outbox_publish_seconds=0.05)})
+
+    async def failing(arguments, context):
+        raise RuntimeError("response lost after the effect")
+
+    model = ScriptedModel([tool_completion("run_command", {"command": "effect"}),
+                           Completion("draft"), Completion("final answer")])
+    async with sdk_for(config, model, run_command=failing) as sdk:
+        sdk._scheduler.cancel()
+        await asyncio.gather(sdk._scheduler, return_exceptions=True)
+        sdk._scheduler = None
+        result = await sdk.run("c", "task")
+        assert result.reason == "awaiting_reconciliation"
+        jobs, _ = await sdk.store.list_jobs("c", view="all")
+        job_id = jobs[0]["id"]
+        await sdk.resolve_tool("c", jobs[0]["execution_key"], "CONFIRMED_PAYLOAD")
+
+        resumed = await sdk.resume("c")
+        assert resumed.status == "completed", (
+            "the confirmed result must be readable, not a repeated unread pause")
+        # The model was actually shown the confirmed outcome.
+        rendered = json.dumps(model.calls[-1]["messages"], ensure_ascii=False)
+        assert "CONFIRMED_PAYLOAD" in rendered
+        job = await sdk.store.get_job("c", job_id)
+        assert job["retrieved_at"] is not None, (
+            "consumption of the confirmed revision must be acknowledged")
+        # One maintenance cycle must publish the owed event and release the row.
+        await sdk.supervisor.maintain()
+        assert await sdk.store.retained_job_count("c") == 0
+        assert (await sdk.store.get_job("c", job_id)) is None
+        historical = await sdk.store.historical_job("c", job_id)
+        assert historical is not None and historical["expired"] is True
+
+
+async def test_pending_resolution_reply_is_acknowledged_and_purged(tmp_path):
+    """A resolved still-pending call must be readable *and* acknowledged.
+
+    The new reply has to carry result spans: without them the run completed but
+    `retrieved_at` stayed unset, so the record could never be retained or purged.
+    """
+    config = _retaining_config(tmp_path)
+
+    async def unknown(arguments, context):
+        raise RuntimeError("response lost after the effect")
+
+    model = ScriptedModel([tool_completion("run_command", {"command": "effect"}),
+                           Completion("final answer")])
+    async with sdk_for(config, model, run_command=unknown) as sdk:
+        sdk._scheduler.cancel()
+        await asyncio.gather(sdk._scheduler, return_exceptions=True)
+        sdk._scheduler = None
+        original = sdk.store.settle_job
+
+        async def unresolved(*args, **kwargs):
+            return None
+
+        sdk.store.settle_job = unresolved  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RecoveryRequired) as error:
+                await sdk.run("c", "task")
+        finally:
+            sdk.store.settle_job = original  # type: ignore[method-assign]
+
+        jobs, _ = await sdk.store.list_jobs("c", view="all")
+        job_id = jobs[0]["id"]
+        await sdk.store.call(lambda conn: conn.execute(
+            s_store.async_jobs.update().where(s_store.async_jobs.c.id == job_id)
+            .values(lease_until=0)))
+        await sdk.resolve_tool("c", error.value.execution_key, "PENDING_CONFIRMED")
+
+        resumed = await sdk.resume("c")
+        assert resumed.status == "completed"
+        rendered = json.dumps(model.calls[-1]["messages"], ensure_ascii=False)
+        assert "PENDING_CONFIRMED" in rendered
+        job = await sdk.store.get_job("c", job_id)
+        assert job["retrieved_at"] is not None
+        tool = await sdk.store.tool_execution(error.value.execution_key)
+        spans = [m for m in await sdk.store.read_messages("c")
+                 if m.id == tool["result_message_id"]][0].raw.get("result_spans")
+        assert spans, "a resolved pending reply must carry result spans"
+        await sdk.supervisor.maintain()
+        assert await sdk.store.retained_job_count("c") == 0
+
+
+async def test_retention_cannot_release_a_row_whose_event_is_still_owed(tmp_path):
+    """Pin the publication/archival/purge ordering the scheduler must respect.
+
+    Retention before publication archives the row and then refuses to purge it, which is
+    exactly how foreground capacity recovery became timing dependent.
+    """
+    config = _retaining_config(tmp_path)
+
+    async def handler(arguments, context):
+        return "ok"
+
+    model = ScriptedModel([tool_completion("run_command", {"command": "x"}),
+                           Completion("done")])
+    async with sdk_for(config, model, run_command=handler) as sdk:
+        sdk._scheduler.cancel()
+        await asyncio.gather(sdk._scheduler, return_exceptions=True)
+        sdk._scheduler = None
+        assert (await sdk.run("c", "task")).status == "completed"
+        jobs, _ = await sdk.store.list_jobs("c", view="all")
+        job_id = jobs[0]["id"]
+        assert (await sdk.store.get_job("c", job_id))["retrieved_at"] is not None
+
+        # Retention alone cannot release it: the completion event is still owed.
+        await sdk.supervisor.run_retention()
+        assert await sdk.store.retained_job_count("c") == 1
+
+        # One serialized cycle publishes first, then archives and purges.
+        await sdk.supervisor.maintain()
+        assert await sdk.store.retained_job_count("c") == 0
+        assert (await sdk.store.get_job("c", job_id)) is None

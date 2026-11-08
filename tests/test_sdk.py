@@ -52,7 +52,10 @@ async def test_tool_loop_and_external_executor_contract(config):
         for request in model.calls:
             assert {t["function"]["name"] for t in request["tools"]} == {"run_command", "execute_skill", "search_history", "read_history"}
         events = [event async for event in sdk.events("c", follow=False)]
-        assert events[-1].kind == "completed"
+        # Publication of durable job events is independent of the run, so the run's own
+        # terminal event is not guaranteed to be the newest one. Assert its presence and
+        # the metadata-only contract rather than an ordering that timing can change.
+        assert "completed" in [event.kind for event in events]
         assert "ls /skills" not in json.dumps([e.data for e in events])
 
 
