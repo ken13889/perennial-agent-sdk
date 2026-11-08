@@ -27,7 +27,6 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
-from sqlalchemy.schema import CreateTable
 
 from . import schema as s
 from .async_utils import bounded
@@ -64,20 +63,14 @@ def _assert_identity(existing: Mapping[str, Any], *, tool_name: str,
     """Refuse to run a different identity than the one the journal authorized.
 
     Only identity *labels* are compared here; arguments and results never enter the
-    message because they are transcript content. A pre-v8 row has no digest, so its
-    explicit identity columns are compared instead of being relabelled.
+    message because they are transcript content. The digest is required: a row without
+    one is from an unsupported schema and is never relabelled to the current registry.
     """
     stored_hash = existing.get("identity_hash")
-    if stored_hash:
-        # A caller that cannot state an identity cannot prove it is the authorized one.
-        matches = identity_hash is not None and stored_hash == identity_hash
-    else:
-        matches = (
-            existing.get("tool_name") == tool_name
-            and existing.get("skill_name") == skill_name
-            and existing.get("backend") == backend
-            and existing.get("handler_version") == handler_version
-        )
+    # The current contract requires a durable identity digest. A caller that cannot
+    # state an identity cannot prove it is the authorized one, and a row without a
+    # digest is from a schema this build no longer supports.
+    matches = identity_hash is not None and stored_hash == identity_hash
     if matches:
         return
     raise ExecutionIdentityError(
@@ -226,179 +219,44 @@ class Store:
         return _with_remaining(job, self._now(conn), observed_at)
 
     async def migrate(self) -> None:
+        """Initialize the current schema on a fresh database.
+
+        This build has no upgrade path. A development database that was created by an
+        older schema must be dropped and recreated; guessing at additive column changes
+        is how the execution policy drifted in the first place.
+        """
         def operation(conn: Connection) -> None:
             if not self.sqlite:
                 conn.exec_driver_sql("SELECT pg_advisory_xact_lock(478614837)")
-            s.versions.create(conn, checkfirst=True)
-            current = conn.scalar(select(func.max(s.versions.c.version))) or 0
-            if current > SCHEMA_VERSION:
-                raise ConfigurationError("Database schema is newer than this SDK")
-            if current == 0:
-                s.metadata.create_all(conn)
-                # `create_all` never adds a column to an existing table, so a database
-                # whose version stamp was lost still needs the additive steps. Every one
-                # of them is guarded by an existence check, so this is safe to re-run.
-                self._migrate_v5(conn)
-                self._migrate_v6(conn)
-                self._migrate_v7(conn)
-                self._migrate_v8(conn)
-                conn.execute(insert(s.versions).values(version=SCHEMA_VERSION))
-                return
-            # Each step is additive and re-runnable, so an interrupted migration is safe.
-            if current < 2:
-                s.metadata.create_all(conn, checkfirst=True)
-                conn.execute(insert(s.versions).values(version=2))
-                current = 2
-            if current < 3:
-                self._migrate_v3(conn)
-                conn.execute(insert(s.versions).values(version=3))
-                current = 3
-            if current < 4:
-                self._migrate_v4(conn)
-                conn.execute(insert(s.versions).values(version=4))
-                current = 4
-            if current < 5:
-                self._migrate_v5(conn)
-                conn.execute(insert(s.versions).values(version=5))
-                current = 5
-            if current < 6:
-                self._migrate_v6(conn)
-                conn.execute(insert(s.versions).values(version=6))
-                current = 6
-            if current < 7:
-                self._migrate_v7(conn)
-                conn.execute(insert(s.versions).values(version=7))
-                current = 7
-            if current < 8:
-                self._migrate_v8(conn)
-                conn.execute(insert(s.versions).values(version=8))
+            tables = set(inspect(conn).get_table_names())
+            if "schema_versions" in tables:
+                current = conn.scalar(select(func.max(s.versions.c.version)))
+                if current == SCHEMA_VERSION:
+                    return
+                raise ConfigurationError(
+                    f"Database schema version {current} is not current ({SCHEMA_VERSION}). "
+                    "This development build has no upgrade path: drop the database and "
+                    "run migrate to recreate it.")
+            if tables:
+                raise ConfigurationError(
+                    "Database contains tables but no schema version stamp. This is an "
+                    "unsupported legacy schema: drop the database and run migrate to "
+                    "recreate it.")
+            s.metadata.create_all(conn)
+            conn.execute(insert(s.versions).values(version=SCHEMA_VERSION))
         await self.call(operation)
-
-    def _migrate_v3(self, conn: Connection) -> None:
-        """v2 -> v3: fencing, dispatch-anchored deadlines, honest result accounting.
-
-        `create_all(checkfirst=True)` only creates missing *tables*, so the new columns
-        need explicit ADD COLUMN statements on an already-v2 database. Every statement
-        is guarded by an existence check, which makes a partially applied migration
-        safe to re-run.
-        """
-        s.metadata.create_all(conn, checkfirst=True)
-        inspector = inspect(conn)
-        additions = {
-            "async_jobs": [
-                ("timeout_seconds", "FLOAT"),
-                ("claim_generation", "INTEGER NOT NULL DEFAULT 0"),
-                ("result_truncated", "BOOLEAN NOT NULL DEFAULT 0" if self.sqlite
-                 else "BOOLEAN NOT NULL DEFAULT FALSE"),
-            ],
-            "async_job_deliveries": [("request_id", "VARCHAR(64)")],
-        }
-        for table, columns in additions.items():
-            if not inspector.has_table(table):
-                continue
-            existing = {column["name"] for column in inspect(conn).get_columns(table)}
-            for name, ddl in columns:
-                if name in existing:
-                    continue
-                conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
-
-    def _migrate_v4(self, conn: Connection) -> None:
-        additions = {
-            "async_jobs": [("archive_revision", "INTEGER NOT NULL DEFAULT 0")],
-            "tool_executions": [("job_anchor", "JSON")],
-            "async_job_deliveries": [("content_start", "INTEGER"),
-                                      ("encoding", "VARCHAR(16) NOT NULL DEFAULT 'plain'")],
-            "async_job_outbox": [("owner", "VARCHAR(36)"), ("event_id", "BIGINT")],
-        }
-        for table, columns in additions.items():
-            existing = {c["name"] for c in inspect(conn).get_columns(table)}
-            for name, ddl in columns:
-                if name not in existing:
-                    conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
-        s.metadata.create_all(conn, checkfirst=True)
-        # v3 acknowledgement was not tied to a committed consuming request. Re-read
-        # terminal output conservatively; never preserve unsafe purge eligibility.
-        conn.execute(update(s.async_jobs).where(s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)))
-                     .values(retrieved_at=None, retrieved_revision=0, archived_at=None))
-
-    def _migrate_v5(self, conn: Connection) -> None:
-        """v4 -> v5: per-conversation history-search opt-out.
-
-        Existing conversations keep history search, which is their current behaviour, so
-        the default backfill is ``TRUE`` and no data is reinterpreted.
-        """
-        default = "1" if self.sqlite else "TRUE"
-        inspector = inspect(conn)
-        if inspector.has_table("conversations"):
-            existing = {c["name"] for c in inspect(conn).get_columns("conversations")}
-            if "history_search" not in existing:
-                conn.exec_driver_sql(
-                    f"ALTER TABLE conversations ADD COLUMN history_search "
-                    f"BOOLEAN NOT NULL DEFAULT {default}")
-        s.metadata.create_all(conn, checkfirst=True)
-
-    def _migrate_v6(self, conn: Connection) -> None:
-        """v5 -> v6: learned context capacity checkpoints.
-
-        Purely additive: a new table with no backfill. An existing conversation simply
-        has no learned target yet, which is exactly the pre-existing behaviour.
-        """
-        s.metadata.create_all(conn, checkfirst=True)
-
-    def _migrate_v7(self, conn: Connection) -> None:
-        """Permit immutable summary refinements at an already-covered boundary.
-
-        SQLite cannot drop a table constraint, so copy the summary rows into the
-        current definition inside the migration transaction. Nothing references this
-        table through a foreign key; transcript cursors store stable summary IDs.
-        PostgreSQL can remove the constraint directly. Re-running is harmless.
-        """
-        constraints = inspect(conn).get_unique_constraints("summaries")
-        if not any(set(item["column_names"]) == {"conversation_id", "through_id"}
-                   for item in constraints):
-            return
-        if not self.sqlite:
-            conn.exec_driver_sql("ALTER TABLE summaries DROP CONSTRAINT uq_summary_boundary")
-            return
-        ddl = str(CreateTable(s.summaries).compile(dialect=conn.dialect))
-        conn.exec_driver_sql(ddl.replace("CREATE TABLE summaries (", "CREATE TABLE summaries_v7 (", 1))
-        columns = ", ".join(column.name for column in s.summaries.columns)
-        conn.exec_driver_sql(f"INSERT INTO summaries_v7 ({columns}) SELECT {columns} FROM summaries")
-        conn.exec_driver_sql("DROP TABLE summaries")
-        conn.exec_driver_sql("ALTER TABLE summaries_v7 RENAME TO summaries")
-        for index in s.summaries.indexes:
-            index.create(conn, checkfirst=True)
-
-    def _migrate_v8(self, conn: Connection) -> None:
-        """v7 -> v8: lossless remote handles and an immutable execution identity.
-
-        `remote_operation_id` was a VARCHAR(256) and was silently sliced to fit. On
-        PostgreSQL the column is widened to TEXT; SQLite does not enforce the length,
-        but the fresh-table definition is widened for consistency. `identity_hash` is
-        additive and stays NULL for pre-existing rows, which are compared field by field
-        (tool/skill/backend/handler version) instead of being relabelled.
-        """
-        s.metadata.create_all(conn, checkfirst=True)
-        inspector = inspect(conn)
-        if not inspector.has_table("async_jobs"):
-            return
-        columns = {column["name"]: column for column in inspector.get_columns("async_jobs")}
-        if "identity_hash" not in columns:
-            conn.exec_driver_sql("ALTER TABLE async_jobs ADD COLUMN identity_hash VARCHAR(64)")
-        if not self.sqlite:
-            remote = columns.get("remote_operation_id")
-            length = getattr(remote["type"], "length", None) if remote else None
-            if length is not None:
-                conn.exec_driver_sql(
-                    "ALTER TABLE async_jobs ALTER COLUMN remote_operation_id TYPE TEXT")
 
     async def check_schema(self) -> None:
         try:
             version = await self.call(lambda c: c.scalar(select(func.max(s.versions.c.version))), write=False)
         except Exception as exc:
-            raise ConfigurationError("Database is not initialized. Run python -m continuum_agent.manage migrate") from exc
+            raise ConfigurationError(
+                "Database is not initialized. Run python -m continuum_agent.manage migrate") from exc
         if version != SCHEMA_VERSION:
-            raise ConfigurationError("Database schema version mismatch; run the migration command")
+            raise ConfigurationError(
+                f"Database schema version {version} is not current ({SCHEMA_VERSION}). "
+                "This development build has no upgrade path: drop the database and run "
+                "migrate to recreate it.")
 
     async def close(self) -> None:
         self._closing = True
@@ -1088,6 +946,42 @@ class Store:
             conn.execute(insert(s.async_jobs).values(**values))
             return dict(conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
+        return await self.call(operation)
+
+    async def reopen_job(self, job_id: str, *, expected_generation: int) -> JSON | None:
+        """Re-open an uncertain job for an explicitly idempotent executor.
+
+        Only a caller that declared the same execution key safe to replay may reach
+        this path. Attempts are recorded, the fencing generation is preserved, and the
+        claim that started the uncertain attempt must still be the current one.
+        """
+        def operation(conn: Connection) -> JSON | None:
+            job = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().first()
+            if job is None or job["state"] != "uncertain":
+                return dict(job) if job is not None else None
+            if int(job["claim_generation"] or 0) != expected_generation:
+                return dict(job)
+            now = self._now(conn)
+            conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.state == "uncertain",
+                s.async_jobs.c.claim_generation == expected_generation,
+            ).values(
+                state="queued", state_revision=s.async_jobs.c.state_revision + 1,
+                attempts=s.async_jobs.c.attempts + 1,
+                owner=None, lease_until=0, heartbeat_at=0,
+                started_at=None, finished_at=None, deadline_at=None,
+                result=None, result_bytes=0, result_revision=s.async_jobs.c.result_revision + 1,
+                is_error=False, error_type=None, side_effects_certain=True,
+                retrieved_at=None, retrieved_revision=0, archived_at=None, purge_after=None,
+                cancel_requested_at=None, cancel_reason=None, cancel_confirmed_at=None,
+                awaiting_detail=None, progress={}, progress_revision=0,
+                transcript_message_id=None,
+            ))
+            updated = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().one()
+            return _with_remaining(dict(updated), now, time.monotonic())
         return await self.call(operation)
 
     async def claim_job(self, job_id: str, owner: str, ttl: float) -> JSON | None:

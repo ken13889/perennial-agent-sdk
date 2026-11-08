@@ -18,6 +18,23 @@ jobs:
       - run: python -m ruff check src tests examples
       - run: python -m mypy src/continuum_agent
       - run: python -m compileall -q src examples
+  wheel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install build
+      - run: python -m build --wheel --outdir dist
+      # Install outside the checkout so the source tree cannot satisfy the import.
+      - run: |
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/python" -m pip install dist/*.whl
+      - run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/wheel-venv/bin/python" "$GITHUB_WORKSPACE/scripts/wheel_smoke.py" \
+            --checkout "$GITHUB_WORKSPACE"
   containers:
     runs-on: ubuntu-latest
     steps:

@@ -1,5 +1,8 @@
 # Final implementation review
 
+> Historical, revision-scoped record. It is not a current open-defect list.
+> See [docs/status.md](docs/status.md) for what the current checkout verifies.
+
 Date: 2026-11-08 (Asia/Riyadh).
 
 Reviewed the supplied implementation report, the uncommitted changes on commit

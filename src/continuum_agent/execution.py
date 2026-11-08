@@ -260,7 +260,7 @@ class ExecutionSupervisor:
                 handler_version=target.handler_version,
                 identity_hash=target.identity_hash,
                 background_visible=explicit_background,
-                timeout_seconds=target.timeout_seconds or self.config.execution_timeout_seconds,
+                timeout_seconds=target.timeout_seconds or self._execution_timeout(),
                 limits=self.config,
             )
         except ExecutionIdentityError as exc:
@@ -339,7 +339,7 @@ class ExecutionSupervisor:
             # Foreground-only capability: never outlive the promised caller lifetime by
             # silently promoting to background. The call stays synchronous but bounded.
             await _wait_event(running.done, max(0.1, target.timeout_seconds
-                                                or self.config.execution_timeout_seconds))
+                                                or self._execution_timeout()))
             return DispatchOutcome(result=running.outcome, job_id=job["id"])
         # Threshold reached: hand off in the same transaction that made the job visible.
         handed = await self.store.promote_to_background(
@@ -387,7 +387,7 @@ class ExecutionSupervisor:
         if remaining is None:
             # A deadline with no database remainder cannot be reconstructed safely, and
             # granting a fresh full budget would extend an already-running execution.
-            remaining = (self.config.execution_timeout_seconds
+            remaining = (self._execution_timeout()
                          if job.get("deadline_at") is None else 0.0)
         remaining = max(0.0, float(remaining))
         local_deadline = job.get("_deadline_monotonic")
@@ -739,6 +739,13 @@ class ExecutionSupervisor:
             logger.warning("job_exception_emit_failed", extra={"job_execution_key": job_id})
 
     # -- helpers -----------------------------------------------------------
+    def _execution_timeout(self) -> float:
+        """The one default execution budget for both foreground and background work."""
+        if self.config.enabled:
+            return self.config.execution_timeout_seconds
+        # In a foreground-only deployment the operational tool budget is authoritative.
+        return self.agent.tool_timeout_seconds
+
     def _lease_ttl(self) -> float:
         # Two heartbeats of slack so a stalled loop does not lose ownership instantly.
         return max(self.config.heartbeat_seconds * 3, 15.0)
@@ -842,6 +849,27 @@ class ExecutionSupervisor:
             requested["run_id"],
         )
         return requested
+
+    async def cancel_conversation(self, conversation_id: str) -> None:
+        """Stop local work for one conversation and let it settle as uncertain.
+
+        This is used when the SDK run itself is cancelled. Cancelling the supervisor
+        task is what makes the settlement honest: the external effect may continue,
+        but the job no longer claims to be a healthy running execution.
+        """
+        items = [item for item in self._running.values()
+                 if item.conversation_id == conversation_id]
+        for item in items:
+            self._request_stop(item)
+            if item.task is not None and not item.task.done():
+                item.task.cancel()
+        tasks = [item.task for item in items if item.task is not None]
+        if tasks:
+            try:
+                await bounded(asyncio.gather(*tasks, return_exceptions=True), 0.5)
+            except TimeoutError:
+                # The task is retained and observed; the caller must not wait forever.
+                pass
 
     def local_jobs(self) -> list[str]:
         return sorted(self._running)

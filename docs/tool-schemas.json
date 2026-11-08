@@ -129,6 +129,15 @@
             "maximum": 86400,
             "title": "Timeout Seconds",
             "type": "number"
+          },
+          "execution_mode": {
+            "type": "string",
+            "enum": [
+              "foreground",
+              "background"
+            ],
+            "default": "foreground",
+            "description": "foreground waits for the result (default). background returns a job handle immediately; read it later with get_background_job or wait_for_background_job."
           }
         },
         "required": [
@@ -157,6 +166,15 @@
             "additionalProperties": true,
             "title": "Arguments",
             "type": "object"
+          },
+          "execution_mode": {
+            "type": "string",
+            "enum": [
+              "foreground",
+              "background"
+            ],
+            "default": "foreground",
+            "description": "foreground waits for the result (default). background returns a job handle immediately; read it later with get_background_job or wait_for_background_job."
           }
         },
         "required": [

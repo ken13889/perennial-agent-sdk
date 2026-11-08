@@ -5,9 +5,7 @@ import json
 
 from continuum_agent.tools import (
     EXECUTION_MODE_FIELD,
-    EXECUTOR_TOOL_SCHEMAS,
     JOB_TOOL_SCHEMAS,
-    LEGACY_TOOL_SCHEMAS,
     TOOL_SCHEMAS,
     SkillSpec,
     ToolSpec,
@@ -25,14 +23,10 @@ def names(schemas):
 
 cases: list[tuple[str, bool]] = []
 
-cases.append(("legacy has exactly four tools", len(LEGACY_TOOL_SCHEMAS) == 4))
-cases.append(("legacy has no execution_mode",
-              all(EXECUTION_MODE_FIELD not in json.dumps(s) for s in LEGACY_TOOL_SCHEMAS)))
-cases.append(("TOOL_SCHEMAS stays legacy",
-              all(EXECUTION_MODE_FIELD not in json.dumps(s) for s in TOOL_SCHEMAS)))
+cases.append(("one schema surface has exactly four tools", len(TOOL_SCHEMAS) == 4))
 
-# The effective registry (with the reserved mode argument) is what is enabled at runtime.
-effective = {s["function"]["name"]: s for s in EXECUTOR_TOOL_SCHEMAS}
+# The published registry already carries the reserved mode argument.
+effective = {s["function"]["name"]: s for s in TOOL_SCHEMAS}
 cases.append(("run_command exposes execution_mode",
               EXECUTION_MODE_FIELD in effective["run_command"]["function"]["parameters"]["properties"]))
 cases.append(("execute_skill exposes execution_mode",

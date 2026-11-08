@@ -11,9 +11,9 @@ SQL databases with overlapping conversation IDs at the same collection.
 
 Run `python -m continuum_agent.manage initialize` as a deployment step. PostgreSQL
 schema initialization uses an advisory transaction lock. Normal startup defaults
-to `auto_migrate=False` and checks version compatibility; a newer schema is not
-downgraded. The initial schema is version 1. Future changes require explicit
-versioned migrations, not blindly rerunning `create_all` to alter existing tables.
+to `auto_migrate=False` and checks version compatibility. This development build has a
+single current schema and no upgrade path: a database created by any other version is
+rejected with a reset instruction instead of being altered in place.
 
 For local SQLite use `DatabaseConfig(url="sqlite:////absolute/path/agent.db",
 auto_migrate=True)`. Do not use SQLite on a shared/network filesystem, or a shared
@@ -286,52 +286,30 @@ then run the test suite. Docker base images use explicit major/minor tags, not
 immutable digests. No claim of offline-reproducible image builds is made.
 
 
-## Upgrading supervised execution to schema v4
+## Schema initialization and reset
 
-Stop older workers, run `python -m continuum_agent.manage migrate`, then restart.
-v3 retrieval/archival flags are cleared conservatively so unsafe old acknowledgement
-cannot authorize purge. Existing transcript history is retained. Previously destroyed
-outputs cannot be restored; reconcile those with the external backend if available.
+This development build has one current schema and no upgrade path. On an empty database,
+`python -m continuum_agent.manage migrate` creates it and stamps the version. On any
+other version, `migrate` and `check_schema` raise `ConfigurationError` with an explicit
+reset instruction; no column is added, no row is rewritten, and no historical transcript
+is upgraded in place.
+
+To move a development database, stop the workers, drop the database (or delete the
+SQLite file), and run `migrate` again. Back up anything you need first. The same rule
+applies to PostgreSQL and SQLite: a version mismatch is a reset, not an in-place step.
+
+Recovery refuses a job whose current registry no longer matches its immutable identity
+digest and leaves it unstarted. A never-started mismatch stays `queued` with
+`error_type="ExecutionIdentityMismatch"`; restoring the original registry permits
+recovery without inventing an outcome. Foreground mismatch raises
+`ExecutionIdentityError` and leaves the pending tool journal intact; the run enters
+`needs_recovery`. A mismatch on an already-started attempt remains `uncertain`.
 
 Full result archives are created under the conversation run lease. Operational purge
 requires the complete archive and published outbox event, and retains the journal
 lookup pointer. `jobs reconcile` reports queued rows as `recoverable`, not as dispatched;
 a live SDK with the matching registry performs the actual recovery. Status includes
 queued/running-only conversations, and scope is applied before reconciliation limits.
-
-
-## Upgrading summary refinement to schema v7
-
-Stop older workers and back up the database, then run
-`python -m continuum_agent.manage migrate` with the application's database configuration.
-Restart the updated workers after migration. Version 7 removes the unique summary-boundary
-constraint so immutable summary refinements can share a covered range. PostgreSQL drops
-the constraint; SQLite rebuilds only the summaries table in the migration transaction,
-preserving summary IDs, rows, foreign keys, and indexes. Existing transcript cursors and
-summary attempts remain intact. No production migration is performed by the test suite.
-
-The experimental `context_recovery_promote_after` / `AGENT_CONTEXT_PROMOTE_AFTER` setting
-has been removed: repeated small successes do not justify increasing a rejected budget.
-Use `context_recovery_memory_seconds` to control when learned limits expire.
-
-## Upgrading to schema v8
-
-Stop older workers and run `python -m continuum_agent.manage migrate`. The step is
-additive and re-runnable:
-
-* `async_jobs.remote_operation_id` is widened to `TEXT` on PostgreSQL so opaque backend
-  handles round-trip exactly. A value longer than the documented contract
-  (`MAX_REMOTE_OPERATION_ID`) raises instead of being truncated.
-* `async_jobs.identity_hash` records the immutable execution identity (tool/skill,
-  backend, handler version, argument contract). Pre-v8 rows have `NULL`; their explicit
-  identity columns are compared instead of being relabelled.
-
-Recovery refuses a job whose current registry no longer matches that identity and leaves
-it unstarted. A never-started mismatch stays `queued` with
-`error_type="ExecutionIdentityMismatch"`; restoring the original registry permits
-recovery without inventing an outcome. Foreground mismatch raises
-`ExecutionIdentityError` and leaves the pending tool journal intact; the run enters
-`needs_recovery`. A mismatch on an already-started attempt remains `uncertain`.
 
 Database work uses a dedicated executor bounded by `database.workers`, separate from
 blocking tool callbacks. Native completion owns capacity release, including when

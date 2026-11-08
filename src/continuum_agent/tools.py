@@ -166,15 +166,10 @@ def _schema(name: str, model: type[BaseModel], description: str, *,
                                              "parameters": parameters}}
 
 
-# `TOOL_SCHEMAS` is the legacy constant: the four built-in tools with no orchestration
-# argument. Published schema snapshots and disabled-feature behaviour depend on it
-# staying byte-identical. `EXECUTOR_TOOL_SCHEMAS` adds the reserved `execution_mode`
-# argument and is what the SDK uses when supervised execution is enabled.
+# `TOOL_SCHEMAS` is the single current tool surface. Every external executor carries
+# the reserved `execution_mode` argument; whether a background capability is currently
+# allowed is an execution policy, not a second schema dialect.
 TOOL_SCHEMAS: list[JSON] = [
-    _schema(name, model, DESCRIPTIONS[name]) for name, model in ARGUMENT_MODELS.items()
-]
-LEGACY_TOOL_SCHEMAS: list[JSON] = list(TOOL_SCHEMAS)
-EXECUTOR_TOOL_SCHEMAS: list[JSON] = [
     _schema(name, model, DESCRIPTIONS[name], execution_mode=name in EXECUTOR_NAMES)
     for name, model in ARGUMENT_MODELS.items()
 ]

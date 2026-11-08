@@ -8,6 +8,7 @@ from collections import OrderedDict, defaultdict, deque
 from collections.abc import Iterator
 from uuid import NAMESPACE_URL, uuid5
 
+from .async_utils import WaitBudgetExceeded, bounded
 from .config import EmbeddingConfig, MemoryConfig
 from .errors import ProtocolError
 from .events import EventBus
@@ -184,8 +185,13 @@ class Memory:
                 await self.events.emit(conversation_id, "embedding_started", {"batch_size": sum(j["conversation_id"] == conversation_id for j in jobs)})
             # The deadline is shorter than the job claim lease. A crashed worker cannot
             # retain a claim indefinitely; another worker can reclaim it after expiry.
-            async with asyncio.timeout(self.config.embedding_job_ttl * 0.8):
-                vectors = await self.embedder.embed([job["text"] for job in jobs])
+            # `bounded` is a hard bound even when the injected embedder suppresses the
+            # cancellation delivered at the timeout: the slow task is cancelled and
+            # retained, and its late result is never applied to a claim we no longer own.
+            vectors = await bounded(
+                self.embedder.embed([job["text"] for job in jobs]),
+                self.config.embedding_job_ttl * 0.8,
+            )
             self._validate_vectors(vectors, len(jobs), self.embedding.dimensions)
             groups: dict[str, list[tuple[JSON, list[float]]]] = defaultdict(list)
             for job, vector in zip(jobs, vectors, strict=True):
@@ -218,8 +224,8 @@ class Memory:
         if query in self._query_cache:
             self._query_cache.move_to_end(query)
             return self._query_cache[query]
-        async with asyncio.timeout(self.config.query_embedding_timeout):
-            vectors = await self.embedder.embed([query])
+        vectors = await bounded(self.embedder.embed([query]),
+                                self.config.query_embedding_timeout)
         self._validate_vectors(vectors, 1, self.embedding.dimensions)
         vector = vectors[0]
         if self.config.query_cache_size:
@@ -244,10 +250,21 @@ class Memory:
                     vector = await self._query_vector(query)
                 except asyncio.CancelledError:
                     raise
+                except WaitBudgetExceeded:
+                    # The wrapper's own budget expired, so the degradation is a
+                    # timeout rather than a provider failure. The name is distinct so
+                    # operators can tell the two apart without reading exception text.
+                    degraded_reason = "query_embedding_timeout"
+                    effective_mode = "bm25"
+                    await self.events.emit(conversation_id, "history_search_degraded", {
+                        "reason": "query_embedding_timeout",
+                        "timeout_seconds": self.config.query_embedding_timeout,
+                    })
                 except Exception as exc:
                     degraded_reason = "query_embedding_unavailable"
                     effective_mode = "bm25"
-                    await self.events.emit(conversation_id, "history_search_degraded", {"error_type": type(exc).__name__})
+                    await self.events.emit(conversation_id, "history_search_degraded",
+                                           {"error_type": type(exc).__name__})
         points = await self.index.search(conversation_id, query, vector=vector, mode=effective_mode,
                                          include_reasoning=include_reasoning, limit=min(limit * 4, 80))
         hits: list[JSON] = []

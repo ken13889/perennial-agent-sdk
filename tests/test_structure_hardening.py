@@ -14,7 +14,7 @@ import time as real_time
 
 import pytest
 from pydantic import Field
-from sqlalchemy import delete, inspect
+from sqlalchemy import delete
 
 from continuum_agent import (
     AgentConfig,
@@ -424,23 +424,27 @@ async def test_archived_rows_count_toward_the_retained_bound(store):
     assert breakdown == {"active": 0, "archived": 1, "retained": 1}
 
 
-async def test_v7_database_migrates_additively_to_v8(tmp_path):
-    store = Store(DatabaseConfig(url="sqlite:///" + str(tmp_path / "v7.db"),
+async def test_stale_schema_version_is_rejected_without_mutation(tmp_path):
+    from continuum_agent import ConfigurationError
+
+    store = Store(DatabaseConfig(url="sqlite:///" + str(tmp_path / "stale.db"),
                                  auto_migrate=False))
     await store.migrate()
 
     def downgrade(conn):
-        conn.exec_driver_sql("ALTER TABLE async_jobs DROP COLUMN identity_hash")
         conn.execute(delete(schema_module.versions))
         conn.execute(schema_module.versions.insert().values(version=7))
 
     await store.call(downgrade)
-    await store.migrate()
-    await store.migrate()  # re-runnable
-    await store.check_schema()
-    columns = await store.call(
-        lambda conn: {column["name"] for column in inspect(conn).get_columns("async_jobs")})
-    assert "identity_hash" in columns
+    with pytest.raises(ConfigurationError, match="no upgrade path"):
+        await store.migrate()
+    with pytest.raises(ConfigurationError, match="no upgrade path"):
+        await store.check_schema()
+    # The rejection must not have rewritten the stamp or added columns.
+    version = await store.call(
+        lambda conn: conn.scalar(schema_module.versions.select().with_only_columns(
+            schema_module.versions.c.version)), write=False)
+    assert version == 7
     await store.close()
 
 

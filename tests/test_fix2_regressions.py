@@ -7,8 +7,7 @@ from contextlib import suppress
 
 import pytest
 from pydantic import Field
-from sqlalchemy import delete, inspect, select, update
-from sqlalchemy.schema import DropTable
+from sqlalchemy import delete, select, update
 
 from continuum_agent import (
     AsyncJobController,
@@ -317,31 +316,23 @@ async def test_outbox_logical_event_is_persisted_once(store):
     await store.release(lease)
 
 
-async def test_v3_database_migrates_repeatably_and_revokes_unsafe_old_ack(store):
+async def test_legacy_schema_is_rejected_without_rewriting_jobs(store):
+    from continuum_agent import ConfigurationError
+
     lease, _, job = await registered(store)
     await store.release(lease)
-    def v3_snapshot(conn):
-        conn.execute(DropTable(s.model_requests))
-        for table, columns in {
-            "async_jobs": ["archive_revision"], "tool_executions": ["job_anchor"],
-            "async_job_deliveries": ["content_start", "encoding"],
-            "async_job_outbox": ["owner", "event_id"],
-        }.items():
-            for column in columns:
-                conn.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
-        conn.execute(update(s.async_jobs).values(retrieved_at=1, retrieved_revision=1, archived_at=1))
+
+    def legacy_stamp(conn):
         conn.execute(delete(s.versions))
         conn.execute(s.versions.insert().values(version=3))
-    await store.call(v3_snapshot)
-    await store.migrate()
-    await store.migrate()
-    await store.check_schema()
+
+    await store.call(legacy_stamp)
+    with pytest.raises(ConfigurationError, match="no upgrade path"):
+        await store.migrate()
     current = await store.get_job("c", job["id"])
-    assert current["retrieved_at"] is None
-    assert current["archived_at"] is None
+    assert current["state"] == "completed"
+    assert current["result"] == "payload"
     assert current["archive_revision"] == 0
-    columns = await store.call(lambda conn: {c["name"] for c in inspect(conn).get_columns("tool_executions")})
-    assert "job_anchor" in columns
 
 
 async def test_expired_owner_cannot_renew_settle_or_report_progress(store):

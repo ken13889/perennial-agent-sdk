@@ -46,8 +46,7 @@ from .qdrant import HistoryIndex, QdrantIndex
 from .store import Store
 from .tools import (
     EXECUTION_MODE_FIELD,
-    EXECUTOR_TOOL_SCHEMAS,
-    LEGACY_TOOL_SCHEMAS,
+    TOOL_SCHEMAS,
     ExecuteSkillArgs,
     RunCommandArgs,
     SkillSpec,
@@ -55,7 +54,6 @@ from .tools import (
     decode_arguments,
     extract_execution_mode,
     job_tool_schemas,
-    parse_arguments,
     validate_arguments,
     validate_registration,
 )
@@ -244,10 +242,10 @@ class AgentSDK:
         self._resume_tasks: dict[str, asyncio.Task[None]] = {}
 
     def _build_schemas(self) -> list[JSON]:
-        if not self.config.async_tools.enabled:
-            # Disabled means the legacy four schemas and callback behaviour, unchanged.
-            return list(LEGACY_TOOL_SCHEMAS)
-        schemas = list(EXECUTOR_TOOL_SCHEMAS)
+        # One schema surface for every execution path. Whether background execution is
+        # currently permitted is an execution policy checked at dispatch, not a second
+        # dialect of the tool contract.
+        schemas = list(TOOL_SCHEMAS)
         schemas.extend(spec.schema() for spec in self.tool_specs)
         if self.config.async_tools.job_tools_enabled:
             schemas.extend(job_tool_schemas(
@@ -287,15 +285,16 @@ class AgentSDK:
             return
         self._closed = True
         deadline = time.monotonic() + max(0.0, self.config.async_tools.shutdown_grace_seconds) + 0.25
-        async def stage(awaitable):
+        async def stage(awaitable, name: str):
             try:
                 return await bounded(awaitable, max(0.001, deadline - time.monotonic()))
             except (Exception, asyncio.CancelledError):
-                logger.warning("shutdown_stage_unconfirmed")
+                # The stage name is what makes two cleanup failures distinguishable.
+                logger.warning("shutdown_stage_unconfirmed", extra={"stage": name})
                 return None
         if self._scheduler:
             self._scheduler.cancel()
-            await stage(asyncio.gather(self._scheduler, return_exceptions=True))
+            await stage(asyncio.gather(self._scheduler, return_exceptions=True), "scheduler")
             self._scheduler = None
         current = asyncio.current_task()
         tasks = set(self._resume_tasks.values()) | {t for t in self._run_tasks if t is not current}
@@ -308,7 +307,7 @@ class AgentSDK:
             except TimeoutError:
                 pass
         self._resume_tasks.clear()
-        await stage(self.supervisor.close())
+        await stage(self.supervisor.close(), "supervisor")
         self.supervisor.abandon_local()
         closed_adapters = set()
         for spec in (*self.tool_specs, *self.skill_specs):
@@ -322,15 +321,15 @@ class AgentSDK:
                 closed_adapters.add(id(adapter))
                 closer = getattr(adapter, "close", None)
                 if callable(closer):
-                    await stage(closer())
-        await stage(self.memory.close())
+                    await stage(closer(), f"adapter:{getattr(adapter, 'name', 'unknown')}")
+        await stage(self.memory.close(), "memory")
         if self._owned_model:
-            await stage(cast(OpenAICompatible, self.model).close())
+            await stage(cast(OpenAICompatible, self.model).close(), "model")
         if self._owned_embedder:
-            await stage(cast(OpenAICompatible, self.embedder).close())
+            await stage(cast(OpenAICompatible, self.embedder).close(), "embedder")
         if self._owned_index:
-            await stage(self.index.close())
-        await stage(self.store.close())
+            await stage(self.index.close(), "index")
+        await stage(self.store.close(), "store")
         self._budgets.clear()
         self._started = False
 
@@ -422,18 +421,21 @@ class AgentSDK:
 
     def _system_prompt(self, history_search: bool = True) -> str:
         names = [schema["function"]["name"] for schema in self._schemas_for(history_search)]
+        tool_sentence = (
+            f"These tools are exposed: {', '.join(names)}. "
+            "run_command, execute_skill and registered tools accept an optional "
+            f"`{EXECUTION_MODE_FIELD}` of `foreground` (default) or `background`. "
+        )
         if self.config.async_tools.enabled:
-            tool_sentence = (
-                f"These tools are exposed: {', '.join(names)}. "
-                "run_command, execute_skill and registered tools accept an optional "
-                f"`{EXECUTION_MODE_FIELD}` of `foreground` (default) or `background`. "
+            tool_sentence += (
                 "Use `background` for work you do not need immediately; it returns a job "
                 "handle. Read that handle with get_background_job or wait_for_background_job "
                 "before you rely on its outcome."
             )
         else:
-            tool_sentence = (
-                f"Only four tools are exposed: {', '.join(names)}. "
+            tool_sentence += (
+                "Background execution is disabled in this deployment, so only `foreground` "
+                "is accepted; a foreground call is bounded by its execution timeout."
             )
         if history_search:
             history_sentence = (
@@ -583,6 +585,12 @@ class AgentSDK:
             return await self._drive(lease, conversation_id, run, automatic=automatic)
         except asyncio.CancelledError:
             if run:
+                # Local cancellation of the run is not confirmation that external work
+                # stopped. Stop the conversation's local executions and let them settle
+                # as uncertain so a resume asks the host rather than silently retrying.
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        self.supervisor.cancel_conversation(conversation_id), 1.0)
                 await self._mark_interrupted(lease, conversation_id, run["id"], "cancelled", "CancelledError")
             raise
         except Exception as exc:
@@ -1074,15 +1082,23 @@ class AgentSDK:
                 await self.store.finish_tool(lease, tool["key"], ToolResult(
                     f"Tool {name!r} is not available in this configuration.", True))
                 continue
-            if tool["status"] in {"running", "uncertain", "background"} and not internal and name not in self.idempotent_executors:
+            if tool["status"] in {"running", "uncertain", "background"} and not internal:
                 # A background job now owns the outcome: never re-dispatch its callback.
                 job = await self.store.get_job_by_execution_key(conversation_id, tool["key"])
                 if job is None:
                     raise RecoveryRequired(tool["key"])
                 if not (job["state"] == "queued" and job["started_at"] is None
                         and not job["background_visible"]):
-                    await self._resolve_from_job(lease, conversation_id, run_id, tool, job)
-                    continue
+                    if job["state"] == "uncertain" and name in self.idempotent_executors:
+                        # This executor contract says replaying the same idempotency key
+                        # is safe. Re-open the durable job so the one lifecycle can run
+                        # it again instead of requiring host resolution.
+                        await self.store.reopen_job(
+                            job["id"], expected_generation=int(job["claim_generation"] or 0))
+                        job = await self.store.get_job(conversation_id, job["id"]) or job
+                    if job["state"] != "queued":
+                        await self._resolve_from_job(lease, conversation_id, run_id, tool, job)
+                        continue
             try:
                 arguments, mode = self._validated_arguments(name, tool["arguments"])
             except (ValueError, TypeError) as exc:
@@ -1125,11 +1141,6 @@ class AgentSDK:
         The mode must be removed first: the business model uses ``extra="forbid"``, so
         validating it while ``execution_mode`` is still present rejects a legal call.
         """
-        supervised = self.config.async_tools.enabled and (
-            name in {"run_command", "execute_skill"} or name in self._tool_index
-        )
-        if not supervised:
-            return parse_arguments(name, raw, extra_models=self._extra_models()), "foreground"
         decoded = decode_arguments(raw)
         business, mode = extract_execution_mode(name, decoded)
         return validate_arguments(name, business, extra_models=self._extra_models()), mode
@@ -1137,9 +1148,11 @@ class AgentSDK:
     async def _dispatch_external(self, lease: Lease, conversation_id: str, run_id: str,
                                  name: str, arguments: JSON, mode: str, tool: JSON,
                                  context: ToolContext) -> ToolResult:
-        """Run an external call, or supervise it when background execution is enabled."""
-        if not self.config.async_tools.enabled:
-            return await self._call_legacy(name, arguments, context)
+        """Run an external call through the one supervised execution lifecycle."""
+        if mode == "background" and not self.config.async_tools.enabled:
+            return ToolResult(
+                "Background execution is disabled in this deployment. "
+                "Retry with execution_mode='foreground'.", True)
 
         target = self._execution_target(name, arguments, mode, context)
         if target is None:
@@ -1161,6 +1174,12 @@ class AgentSDK:
             # delivery channel: acknowledge exactly the characters it carried.
             job = await self.store.get_job(conversation_id, outcome.job_id)
             if job:
+                if job["state"] == "uncertain" and not self.config.async_tools.enabled:
+                    # A foreground-only deployment has no background delivery path, so
+                    # an unknown outcome pauses the run for host resolution rather than
+                    # continuing as if the call had failed. The async path records the
+                    # uncertainty and pauses at the next safe boundary instead.
+                    raise RecoveryRequired(tool["key"])
                 if job["state"] in TERMINAL_JOB_STATES and job["result"] == answer.content:
                     tool["_spans"] = [result_span(job, answer.content, answer.content)]
                 await self._record_required_job(lease, run_id, outcome.job_id)
@@ -1187,8 +1206,9 @@ class AgentSDK:
                 handler=_callback_handler(callback, context),
                 backend="application-callback",
                 arguments_contract=_arguments_contract(RunCommandArgs),
-                # An external executor owns its own lifetime, so it may hand off.
-                background_supported=True,
+                # An external executor owns its own lifetime, so it may hand off when
+                # this deployment permits background execution.
+                background_supported=self.config.async_tools.enabled,
             )
         if name == "execute_skill":
             skill_name = str(business.get("skill") or "")
@@ -1214,8 +1234,9 @@ class AgentSDK:
                 arguments_contract=_arguments_contract(ExecuteSkillArgs),
                 handler_version=spec.version if spec else "1",
                 # A skill without an executable capability may still be foreground-only.
-                background_supported=(spec.background_supported if spec is not None
-                                      else False),
+                background_supported=(self.config.async_tools.enabled
+                                      and (spec.background_supported if spec is not None
+                                           else False)),
             )
         tool_spec = self._tool_index.get(name)
         if tool_spec is None:
@@ -1226,30 +1247,19 @@ class AgentSDK:
                 "Retry with execution_mode='foreground'.",
                 True,
             )
-        return self._static_target(name, tool_spec)
-
-    async def _call_legacy(self, name: str, arguments: JSON, context: ToolContext) -> ToolResult:
-        if name in self._tool_index:
-            spec = self._tool_index[name]
-            try:
-                async with asyncio.timeout(self.config.agent.tool_timeout_seconds):
-                    if spec.handler is None:
-                        return ToolResult("No handler configured", True)
-                    return ToolResult.from_value(await spec.handler(arguments, None))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                return ToolResult(f"Tool failed: {type(exc).__name__}", True)
-        callback = self.callbacks.get(name)
-        if callback is None:
-            return ToolResult("The application has not configured this executor. No action was taken.", True)
-        try:
-            async with asyncio.timeout(self.config.agent.tool_timeout_seconds):
-                return ToolResult.from_value(await callback(arguments, context))
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            raise RecoveryRequired(context.idempotency_key) from exc
+        static = self._static_target(name, tool_spec)
+        if not self.config.async_tools.enabled:
+            # Foreground-only deployment: the same supervised lifecycle still owns the
+            # timeout, cancellation and settlement policy, but can never hand off.
+            static = static.__class__(
+                tool_name=static.tool_name, skill_name=static.skill_name,
+                handler=static.handler, adapter=static.adapter, backend=static.backend,
+                handler_version=static.handler_version,
+                timeout_seconds=static.timeout_seconds,
+                arguments_contract=static.arguments_contract,
+                background_supported=False,
+            )
+        return static
 
     async def _resolve_from_job(self, lease: Lease, conversation_id: str, run_id: str,
                                 tool: JSON, job: JSON) -> None:
@@ -1948,16 +1958,9 @@ class AgentSDK:
                                          job["requested_mode"], context)
         if not isinstance(target, ExecutionTarget):
             return None
-        stored = job.get("identity_hash")
-        if stored:
-            matches = stored == target.identity_hash
-        else:
-            # A pre-v8 row has no digest; compare the identity labels it does record.
-            matches = (
-                target.backend == job["backend"]
-                and target.handler_version == job["handler_version"]
-                and (target.skill_name or None) == (job.get("skill_name") or None)
-            )
+        # The current identity contract requires a durable digest. A row without one is
+        # from an unsupported schema, so it is refused rather than relabelled.
+        matches = job.get("identity_hash") == target.identity_hash
         if not matches:
             # The journal authorized a different identity. Returning `None` here would
             # silently leave the job claimed forever, so the refusal is explicit and the

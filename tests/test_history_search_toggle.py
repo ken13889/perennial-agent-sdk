@@ -214,36 +214,25 @@ async def test_enabled_summarizer_keeps_the_terse_handoff(store, memory, config)
 
 
 # -- migration ---------------------------------------------------------------- #
-async def test_migration_backfills_existing_conversations_to_enabled(tmp_path):
-    """A v4 database must keep its current behaviour: search stays on."""
-    from continuum_agent import DatabaseConfig
+async def test_new_conversations_default_to_the_configured_history_search(tmp_path):
+    """A fresh schema starts with the configured default and no migration backfill."""
+    from continuum_agent import ConfigurationError, DatabaseConfig
 
-    database = DatabaseConfig(url="sqlite:///" + str(tmp_path / "v4.db"), auto_migrate=True)
+    database = DatabaseConfig(url="sqlite:///" + str(tmp_path / "fresh.db"),
+                              auto_migrate=True)
     store = Store(database)
     try:
         await store.migrate()
-        # Rewind to the v4 shape: drop the column and stamp the version back to 4, the
-        # way a database that predates this feature actually looks.
-        def rewind(conn):
-            conn.exec_driver_sql("ALTER TABLE conversations DROP COLUMN history_search")
-            # Every version stamp at or above the feature must go: the current schema is
-            # newer than v5, and a leftover stamp would make `migrate` think there is
-            # nothing left to do.
-            conn.exec_driver_sql("DELETE FROM schema_versions WHERE version >= 5")
-            conn.exec_driver_sql("INSERT INTO schema_versions (version) VALUES (4)")
-        await store.call(rewind)
-        await store.call(lambda conn: conn.exec_driver_sql(
-            "INSERT INTO conversations (id, system_prompt, next_message_id, next_event_id,"
-            " summary_until, status, created_at) VALUES ('old', 'p', 1, 1, 0, 'idle', 0)"))
-        await store.migrate()
+        await store.create_conversation("new", "p", history_search=True)
         row = await store.call(lambda c: c.execute(select(s.conversations).where(
-            s.conversations.c.id == "old")).mappings().one(), write=False)
-        assert bool(row["history_search"]) is True, (
-            "an existing v4 conversation must keep the behaviour it had: search on")
-        from sqlalchemy import func as sqlfunc
-        version = await store.call(
-            lambda c: c.scalar(select(sqlfunc.max(s.versions.c.version))), write=False)
-        assert int(version) == s.SCHEMA_VERSION
+            s.conversations.c.id == "new")).mappings().one(), write=False)
+        assert bool(row["history_search"]) is True
+        # A stale stamp is rejected instead of being upgraded in place.
+        await store.call(lambda conn: (
+            conn.exec_driver_sql("DELETE FROM schema_versions"),
+            conn.exec_driver_sql("INSERT INTO schema_versions (version) VALUES (4)")))
+        with pytest.raises(ConfigurationError, match="no upgrade path"):
+            await store.migrate()
     finally:
         await store.close()
 

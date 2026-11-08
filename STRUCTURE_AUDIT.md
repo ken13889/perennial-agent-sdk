@@ -1,5 +1,8 @@
 # Resilience and implementation-quality audit
 
+> Historical, revision-scoped record. Its findings were addressed or superseded by
+> the current code and tests. See [docs/status.md](docs/status.md) for current status.
+
 Date: 2026-11-08 (Asia/Riyadh).
 Baseline: commit `74cbd7c` and the current working tree.
 

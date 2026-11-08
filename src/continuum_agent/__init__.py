@@ -26,9 +26,7 @@ from .errors import (
 from .providers import ConservativeTokenCounter, HuggingFaceTokenCounter, OpenAICompatible
 from .sdk import AgentSDK
 from .tools import (
-    EXECUTOR_TOOL_SCHEMAS,
     JOB_TOOL_SCHEMAS,
-    LEGACY_TOOL_SCHEMAS,
     TOOL_SCHEMAS,
     SkillSpec,
     ToolSpec,
@@ -53,8 +51,8 @@ __all__ = [
     "CancellableExecutionAdapter", "ReconnectableExecutionAdapter",
     "AgentSDK", "SDKConfig", "AgentConfig", "AsyncToolConfig", "DatabaseConfig",
     "EndpointConfig", "EmbeddingConfig", "MemoryConfig", "ToolContext", "ToolResult",
-    "RunResult", "Event", "Message", "Completion", "TOOL_SCHEMAS", "LEGACY_TOOL_SCHEMAS",
-    "EXECUTOR_TOOL_SCHEMAS", "JOB_TOOL_SCHEMAS", "ToolSpec", "SkillSpec",
+    "RunResult", "Event", "Message", "Completion", "TOOL_SCHEMAS",
+    "JOB_TOOL_SCHEMAS", "ToolSpec", "SkillSpec",
     "AsyncJobController", "JobCancelled", "ExecutionAdapter", "RemoteOperation",
     "AdapterStatus", "OpenAICompatible", "ConservativeTokenCounter",
     "HuggingFaceTokenCounter", "AgentError", "CompactionError", "ConfigurationError",

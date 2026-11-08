@@ -273,12 +273,12 @@ async def test_skill_capability_is_resolved_per_name(config):
         assert calls == [{"skill": "research", "arguments": {"topic": "t"}}]
 
 
-async def test_disabled_feature_keeps_legacy_behaviour(config):
+async def test_disabled_background_still_uses_the_foreground_lifecycle(config):
     calls = []
 
     async def execute(arguments, context):
         calls.append(arguments)
-        return "legacy ok"
+        return "foreground ok"
 
     model = ScriptedModel([
         tool_completion("run_command", {"command": "ls"}, "c1"),
@@ -287,12 +287,33 @@ async def test_disabled_feature_keeps_legacy_behaviour(config):
     async with sdk_for(config, model, run_command=execute) as sdk:
         result = await sdk.run("c", "task")
         assert result.status == "completed"
-        # Legacy callbacks receive the validated payload, including model defaults.
+        # Callbacks receive the validated business payload, including model defaults.
         assert calls == [{"command": "ls", "cwd": None, "timeout_seconds": 120}]
         names = [schema["function"]["name"] for schema in sdk.tool_schemas]
         assert names == ["search_history", "read_history", "run_command", "execute_skill"]
-        assert "execution_mode" not in json.dumps(sdk.tool_schemas)
-        assert (await sdk.store.run_async_state(result.run_id)) is None
+        # One contract: the orchestration argument is always present, even when this
+        # deployment only accepts its foreground value.
+        assert "execution_mode" in json.dumps(sdk.tool_schemas)
+
+
+async def test_disabled_background_is_refused_without_running(config):
+    calls = []
+
+    async def execute(arguments, context):
+        calls.append(arguments)
+        return "must not run"
+
+    model = ScriptedModel([
+        tool_completion("run_command", {"command": "ls", "execution_mode": "background"},
+                        "c1"),
+        Completion("done"),
+    ])
+    async with sdk_for(config, model, run_command=execute) as sdk:
+        await sdk.run("c", "task")
+        replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
+        assert "Background execution is disabled" in replies[0].content
+        assert replies[0].raw.get("is_error") is True
+        assert calls == []
 
 
 async def test_job_tools_are_exposed_only_when_enabled(config):

@@ -22,8 +22,8 @@ Registry identity mismatches raise `ExecutionIdentityError` and leave the origin
 pending execution intact. The run enters `needs_recovery`; restore its original
 tool/skill version and argument contract, then call `resume()`. Never-started jobs
 remain queued with a refusal diagnostic. Already-started mismatches remain uncertain
-and require host reconciliation. Pre-v8 jobs have no argument-contract digest, so
-their fallback checks only the identity labels recorded by that older schema.
+and require host reconciliation. Every execution record carries the immutable identity
+digest; a row without one is from an unsupported schema and is refused, never relabelled.
 
 ## Agent methods
 
@@ -176,28 +176,35 @@ filesystem, networking, permissions, cancellation, and sandbox behavior.
 
 ## Supervised execution (foreground and background)
 
-Disabled by default. `SDKConfig.async_tools.enabled = True` (or
-`ASYNC_TOOLS_ENABLED=true`) switches the effective schema registry to
-`EXECUTOR_TOOL_SCHEMAS`, which adds one reserved argument to each external tool:
+Every external call goes through one supervised lifecycle: durable registration, a
+bounded wait, a terminal outcome, and fencing. The tool contract always carries one
+reserved argument:
 
 ```json
 {"execution_mode": "foreground" | "background"}
 ```
 
-`TOOL_SCHEMAS` and `tool-schemas.json` remain the legacy four-schema snapshot;
-`sdk.tool_schemas` is the registry actually used for inference and token counting.
+Background execution is the only capability that `SDKConfig.async_tools.enabled = True`
+(or `ASYNC_TOOLS_ENABLED=true`) enables. When it is off, a `background` request is
+rejected before any side effect and the same lifecycle runs the call in the foreground.
+The foreground budget is `agent.tool_timeout_seconds` when background execution is off,
+and `async_tools.execution_timeout_seconds` when it is on. A callback that suppresses
+cancellation cannot extend the SDK's wait: the wrapper records the outcome as uncertain
+and never applies a late result.
 
 | Mode | Behaviour |
 | --- | --- |
 | omitted / `foreground` | Wait up to `foreground_yield_after_seconds` (default 30). A fast call returns its result in the normal tool reply. |
-| same, but slow | At the threshold the call is answered with a **job envelope**; the execution keeps running. |
+| same, but slow (background enabled) | At the threshold the call is answered with a **job envelope**; the execution keeps running. |
+| same, but slow (background disabled) | The call stays synchronous up to its execution timeout, then settles uncertain. |
 | `background` | Answer with a job envelope immediately, after durable registration. |
 
 The threshold is application configuration, never a model argument, and crossing it
 never cancels or restarts the work. Only tools registered with
 `ToolSpec(background_supported=True)`, or skills with a handler/adapter, can be
 handed off; a foreground-only capability returns a normal validation error with no
-side effects.
+side effects. `TOOL_SCHEMAS` and `tool-schemas.json` are the single current surface;
+`sdk.tool_schemas` is the registry actually used for inference and token counting.
 
 ```python
 from continuum_agent import AgentSDK, ToolSpec, SkillSpec
@@ -360,13 +367,18 @@ Purged IDs resolve to an `expired` record with `history_message_id`. Model retri
 discharges run dependencies atomically. A completion-won cancellation request does
 not falsely confirm termination or prevent cleanup forever.
 
-### Schema migration
+### Schema initialization
 
-Version 1 → 2 is additive (new tables only) and restart-safe:
+This development build has no upgrade path. `migrate` creates the current schema on
+an empty database and stamps its version; any other version is rejected with a reset
+instruction:
 
 ```bash
 python -m continuum_agent.manage migrate
 ```
+
+To move an existing development database, drop it and recreate it. Historical
+transcripts are not upgraded in place by this build.
 
 ## Memory and transcript administration
 

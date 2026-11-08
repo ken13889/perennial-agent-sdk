@@ -23,7 +23,8 @@ COPY --chown=10001:10001 tests /app/tests
 COPY --chown=10001:10001 examples /app/examples
 COPY --chown=10001:10001 pyproject.toml /app/pyproject.toml
 COPY --chown=10001:10001 vendor /app/vendor
-COPY --chown=10001:10001 src /app/src
+# The tests must resolve the installed wheel, not a copied source tree. Copying `src`
+# here let packaging defects pass because the import silently preferred the copy.
 RUN mkdir -p /app/reports && chown -R 10001:10001 /app
 USER 10001:10001
 CMD ["python", "-m", "pytest", "-q", "--cov=continuum_agent", "--cov-fail-under=85", "--cov-report=term-missing", "--junitxml=reports/junit.xml"]

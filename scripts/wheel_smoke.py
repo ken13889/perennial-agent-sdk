@@ -1,0 +1,62 @@
+"""Validate an installed wheel outside the source checkout.
+
+Run this with the wheel environment's interpreter, from a directory that is not the
+repository root, so an installed package is the only import candidate.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import pathlib
+import tempfile
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--checkout", type=pathlib.Path, required=True)
+    args = parser.parse_args()
+    checkout = args.checkout.resolve()
+
+    import continuum_agent
+    from continuum_agent import TOOL_SCHEMAS, AgentConfig, AgentSDK, DatabaseConfig, SDKConfig
+    from continuum_agent.store import Store
+
+    origin = pathlib.Path(continuum_agent.__file__).resolve()
+    if origin.is_relative_to(checkout):
+        raise SystemExit(f"wheel smoke imported the checkout source: {origin}")
+    names = [schema["function"]["name"] for schema in TOOL_SCHEMAS]
+    assert names == ["search_history", "read_history", "run_command", "execute_skill"], names
+    assert any("execution_mode" in json.dumps(schema) for schema in TOOL_SCHEMAS)
+
+    from importlib.resources import files
+    prompt = files("continuum_agent").joinpath("prompts/vscode_summary.txt").read_text(
+        encoding="utf-8")
+    assert prompt.strip()
+
+    async def check() -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = SDKConfig(
+                database=DatabaseConfig(url="sqlite:///" + str(pathlib.Path(directory) / "smoke.db"),
+                                        auto_migrate=True),
+                agent=AgentConfig(),  # type: ignore[call-arg]
+            )
+            store = Store(config.database)
+            try:
+                await store.migrate()
+                await store.check_schema()
+            finally:
+                await store.close()
+        sdk = AgentSDK(config)
+        try:
+            await sdk.close()
+        finally:
+            await sdk.close()
+
+    asyncio.run(check())
+    print(json.dumps({"wheel_smoke": "ok", "origin": str(origin)}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

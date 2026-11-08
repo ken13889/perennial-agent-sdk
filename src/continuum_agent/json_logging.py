@@ -12,8 +12,12 @@ from .errors import AgentError
 # credentials, and truncating it does not sanitize it.
 _SAFE_SQLSTATE = re.compile(r"^[A-Z0-9]{5}$")
 _SAFE_SDK_CODES = frozenset({"ExecutionIdentityMismatch"})
+# Correlation fields are stable, non-content values (identifiers and reason codes).
+# They are part of the logging contract: a warning without its job, stage, or reason
+# cannot be correlated with the work it describes.
 _SAFE_FIELDS = ("agent_event", "event_id", "error_type", "error_code", "error_class",
-                "status_code", "sqlstate", "operation")
+                "status_code", "sqlstate", "operation", "conversation_id", "run_id",
+                "job_id", "job_execution_key", "reason", "stage")
 
 
 def safe_error_metadata(exc: BaseException, *, operation: str | None = None,

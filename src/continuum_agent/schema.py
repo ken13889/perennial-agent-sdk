@@ -1,17 +1,12 @@
-"""Schema version 8. All IDs exposed to the model are conversation-local integers.
+"""Current schema. All IDs exposed to the model are conversation-local integers.
 
-Version 2 added supervised tool execution (job records, delivery ranges, a durable
-completion outbox, per-conversation pending work). Version 5 adds the per-conversation
-`history_search` toggle: a conversation that opts out never indexes its history and is
-never offered the history tools, which removes the BM25/embedding cost from its
-compaction path. Version 6 adds `context_checkpoints`: the effective capacity a
-conversation learned from real endpoint rejections, plus the request/usage metadata
-needed to rebuild a recovery decision after a restart. Version 8 widens
-`async_jobs.remote_operation_id` so an opaque backend handle round-trips exactly, and
-adds `async_jobs.identity_hash`: the immutable identity (tool/skill, backend, handler
-version, argument contract) a job was authorized with, which recovery must match. The
-immutable transcript stays the source of truth; a checkpoint stores no prompt text.
-Every step is additive, so older databases upgrade in place.
+The immutable transcript is the source of truth. Operational tables cover supervised
+execution (jobs, delivery ranges, a durable outbox, per-conversation work), the
+per-conversation `history_search` toggle, learned context capacity, and the immutable
+execution identity (tool/skill, backend, handler version, argument contract) that a
+job was authorized with. There is no upgrade path in this development build: `migrate`
+creates this schema on an empty database and rejects any other version with a reset
+instruction.
 """
 from sqlalchemy import (
     JSON,
@@ -30,7 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 metadata = MetaData()
 versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
 conversations = Table(

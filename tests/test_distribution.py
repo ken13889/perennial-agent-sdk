@@ -4,6 +4,7 @@ import ast
 import hashlib
 import json
 import tomllib
+from importlib.resources import files
 from pathlib import Path
 
 import yaml
@@ -17,7 +18,10 @@ def test_vendored_source_manifest_and_schemas():
     manifest = json.loads((ROOT / "vendor/vscode/source_manifest.json").read_text())
     prompt = (ROOT / manifest["prompt_file"]).read_bytes()
     assert hashlib.sha256(prompt).hexdigest() == manifest["sha256"]
-    assert prompt == (ROOT / "src/continuum_agent/prompts/vscode_summary.txt").read_bytes()
+    # Compare against the importable package, not a checkout-relative path: the
+    # container test stage installs a wheel and intentionally omits `src`.
+    packaged = files("continuum_agent").joinpath("prompts/vscode_summary.txt").read_bytes()
+    assert prompt == packaged
     assert (ROOT / "vendor/vscode/LICENSE.txt").read_text().startswith("MIT License")
     assert "Microsoft Corporation" in (ROOT / "vendor/vscode/LICENSE.txt").read_text()
     schema_file = ROOT / "docs/tool-schemas.json"

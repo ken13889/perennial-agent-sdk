@@ -5,9 +5,8 @@ import asyncio
 import threading
 
 import pytest
-from sqlalchemy import delete, event, inspect, update
+from sqlalchemy import delete, event, inspect
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.schema import DropTable
 
 from continuum_agent import schema as s
 from continuum_agent.config import DatabaseConfig
@@ -15,30 +14,31 @@ from continuum_agent.errors import ExecutionIdentityError, ProtocolError
 from continuum_agent.store import MAX_REMOTE_OPERATION_ID, Store
 from continuum_agent.types import Completion
 from tests.integration.test_live_services import live as live
-from tests.test_context_hardening import verify_v7_migration
 from tests.test_fix2_regressions import registered
 
 pytestmark = pytest.mark.integration
 
 
-async def test_postgres_v7_to_v8_widens_real_legacy_column_and_keeps_job(live):
+async def test_postgres_stale_schema_is_rejected_and_handle_column_is_lossless(live):
+    from continuum_agent import ConfigurationError
+
     config, store, _, _ = live
-    conversation = config.memory.collection + "-v8"
+    conversation = config.memory.collection + "-schema"
     lease, _, job = await registered(store, conversation, finish=False)
     await store.release(lease)
 
     def rewind(conn):
-        conn.exec_driver_sql("ALTER TABLE async_jobs ALTER COLUMN remote_operation_id TYPE VARCHAR(256)")
-        conn.exec_driver_sql("ALTER TABLE async_jobs DROP COLUMN identity_hash")
         conn.execute(delete(s.versions))
         conn.execute(s.versions.insert().values(version=7))
 
     await store.call(rewind)
-    await store.migrate()
-    await store.migrate()
+    with pytest.raises(ConfigurationError, match="no upgrade path"):
+        await store.migrate()
+    # Restore the current stamp so the shared live fixture stays usable.
+    await store.call(lambda conn: (
+        conn.execute(delete(s.versions)),
+        conn.execute(s.versions.insert().values(version=s.SCHEMA_VERSION))))
     await store.check_schema()
-    current = await store.get_job(conversation, job["id"])
-    assert current["identity_hash"] is None
     claim = await store.claim_job(job["id"], "owner", 30)
     handle = "opaque-" + "é" * 400
     await store.set_remote_operation(job["id"], "owner", claim["claim_generation"], handle)
@@ -65,9 +65,20 @@ async def test_postgres_statement_deadline_interrupts_native_work_and_connection
         await store.close()
 
 
-async def test_postgres_v6_migration_allows_same_boundary_refinement(live):
+async def test_postgres_current_schema_allows_same_boundary_refinement(live):
     config, store, _, _ = live
-    await verify_v7_migration(store, config.memory.collection + "-refinement")
+    conversation = config.memory.collection + "-refinement"
+    await store.create_conversation(conversation, "system")
+    lease = await store.acquire("run:" + conversation, 30)
+    run = await store.start_run(lease, conversation, "task", "request")
+    await store.append_message(lease, conversation, role="user", content="tail")
+    attempt = await store.record_summary_attempt(lease, conversation, run["id"], 1,
+                                                 "full", {}, None, 1)
+    first = await store.commit_summary(lease, conversation, 1, "original", attempt, None)
+    second = await store.commit_summary(lease, conversation, 1, "refined", attempt, None,
+                                        expected_id=first, allow_same_boundary=True)
+    assert second != first
+    await store.release(lease)
 
 
 async def test_postgres_supervised_claim_has_one_winner_under_overlap(live):
@@ -150,31 +161,27 @@ async def test_postgres_concurrent_terminal_writes_keep_one_outcome(live):
         await other.close()
 
 
-async def test_postgres_v3_migration_preserves_result_and_revokes_unsafe_ack(live):
+async def test_postgres_stale_v3_schema_preserves_job_without_mutation(live):
+    from continuum_agent import ConfigurationError
+
     config, store, _, _ = live
     conversation = config.memory.collection + "-migration"
     lease, _, job = await registered(store, conversation)
     await store.release(lease)
+
     def snapshot(conn):
-        conn.execute(DropTable(s.model_requests))
-        for table, columns in {
-            "async_jobs": ["archive_revision"], "tool_executions": ["job_anchor"],
-            "async_job_deliveries": ["content_start", "encoding"],
-            "async_job_outbox": ["owner", "event_id"],
-        }.items():
-            for column in columns:
-                conn.exec_driver_sql(f"ALTER TABLE {table} DROP COLUMN {column}")
-        conn.execute(update(s.async_jobs).values(retrieved_at=1, retrieved_revision=1, archived_at=1))
         conn.execute(delete(s.versions))
         conn.execute(s.versions.insert().values(version=3))
+
     await store.call(snapshot)
-    await store.migrate()
-    await store.migrate()
-    await store.check_schema()
+    with pytest.raises(ConfigurationError, match="no upgrade path"):
+        await store.migrate()
     current = await store.get_job(conversation, job["id"])
     assert current["result"] == "payload"
-    assert current["retrieved_at"] is None
-    assert current["archived_at"] is None
+    # Restore the shared live fixture.
+    await store.call(lambda conn: (
+        conn.execute(delete(s.versions)),
+        conn.execute(s.versions.insert().values(version=s.SCHEMA_VERSION))))
 
 
 async def test_postgres_remote_handle_round_trips_exactly(live):

@@ -211,16 +211,18 @@ docker compose -f compose.test.yaml up --build --abort-on-container-exit --exit-
 docker compose -f compose.test.yaml down --volumes --remove-orphans
 ```
 
-See [TEST_REPORT.md](TEST_REPORT.md) for the exact executed results and limitations
-of the delivery environment. HTTP mock tests are not evidence of a running Qdrant
-or inference server. The live integration suite uses real PostgreSQL/Qdrant but a
-deterministic test embedder, so it does not measure learned semantic quality.
+See [docs/status.md](docs/status.md) for the current verification pointer and the
+scope of historical reports. There is no `TEST_REPORT.md` in this checkout. HTTP mock
+tests are not evidence of a running Qdrant or inference server. The live integration
+suite uses real PostgreSQL/Qdrant but a deterministic test embedder, so it does not
+measure learned semantic quality.
 
 ## Documentation and layout
 
+[Current status](docs/status.md) says what this checkout actually verified.
 [Architecture](docs/architecture.md) explains storage, compaction, and crash behavior.
 [Operations](docs/operations.md) covers recovery, scaling, configuration, and backups.
-[API](docs/api.md) documents the SDK and the four tools.
+[API](docs/api.md) documents the SDK and its tool surface.
 [Upstream provenance](docs/upstream.md) maps the Python implementation to Copilot.
 The model-facing JSON schemas are also exported in [docs/tool-schemas.json](docs/tool-schemas.json).
 

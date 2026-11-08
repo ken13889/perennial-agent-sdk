@@ -2,8 +2,7 @@
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import delete, inspect, select
-from sqlalchemy.schema import CreateTable
+from sqlalchemy import inspect, select
 
 from continuum_agent import AgentConfig, Completion, EndpointConfig, ProtocolError
 from continuum_agent import schema as s
@@ -167,61 +166,24 @@ async def test_refinement_rejects_a_growing_handoff(store, memory, config):
     await store.release(lease)
 
 
-def rewind_summary_constraint_to_v6(conn):
-    """Build the actual old constraint, preserving rows and their stable IDs."""
-    ddl = str(CreateTable(s.summaries).compile(dialect=conn.dialect)).rstrip()
-    ddl = ddl[:ddl.rfind(")")] + ", CONSTRAINT uq_summary_boundary UNIQUE (conversation_id, through_id))"
-    conn.exec_driver_sql("ALTER TABLE summaries RENAME TO summaries_backup")
-    conn.exec_driver_sql(ddl)
-    columns = ", ".join(column.name for column in s.summaries.columns)
-    conn.exec_driver_sql(f"INSERT INTO summaries ({columns}) SELECT {columns} FROM summaries_backup")
-    conn.exec_driver_sql("DROP TABLE summaries_backup")
-    conn.execute(delete(s.versions))
-    conn.execute(s.versions.insert().values(version=6))
-
-
-async def verify_v7_migration(store, conversation="c"):
-    await store.create_conversation(conversation, "system")
-    lease = await store.acquire("run:" + conversation, 30)
-    run = await store.start_run(lease, conversation, "task", "request")
-    await store.append_message(lease, conversation, role="user", content="tail")
-    attempt = await store.record_summary_attempt(lease, conversation, run["id"], 1, "full", {}, None, 1)
-    first = await store.commit_summary(lease, conversation, 1, "original", attempt, None)
-    await store.call(rewind_summary_constraint_to_v6)
-    original_migration = store._migrate_v7
-
-    def interrupted_migration(conn):
-        original_migration(conn)
-        raise RuntimeError("injected migration interruption")
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(store, "_migrate_v7", interrupted_migration)
-        with pytest.raises(RuntimeError, match="injected migration"):
-            await store.migrate()
-    assert (await store.get_summary(first))["text"] == "original"
-    old_constraints = await store.call(
-        lambda conn: inspect(conn).get_unique_constraints("summaries"), write=False)
-    assert any(set(row["column_names"]) == {"conversation_id", "through_id"}
-               for row in old_constraints), "interrupted DDL must roll back"
-    await store.migrate()
-    await store.migrate()
-    await store.check_schema()
-    assert (await store.get_summary(first))["text"] == "original"
-    second = await store.commit_summary(lease, conversation, 1, "refined", attempt, None,
+async def test_current_schema_allows_refinement_at_the_same_boundary(store):
+    await store.create_conversation("c", "system")
+    lease = await store.acquire("run:c", 30)
+    run = await store.start_run(lease, "c", "task", "request")
+    await store.append_message(lease, "c", role="user", content="tail")
+    attempt = await store.record_summary_attempt(lease, "c", run["id"], 1, "full", {}, None, 1)
+    first = await store.commit_summary(lease, "c", 1, "original", attempt, None)
+    second = await store.commit_summary(lease, "c", 1, "refined", attempt, None,
                                         expected_id=first, allow_same_boundary=True)
     assert second != first
     rows = await store.call(lambda conn: list(conn.execute(select(s.summaries).where(
-        s.summaries.c.conversation_id == conversation)).mappings()), write=False)
+        s.summaries.c.conversation_id == "c")).mappings()), write=False)
     assert len(rows) == 2
-    constraints = await store.call(lambda conn: inspect(conn).get_unique_constraints("summaries"),
-                                   write=False)
+    constraints = await store.call(
+        lambda conn: inspect(conn).get_unique_constraints("summaries"), write=False)
     assert not any(set(row["column_names"]) == {"conversation_id", "through_id"}
                    for row in constraints)
     await store.release(lease)
-
-
-async def test_v6_to_v7_migration_preserves_existing_summary_and_allows_refinement(store):
-    await verify_v7_migration(store)
 
 
 def test_full_summary_trim_keeps_original_user_requirement(config):
