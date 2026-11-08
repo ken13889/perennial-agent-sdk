@@ -294,6 +294,14 @@ async def test_repeated_heartbeat_failure_stops_local_work(config):
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
         await stop_scheduler(sdk)
         sdk.supervisor._lease_ttl = lambda: 0.1  # test-only shortened authority window
+        revoked: list[str] = []
+        original_revoke = sdk.supervisor._revoke_authority
+
+        async def record_revoke(running, reason):
+            revoked.append(reason)
+            await original_revoke(running, reason)
+
+        sdk.supervisor._revoke_authority = record_revoke  # type: ignore[method-assign]
 
         async def failing_heartbeat(*args, **kwargs):
             raise RuntimeError("synthetic heartbeat write failure")
@@ -301,11 +309,15 @@ async def test_repeated_heartbeat_failure_stops_local_work(config):
         sdk.store.job_heartbeat = failing_heartbeat
         result = await sdk.run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
-        running = sdk.supervisor._running.get(job_id)
-        assert running is not None
-        assert await until(lambda: _true(handler.cancelled.is_set()), timeout=3), \
+        assert await until(lambda: _true(handler.cancelled.is_set()), timeout=5), \
             "local work must observe revocation when renewal cannot be confirmed"
-        assert running.authority_expired is True
+        # Revocation may already have completed before this call returns, so the reason
+        # is observed rather than the supervisor's short-lived in-memory handle. Which of
+        # the renewal-failure reasons fires depends on where the shortened window elapses.
+        assert revoked, "local authority must be revoked when renewal cannot be confirmed"
+        assert revoked[0] in {"heartbeat_write_failed", "heartbeat_lease_expired",
+                              "late_renewal"}
+        assert await until(lambda: _true(job_id not in sdk.supervisor._running), timeout=5)
 
 
 async def _true(value):

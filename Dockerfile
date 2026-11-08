@@ -23,6 +23,9 @@ COPY --chown=10001:10001 tests /app/tests
 COPY --chown=10001:10001 examples /app/examples
 COPY --chown=10001:10001 pyproject.toml /app/pyproject.toml
 COPY --chown=10001:10001 vendor /app/vendor
+# Release validation runs inside this stage too, and it must not depend on the host
+# checkout: without the manifest the distribution contract check cannot run at all.
+COPY --chown=10001:10001 RELEASE_MANIFEST.json /app/RELEASE_MANIFEST.json
 # The tests must resolve the installed wheel, not a copied source tree. Copying `src`
 # here let packaging defects pass because the import silently preferred the copy.
 RUN mkdir -p /app/reports && chown -R 10001:10001 /app

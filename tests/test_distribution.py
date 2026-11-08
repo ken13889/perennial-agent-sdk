@@ -9,6 +9,7 @@ from pathlib import Path
 
 import yaml
 
+import continuum_agent
 from continuum_agent import TOOL_SCHEMAS
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,14 +66,21 @@ def test_package_metadata():
 
 def test_no_builtin_shell_execution_or_argument_parser():
     # SDK delegates external effects. Docker build RUN directives are unrelated.
+    # Scan the *importable* package rather than the checkout's `src` directory: the
+    # container test stage installs a wheel without `src`, and a checkout-only path made
+    # this check pass vacuously there.
     forbidden = {"parse_args", "create_subprocess_exec", "create_subprocess_shell", "Popen"}
-    for path in (ROOT / "src/continuum_agent").rglob("*.py"):
+    package = Path(continuum_agent.__file__).resolve().parent
+    scanned = 0
+    for path in package.rglob("*.py"):
+        scanned += 1
         tree = ast.parse(path.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Attribute):
                     assert node.func.attr not in forbidden
                     assert not (isinstance(node.func.value, ast.Name) and node.func.value.id == "os" and node.func.attr in {"system", "popen"})
+    assert scanned > 0, "no package modules were scanned"
 
 
 def test_container_manifests():

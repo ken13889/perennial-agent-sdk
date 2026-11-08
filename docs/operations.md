@@ -214,6 +214,12 @@ terminable process tree. `uncertain` is not cleanup-eligible and requires the ho
 supply an authoritative outcome: `resolve_tool` for a foreground execution (it also
 commits the pending tool reply) or `resolve_async_job` for a background-visible one.
 
+Resolution is accepted only for an `uncertain` record or a claim whose lease has
+expired. While the current owner's lease is still valid the call is refused, because a
+host answer racing the owner's own terminal write produces two different outcomes for
+one execution. An expired claim is fenced before the answer lands, so a late settlement
+from that owner is rejected instead of overwriting it.
+
 ## Data retention and confidentiality
 
 The 1,000-chunk cap bounds the current search index **per conversation**, not the

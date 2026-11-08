@@ -551,8 +551,18 @@ async def test_busy_lease_retains_the_wakeup_instead_of_losing_it(config):
     ])
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
         await sdk.run("c", "task")
-        # Simulate a competing runner holding the conversation lease.
-        rival = await sdk.store.acquire("run:c", 60)
+        # This test needs a *foreign* runner to hold the lease. The SDK's own scheduler
+        # also wants it now that this conversation has pending work, so stop it first —
+        # otherwise the acquisition is a race against the code under test.
+        sdk._scheduler.cancel()
+        await asyncio.gather(sdk._scheduler, return_exceptions=True)
+        sdk._scheduler = None
+        rival = None
+        deadline = asyncio.get_running_loop().time() + 5
+        while rival is None and asyncio.get_running_loop().time() < deadline:
+            rival = await sdk.store.acquire("run:c", 60)
+            if rival is None:
+                await asyncio.sleep(0.02)
         assert rival is not None
         try:
             work = await sdk.store.pending_work("c")

@@ -11,16 +11,18 @@ not refreshed by changing dates.
   archived reports are evidence for their own commit only.
 - Lint: `python -m ruff check src tests examples`.
 - Types: `python -m mypy src/continuum_agent`.
-- Installed-wheel validation: the `wheel` CI job builds the wheel, installs it into a
+- Installed-package validation: the `wheel` CI job builds the wheel, installs it into a
   clean directory outside the checkout, checks the import origin, and exercises public
-  imports, prompt resources, schema initialization, and closure. Source-tree tests do
-  not substitute for that check.
+  imports, prompt resources, schema initialization, and closure. The Compose test image
+  installs the wheel without copying `src`, so its suite is also an installed-package
+  check. Source-tree tests do not substitute for either.
 - Release evidence: `RELEASE_MANIFEST.json` is produced by
   `python scripts/build_release.py`, which builds the wheel and records its SHA-256,
   size, the source commit, and a content-addressed digest of the source tree. Verify
   the artifact digest before distributing it; a mismatch means the manifest does not
   describe the wheel you have. `--allow-dirty` records an uncommitted tree explicitly
-  instead of implying a release commit.
+  instead of implying a release commit. The manifest ships with the container test
+  image so release validation does not depend on a host checkout.
 
 ## Documents
 

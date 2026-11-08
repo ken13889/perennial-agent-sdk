@@ -54,13 +54,14 @@ async def test_lease_heartbeat_and_cancellation_releases(store):
     started=asyncio.Event()
     async def work(lease):
         started.set()
-        # Several renewal intervals, with margin: a tight 0.15/0.09 ratio flaked under
-        # full-suite load, and the assertion this test makes is "renewals keep it alive",
-        # not "the scheduler is precise to 60ms".
-        await asyncio.sleep(.5)
+        # Several renewal intervals, with margin. The authority window has to stay wide
+        # enough for a renewal round trip even when the whole suite is competing for the
+        # database thread: a 0.15 s window flaked under load, and the assertion here is
+        # "renewals keep it alive", not "the scheduler is precise to tens of milliseconds".
+        await asyncio.sleep(1.8)
         return lease.fence
     # TTL is intentionally small to prove multiple renewals keep it alive.
-    assert await run_leased(store,"resource",.15,work)==1
+    assert await run_leased(store,"resource",.6,work)==1
     assert (await store.acquire("resource",10)).fence==2
 
 

@@ -23,7 +23,8 @@ from continuum_agent import (
     MemoryConfig,
     SDKConfig,
 )
-from continuum_agent.errors import RecoveryRequired
+from continuum_agent import schema as s_store
+from continuum_agent.errors import ProtocolError, RecoveryRequired
 from continuum_agent.json_logging import JsonEventFormatter, safe_error_metadata
 from continuum_agent.memory import Memory
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, tool_completion
@@ -246,3 +247,117 @@ async def test_foreground_execution_does_not_exhaust_retained_capacity(tmp_path)
         replies = [m.content for m in await sdk.store.read_messages("c") if m.role == "tool"]
         assert replies == ["ok one", "ok two"]
         assert not any("Capacity:" in text for text in replies)
+
+
+async def test_resolution_of_an_already_answered_tool_anchors_the_new_outcome(tmp_path):
+    """A foreground failure in async mode already committed an `uncertain` reply.
+
+    Resolving it must append the confirmed outcome and anchor *that* revision; reusing
+    the old message left `archive_revision` naming a revision the transcript never held.
+    """
+    config = foreground_config(tmp_path, tool_timeout=30).model_copy(update={
+        "async_tools": AsyncToolConfig(
+            enabled=True, foreground_yield_after_seconds=5, execution_timeout_seconds=30,
+            heartbeat_seconds=0.05, scheduler_poll_seconds=0.01, unread_grace_turns=0,
+            wait_default_seconds=1, wait_max_seconds=2, shutdown_grace_seconds=1,
+        )})
+
+    async def failing(arguments, context):
+        raise RuntimeError("response lost after the effect")
+
+    model = ScriptedModel([tool_completion("run_command", {"command": "effect"}),
+                           Completion("draft")])
+    async with sdk_for(config, model, run_command=failing) as sdk:
+        sdk._scheduler.cancel()
+        await asyncio.gather(sdk._scheduler, return_exceptions=True)
+        result = await sdk.run("c", "task")
+        assert result.status == "paused" and result.reason == "awaiting_reconciliation"
+        jobs, _ = await sdk.store.list_jobs("c", view="all")
+        job = jobs[0]
+        assert job["state"] == "uncertain"
+        execution_key = job["execution_key"]
+        # The old uncertainty reply is already the journal's answer.
+        tool = await sdk.store.tool_execution(execution_key)
+        assert tool["status"] == "completed"
+        old_reply_id = tool["result_message_id"]
+
+        await sdk.resolve_tool("c", execution_key, "HOST_CONFIRMED_RESULT")
+
+        resolved = await sdk.store.get_job("c", job["id"])
+        assert resolved["state"] == "completed"
+        assert resolved["result"] == "HOST_CONFIRMED_RESULT"
+        assert resolved["transcript_message_id"] != old_reply_id
+        assert resolved["archive_revision"] == resolved["result_revision"]
+        messages = await sdk.store.read_messages("c")
+        anchored = [m for m in messages if m.id == resolved["transcript_message_id"]]
+        assert len(anchored) == 1
+        assert anchored[0].content == "HOST_CONFIRMED_RESULT"
+        assert anchored[0].raw.get("revision") == resolved["result_revision"]
+        # The original reply stays immutable and untouched.
+        original = [m for m in messages if m.id == old_reply_id][0]
+        assert "HOST_CONFIRMED_RESULT" not in original.content
+        # Repeating the same authoritative outcome is idempotent, not a second record.
+        await sdk.resolve_tool("c", execution_key, "HOST_CONFIRMED_RESULT")
+        assert len([m for m in await sdk.store.read_messages("c")
+                    if m.content == "HOST_CONFIRMED_RESULT"]) == 1
+
+
+async def test_resolution_cannot_overtake_a_live_owner_or_late_settlement(tmp_path):
+    """A still-running job must reject resolution while the owner is live, and fence it
+    once the claim has expired so a late settlement cannot overwrite the host answer."""
+    config = foreground_config(tmp_path, tool_timeout=30)
+
+    async def unknown(arguments, context):
+        raise RuntimeError("response lost after the effect")
+
+    model = ScriptedModel([tool_completion("run_command", {"command": "effect"})])
+    async with sdk_for(config, model, run_command=unknown) as sdk:
+        original = sdk.store.settle_job
+
+        async def unresolved(*args, **kwargs):
+            # Delayed settlement: the terminal write never lands, so the job stays running.
+            return None
+
+        sdk.store.settle_job = unresolved  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RecoveryRequired) as error:
+                await sdk.run("c", "task")
+        finally:
+            sdk.store.settle_job = original  # type: ignore[method-assign]
+
+        jobs, _ = await sdk.store.list_jobs("c", view="all")
+        job_id = jobs[0]["id"]
+        running = await sdk.store.get_job("c", job_id)
+        assert running["state"] == "running"
+        old_owner, old_generation = running["owner"], int(running["claim_generation"])
+        assert old_owner is not None
+
+        # The claim is still live: resolution would race with the owner's own write.
+        with pytest.raises(ProtocolError, match="ownership is still active"):
+            await sdk.resolve_tool("c", error.value.execution_key, "HOST_RESULT")
+        assert (await sdk.store.get_job("c", job_id))["state"] == "running"
+
+        # The owner's claim has expired. Resolution fences it and lands the answer.
+        await sdk.store.call(lambda conn: conn.execute(
+            s_store.async_jobs.update().where(s_store.async_jobs.c.id == job_id)
+            .values(lease_until=0)))
+        await sdk.resolve_tool("c", error.value.execution_key, "HOST_RESULT")
+        resolved = await sdk.store.get_job("c", job_id)
+        assert resolved["state"] == "completed"
+        assert resolved["result"] == "HOST_RESULT"
+        assert int(resolved["claim_generation"]) == old_generation + 1
+
+        # A late settlement from the previous owner cannot overwrite the host answer.
+        settled_revision = int(resolved["result_revision"])
+        late = await original(job_id, old_owner, old_generation,
+                              state="completed", content="BACKEND_RESULT",
+                              is_error=False)
+        assert late is None or late["result"] == "HOST_RESULT"
+        after = await sdk.store.get_job("c", job_id)
+        assert after["state"] == "completed"
+        assert after["result"] == "HOST_RESULT"
+        assert int(after["result_revision"]) == settled_revision
+        tool = await sdk.store.tool_execution(error.value.execution_key)
+        reply = [m for m in await sdk.store.read_messages("c")
+                 if m.id == tool["result_message_id"]][0]
+        assert reply.content == "HOST_RESULT"

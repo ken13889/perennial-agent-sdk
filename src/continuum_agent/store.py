@@ -31,7 +31,6 @@ from sqlalchemy.engine import Connection
 from . import schema as s
 from .async_utils import bounded
 from .config import AsyncToolConfig, DatabaseConfig
-from .delivery import result_span
 from .errors import ConfigurationError, ExecutionIdentityError, LeaseLost, PendingRun, ProtocolError
 from .types import (
     JSON,
@@ -575,45 +574,151 @@ class Store:
                                    execution_key: str, result: ToolResult) -> JSON:
         """Resolve a host-supplied outcome for both the job and its tool journal.
 
-        The two records describe the same execution, so they are written in one
-        transaction. Resolving only the journal left a completed run beside a job that
-        still claimed `uncertain` with its original failure payload.
+        Three invariants, all enforced in this one transaction:
+
+        * The two records describe one execution, so they must agree. Resolving only the
+          journal left a completed run beside a job that still claimed `uncertain`.
+        * Resolution is not a way to overrule a live owner. While the previous claim's
+          lease is still valid the call is rejected; an expired claim is fenced (a new
+          generation) before the authoritative outcome is accepted, so a late settlement
+          from the old owner can no longer overwrite it.
+        * The transcript copy must contain the outcome the job now reports. When the tool
+          journal already holds a different reply (a foreground failure that was
+          committed as `uncertain`), a separate immutable reconciliation record is
+          appended rather than relabelling the old message.
         """
         def operation(conn: Connection) -> JSON:
             now = self._now(conn)
+            self._assert_lease(conn, lease)
+            tool = conn.execute(select(s.tool_executions).where(
+                s.tool_executions.c.key == execution_key)).mappings().one()
+            if lease.resource != "run:" + tool["conversation_id"]:
+                raise LeaseLost("Wrong tool's conversation lease")
+            if tool["conversation_id"] != conversation_id:
+                raise ProtocolError("Tool execution belongs to another conversation")
             job = conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.conversation_id == conversation_id,
                 s.async_jobs.c.execution_key == execution_key,
             ).with_for_update()).mappings().first()
+            job_row: JSON | None = dict(job) if job is not None else None
             revision: int | None = None
-            if job is not None and job["state"] == "uncertain":
-                revision = int(job["result_revision"]) + 1
-                state = "failed" if result.is_error else "completed"
+            if job_row is not None:
+                revision = self._resolve_job_for_host(conn, job_row, result, now)
+                if self._anchor_already_matches(conn, job_row, result, revision):
+                    # Repeating the same authoritative outcome is idempotent: the record
+                    # already there is the answer, so nothing new is appended.
+                    return {"message_id": job_row["transcript_message_id"],
+                            "job_id": job_row["id"], "state": job_row["state"],
+                            "revision": revision,
+                            "digest": hashlib.sha256(result.content.encode()).hexdigest()}
+
+            content_digest = hashlib.sha256(result.content.encode()).hexdigest()
+            message = self._tool_reply_for_resolution(
+                conn, lease, dict(tool), result, job_row, revision)
+            if job_row is not None and revision is not None:
+                # The transcript copy and the revision it represents are written together,
+                # so `archive_revision` can never name a revision the transcript lacks.
                 conn.execute(update(s.async_jobs).where(
-                    s.async_jobs.c.id == job["id"],
-                    s.async_jobs.c.state == "uncertain",
-                ).values(state=state, result=result.content,
-                         result_bytes=len(result.content.encode()),
-                         result_revision=revision, is_error=bool(result.is_error),
-                         result_digest=hashlib.sha256(result.content.encode()).hexdigest(),
-                         side_effects_certain=True, finished_at=now, error_type=None,
-                         state_revision=s.async_jobs.c.state_revision + 1))
-                self._job_outbox(conn, dict(job), "job_reconciled",
-                                 {"job_id": job["id"], "state": state}, revision, now)
-                self._bump_work(conn, conversation_id, run_id=job["run_id"], now=now)
-            spans = ([result_span({"id": job["id"], "result_revision": revision},
-                                  result.content, result.content)]
-                     if revision is not None and job is not None else None)
-            message, _ = self._finish_tool_row(conn, lease, execution_key, result, spans)
-            if revision is not None and job is not None:
-                # The reply is the permanent copy of the host-supplied result.
-                conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job["id"]).values(
-                    transcript_message_id=message.id, archive_revision=revision))
+                    s.async_jobs.c.id == job_row["id"]).values(
+                        transcript_message_id=message.id, archive_revision=revision))
             return {"message_id": message.id,
-                    "job_id": job["id"] if job is not None else None,
+                    "job_id": job_row["id"] if job_row is not None else None,
                     "state": (conn.scalar(select(s.async_jobs.c.state).where(
-                        s.async_jobs.c.id == job["id"])) if job is not None else None)}
+                        s.async_jobs.c.id == job_row["id"])) if job_row is not None else None),
+                    "revision": revision,
+                    "digest": content_digest}
         return await self.call(operation)
+
+    def _resolve_job_for_host(self, conn: Connection, job: JSON, result: ToolResult,
+                              now: float) -> int:
+        """Apply (or refuse) a host outcome, returning the revision it landed on."""
+        state = job["state"]
+        payload = len(result.content.encode())
+        digest = hashlib.sha256(result.content.encode()).hexdigest()
+        if state in TERMINAL_JOB_STATES:
+            # Idempotent only when it agrees. Two different answers for one execution is a
+            # caller bug, and silently keeping either one invents history.
+            if (str(job["result"] or "") != result.content
+                    or bool(job["is_error"]) != bool(result.is_error)):
+                raise ProtocolError(
+                    "Execution is already settled with a different outcome; it cannot be "
+                    "resolved again")
+            return int(job["result_revision"])
+        if state in {"running", "awaiting_external", "queued"}:
+            owner_active = job["owner"] is not None and float(job["lease_until"] or 0) > now
+            if owner_active:
+                raise ProtocolError(
+                    "Execution ownership is still active; wait for it to settle or expire "
+                    "before supplying an authoritative outcome")
+            # The owner is gone. Fence it first so a late settlement from that claim is
+            # rejected instead of overwriting the host's answer.
+            conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job["id"],
+                s.async_jobs.c.claim_generation == job["claim_generation"],
+            ).values(claim_generation=s.async_jobs.c.claim_generation + 1,
+                     owner=None, lease_until=0, heartbeat_at=0))
+        elif state != "uncertain":
+            raise ProtocolError(f"Cannot resolve an execution in state {state!r}")
+
+        revision = int(job["result_revision"]) + 1
+        target = "failed" if result.is_error else "completed"
+        conn.execute(update(s.async_jobs).where(
+            s.async_jobs.c.id == job["id"],
+            s.async_jobs.c.state == state,
+        ).values(state=target, result=result.content, result_bytes=payload,
+                 result_revision=revision, is_error=bool(result.is_error),
+                 result_digest=digest, side_effects_certain=True, finished_at=now,
+                 error_type=None, owner=None, lease_until=0,
+                 state_revision=s.async_jobs.c.state_revision + 1))
+        self._job_outbox(conn, job, "job_reconciled",
+                         {"job_id": job["id"], "state": target}, revision, now)
+        self._bump_work(conn, job["conversation_id"], run_id=job["run_id"], now=now)
+        return revision
+
+    def _anchor_already_matches(self, conn: Connection, job: JSON, result: ToolResult,
+                                revision: int) -> bool:
+        """Whether the job's permanent copy already holds this exact outcome/revision."""
+        message_id = job.get("transcript_message_id")
+        if message_id is None or int(job.get("archive_revision") or 0) != revision:
+            return False
+        existing = conn.execute(select(s.messages.c.content, s.messages.c.raw).where(
+            s.messages.c.conversation_id == job["conversation_id"],
+            s.messages.c.id == message_id,
+        )).mappings().first()
+        if existing is None:
+            return False
+        return (existing["content"] == result.content
+                and bool((existing["raw"] or {}).get("is_error")) == bool(result.is_error))
+
+    def _tool_reply_for_resolution(self, conn: Connection, lease: Lease, tool: JSON,
+                                   result: ToolResult, job: JSON | None,
+                                   revision: int | None) -> Message:
+        """The permanent transcript copy of a host-supplied outcome.
+
+        A still-pending journal is completed normally: its reply *is* the copy. A journal
+        that already answered (a foreground failure committed as `uncertain`) keeps that
+        immutable reply, so the confirmed outcome is appended as a separate reconciliation
+        record instead of pretending the old message carries it.
+        """
+        if tool["status"] == "completed" and tool["result_message_id"] is not None:
+            existing = conn.execute(select(s.messages).where(
+                s.messages.c.conversation_id == tool["conversation_id"],
+                s.messages.c.id == tool["result_message_id"],
+            )).mappings().one()
+            if (existing["content"] == result.content
+                    and bool(existing["raw"].get("is_error")) == bool(result.is_error)):
+                return Message(**dict(existing))
+            return self._append(
+                conn, tool["conversation_id"], role="user", run_id=tool["run_id"],
+                content=result.content,
+                raw={"sdk_generated": "host_reconciliation", "context_hidden": True,
+                     "job_id": job["id"] if job else None,
+                     "tool_execution_key": tool["key"],
+                     "revision": revision,
+                     "digest": hashlib.sha256(result.content.encode()).hexdigest(),
+                     "is_error": result.is_error})
+        message, _ = self._finish_tool_row(conn, lease, tool["key"], result, None)
+        return message
 
     async def set_run_status(self, lease: Lease, run_id: str, status: str, *, reason: str | None = None, final_message_id: int | None = None) -> None:
         def operation(conn: Connection) -> None:

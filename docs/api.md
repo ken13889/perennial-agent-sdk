@@ -356,6 +356,22 @@ commits the job and the pending tool reply in one transaction, so a completed ru
 never sit beside an `uncertain` job carrying its old failure. Calling
 `resolve_async_job` for a foreground execution raises `ProtocolError` instead of
 leaving that contradictory pair.
+
+`resolve_tool` enforces three rules transactionally:
+
+| Stored state | Behaviour |
+| --- | --- |
+| `uncertain` | Accepted; the job and tool journal commit together. |
+| `running`/`queued` with a live lease | Rejected with `ProtocolError`: a host answer must not race the current owner's own write. |
+| `running`/`queued` with an expired claim | Accepted after fencing the old claim (a new `claim_generation`), so that owner's late settlement can no longer overwrite it. |
+| already terminal, same outcome | Idempotent no-op. |
+| already terminal, different outcome | Rejected with `ProtocolError`; two answers for one execution must not be invented into history. |
+
+If the tool journal already answered (a foreground failure that was committed as
+`uncertain`), the confirmed outcome is appended as a separate immutable
+`host_reconciliation` record and the job is anchored to *that* message and revision.
+The earlier reply is never rewritten, and `archive_revision` always names a revision
+the transcript actually contains.
 `status()` additionally reports `jobs.by_state`, `unretrieved`, `retained_jobs`
 (physical: `active_jobs` + `archived_jobs`, both until purge), `retained_result_bytes`,
 `oldest_running_age_seconds`, `local_running`, and the run's
