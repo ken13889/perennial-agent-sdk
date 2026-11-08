@@ -39,7 +39,7 @@ from .execution import (
     result_from_job,
 )
 from .json_logging import safe_error_metadata
-from .leases import run_leased
+from .leases import CLEANUP_SECONDS, run_leased
 from .memory import Memory
 from .providers import ConservativeTokenCounter, OpenAICompatible
 from .qdrant import HistoryIndex, QdrantIndex
@@ -303,11 +303,21 @@ class AgentSDK:
         for task in tasks:
             task.cancel()
         if tasks:
+            # A cancelled task defers its own cancellation to finish releasing its lease,
+            # and that release must complete before the store is disposed: otherwise the
+            # write fails against a disposed engine and the lease stays reserved for its
+            # whole TTL, so the next owner sees `ConversationBusy` for finished work.
+            #
+            # The floor is the lease module's own cleanup budget. `shutdown_grace_seconds`
+            # bounds how long an *execution* may keep running; it is not a deadline for
+            # handing ownership back, and using a shorter number here would abandon the
+            # release in exactly the window that fix exists for.
+            drain = max(deadline - time.monotonic() - 0.1, CLEANUP_SECONDS + 0.5)
             try:
-                await bounded(asyncio.gather(*tasks, return_exceptions=True),
-                              max(0.001, (deadline - time.monotonic()) / 4))
+                await bounded(asyncio.gather(*tasks, return_exceptions=True), drain)
             except TimeoutError:
-                pass
+                logger.warning("shutdown_stage_unconfirmed",
+                               extra={"stage": "task_drain"})
         self._resume_tasks.clear()
         await stage(self.supervisor.close(), "supervisor")
         self.supervisor.abandon_local()
@@ -331,7 +341,13 @@ class AgentSDK:
             await stage(cast(OpenAICompatible, self.embedder).close(), "embedder")
         if self._owned_index:
             await stage(self.index.close(), "index")
-        await stage(self.store.close(), "store")
+        # Disposal has its own budget: it must never be skipped because an earlier stage
+        # consumed the shared deadline.
+        try:
+            await bounded(self.store.close(), max(
+                1.0, self.config.database.statement_timeout_seconds + 1))
+        except (Exception, asyncio.CancelledError):
+            logger.warning("shutdown_stage_unconfirmed", extra={"stage": "store"})
         self._budgets.clear()
         self._started = False
 
@@ -1667,17 +1683,20 @@ class AgentSDK:
                             self._guarded_work(row), name=f"wakeup-{conversation_id[:12]}")
                         self._resume_tasks[conversation_id] = task
                 now = asyncio.get_running_loop().time()
-                # Publication first, then archival/purge in the same serialized cycle: a
-                # purge refuses a job whose completion event is still unpublished.
-                if now >= next_publish:
-                    next_publish = now + self.config.async_tools.outbox_publish_seconds
-                    await self.supervisor.maintain(retention=False)
+                # At most one maintenance cycle per tick. A full sweep already publishes
+                # before it archives/purges (purge refuses a job whose completion event
+                # is still owed), so running a separate publish-only cycle first would
+                # duplicate the work and halve the useful tick rate.
                 if now >= next_sweep:
                     next_sweep = now + interval
+                    next_publish = now + self.config.async_tools.outbox_publish_seconds
                     if background:
                         await self.supervisor.reconcile_expired()
                     # Storage hygiene applies to foreground-only deployments too.
                     await self.supervisor.maintain()
+                elif now >= next_publish:
+                    next_publish = now + self.config.async_tools.outbox_publish_seconds
+                    await self.supervisor.maintain(retention=False)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

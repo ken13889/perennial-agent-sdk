@@ -226,6 +226,12 @@ Foreground deployments run the same cycle even though they never resume a run in
 background, and an admission refusal caused purely by retained records triggers one
 cycle before the refusal is reported.
 
+That admission-triggered cycle is opportunistic: if a sweep is already in progress the
+tool call does not queue behind it, because the in-flight cycle will free capacity and
+admission is re-read immediately afterwards. Repeated publication failures are logged as
+`outbox_publish_failed` with metadata only, and a backlog larger than one cycle's page
+budget is reported as `outbox_backlog_remaining` rather than silently deferred.
+
 ## Data retention and confidentiality
 
 The 1,000-chunk cap bounds the current search index **per conversation**, not the

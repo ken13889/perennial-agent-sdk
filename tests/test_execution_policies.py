@@ -257,7 +257,28 @@ async def test_foreground_execution_does_not_exhaust_retained_capacity(tmp_path)
     async with sdk_for(config, model, run_command=handler) as sdk:
         first = await sdk.run("c", "task one")
         assert first.status == "completed"
-        second = await sdk.run("c", "task two")
+
+        # Hold the maintenance lock across the second call. The scheduler publishes on its
+        # own interval, so this contention is the normal case, not a contrived one: a
+        # retry that skipped the cycle because the lock was busy would leave the capacity
+        # refusal standing and the second call would be refused for no real reason.
+        holding = asyncio.Event()
+        release = asyncio.Event()
+
+        async def occupy() -> None:
+            async with sdk.supervisor._maintenance_lock:
+                holding.set()
+                await release.wait()
+
+        holder = asyncio.create_task(occupy())
+        await asyncio.wait_for(holding.wait(), 5)
+        second_call = asyncio.create_task(sdk.run("c", "task two"))
+        await asyncio.sleep(0.05)
+        assert not second_call.done(), (
+            "the admission retry must wait for the in-flight cycle, not skip it")
+        release.set()
+        second = await asyncio.wait_for(second_call, 15)
+        await holder
         assert second.status == "completed"
         replies = [m.content for m in await sdk.store.read_messages("c") if m.role == "tool"]
         assert replies == ["ok one", "ok two"]

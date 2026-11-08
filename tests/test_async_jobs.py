@@ -98,6 +98,16 @@ async def _lease_free(store, conversation_id="c"):
     return not (await store.lease_status("run:" + conversation_id))["live"]
 
 
+async def _stop_scheduler(sdk) -> None:
+    """Stop the SDK's background scheduler without closing the instance."""
+    scheduler = getattr(sdk, "_scheduler", None)
+    if scheduler is None:
+        return
+    scheduler.cancel()
+    await asyncio.gather(scheduler, return_exceptions=True)
+    sdk._scheduler = None
+
+
 async def async_state_report(sdk, run_id, conversation_id="c"):
     """Failure diagnostics for scheduling assertions."""
     conversation = await sdk.store.conversation(conversation_id)
@@ -375,6 +385,10 @@ async def test_get_background_job_is_paginated_and_acknowledged(config):
         # loaded machine can still return before the terminal write lands. Poll the
         # durable state so the rest of the test never depends on that timing.
         await until(lambda: _terminal(sdk, job_id), timeout=15)
+        # This client wrote the work; the *next* client must read it. Left running, this
+        # scheduler would auto-resume the paused run itself and consume the scripted
+        # responses that belong to the reader, making the assertions a race.
+        await _stop_scheduler(sdk)
 
     # A second client resumes the paused run, which is the restart path a host uses.
     # The first client is closed so its scheduler cannot hold the conversation lease.
@@ -385,6 +399,10 @@ async def test_get_background_job_is_paginated_and_acknowledged(config):
     ])
     async with sdk_for(async_config(config, result_preview_chars=300), model2,
                        tools=[spec]) as sdk2:
+        # The reader drives the resume explicitly below. Left running, this client's own
+        # scheduler would also claim the pending wakeup, so the two would alternate
+        # ownership of the run lease and consume each other's scripted responses.
+        await _stop_scheduler(sdk2)
         assert await until(lambda: _lease_free(sdk2.store), timeout=15), (
             "a previous owner must release the run lease",
             await sdk2.store.lease_status("run:c"))
@@ -422,6 +440,10 @@ async def test_partial_read_does_not_mark_the_rest_retrieved(config):
         result = await sdk.run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+        await until(lambda: _terminal(sdk, job_id), timeout=15)
+        # The reader below calls get_background_job itself; an auto-resume here would
+        # answer that tool round with this client instead.
+        await _stop_scheduler(sdk)
 
     model2 = ScriptedModel([
         tool_completion("get_background_job", {"job_id": job_id}, "c2"),
@@ -429,6 +451,8 @@ async def test_partial_read_does_not_mark_the_rest_retrieved(config):
         Completion("final"),
     ])
     async with sdk_for(tuned, model2, tools=[spec]) as sdk2:
+        # See the pagination test: the explicit resume below must be the only driver.
+        await _stop_scheduler(sdk2)
         assert await until(lambda: _lease_free(sdk2.store), timeout=15), (
             "a previous owner must release the run lease",
             await sdk2.store.lease_status("run:c"))

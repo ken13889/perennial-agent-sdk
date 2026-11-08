@@ -18,6 +18,17 @@ SDK must not be shared with another independent lifetime.
 Share one instance on one asyncio event loop; create distinct
 instances per application process. Do not share it across independent event loops.
 
+Cancellation is never swallowed. When a run, resume, or shutdown cancels work, the
+conversation lease is still released before `close()` disposes the store — an unreleased
+lease would keep the conversation reserved for its whole TTL and make the next owner's
+call fail with `ConversationBusy`. The cancellation is only *deferred* while that bounded
+cleanup runs, and is then re-raised, so `task.cancelled()` and `wait_for()` timeouts
+still report what actually happened. `continuum_agent.leases.CLEANUP_SECONDS` is the
+budget that bounds the deferral: the drain of detached tasks plus the release write.
+Cleanup trouble is reported as structured metadata (`lease_cleanup_failed`,
+`lease_cleanup_incomplete`, `lease_release_unobserved`) rather than raised, because it
+must not replace the error the caller is already unwinding with.
+
 Registry identity mismatches raise `ExecutionIdentityError` and leave the original
 pending execution intact. The run enters `needs_recovery`; restore its original
 tool/skill version and argument contract, then call `resume()`. Never-started jobs

@@ -262,8 +262,9 @@ class ExecutionSupervisor:
         if refusal is not None and await self.storage_refusal(conversation_id) is not None:
             # Retention can be the only blocker: the rows are fully read and merely
             # awaiting archival/purge. Foreground-only deployments have no background
-            # scheduler doing that, so run one complete maintenance cycle and re-check.
-            await self.maintain()
+            # scheduler doing that, so run one maintenance cycle and re-check. The wait is
+            # bounded, so a tool call cannot queue indefinitely behind a backlog sweep.
+            await self.maintain(wait_seconds=self._maintenance_wait())
             refusal = await self.admission_error(conversation_id)
         if refusal:
             # A capacity refusal is decided before any side effect.
@@ -795,6 +796,15 @@ class ExecutionSupervisor:
             logger.warning("job_exception_emit_failed", extra={"job_execution_key": job_id})
 
     # -- helpers -----------------------------------------------------------
+    def _maintenance_wait(self) -> float:
+        """How long an admission retry waits for an in-flight maintenance cycle.
+
+        Bounded, and derived from existing configuration: long enough that the retry
+        observes a real cycle instead of the timing of a publish tick, short enough that a
+        tool call is never held behind a backlog sweep.
+        """
+        return max(1.0, min(10.0, float(self.config.outbox_publish_seconds) * 4 + 1.0))
+
     def _settlement_grace(self) -> float:
         """How long a foreground caller waits for a deadline-triggered terminal write.
 
@@ -1095,7 +1105,8 @@ class ExecutionSupervisor:
         return {"archived": archived, "purged": purged.get("purged") or []}
 
     # -- outbox publication and retention ----------------------------------
-    async def maintain(self, *, retention: bool = True) -> JSON:
+    async def maintain(self, *, retention: bool = True,
+                       wait_seconds: float | None = None) -> JSON | None:
         """Run one complete, ordered storage-maintenance cycle.
 
         Order matters and is not an optimization: `purge_archived_jobs` refuses a job
@@ -1103,25 +1114,57 @@ class ExecutionSupervisor:
         publication would archive the row and then leave it unreleasable until a later
         sweep. Every caller shares one lock, so the scheduler and a foreground admission
         retry cannot each claim half of the same outbox batch.
+
+        ``wait_seconds`` bounds how long a caller waits for that lock. ``None`` waits
+        without a deadline (the scheduler), and ``0`` means "only if free". The admission
+        retry uses a bounded positive wait rather than ``0``: skipping the cycle because a
+        publish tick happened to hold the lock would leave the capacity refusal standing,
+        making recovery depend on timing. A cycle is idempotent, so running one behind
+        another is the cheap, correct outcome.
         """
-        result: JSON = {"published": 0}
-        async with self._maintenance_lock:
+        if not await self._acquire_maintenance(wait_seconds):
+            return None
+        try:
+            result: JSON = {"published": 0}
             result["published"] = await self.publish_outbox()
             if retention:
                 result["retention"] = await self.run_retention()
                 # Emit the events this pass produced rather than leaving them for a
                 # scheduler that may never run another tick.
                 result["published"] += await self.publish_outbox()
-        return result
+            return result
+        finally:
+            self._maintenance_lock.release()
 
-    async def publish_outbox(self) -> int:
-        """Publish every claimable event, not just one batch.
+    async def _acquire_maintenance(self, wait_seconds: float | None) -> bool:
+        """Take the maintenance lock, honoring the caller's bounded wait."""
+        if wait_seconds is None:
+            await self._maintenance_lock.acquire()
+            return True
+        if wait_seconds <= 0:
+            if self._maintenance_lock.locked():
+                return False
+            await self._maintenance_lock.acquire()
+            return True
+        try:
+            await asyncio.wait_for(self._maintenance_lock.acquire(), wait_seconds)
+            return True
+        except TimeoutError:
+            logger.warning("maintenance_lock_timeout",
+                           extra={"operation": "storage_maintenance",
+                                  "error_type": "LockTimeout"})
+            return False
+
+    async def publish_outbox(self, *, batches: int = 10) -> int:
+        """Publish claimable events, up to ``batches`` pages.
 
         Retention and admission are driven by the same cycle; stopping after a single
-        batch left later rows unpublished and blocked the purge behind them.
+        batch left later rows unpublished and blocked the purge behind them. The page cap
+        keeps one cycle bounded when a large backlog exists; whatever remains is picked up
+        by the next tick, and stopping at the cap is reported rather than silent.
         """
         published = 0
-        for _ in range(10):
+        for page in range(batches):
             rows = await self.store.claim_outbox(
                 self.owner, limit=self.config.cleanup_batch_size)
             if not rows:
@@ -1135,7 +1178,14 @@ class ExecutionSupervisor:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
+                    # Retry is durable; the reason is metadata-only and observable.
+                    logger.warning("outbox_publish_failed",
+                                   extra=safe_error_metadata(exc, operation="outbox_publish"))
                     await self.store.retry_outbox(row, type(exc).__name__)
+            if page == batches - 1:
+                logger.warning("outbox_backlog_remaining",
+                               extra={"operation": "outbox_publish",
+                                      "error_type": "PageLimitReached"})
         return published
 
     # -- shutdown ----------------------------------------------------------
