@@ -350,6 +350,12 @@ await sdk.acknowledge_job_result(conversation_id, job_id)
 ```
 
 Every job operation is conversation-scoped; a job ID is not an access capability.
+`resolve_async_job` is for background-visible work, whose response channel is already
+committed. A foreground execution must be resolved with `resolve_tool`: that call
+commits the job and the pending tool reply in one transaction, so a completed run can
+never sit beside an `uncertain` job carrying its old failure. Calling
+`resolve_async_job` for a foreground execution raises `ProtocolError` instead of
+leaving that contradictory pair.
 `status()` additionally reports `jobs.by_state`, `unretrieved`, `retained_jobs`
 (physical: `active_jobs` + `archived_jobs`, both until purge), `retained_result_bytes`,
 `oldest_running_age_seconds`, `local_running`, and the run's

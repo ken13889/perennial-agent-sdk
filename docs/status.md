@@ -15,10 +15,12 @@ not refreshed by changing dates.
   clean directory outside the checkout, checks the import origin, and exercises public
   imports, prompt resources, schema initialization, and closure. Source-tree tests do
   not substitute for that check.
-- Release evidence: `RELEASE_MANIFEST.json` is generated from this checkout and records
-  the source commit, environment, and artifact identity. Verify hashes against the
-  commit named in the manifest; a manifest mismatch means it does not describe the
-  bytes you have.
+- Release evidence: `RELEASE_MANIFEST.json` is produced by
+  `python scripts/build_release.py`, which builds the wheel and records its SHA-256,
+  size, the source commit, and a content-addressed digest of the source tree. Verify
+  the artifact digest before distributing it; a mismatch means the manifest does not
+  describe the wheel you have. `--allow-dirty` records an uncommitted tree explicitly
+  instead of implying a release commit.
 
 ## Documents
 

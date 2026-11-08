@@ -31,6 +31,7 @@ from sqlalchemy.engine import Connection
 from . import schema as s
 from .async_utils import bounded
 from .config import AsyncToolConfig, DatabaseConfig
+from .delivery import result_span
 from .errors import ConfigurationError, ExecutionIdentityError, LeaseLost, PendingRun, ProtocolError
 from .types import (
     JSON,
@@ -542,26 +543,76 @@ class Store:
 
     async def finish_tool(self, lease: Lease, key: str, result: ToolResult, *, spans: list[JSON] | None = None) -> Message:
         def operation(conn: Connection) -> Message:
-            self._assert_lease(conn, lease)
-            tool = conn.execute(select(s.tool_executions).where(s.tool_executions.c.key == key)).mappings().one()
-            if lease.resource != "run:" + tool["conversation_id"]:
-                raise LeaseLost("Wrong tool's conversation lease")
-            if tool["status"] == "completed":
-                row = conn.execute(select(s.messages).where(s.messages.c.conversation_id == tool["conversation_id"], s.messages.c.id == tool["result_message_id"])).mappings().one()
-                return Message(**dict(row))
-            pending_before = conn.scalar(select(func.count()).select_from(s.tool_executions).where(
-                s.tool_executions.c.run_id == tool["run_id"], s.tool_executions.c.status != "completed",
-                or_(s.tool_executions.c.assistant_message_id < tool["assistant_message_id"], and_(
-                    s.tool_executions.c.assistant_message_id == tool["assistant_message_id"],
-                    s.tool_executions.c.ordinal < tool["ordinal"],
-                )),
-            ))
-            if pending_before:
-                raise ProtocolError("Resolve tool executions in their original order")
-            message = self._append(conn, tool["conversation_id"], role="tool", content=result.content,
-                                   tool_call_id=tool["call_id"], name=tool["name"], raw={"is_error": result.is_error, "result_spans": spans or []}, run_id=tool["run_id"])
-            conn.execute(update(s.tool_executions).where(s.tool_executions.c.key == key).values(status="completed", result_message_id=message.id))
+            message, _ = self._finish_tool_row(conn, lease, key, result, spans)
             return message
+        return await self.call(operation)
+
+    def _finish_tool_row(self, conn: Connection, lease: Lease, key: str, result: ToolResult,
+                         spans: list[JSON] | None) -> tuple[Message, JSON]:
+        """Commit one tool reply, returning it with the journal row it completed."""
+        self._assert_lease(conn, lease)
+        tool = conn.execute(select(s.tool_executions).where(s.tool_executions.c.key == key)).mappings().one()
+        if lease.resource != "run:" + tool["conversation_id"]:
+            raise LeaseLost("Wrong tool's conversation lease")
+        if tool["status"] == "completed":
+            row = conn.execute(select(s.messages).where(s.messages.c.conversation_id == tool["conversation_id"], s.messages.c.id == tool["result_message_id"])).mappings().one()
+            return Message(**dict(row)), dict(tool)
+        pending_before = conn.scalar(select(func.count()).select_from(s.tool_executions).where(
+            s.tool_executions.c.run_id == tool["run_id"], s.tool_executions.c.status != "completed",
+            or_(s.tool_executions.c.assistant_message_id < tool["assistant_message_id"], and_(
+                s.tool_executions.c.assistant_message_id == tool["assistant_message_id"],
+                s.tool_executions.c.ordinal < tool["ordinal"],
+            )),
+        ))
+        if pending_before:
+            raise ProtocolError("Resolve tool executions in their original order")
+        message = self._append(conn, tool["conversation_id"], role="tool", content=result.content,
+                               tool_call_id=tool["call_id"], name=tool["name"], raw={"is_error": result.is_error, "result_spans": spans or []}, run_id=tool["run_id"])
+        conn.execute(update(s.tool_executions).where(s.tool_executions.c.key == key).values(status="completed", result_message_id=message.id))
+        return message, dict(tool)
+
+    async def resolve_tool_outcome(self, lease: Lease, conversation_id: str,
+                                   execution_key: str, result: ToolResult) -> JSON:
+        """Resolve a host-supplied outcome for both the job and its tool journal.
+
+        The two records describe the same execution, so they are written in one
+        transaction. Resolving only the journal left a completed run beside a job that
+        still claimed `uncertain` with its original failure payload.
+        """
+        def operation(conn: Connection) -> JSON:
+            now = self._now(conn)
+            job = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.conversation_id == conversation_id,
+                s.async_jobs.c.execution_key == execution_key,
+            ).with_for_update()).mappings().first()
+            revision: int | None = None
+            if job is not None and job["state"] == "uncertain":
+                revision = int(job["result_revision"]) + 1
+                state = "failed" if result.is_error else "completed"
+                conn.execute(update(s.async_jobs).where(
+                    s.async_jobs.c.id == job["id"],
+                    s.async_jobs.c.state == "uncertain",
+                ).values(state=state, result=result.content,
+                         result_bytes=len(result.content.encode()),
+                         result_revision=revision, is_error=bool(result.is_error),
+                         result_digest=hashlib.sha256(result.content.encode()).hexdigest(),
+                         side_effects_certain=True, finished_at=now, error_type=None,
+                         state_revision=s.async_jobs.c.state_revision + 1))
+                self._job_outbox(conn, dict(job), "job_reconciled",
+                                 {"job_id": job["id"], "state": state}, revision, now)
+                self._bump_work(conn, conversation_id, run_id=job["run_id"], now=now)
+            spans = ([result_span({"id": job["id"], "result_revision": revision},
+                                  result.content, result.content)]
+                     if revision is not None and job is not None else None)
+            message, _ = self._finish_tool_row(conn, lease, execution_key, result, spans)
+            if revision is not None and job is not None:
+                # The reply is the permanent copy of the host-supplied result.
+                conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job["id"]).values(
+                    transcript_message_id=message.id, archive_revision=revision))
+            return {"message_id": message.id,
+                    "job_id": job["id"] if job is not None else None,
+                    "state": (conn.scalar(select(s.async_jobs.c.state).where(
+                        s.async_jobs.c.id == job["id"])) if job is not None else None)}
         return await self.call(operation)
 
     async def set_run_status(self, lease: Lease, run_id: str, status: str, *, reason: str | None = None, final_message_id: int | None = None) -> None:
@@ -1538,12 +1589,17 @@ class Store:
     def _acknowledge_range(self, conn: Connection, conversation_id: str, job_id: str, *,
                            start_char: int, end_char: int, model_message_id: int | None,
                            kind: str = "host", request_id: str | None = None,
-                           expected_revision: int | None = None) -> JSON:
+                           expected_revision: int | None = None) -> JSON | None:
         now = self._now(conn)
         job = conn.execute(select(s.async_jobs).where(
             s.async_jobs.c.id == job_id,
             s.async_jobs.c.conversation_id == conversation_id,
-        )).mappings().one()
+        )).mappings().first()
+        if job is None:
+            # The record was purged after complete retrieval. A later prompt can still
+            # carry the rendered span of that result, so re-acknowledging it is a no-op
+            # rather than an error. Purge only ever happens after full acknowledgement.
+            return None
         revision = int(job["result_revision"])
         if expected_revision is not None and revision != expected_revision:
             return dict(job)
@@ -1616,7 +1672,7 @@ class Store:
     async def acknowledge_retrieval(self, conversation_id: str, job_id: str, *,
                                     start_char: int, end_char: int,
                                     model_message_id: int | None,
-                                    kind: str = "host", request_id: str | None = None) -> JSON:
+                                    kind: str = "host", request_id: str | None = None) -> JSON | None:
         # Explicit host-consumer API. Model consumption uses record_completion atomically.
         return await self.call(lambda conn: self._acknowledge_range(
             conn, conversation_id, job_id, start_char=start_char, end_char=end_char,
@@ -1628,6 +1684,52 @@ class Store:
             conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job_id).values(
                 transcript_message_id=message_id))
         await self.call(operation)
+
+    async def anchor_job_archive(self, job_id: str, message_id: int) -> None:
+        """Point a terminal job at the message that permanently carries its result.
+
+        Only the current revision is anchored, and an existing anchor is never replaced:
+        the first committed copy is the one delivery spans and purge eligibility use.
+        """
+        def operation(conn: Connection) -> None:
+            conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.transcript_message_id.is_(None),
+                s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)),
+            ).values(transcript_message_id=message_id,
+                     archive_revision=s.async_jobs.c.result_revision))
+        await self.call(operation)
+
+    async def backfill_job_archive_anchors(self) -> int:
+        """Anchor foreground results whose job row missed its transcript pointer.
+
+        A foreground tool reply *is* the permanent copy of its result, so a terminal job
+        that is not background-visible can be anchored directly to that message. Without
+        this, such a job is never archive-eligible and would consume the retained-record
+        bound forever. Background-visible jobs are anchored by delivery materialization.
+        """
+        def operation(conn: Connection) -> int:
+            tool = s.tool_executions.alias("anchor_tool")
+            pointer = select(tool.c.result_message_id).where(
+                tool.c.conversation_id == s.async_jobs.c.conversation_id,
+                tool.c.key == s.async_jobs.c.execution_key,
+            ).scalar_subquery()
+            conditions = (
+                s.async_jobs.c.archived_at.is_(None),
+                s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)),
+                s.async_jobs.c.background_visible.is_(False),
+                s.async_jobs.c.transcript_message_id.is_(None),
+                pointer.is_not(None),
+            )
+            candidates = int(conn.scalar(
+                select(func.count()).select_from(s.async_jobs).where(*conditions)) or 0)
+            if not candidates:
+                return 0
+            conn.execute(update(s.async_jobs).where(*conditions).values(
+                transcript_message_id=pointer,
+                archive_revision=s.async_jobs.c.result_revision))
+            return candidates
+        return await self.call(operation)
 
     async def archive_jobs(self, conversation_id: str, job_ids: list[str],
                            *, batch_size: int = 100) -> JSON:

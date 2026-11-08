@@ -176,10 +176,8 @@ async def main(arguments: list[str] | None = None) -> int:
     command = arguments[0]
     if command == "jobs":
         config = SDKConfig.from_env()
-        if not config.async_tools.enabled:
-            print(json.dumps({"command": "jobs", "status": "disabled",
-                              "message": "Set ASYNC_TOOLS_ENABLED=true to inspect job records."}))
-            return 0
+        # Job records exist for foreground executions too, so diagnostics and cleanup are
+        # not gated on background execution being enabled.
         print(json.dumps(await jobs_command(config, arguments[1:])))
         return 0
     if len(arguments) != 1 or command not in {"migrate", "initialize", "check", "worker", "probe-model"}:

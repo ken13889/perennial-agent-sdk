@@ -29,6 +29,33 @@ def test_vendored_source_manifest_and_schemas():
         assert json.loads(schema_file.read_text()) == TOOL_SCHEMAS
 
 
+def test_release_manifest_records_artifact_and_source_identity():
+    """Release evidence must name the artifact's bytes and an immutable source identity.
+
+    The manifest is produced by ``scripts/build_release.py`` together with the wheel. This
+    test checks the contract (digest present, tree digest self-consistent, and the wheel
+    itself when it is present), not that every source hash happens to be current.
+    """
+    manifest = json.loads((ROOT / "RELEASE_MANIFEST.json").read_text())
+    source = manifest["source"]
+    assert source["commit"]
+    assert len(source["tree_sha256"]) == 64
+    assert isinstance(source["working_tree_dirty"], bool)
+    artifact = manifest["artifact"]
+    assert len(artifact["sha256"]) == 64
+    assert artifact["size_bytes"] > 0
+    assert artifact["name"].endswith(".whl")
+    wheel = ROOT / "dist" / artifact["name"]
+    if wheel.exists():
+        assert hashlib.sha256(wheel.read_bytes()).hexdigest() == artifact["sha256"]
+        assert wheel.stat().st_size == artifact["size_bytes"]
+    hasher = hashlib.sha256()
+    for name in sorted(manifest["files"]):
+        hasher.update(f"{name}\0{manifest['files'][name]}\n".encode())
+    assert hasher.hexdigest() == source["tree_sha256"]
+    assert manifest["files"], "the manifest must list the files it covers"
+
+
 def test_package_metadata():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     assert project["name"] == "continuum-agent-sdk"

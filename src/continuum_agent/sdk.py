@@ -269,8 +269,10 @@ class AgentSDK:
             await self.store.check_schema()
             await self.memory.initialize()
             self.memory.start_workers()
-            if self.config.async_tools.enabled:
-                self._scheduler = asyncio.create_task(self._run_scheduler(), name="async-work-scheduler")
+            # The scheduler is not background-only work. Foreground execution also writes
+            # durable job rows and outbox events, so archival, publication, and purge must
+            # run in every mode; only wakeup handling is gated on background execution.
+            self._scheduler = asyncio.create_task(self._run_scheduler(), name="async-work-scheduler")
             self._started = True
             return self
         except BaseException:
@@ -1122,6 +1124,9 @@ class AgentSDK:
                 result = await self._dispatch_external(lease, conversation_id, run_id, name,
                                                        arguments, mode, tool, context)
             message = await self.store.finish_tool(lease, tool["key"], result, spans=tool.get("_spans"))
+            anchor_job_id = tool.get("_job_id")
+            if anchor_job_id:
+                await self.store.anchor_job_archive(anchor_job_id, message.id)
             await self.events_bus.emit(conversation_id, "tool_completed", {
                 "name": name, "execution_key": tool["key"], "message_id": message.id,
                 "is_error": result.is_error, "result_chars": len(result.content),
@@ -1182,6 +1187,10 @@ class AgentSDK:
                     raise RecoveryRequired(tool["key"])
                 if job["state"] in TERMINAL_JOB_STATES and job["result"] == answer.content:
                     tool["_spans"] = [result_span(job, answer.content, answer.content)]
+                    # The tool message is this result's permanent copy, so the job is
+                    # anchored to it once the reply is committed. Without that anchor a
+                    # fully read foreground result could never be archived or purged.
+                    tool["_job_id"] = job["id"]
                 await self._record_required_job(lease, run_id, outcome.job_id)
         return answer
 
@@ -1263,19 +1272,26 @@ class AgentSDK:
 
     async def _resolve_from_job(self, lease: Lease, conversation_id: str, run_id: str,
                                 tool: JSON, job: JSON) -> None:
-        """A durable handoff keeps its response channel even across a crash."""
+        """Recover a pending tool reply from its durable execution record.
+
+        Only a terminal record (or a job that was genuinely promoted to the background
+        channel) can answer a tool call. A non-terminal record is not an outcome, and a
+        background handle is not a legal foreground reply, so the journal is preserved
+        and the run pauses for recovery.
+        """
         spans = []
-        if job["background_visible"]:
-            result = ToolResult(json_text(self.supervisor.envelope(job)))
-        elif job["state"] in TERMINAL_JOB_STATES:
+        if job["state"] in TERMINAL_JOB_STATES:
             result = result_from_job(job)
             spans = [result_span(job, result.content, result.content)]
-        elif job["state"] == "uncertain":
-            raise RecoveryRequired(tool["key"])
-        else:
+        elif job["background_visible"]:
+            # This job really was handed off, so the envelope is its response channel.
             result = ToolResult(json_text(self.supervisor.envelope(job)))
+        else:
+            raise RecoveryRequired(tool["key"])
         await self._record_required_job(lease, run_id, job["id"])
         message = await self.store.finish_tool(lease, tool["key"], result, spans=spans)
+        if job["state"] in TERMINAL_JOB_STATES:
+            await self.store.anchor_job_archive(job["id"], message.id)
         await self.events_bus.emit(conversation_id, "tool_completed", {
             "name": tool["name"], "execution_key": tool["key"], "message_id": message.id,
             "is_error": result.is_error, "recovered_from_job": job["id"],
@@ -1634,24 +1650,28 @@ class AgentSDK:
         """
         poll = self.config.async_tools.scheduler_poll_seconds
         interval = max(poll, self.config.async_tools.reconcile_interval_seconds)
+        background = self.config.async_tools.enabled
         next_sweep = 0.0
         next_publish = 0.0
         while not self._closed:
             try:
-                rows = await self.store.pending_work_conversations()
-                for row in rows:
-                    conversation_id = row["conversation_id"]
-                    if conversation_id in self._resume_tasks:
-                        continue
-                    if len(self._resume_tasks) >= self.config.async_tools.max_concurrent_resumes:
-                        break
-                    task = asyncio.create_task(
-                        self._guarded_work(row), name=f"wakeup-{conversation_id[:12]}")
-                    self._resume_tasks[conversation_id] = task
+                if background:
+                    rows = await self.store.pending_work_conversations()
+                    for row in rows:
+                        conversation_id = row["conversation_id"]
+                        if conversation_id in self._resume_tasks:
+                            continue
+                        if len(self._resume_tasks) >= self.config.async_tools.max_concurrent_resumes:
+                            break
+                        task = asyncio.create_task(
+                            self._guarded_work(row), name=f"wakeup-{conversation_id[:12]}")
+                        self._resume_tasks[conversation_id] = task
                 now = asyncio.get_running_loop().time()
                 if now >= next_sweep:
                     next_sweep = now + interval
-                    await self.supervisor.reconcile_expired()
+                    if background:
+                        await self.supervisor.reconcile_expired()
+                    # Storage hygiene applies to foreground-only deployments too.
                     await self.supervisor.run_retention()
                 if now >= next_publish:
                     next_publish = now + self.config.async_tools.outbox_publish_seconds
@@ -1793,10 +1813,17 @@ class AgentSDK:
             tool = await self.store.tool_execution(execution_key)
             if tool["conversation_id"] != conversation_id:
                 raise ProtocolError("Tool execution belongs to another conversation")
-            message = await self.store.finish_tool(lease, execution_key, ToolResult.from_value(result))
-            await self.events_bus.emit(conversation_id, "tool_resolved_by_host", {"execution_key": execution_key, "message_id": message.id},
-                                       tool["run_id"], lease=lease)
-            return message.id
+            # The job and the tool journal describe one execution, so they are resolved
+            # in the same transaction. Finishing only the journal left a completed run
+            # beside a job that still claimed `uncertain` with the old failure payload.
+            resolved = await self.store.resolve_tool_outcome(
+                lease, conversation_id, execution_key, ToolResult.from_value(result))
+            await self.events_bus.emit(
+                conversation_id, "tool_resolved_by_host",
+                {"execution_key": execution_key, "message_id": resolved["message_id"],
+                 "job_id": resolved["job_id"], "job_state": resolved["state"]},
+                tool["run_id"], lease=lease)
+            return int(resolved["message_id"])
         return await run_leased(self.store, "run:" + conversation_id, self.config.agent.lease_ttl, operation)
 
     async def status(self, conversation_id: str) -> JSON:
@@ -1911,7 +1938,7 @@ class AgentSDK:
                 raise ProtocolError("Result has no permanent execution journal")
             updated = await self.store.acknowledge_retrieval(conversation_id, job_id,
                 start_char=0, end_char=len(job["result"] or ""), model_message_id=None)
-            return job_summary(updated)
+            return job_summary(updated) if updated is not None else None
         return await run_leased(self.store, "run:" + conversation_id,
                                 self.config.agent.lease_ttl, operation,
                                 wait_seconds=min(self.config.async_tools.wait_max_seconds,
@@ -1924,6 +1951,13 @@ class AgentSDK:
         job = await self.store.get_job(conversation_id, job_id)
         if job is None or job["state"] != "uncertain":
             return None
+        if not job["background_visible"]:
+            # A foreground execution is resolved through its tool journal, which is still
+            # pending. Resolving only the job here would recreate the contradictory
+            # "completed job, running tool" pair this API is meant to avoid.
+            raise ProtocolError(
+                "This execution is foreground: resolve it with resolve_tool() so the job "
+                "and its tool journal commit together")
         value = ToolResult.from_value(result)
         if len(value.content.encode("utf-8")) > self.config.async_tools.max_result_bytes:
             raise ValueError("ResultTooLarge: resolve with a bounded result or artifact manifest")

@@ -1,7 +1,7 @@
 """Run the discovery schema against a list of local files.
 
 Example:
-    python scripts/run_schema_on_files.py samples/*.txt --output artifacts/discovery.json
+    python lab/experiments/run_schema_on_files.py samples/*.txt --output artifacts/discovery.json
 """
 
 from __future__ import annotations

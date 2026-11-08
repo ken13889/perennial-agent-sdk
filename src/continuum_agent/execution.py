@@ -31,7 +31,7 @@ from uuid import uuid4
 
 from .async_utils import WaitBudgetExceeded, bounded
 from .config import AgentConfig, AsyncToolConfig
-from .errors import ExecutionIdentityError
+from .errors import ExecutionIdentityError, RecoveryRequired
 from .events import EventBus
 from .json_logging import safe_error_metadata
 from .store import Store
@@ -206,6 +206,20 @@ class ExecutionSupervisor:
                 f"Capacity: {counts['queued']} executions are queued "
                 f"(limit {self.config.max_queued_jobs}). Retry later."
             )
+        storage = await self.storage_refusal(conversation_id)
+        if storage is not None:
+            return storage
+        if timeout is not None and timeout <= 0:
+            return "Execution deadline must be positive"
+        return None
+
+    async def storage_refusal(self, conversation_id: str) -> str | None:
+        """A retained-record/byte refusal, separate from live capacity.
+
+        These refusals can be transient: the rows may be fully read and merely awaiting
+        archival and purge. Keeping the reason separate lets the caller run one bounded
+        maintenance pass and re-check before telling the model to stop.
+        """
         # Retained storage is bounded. Reaching the bound must never silently discard an
         # unread outcome, so new work is refused instead and the reason is explicit.
         retained = await self.store.retained_job_count(conversation_id)
@@ -224,8 +238,6 @@ class ExecutionSupervisor:
                 f"(limit {self.config.max_retained_result_bytes}). Clean up read results "
                 "before starting more work."
             )
-        if timeout is not None and timeout <= 0:
-            return "Execution deadline must be positive"
         return None
 
     # -- lifecycle --------------------------------------------------------
@@ -242,6 +254,12 @@ class ExecutionSupervisor:
     ) -> DispatchOutcome:
         """Register, dispatch once, and answer with a result or a job envelope."""
         refusal = await self.admission_error(conversation_id)
+        if refusal is not None and await self.storage_refusal(conversation_id) is not None:
+            # Retention can be the only blocker: the rows are fully read and merely
+            # awaiting archival/purge. Foreground-only deployments have no background
+            # scheduler doing that, so run one bounded pass and re-check.
+            await self._maintain_storage()
+            refusal = await self.admission_error(conversation_id)
         if refusal:
             # A capacity refusal is decided before any side effect.
             return DispatchOutcome(result=ToolResult(refusal, True))
@@ -334,13 +352,20 @@ class ExecutionSupervisor:
 
         finished = await self._wait_foreground(running, target)
         if finished:
-            return DispatchOutcome(result=running.outcome, job_id=job["id"])
+            return await self._foreground_verdict(conversation_id, job["id"], execution_key)
         if not target.background_supported:
             # Foreground-only capability: never outlive the promised caller lifetime by
             # silently promoting to background. The call stays synchronous but bounded.
-            await _wait_event(running.done, max(0.1, target.timeout_seconds
-                                                or self._execution_timeout()))
-            return DispatchOutcome(result=running.outcome, job_id=job["id"])
+            settled = await _wait_event(
+                running.done,
+                max(0.1, target.timeout_seconds or self._execution_timeout()),
+            )
+            if not settled:
+                # The supervisor is still waiting for settlement (for example a delayed
+                # terminal write). A foreground reply must never invent an outcome, and
+                # the pending tool journal is what recovery needs, so the run pauses.
+                raise RecoveryRequired(execution_key)
+            return await self._foreground_verdict(conversation_id, job["id"], execution_key)
         # Threshold reached: hand off in the same transaction that made the job visible.
         handed = await self.store.promote_to_background(
             job["id"], self.owner, int(claimed["claim_generation"] or 0),
@@ -351,9 +376,7 @@ class ExecutionSupervisor:
             # The task settled between the threshold expiring and the promotion. Reporting
             # a handoff here would tell the model to go and collect work that is already
             # in hand, and its `job_handoff` event would contradict the stored state.
-            if running.outcome is None:
-                await _wait_event(running.done, 1.0)
-            return DispatchOutcome(result=running.outcome, job_id=job["id"])
+            return await self._foreground_verdict(conversation_id, job["id"], execution_key)
         await self.events.emit(
             conversation_id, "job_handoff",
             {"job_id": job["id"], "tool": target.tool_name,
@@ -364,6 +387,30 @@ class ExecutionSupervisor:
         envelope = self.envelope(current, reason="foreground_wait_exceeded")
         await self.store.commit_background_reply(lease, current, envelope)
         return DispatchOutcome(envelope=envelope, job_id=job["id"])
+
+    async def _foreground_verdict(self, conversation_id: str, job_id: str,
+                                  execution_key: str) -> DispatchOutcome:
+        """Answer a foreground call only from the durable terminal record.
+
+        The local task may have observed a result before its terminal write committed,
+        or the write may still be unresolved. Neither is an authoritative outcome, so a
+        missing or non-terminal record pauses the run for recovery instead of returning
+        a fabricated reply.
+        """
+        job = await self.store.get_job(conversation_id, job_id)
+        if job is None:
+            raise RecoveryRequired(execution_key)
+        if job["state"] in TERMINAL_JOB_STATES:
+            return DispatchOutcome(result=result_from_job(job), job_id=job_id)
+        if job["state"] == "uncertain" and self.config.enabled:
+            # Background execution is enabled, so the uncertain outcome has a delivery
+            # path: report it and let the run pause at the next safe boundary for host
+            # reconciliation, instead of fabricating a completed result.
+            return DispatchOutcome(result=result_from_job(job), job_id=job_id)
+        # A foreground-only deployment has no way to deliver a later result, and a
+        # still-`running` row means settlement itself is unresolved. Neither is an
+        # authoritative outcome, so the pending journal is kept and the run pauses.
+        raise RecoveryRequired(execution_key)
 
     async def _wait_foreground(self, running: _Running, target: ExecutionTarget) -> bool:
         """Wait up to the threshold without cancelling the work."""
@@ -988,6 +1035,10 @@ class ExecutionSupervisor:
         Neither step deletes transcript history. Cleanup only removes operational
         records whose result the model has already read completely.
         """
+        # A foreground reply is its result's permanent copy. Anchoring those records is
+        # what makes them archive-eligible at all; without it they would consume the
+        # retained-record bound forever.
+        await self.store.backfill_job_archive_anchors()
         archived: list[str] = []
         seconds = max(0.0, self.config.retrieved_retention_seconds)
         sessions, next_cursor = await self.store.conversations_with_eligible_jobs(
@@ -1031,6 +1082,23 @@ class ExecutionSupervisor:
             except Exception as exc:
                 await self.store.retry_outbox(row, type(exc).__name__)
         return published
+
+    async def _maintain_storage(self) -> None:
+        """One bounded hygiene pass that frees retained capacity when it is safe.
+
+        Publication runs before retention because purge refuses a job whose outbox event
+        is still owed, and again afterwards so the events written by this pass are not
+        left for a scheduler that may never run.
+        """
+        try:
+            await self.publish_outbox()
+            await self.run_retention()
+            await self.publish_outbox()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("storage_maintenance_failed",
+                           extra=safe_error_metadata(exc, operation="storage_maintenance"))
 
     # -- shutdown ----------------------------------------------------------
     async def close(self) -> None:

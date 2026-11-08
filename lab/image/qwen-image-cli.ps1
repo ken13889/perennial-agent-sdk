@@ -16,9 +16,9 @@
 #                  images, worse for leaving the machine idle.
 #
 # Usage:
-#   powershell -ExecutionPolicy Bypass -File scripts\qwen-image-cli.ps1
-#   powershell -ExecutionPolicy Bypass -File scripts\qwen-image-cli.ps1 -Prompt "a red apple" -Steps 30
-#   powershell -ExecutionPolicy Bypass -File scripts\qwen-image-cli.ps1 -NoOffload
+#   powershell -ExecutionPolicy Bypass -File lab\image\qwen-image-cli.ps1
+#   powershell -ExecutionPolicy Bypass -File lab\image\qwen-image-cli.ps1 -Prompt "a red apple" -Steps 30
+#   powershell -ExecutionPolicy Bypass -File lab\image\qwen-image-cli.ps1 -NoOffload
 #
 # Measured on this machine (RTX 5080 Laptop 16 GB, 1024x1024, 25 steps):
 #   ~78 s wall clock per image with sd-cli. About 68 s of that is sampling and
@@ -597,11 +597,12 @@ function Invoke-SessionCommand {
             return $true
         }
         '/shutdown' {
-            $stopper = Join-Path $PSScriptRoot 'stop-local-models.ps1'
+            # The stopper lives with the other model tools, not beside this image CLI.
+            $stopper = Join-Path $PSScriptRoot '..\models\stop-local-models.ps1'
             if (Test-Path $stopper) {
                 & powershell -NoProfile -ExecutionPolicy Bypass -File $stopper
             } else {
-                Write-Host '  stop-local-models.ps1 not found.' -ForegroundColor Yellow
+                Write-Host "  stop-local-models.ps1 not found at $stopper." -ForegroundColor Yellow
             }
             $script:Exited = $true
             return $false

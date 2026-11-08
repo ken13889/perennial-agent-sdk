@@ -17,6 +17,7 @@ import pytest
 from continuum_agent import (
     AgentConfig,
     AsyncToolConfig,
+    Completion,
     DatabaseConfig,
     EmbeddingConfig,
     MemoryConfig,
@@ -143,3 +144,105 @@ def test_safe_error_metadata_never_includes_exception_text():
     exc = ValueError("PRIVATE_TRANSCRIPT_MARKER")
     metadata = safe_error_metadata(exc, operation="test")
     assert "PRIVATE_TRANSCRIPT_MARKER" not in json.dumps(metadata)
+
+
+# -- foreground execution keeps the same durable guarantees ------------------- #
+async def test_foreground_run_cannot_finish_before_settlement(tmp_path):
+    """An unresolved terminal write must pause the run, never fabricate a reply."""
+    config = foreground_config(tmp_path, tool_timeout=5)
+
+    async def handler(arguments, context):
+        return "produced output"
+
+    model = ScriptedModel([tool_completion("run_command", {"command": "x"}),
+                           Completion("should not be reached")])
+    async with sdk_for(config, model, run_command=handler) as sdk:
+        original = sdk.store.settle_job
+
+        async def unresolved(*args, **kwargs):
+            return None
+
+        sdk.store.settle_job = unresolved  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RecoveryRequired):
+                await asyncio.wait_for(sdk.run("c", "task"), 3.0)
+        finally:
+            sdk.store.settle_job = original  # type: ignore[method-assign]
+        # The pending journal survives, which is what recovery needs.
+        run = await sdk.store.get_run((await sdk.store.conversation("c"))["active_run_id"])
+        pending = await sdk.store.pending_tools(run["id"])
+        assert len(pending) == 1
+        assert pending[0]["status"] == "running"
+        assert (await sdk.status("c"))["status"] == "needs_recovery"
+
+
+async def test_recovery_never_returns_a_background_handle_without_background_mode(tmp_path):
+    """A non-terminal, non-visible job is not a valid foreground reply."""
+    from continuum_agent.execution import ExecutionTarget
+    from tests.test_structure_hardening import register_job
+
+    config = foreground_config(tmp_path, tool_timeout=5)
+    model = ScriptedModel([])
+    async with sdk_for(config, model) as sdk:
+        lease, run, execution, job = await register_job(sdk.store)
+        await sdk.store.mark_tool_running(lease, execution["key"])
+        await sdk.store.release(lease)
+        target = ExecutionTarget("job", None, None, backend="tool",
+                                 background_supported=False)
+        with pytest.raises(RecoveryRequired):
+            await sdk._resolve_from_job(
+                await sdk.store.acquire("run:c", 30), "c", run["id"], execution, job)
+        assert target.background_supported is False
+        assert (await sdk.store.pending_tools(run["id"]))[0]["status"] == "running"
+
+
+async def test_host_resolution_updates_job_and_journal_together(tmp_path):
+    """resolve_tool must leave one consistent outcome, not a completed run beside a
+    still-uncertain job carrying its old failure."""
+    config = foreground_config(tmp_path, tool_timeout=30)
+
+    async def unknown(arguments, context):
+        raise RuntimeError("response lost after the effect")
+
+    model = ScriptedModel([tool_completion("run_command", {"command": "effect"}),
+                           Completion("resolved")])
+    async with sdk_for(config, model, run_command=unknown) as sdk:
+        with pytest.raises(RecoveryRequired) as error:
+            await sdk.run("c", "task")
+        jobs, _ = await sdk.store.list_jobs("c", view="all")
+        assert jobs[0]["state"] == "uncertain"
+        await sdk.resolve_tool("c", error.value.execution_key, "host-confirmed result")
+        job = await sdk.store.get_job("c", jobs[0]["id"])
+        assert job["state"] == "completed"
+        assert job["result"] == "host-confirmed result"
+        assert job["side_effects_certain"] is True
+        assert job["transcript_message_id"] is not None
+        tool = await sdk.store.tool_execution(error.value.execution_key)
+        assert tool["status"] == "completed"
+        assert (await sdk.resume("c")).content == "resolved"
+
+
+async def test_foreground_execution_does_not_exhaust_retained_capacity(tmp_path):
+    """Foreground jobs must be archived and purged even with background disabled."""
+    config = foreground_config(tmp_path, tool_timeout=5).model_copy(update={
+        "async_tools": AsyncToolConfig(
+            enabled=False, max_retained_jobs_per_conversation=1,
+            retrieved_retention_seconds=0, archived_retention_seconds=0,
+            cleanup_batch_size=50, scheduler_poll_seconds=0.05,
+        )})
+
+    async def handler(arguments, context):
+        return "ok " + arguments["command"]
+
+    model = ScriptedModel([
+        tool_completion("run_command", {"command": "one"}, "c1"), Completion("first done"),
+        tool_completion("run_command", {"command": "two"}, "c2"), Completion("second done"),
+    ])
+    async with sdk_for(config, model, run_command=handler) as sdk:
+        first = await sdk.run("c", "task one")
+        assert first.status == "completed"
+        second = await sdk.run("c", "task two")
+        assert second.status == "completed"
+        replies = [m.content for m in await sdk.store.read_messages("c") if m.role == "tool"]
+        assert replies == ["ok one", "ok two"]
+        assert not any("Capacity:" in text for text in replies)

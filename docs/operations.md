@@ -211,7 +211,8 @@ An in-process execution is not restartable merely because its row is durable. Af
 process loss the outcome becomes `uncertain` unless a backend adapter can reconnect;
 it is never silently retried. Cancellation is cooperative unless the adapter owns a
 terminable process tree. `uncertain` is not cleanup-eligible and requires the host to
-call `resolve_async_job` with an authoritative outcome.
+supply an authoritative outcome: `resolve_tool` for a foreground execution (it also
+commits the pending tool reply) or `resolve_async_job` for a background-visible one.
 
 ## Data retention and confidentiality
 

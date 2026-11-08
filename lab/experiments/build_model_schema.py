@@ -1,9 +1,9 @@
 """Build and print the extraction tool schema used by the model.
 
 Usage:
-    python scripts/build_model_schema.py
-    python scripts/build_model_schema.py discovery.json --file-ref 001__invoice.txt
-    python scripts/build_model_schema.py discovery.json --output artifacts/extraction_schema.json
+    python lab/experiments/build_model_schema.py
+    python lab/experiments/build_model_schema.py discovery.json --file-ref 001__invoice.txt
+    python lab/experiments/build_model_schema.py discovery.json --output artifacts/extraction_schema.json
 
 The input file must contain the JSON returned by the discovery tool (the object
 with ``excluded_files`` and ``fields``). The output is the complete function
@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 # Allow the helper to be run directly from the repository root without first
-# installing the package (``python scripts/build_model_schema.py ...``).
+# installing the package (``python lab/experiments/build_model_schema.py ...``).
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app.models import DiscoveryResult
