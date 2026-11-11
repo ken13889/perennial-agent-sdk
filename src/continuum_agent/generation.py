@@ -280,7 +280,8 @@ class GenerationLifecycle:
             else self.counter.count(messages, tools), step, attempt,
             {"extra_body": copy.deepcopy(self.endpoint.extra_body),
              "timeout_seconds": self.endpoint.timeout_seconds,
-             "transport_retries": self.endpoint.retries},
+             "transport_retries": self.endpoint.retries,
+             "retry_ambiguous_transport": self.endpoint.retry_ambiguous_transport},
             copy.deepcopy(details or {}),
             copy.deepcopy(hooks.metadata) if hooks is not None else {}, correlation_id)
         phase: Literal["before_generation", "model"] = "before_generation"

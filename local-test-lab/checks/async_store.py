@@ -65,17 +65,17 @@ async def main() -> int:
                                                   message="x", fraction=None) == -1))
 
     # --- completion --------------------------------------------------------
-    done = await store.complete_job(job["id"], "worker-a", result="hello", is_error=False,
-                                    generation=generation)
+    done = await store.settle_job(job["id"], "worker-a", generation,
+                                  state="completed", content="hello")
     cases.append(("completion terminal", done["state"] == "completed"))
     cases.append(("completion records bytes", done["result_bytes"] == 5))
     cases.append(("completion clears owner", done["owner"] is None))
     cases.append(("stale completion cannot overwrite",
-                  (await store.complete_job(job["id"], "worker-a", result="again",
-                                           is_error=False))["result"] == "hello"))
+                  (await store.settle_job(job["id"], "worker-a", None, state="completed",
+                                          content="again"))["result"] == "hello"))
     cases.append(("stranger completion rejected",
-                  await store.complete_job(job["id"], "worker-z", result="again",
-                                           is_error=False) is not None
+                  await store.settle_job(job["id"], "worker-z", None, state="completed",
+                                          content="again") is not None
                   and (await store.get_job(conv, job["id"]))["result"] == "hello"))
 
     work = await store.pending_work(conv)

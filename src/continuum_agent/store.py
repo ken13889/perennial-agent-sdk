@@ -568,7 +568,10 @@ class Store:
             if run_conversation != conversation_id:
                 raise ProtocolError("Run belongs to a different conversation")
             message = self._append(conn, conversation_id, role="assistant", content=completion.content,
-                                   reasoning=completion.reasoning, tool_calls=completion.tool_calls, raw=completion.raw, run_id=run_id, finish_reason=completion.finish_reason)
+                                   reasoning=completion.reasoning, tool_calls=completion.tool_calls, raw=completion.raw, run_id=run_id,
+                                   # The column is 30 characters wide; an unexpected provider label
+                                   # must be recorded, not rejected by the database.
+                                   finish_reason=completion.finish_reason[:30])
             requested: list[Event] = []
             for ordinal, call in enumerate(completion.tool_calls):
                 key = hashlib.sha256(f"{conversation_id}\0{message.id}\0{call['id']}".encode()).hexdigest()
@@ -1527,18 +1530,6 @@ class Store:
                 s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
         return await self.call(operation)
 
-    async def complete_job(self, job_id: str, owner: str, *, result: str, is_error: bool,
-                           transcript_message_id: int | None = None,
-                           notify: bool = True,
-                           generation: int | None = None) -> JSON | None:
-        """Compatibility wrapper over :meth:`settle_job`."""
-        return await self.settle_job(
-            job_id, owner, generation,
-            state="failed" if is_error else "completed",
-            content=result, is_error=is_error,
-            transcript_message_id=transcript_message_id, notify=notify,
-        )
-
     async def promote_to_background(self, job_id: str, owner: str, generation: int | None = None,
                                     *, reason: str) -> JSON | None:
         """Make a running foreground job background-visible at the handoff threshold."""
@@ -1726,7 +1717,7 @@ class Store:
     async def list_jobs(self, conversation_id: str, *, view: str = "active",
                         cursor: tuple[float, str] | None = None,
                         limit: int = 50) -> tuple[list[JSON], tuple[float, str] | None]:
-        """Keyset pagination ordered by (created_at, id) â€” stable under concurrent writes."""
+        """Keyset pagination ordered by (created_at, id) — stable under concurrent writes."""
         def operation(conn: Connection) -> tuple[list[JSON], tuple[float, str] | None]:
             query = select(s.async_jobs).where(s.async_jobs.c.conversation_id == conversation_id)
             if view == "active":
@@ -1774,9 +1765,8 @@ class Store:
     ) -> Message:
         """Append an SDK data message and its delivery links in one transaction.
 
-        PLAN §6.2 requires materialization and its job-to-delivery links to commit
-        together. Two independent store calls leave a window where the transcript
-        shows a result while no delivery row exists â€” a reader can therefore see a
+        Materialization and its job-to-delivery links must commit together. Two independent store calls leave a window where the transcript
+        shows a result while no delivery row exists — a reader can therefore see a
         payload that is not yet accounted for, and recovery cannot tell whether it was
         already materialized.
         """
@@ -2450,13 +2440,6 @@ class Store:
                     event_id=event.id, published_at=now))
             return event
         return await self.call(operation)
-
-    async def mark_outbox_published(self, outbox_id: str) -> None:
-        # Compatibility for operational callers: still creates the permanent event.
-        rows = await self.call(lambda conn: [dict(r) for r in conn.execute(
-            select(s.async_job_outbox).where(s.async_job_outbox.c.id == outbox_id)).mappings()], write=False)
-        if rows:
-            await self.publish_outbox_event(rows[0])
 
     async def retry_outbox(self, row: JSON, error_type: str) -> None:
         def operation(conn: Connection) -> None:

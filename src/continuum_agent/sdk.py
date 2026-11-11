@@ -5,6 +5,7 @@ import copy
 import hashlib
 import logging
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import dataclass
@@ -266,7 +267,7 @@ class AgentSDK:
         self._exposed_without_history: frozenset[str] = self._exposed - HISTORY_TOOL_NAMES
         # Effective request capacity, learned per endpoint profile and request kind. It is
         # per conversation so one conversation's rejection cannot shrink another's.
-        self._budgets: dict[str, ContextBudgetPolicy] = {}
+        self._budgets: OrderedDict[str, ContextBudgetPolicy] = OrderedDict()
         self.compactor = Compactor(self.store, self.model, self.memory, self.counter, config.agent,
                                    self.events_bus, tool_schemas=self.tool_schemas,
                                    preserve_jobs=config.async_tools.enabled,
@@ -445,6 +446,9 @@ class AgentSDK:
         """
         policy = self._budgets.get(conversation_id)
         if policy is not None:
+            # LRU, not FIFO: a long-lived conversation that is still active must not be
+            # evicted (and lose its learned capacity) just because it was created first.
+            self._budgets.move_to_end(conversation_id)
             return policy
         policy = ContextBudgetPolicy(self.config.agent, self._request_profile())
         try:
@@ -464,10 +468,10 @@ class AgentSDK:
                 # Advisory metadata must not make an otherwise readable transcript fail.
                 continue
         # One SDK instance may serve an unbounded number of conversations, so the cache is
-        # bounded. Evicting a policy is always safe: it is rebuilt from the persisted
-        # checkpoint on the next access.
+        # bounded and evicts the least recently used entry. Evicting a policy is always
+        # safe: it is rebuilt from the persisted checkpoint on the next access.
         if len(self._budgets) >= 512:
-            self._budgets.pop(next(iter(self._budgets)))
+            self._budgets.popitem(last=False)
         self._budgets[conversation_id] = policy
         return policy
 
@@ -988,8 +992,11 @@ class AgentSDK:
         # behaviour, which grants a fresh window.
         base_steps = int(run["steps"]) if automatic else 0
         unread_attempts = 0
-        # A model that keeps returning an unusable response (truncated, empty) must not
-        # be prompted forever. The live lab produced 518 continuation prompts in one run
+        # A model that keeps returning an unusable response must not be prompted forever.
+        # Unusable means one of: empty (`stop`, `length`, or `tool_calls` with no calls), an
+        # unsupported finish reason such as `content_filter`, or a tool round over
+        # `max_tool_calls_per_response`.
+        # The live lab produced 518 continuation prompts in one run
         # because nothing bounded this; the model was looping and every boundary added a
         # reminder instead of making progress.
         stalled_responses = 0
@@ -1237,18 +1244,27 @@ class AgentSDK:
                             "context_overflow": False}, run["id"], lease=lease)
                     raise
                 break
-            if completion.finish_reason not in {"stop", "tool_calls", "length"}:
-                raise ProtocolError("Unsupported/incomplete model finish reason")
-            if completion.finish_reason == "tool_calls" and not completion.tool_calls:
-                raise ProtocolError("Model indicated tool_calls without providing any calls")
-            if len(completion.tool_calls) > self.config.agent.max_tool_calls_per_response:
-                raise ProtocolError("Model returned too many simultaneous tool calls")
+            # Nothing the model authored may fail the run: the adapter already rejected a
+            # structurally broken response, and what reaches here is a well-formed response
+            # that is merely unusable. A failed run resumes into nearly the same request
+            # and likely fails identically, so each case is instead recorded, answered
+            # honestly, and bounded by `max_stalled_responses`.
+            finish = completion.finish_reason
+            # The persisted column is 30 characters wide; the value shown to the model and
+            # in events is the same short, provider-supplied label.
+            shown_finish = str(finish)[:30]
+            supported_finish = finish in {"stop", "tool_calls", "length"}
+            max_calls = self.config.agent.max_tool_calls_per_response
+            oversized = len(completion.tool_calls) > max_calls
             # An empty `stop` is unusable but usually transient (a hosted endpoint glitch),
             # so it is bounded-retried like a truncated response instead of destroying the
-            # run: a live 30-step build died on a single empty response.
-            unusable = (not (completion.content or "").strip()
-                        and not completion.tool_calls
-                        and completion.finish_reason in {"stop", "length"})
+            # run: a live 30-step build died on a single empty response. A `tool_calls`
+            # finish that carries no calls is an empty response by another name, usually a
+            # gateway defect.
+            unusable = ((not (completion.content or "").strip()
+                         and not completion.tool_calls
+                         and finish in {"stop", "length"})
+                        or (finish == "tool_calls" and not completion.tool_calls))
             requested: list[Event] = []
             message = await self.store.record_completion(lease, conversation_id, run["id"], completion, request_id=model_request_id, sink=requested)
             await self.events_bus.publish(requested)
@@ -1260,7 +1276,65 @@ class AgentSDK:
                 requested_output=projection.max_output_tokens, conversation=conversation)
             generated += 1
 
-            if unusable:
+            await self.events_bus.emit(conversation_id, "model.generation.completed", {
+                "generation_id": model_request_id,
+                "message_id": message.id, "finish_reason": shown_finish,
+                "tool_calls": len(completion.tool_calls), "usage": {
+                    key: completion.usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                    if isinstance(completion.usage, dict) and isinstance(completion.usage.get(key), int)
+                    and not isinstance(completion.usage[key], bool)
+                },
+            }, run["id"], lease=lease, status="running")
+
+            # A round the SDK refuses to execute must still pair every call with a reply,
+            # and before any pause: a paused run resumes into `_execute_pending`, which
+            # would otherwise dispatch the very round that was refused. Replies are
+            # committed in call order and precede any reminder message, so the transcript
+            # stays valid for the next request.
+            refusal: str | None = None
+            if completion.tool_calls and not supported_finish:
+                refusal = (f"Tool was NOT executed: the response finished with {shown_finish!r}. "
+                           "Issue the tool request again in a normally finished response.")
+            elif oversized:
+                refusal = (f"Tool round was NOT executed: {len(completion.tool_calls)} "
+                           f"simultaneous calls exceed the limit of {max_calls}. "
+                           f"Re-issue at most {max_calls} calls per response.")
+            if refusal is not None:
+                for tool in await self.store.pending_tools(run["id"]):
+                    await self.store.finish_tool(lease, tool["key"], ToolResult(refusal, True))
+
+            if not supported_finish:
+                # `Message.finish_reason` keeps the provider's value, and the boundary
+                # checks above only match "stop" and "length", so this message can never
+                # be mistaken for a final answer or a continuable truncation.
+                stalled_responses += 1
+                truncated_responses = 0
+                if stalled_responses >= self.config.agent.max_stalled_responses:
+                    return await self._pause_stalled(
+                        lease, conversation_id, run["id"], reason="model_stalled",
+                        event={"consecutive": stalled_responses,
+                               "cause": "unsupported_finish_reason",
+                               "finish_reason": shown_finish})
+                await self.store.append_message(
+                    lease, conversation_id, role="user", run_id=run["id"],
+                    content=(f"Your previous response finished with {shown_finish!r}, which "
+                             "cannot be used as an answer or a tool request. Repeating it will "
+                             "produce the same result. Try again with a differently phrased "
+                             "next step."),
+                    raw={"sdk_generated": "unsupported_finish_continuation"})
+            elif oversized:
+                # The per-call error replies are the feedback; no reminder is needed. The
+                # count is what stops a model that over-calls forever.
+                stalled_responses += 1
+                truncated_responses = 0
+                if stalled_responses >= self.config.agent.max_stalled_responses:
+                    return await self._pause_stalled(
+                        lease, conversation_id, run["id"], reason="model_stalled",
+                        event={"consecutive": stalled_responses,
+                               "cause": "tool_round_over_limit",
+                               "tool_calls": len(completion.tool_calls),
+                               "limit": max_calls})
+            elif unusable:
                 stalled_responses += 1
                 # An empty `length` is ambiguous, and the difference decides the fix. A real
                 # truncation *reports* that it spent the budget (`completion_tokens` at the
@@ -1314,16 +1388,7 @@ class AgentSDK:
             else:
                 stalled_responses = 0
                 truncated_responses = 0
-            await self.events_bus.emit(conversation_id, "model.generation.completed", {
-                "generation_id": model_request_id,
-                "message_id": message.id, "finish_reason": completion.finish_reason,
-                "tool_calls": len(completion.tool_calls), "usage": {
-                    key: completion.usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-                    if isinstance(completion.usage, dict) and isinstance(completion.usage.get(key), int)
-                    and not isinstance(completion.usage[key], bool)
-                },
-            }, run["id"], lease=lease, status="running")
-            if completion.finish_reason == "length" and completion.tool_calls:
+            if completion.finish_reason == "length" and completion.tool_calls and not oversized:
                 # Never execute a partially generated tool round. Pair every call with
                 # an explicit non-execution result so subsequent context stays valid.
                 for tool in await self.store.pending_tools(run["id"]):

@@ -181,6 +181,30 @@ async def test_stale_checkpoint_is_ignored(config):
         assert policy.window("agent") == 50000
 
 
+async def test_budget_cache_evicts_the_least_recently_used_conversation(config):
+    """A conversation that is still being touched must outlive older idle ones."""
+    model = MeteredModel([Completion("x")], limit_agent=6000, limit_summary=6000)
+    async with sdk_for(sized(config, window=50000), model) as sdk:
+        async def no_checkpoints(*args, **kwargs):
+            return []
+
+        # Only the cache behaviour is under test; skip 500+ database round trips.
+        sdk.store.load_context_checkpoints = no_checkpoints  # type: ignore[method-assign]
+        sdk._budgets.clear()
+        first = await sdk._context_policy("a")
+        second = await sdk._context_policy("b")
+        for index in range(510):
+            await sdk._context_policy(f"filler-{index}")
+        assert len(sdk._budgets) == 512
+        # Touching "a" makes "b" the least recently used; FIFO would evict "a" instead.
+        assert await sdk._context_policy("a") is first
+        await sdk._context_policy("overflow")
+        assert len(sdk._budgets) == 512
+        assert "b" not in sdk._budgets
+        assert await sdk._context_policy("a") is first
+        assert await sdk._context_policy("b") is not second
+
+
 # -- C01/C02: independent agent and summary budgets ------------------------ #
 async def test_summary_overflow_shrinks_the_summary_budget_not_the_agent_one(config):
     """A summary that does not fit must retry smaller, independently.

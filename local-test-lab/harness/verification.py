@@ -639,7 +639,7 @@ async def build_report(
             "warning",
             f"background deliveries={handoffs}, wakeups={kinds.get('background_wakeup', 0)}",
         )
-        # PLAN §6.2: materialization and its delivery links commit together. If they do
+        # Materialization and its delivery links commit together. If they do
         # not, a concurrent reader can observe a payload that no delivery row accounts
         # for and then either re-deliver it or lose track of it entirely.
         accounted, materialized = await _delivery_accounting(

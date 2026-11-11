@@ -807,8 +807,8 @@ async def test_never_dispatched_work_is_recovered(config):
         await sdk.wait_for_job("c", job_id, timeout_seconds=2)
         # Simulate a crash that left a registered-but-never-started row behind.
         raw = await sdk.store.get_job("c", job_id)
-        await sdk.store.complete_job(job_id, raw["owner"] or "x", result="done",
-                                     is_error=False)
+        await sdk.store.settle_job(job_id, raw["owner"] or "x", None,
+                                   state="completed", content="done")
         await _reset_to_queued(sdk, job_id)
         recovered = await sdk.supervisor.reconcile_expired()
         assert job_id in recovered["recovered"]
@@ -860,11 +860,13 @@ async def test_purge_refuses_a_job_with_an_unpublished_event(pytestconfig):
         # The completion event has not been published yet.
         assert (await store.purge_archived_jobs(older_than_seconds=0))["purged"] == []
         assert await store.get_job("c", job["id"]) is not None
+        # Re-read after claiming so each row carries its live owner, generation and
+        # retry_at: publish_outbox_event is fenced on all three.
         await store.claim_outbox("owner")
         rows = await store.call(lambda conn: [dict(r) for r in conn.execute(
             s.async_job_outbox.select()).mappings()], write=False)
         for row in rows:
-            await store.mark_outbox_published(row["id"])
+            await store.publish_outbox_event(row)
         purged = await store.purge_archived_jobs(older_than_seconds=0)
         assert job["id"] in purged["purged"]
         assert purged["by_conversation"]["c"] == 1

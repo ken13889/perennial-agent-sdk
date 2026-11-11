@@ -173,7 +173,8 @@ async def test_postgres_supervised_execution_persistence(live):
         )
         claimed = await store.claim_job(job["id"], "owner-1", 30)
         assert claimed is not None and claimed["state"] == "running"
-        done = await store.complete_job(job["id"], "owner-1", result="payload", is_error=False)
+        done = await store.settle_job(job["id"], "owner-1", None, state="completed",
+                                      content="payload")
         assert done["state"] == "completed"
 
         # The scheduler entry point: this is the query that must be valid PostgreSQL.

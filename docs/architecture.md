@@ -273,8 +273,14 @@ Writing rules that the code enforces:
   call in one conversation cannot delay another's resume, reconciliation, or retention.
   The resume revalidates the run's status and permitted reason *under* the lease, so a
   step-limit or host pause that happened after the claim is never overridden.
-* Consecutive unusable model responses are bounded, and the two shapes are reported
-  separately because they need different fixes. An empty `stop` (a hosted-endpoint
+* Consecutive unusable model responses are bounded, and the shapes are reported
+  separately because they need different fixes. No model-authored response fails a run:
+  an unsupported finish reason (`content_filter`) is recorded, any tool calls it carried
+  are answered with a "NOT executed" error, and a reminder asks for a different attempt;
+  a round over `max_tool_calls_per_response` is likewise refused whole with per-call error
+  replies; a `tool_calls` finish with no calls counts as an empty response. All of these
+  share the `max_stalled_responses` streak and pause with `model_stalled`, the event's
+  `cause` naming which. An empty `stop` (a hosted-endpoint
   glitch) pauses with `model_stalled` after `max_stalled_responses`. A `length` finish
   that carries no content and no tool calls means the model spent the entire output
   budget on reasoning; that streak is bounded much tighter

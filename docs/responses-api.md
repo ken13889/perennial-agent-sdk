@@ -86,6 +86,17 @@ submits the result and resumes it with the SDK directly, the next `GET` derives 
 run. Background Responses execution and detached background **tool** execution are separate
 concepts and are modelled separately.
 
+**Paused for host action.** A run can pause for a reason the SDK will not resolve by itself. The
+response is then **not** terminal: it keeps `status: "in_progress"` and reports the reason in
+`incomplete_details.reason` (a deliberate extension — the field exists in the Responses schema, but
+OpenAI only populates it for `incomplete` responses). The possible reasons are
+`context_configuration_required`, `step_limit`, `output_budget_exhausted`, `model_stalled`,
+`awaiting_result_read` and `awaiting_reconciliation`; a run in `needs_recovery` or `failed` is
+reported the same way, with the run's stored reason or the state name. `awaiting_background_jobs`
+is not reported, because the scheduler resumes it. The reason is derived from the run on every
+`GET` and never stored, so once the host resolves the pause and the run finishes (on any worker) the
+response completes normally and `incomplete_details` returns to `null`.
+
 If the run itself fails (model error, unrecoverable tool outcome) the response becomes a terminal
 `failed` with a generic `server_error` — no provider or stack details. Cancellation of a live
 response requests the SDK cancellation (`docs/lifecycle.md`) and waits up to `cancel_wait_seconds`;

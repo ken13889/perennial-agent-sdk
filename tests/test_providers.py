@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC
 
 import httpx
 import pytest
@@ -72,16 +73,97 @@ async def test_transient_retries_and_exhaustion():
             await OpenAICompatible(EndpointConfig(retries=1, retry_base_seconds=0), client).complete([], max_output_tokens=1)
 
 
-async def test_transport_failure_retried():
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout("slow"), httpx.ConnectError("down")])
+async def test_chat_transport_failure_is_not_retried(failure):
+    """The server may have finished the completion, so a retry could generate it twice."""
+    count = 0
+    def handle(req):
+        nonlocal count
+        count += 1
+        raise failure
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = OpenAICompatible(EndpointConfig(retries=3, retry_base_seconds=0), client)
+        with pytest.raises(ProviderError, match="may have been processed"):
+            await provider.complete([], max_output_tokens=1)
+        assert count == 1
+
+
+async def test_chat_transport_retry_can_be_enabled():
+    count = 0
+    def handle(req):
+        nonlocal count
+        count += 1
+        raise httpx.ReadTimeout("slow")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        config = EndpointConfig(retries=2, retry_base_seconds=0, retry_ambiguous_transport=True)
+        with pytest.raises(ProviderError, match="retries exhausted"):
+            await OpenAICompatible(config, client).complete([], max_output_tokens=1)
+        assert count == 3
+
+
+async def test_embedding_transport_failure_is_retried_by_default():
     count = 0
     def handle(req):
         nonlocal count
         count += 1
         raise httpx.ConnectError("down", request=req)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = OpenAICompatible(EmbeddingConfig(dimensions=2, retries=1, retry_base_seconds=0), client)
         with pytest.raises(ProviderError):
-            await OpenAICompatible(EndpointConfig(retries=1, retry_base_seconds=0), client).complete([], max_output_tokens=1)
+            await provider.embed(["one"])
         assert count == 2
+
+
+async def _retry_after_sleep(monkeypatch, header: str) -> float:
+    """Return the delay slept after one 429 carrying ``Retry-After: header``."""
+    from types import SimpleNamespace
+
+    from continuum_agent import providers
+    slept: list[float] = []
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr(providers, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    count = 0
+    def handle(req):
+        nonlocal count
+        count += 1
+        if count == 1:
+            return httpx.Response(429, headers={"Retry-After": header}, json={})
+        return httpx.Response(200, json=response())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        provider = OpenAICompatible(EndpointConfig(retries=1, retry_base_seconds=7), client)
+        await provider.complete([], max_output_tokens=1)
+    assert len(slept) == 1
+    return slept[0]
+
+
+def _http_date(offset_seconds: float) -> str:
+    from datetime import datetime, timedelta
+    from email.utils import format_datetime
+    return format_datetime(datetime.now(UTC) + timedelta(seconds=offset_seconds), usegmt=True)
+
+
+async def test_retry_after_accepts_an_http_date(monkeypatch):
+    # The date has one-second resolution and a ~10% jitter is applied on top.
+    delay = await _retry_after_sleep(monkeypatch, _http_date(5))
+    assert 3.0 <= delay <= 5.6
+
+
+async def test_retry_after_in_the_past_clamps_to_zero(monkeypatch):
+    assert await _retry_after_sleep(monkeypatch, _http_date(-60)) == 0
+
+
+async def test_retry_after_is_capped(monkeypatch):
+    assert await _retry_after_sleep(monkeypatch, _http_date(3600)) <= 33.0
+    assert await _retry_after_sleep(monkeypatch, "9999") <= 33.0
+
+
+async def test_unparseable_retry_after_uses_exponential_backoff(monkeypatch):
+    # retry_base_seconds=7 and attempt 0, so the fallback delay is 7 s plus jitter.
+    delay = await _retry_after_sleep(monkeypatch, "soon")
+    assert 7.0 <= delay <= 7.8
 
 
 @pytest.mark.parametrize("data", [[], {}, {"choices": []}, response({"role":"user","content":"oops"}), response({"role":"assistant","content":[{"text":"unsupported"}]}), response({"role":"assistant","tool_calls":[call("run_command",{},"x"),call("run_command",{},"x")]}), response({"role":"assistant","tool_calls":[{"id":"x", "type":"not_function"}]})])

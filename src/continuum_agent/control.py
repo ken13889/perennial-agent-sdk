@@ -4,10 +4,10 @@ Every method here is one short transaction that changes state **and** appends th
 describing the change, so a consumer reading the event log can never observe a state the
 log does not explain (and the reverse). There are two kinds of caller:
 
-* the **runner** (lease holder) â€” fenced by the conversation lease like every other
+* the **runner** (lease holder) — fenced by the conversation lease like every other
   transcript write;
 * an **external actor** (a tool executor delivering a result, an operator resolving an
-  authorization, a scheduler requesting suspension) â€” which holds no lease. These writes
+  authorization, a scheduler requesting suspension) — which holds no lease. These writes
   are compare-and-set on the row they change and lock it first, so two of them cannot
   both win, and none can change a run that a live runner is mid-way through except by
   recording intent the runner applies at its next safe boundary.
@@ -242,7 +242,7 @@ class ControlRepository:
         return await self.store.call(operation, write=False)
 
     async def enter_waiting_tool(self, lease: Lease, run_id: str, execution_key: str) -> JSON:
-        """Release the run into ``waiting_tool`` â€” unless the answer already arrived.
+        """Release the run into ``waiting_tool`` — unless the answer already arrived.
 
         The continuation row is locked first, exactly as ``submit_result`` does, so the
         two serialize: either the result is already stored (the runner just keeps going)

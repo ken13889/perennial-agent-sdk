@@ -2,8 +2,9 @@
 
 An importable asynchronous Python agent runtime with **VS Code-derived foreground
 conversation compaction**, a permanent SQL transcript, and conversation-scoped
-Qdrant BM25/dense retrieval. The application supplies the local model endpoints
-and both execution callbacks. No command is executed by this SDK.
+Qdrant BM25/dense retrieval. The application supplies Chat Completions and
+Embeddings endpoints (local or hosted) and the execution callbacks or registered
+handlers. Commands run through application code; the SDK has no built-in shell runner.
 
 This is an independent Python adaptation of the relevant Copilot agent behavior,
 not the official Copilot SDK or a port of the entire VS Code extension. The
@@ -31,8 +32,13 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
 - Concurrent independent conversations, renewable database leases/fencing,
   request idempotency, interrupted-run recovery, uncertain-side-effect handling,
   bounded retries, and resumable embedding jobs.
-- Optional SQLite for development, tests, Docker Compose, and CI.
-- **Distributed orchestration** for an external scheduler (docs/orchestration.md): durable
+- Optional file-backed SQLite for development and offline tests. The supplied
+  Docker Compose stacks and live integration tests use PostgreSQL.
+- Per-conversation history-search controls: disable retrieval and indexing while
+  keeping foreground compaction and the permanent SQL transcript.
+- Bounded context-overflow recovery with separately learned agent and summary
+  budgets, smaller tool previews, and an explicit pause when no request fits.
+- **Distributed orchestration** for an [external scheduler](docs/orchestration.md): durable
   `suspend` / `resume` / `cancel`; blocking **asynchronous tools** whose executor answers
   later (`ToolPending` -> `waiting_tool` -> `submit_tool_result`), released from any worker;
   `before_tool` / `after_tool` / `on_tool_error` hooks with durable allow / deny / **defer**
@@ -49,11 +55,15 @@ agent loop or adding more model-facing tools.
 
 ## Orchestrating agents from an external scheduler
 
-The SDK does not schedule, route, sandbox or authorize anything itself; it exposes the
-checkpoints a platform needs. Every call below works from any process, because all state is in
-the database.
+The application supplies routing, sandboxing and authorization policy. The SDK
+enforces hook decisions and exposes durable checkpoints for an external scheduler;
+supervised background execution also has an internal scheduler. Workers sharing
+the database must use matching configuration, tool/skill registrations and executors.
+The following calls assume an open `agent` instance:
 
 ```python
+from continuum_agent import ExecutionIdentity, ExternalSignal, ToolResult
+
 result = await agent.run("conv-1", "Build the image.", identity=ExecutionIdentity(
     agent_id="coder-1", sandbox_id="sbx-9"))             # may return waiting_tool, suspended, ...
 
@@ -70,7 +80,8 @@ page = await agent.read_events("conv-1", after=cursor)   # replay with a saved c
 ```
 
 An executor callback returns `ToolPending(external_job_id=...)` to say "accepted, answer later";
-the agent's worker is then released with **nothing running** until the result arrives. See
+the foreground run returns `waiting_tool` and releases its worker while the external
+executor owns the pending operation. Submit its result, then resume the run. See
 [orchestration](docs/orchestration.md), [lifecycle](docs/lifecycle.md),
 [tools and hooks](docs/tools.md), [events and signals](docs/events.md) and the six runnable
 [examples](examples/orchestration/).
@@ -79,15 +90,20 @@ the agent's worker is then released with **nothing running** until the result ar
 
 `continuum_agent.responses` is an ASGI app: `POST /v1/responses`, `GET /v1/responses/{id}`,
 `POST /v1/responses/{id}/cancel`, with `previous_response_id` continuing the same durable
-conversation, `background: true`, mandatory authentication and per-principal isolation. Tools,
-instructions and streaming are not accepted. See [docs/responses-api.md](docs/responses-api.md).
+conversation, `background: true`, mandatory authentication and per-principal isolation.
+Client-supplied tools and streaming are refused; instructions are refused by default
+(an explicit server setting can ignore them). See [docs/responses-api.md](docs/responses-api.md).
 
 ## Requirements
 
-Python 3.12+, PostgreSQL (the supplied container uses 18), Qdrant **1.20.0+**, a
-Chat Completions-compatible local model capable of function tools, and an
-Embeddings-compatible endpoint. The local model server is deliberately not bundled.
+Python 3.12+ (CI tests 3.12 and 3.13), PostgreSQL (the supplied container uses 18)
+or file-backed SQLite, Qdrant **1.20.0+**, a Chat Completions-compatible model
+capable of function tools, and an Embeddings-compatible endpoint. Model servers
+are not bundled with the SDK or its dependency Compose stack.
 The chat and embedding endpoints can be different servers.
+
+Disabling history search skips per-conversation indexing; the default SDK still
+initializes and validates Qdrant at startup.
 
 Qdrant 1.20 is required for **native BM25 scoring on a text payload index**. Earlier
 full-text filtering is not an equivalent BM25 implementation. Startup rejects an
@@ -103,10 +119,14 @@ docker compose up -d postgres qdrant
 docker compose run --build --rm init
 ```
 
-`init` runs the schema migration and initializes/validates the Qdrant collection.
+`init` creates the current SQL schema and initializes/validates the Qdrant collection.
 It does not contact either model endpoint. Services use persistent named volumes
 and bind database ports to localhost. Do not use the development password or
 expose these unauthenticated development services to other machines.
+
+This development build has no database upgrade path. An incompatible schema is
+rejected; recreate the development database and initialize it again. The command
+named `migrate` initializes a fresh database rather than upgrading an old schema.
 
 Install the SDK in your application environment:
 
@@ -116,6 +136,19 @@ python -m pip install '.[postgres]'
 set -a
 . ./.env
 set +a
+python -m continuum_agent.manage check
+```
+
+In PowerShell, use `Copy-Item .env.example .env` for the initial copy. After editing
+the file, load its simple `KEY=value` assignments into the current process before
+running Python:
+
+```powershell
+Get-Content .env | ForEach-Object {
+    if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+        [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+    }
+}
 python -m continuum_agent.manage check
 ```
 
@@ -135,7 +168,7 @@ will not be reachable through `host-gateway`.
 ## Import into your app
 
 ```python
-from continuum_agent import AgentSDK, Event, SDKConfig, ToolContext, ToolResult
+from continuum_agent import AgentSDK, Event, RunResult, SDKConfig, ToolContext, ToolResult
 
 async def run_command(arguments: dict, context: ToolContext) -> ToolResult:
     result = await your_sandbox.run_command(
@@ -157,7 +190,7 @@ async def on_event(event: Event) -> None:
     # Persisted before this optional observer is called. Keep observers lightweight.
     your_logger.info("agent_state", extra={"kind": event.kind, "data": event.data})
 
-async def solve() -> str:
+async def solve() -> RunResult:
     async with AgentSDK(
         SDKConfig.from_env(),
         run_command=run_command,
@@ -168,7 +201,8 @@ async def solve() -> str:
             "project-42", "Inspect the project and fix the failing tests.",
             request_id="stable-request-id-from-your-app",
         )
-        return result.content
+        # Inspect status: a durable run may pause or wait for external work.
+        return result
 ```
 
 `your_sandbox`, `your_skill_executor`, and `your_logger` are existing application
@@ -185,6 +219,28 @@ separate success/failure callbacks for future billing or application triggers.
 They receive correlation IDs, request snapshots, timing, and response usage/errors,
 including for summarization and context-recovery retries. See
 [generation hooks](docs/api.md#generation-hooks) for the API and delivery semantics.
+
+Chat generation does not retry transport failures (timeouts, dropped connections): the
+server may have finished the completion, so a retry could generate and bill it twice.
+HTTP 408/425/429/5xx responses still retry with backoff, and embeddings retain transport
+retries. Re-enable them for a generation endpoint with
+`EndpointConfig(retry_ambiguous_transport=True)`; see
+[operations](docs/operations.md#failure-behavior).
+
+### Optional history search
+
+```python
+result = await agent.run("batch-job-42", "Inspect this project.", history_search=False)
+# Change the persisted setting explicitly for subsequent work:
+await agent.reconfigure_history_search("batch-job-42", True)
+```
+
+With history search disabled, the conversation has no `search_history` or
+`read_history` tools, and compaction skips chunking, BM25 writes and embedding jobs.
+SQL messages and summaries are retained. Set `MEMORY_HISTORY_SEARCH=false` to
+change the default for new conversations. Existing indexed chunks are not deleted
+when disabling search, and enabling it does not backfill previously skipped history.
+See [per-conversation history search](docs/api.md#per-conversation-history-search).
 
 ### Recovery and status
 
@@ -223,9 +279,13 @@ with `count(messages, tools=None) -> int` can also be supplied.
 `context_window`, generation and summary output reserves, the safety margin,
 compaction ratio, and tool-preview size are explicit `AgentConfig` fields.
 Compaction triggers at 75% of the remaining input budget by default. An
-oversized current request/retained round is not silently discarded; the run fails
-resumably with `ContextBudgetExceeded`. Raise the configured model window or
-reduce tool preview size appropriately.
+oversized current request/retained round is not silently discarded. On overflow,
+the SDK attempts bounded compaction, summary refinement and preview reduction,
+tracking agent and summary capacity separately for the endpoint profile. If no
+projection fits, the run returns `paused` with reason `context_configuration_required`.
+Inspect its context diagnostics and adjust the model window, instructions or preview
+size before resuming. Repeated empty or truncated generations also pause with
+`model_stalled` or `output_budget_exhausted`. See [context overflow recovery](docs/api.md#context-overflow-recovery).
 
 Local endpoint `reasoning_content` or string `reasoning` fields are persisted and
 indexed separately. They are treated as historical hypotheses, not facts.
@@ -252,8 +312,11 @@ does not prevent lexical history retrieval.
 ## Tests
 
 ```sh
-python -m pip install -e '.[test]'
-python -m pytest -q -m 'not integration' --cov=continuum_agent
+python -m pip install -e '.[test,dev]'
+python -m pytest -q -m 'not integration' --cov=continuum_agent --cov-fail-under=85
+python -m ruff check src tests examples
+python -m mypy src/continuum_agent
+python -m compileall -q src examples
 # the Responses tests use the official `openai` client and a live `uvicorn` (both in the test extra)
 
 # Separate ephemeral PostgreSQL/Qdrant containers; mandatory live integration tests.
@@ -261,11 +324,28 @@ docker compose -f compose.test.yaml up --build --abort-on-container-exit --exit-
 docker compose -f compose.test.yaml down --volumes --remove-orphans
 ```
 
-See [docs/status.md](docs/status.md) for the current verification pointer and the
-scope of historical reports. There is no `TEST_REPORT.md` in this checkout. HTTP mock
+These commands match the offline checks in [CI](.github/workflows/tests.yml).
+CI also validates an installed wheel outside the checkout and runs the Compose
+integration stack. See [docs/status.md](docs/status.md) for verification workflows and the
+scope of historical reports. HTTP mock
 tests are not evidence of a running Qdrant or inference server. The live integration
 suite uses real PostgreSQL/Qdrant but a deterministic test embedder, so it does not
 measure learned semantic quality.
+
+## Release tooling and local labs
+
+`python scripts/build_release.py` builds a wheel in `dist/` and writes
+`RELEASE_MANIFEST.json` with the artifact hash and source identity. It requires a
+clean working tree unless `--allow-dirty` is supplied. See
+[release evidence](docs/status.md#verified-in-this-checkout) and
+[the installed-wheel smoke check](scripts/wheel_smoke.py).
+
+[local-test-lab/](local-test-lab/README.md) is a separate disposable coding and
+compaction test environment with a dashboard, model gateway and workspace. Its
+launcher supports local or hosted chat endpoints. [lab/](lab/README.md) contains
+machine-specific model benchmarks, image tooling and schema experiments. These
+directories and the root MiniCPM launcher are outside the installed SDK and its
+supported release interface.
 
 ## Documentation and layout
 

@@ -74,7 +74,7 @@ and therefore do not fire hooks again. Embeddings, tool execution, and standalon
   endpoint/model; actual provider identity, when supplied, is in `completion.raw`;
 - full rendered `messages`, tool schemas, `max_output_tokens`, the token counter's
   `estimated_input_tokens`, and `provider_options` (configured extra request body,
-  timeout, and transport retry limit);
+  timeout, transport retry limit, and whether ambiguous transport failures are retried);
 - `metadata`: a detached copy of `GenerationHooks.metadata`, merged with metadata
   returned by the pre-hook (returned keys win).
 
@@ -116,7 +116,8 @@ continue externally; cancellation does not prove its side effects stopped.
 
 These hooks are **not a durable, exactly-once billing outbox**. Process loss can
 interrupt delivery, and provider adapters may internally retry multiple HTTP
-requests within one invocation. Those internal transport attempts are not separate
+requests within one invocation (HTTP-status retries for chat; transport-failure
+retries only if `EndpointConfig(retry_ambiguous_transport=True)`). Those internal attempts are not separate
 hook events. Use `generation_id` to deduplicate your durable reservation/event sink,
 retain provider response IDs and actual usage, and reconcile unknown outcomes with
 your provider. Token estimates and output limits are reservation inputs, never
@@ -197,7 +198,7 @@ forever, and the reason names the cause:
 
 | Pause reason | Cause | What the host should do |
 | --- | --- | --- |
-| `model_stalled` | `max_stalled_responses` consecutive empty `stop` responses | inspect the endpoint; a hosted glitch usually clears on retry |
+| `model_stalled` | `max_stalled_responses` consecutive unusable responses; the `model_stalled` event's `cause` names which: `empty` (an empty `stop`, or `tool_calls` with no calls), `truncated`, `unsupported_finish_reason` (e.g. `content_filter`; the event also carries `finish_reason`), or `tool_round_over_limit` (more than `max_tool_calls_per_response` calls) | inspect the endpoint; a hosted glitch usually clears on retry, a content filter needs a different prompt |
 | `output_budget_exhausted` | `max_truncated_responses` consecutive `length` finishes that reported spending the whole output budget with no content and no tool calls | raise `max_output_tokens` (or lower the model's reasoning effort); retrying the same budget cannot succeed |
 | `context_configuration_required` | no projection fits even after compaction, preview reduction and summary refinement | raise the window, shorten the system prompt, or reduce `max_tool_context_chars`; the event names the limiting component |
 

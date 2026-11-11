@@ -741,7 +741,7 @@ async def test_notifications_mode_does_not_count_as_retrieval(config):
         # The payload was never delivered, so the job is still unretrieved.
         job = await sdk.get_job("c", job_id)
         assert job["retrieved"] is False
-        # PLAN §6.2: the message and its links commit together, so this read cannot
+        # The message and its links commit together, so this read cannot
         # observe the notice without the delivery row that accounts for it.
         deliveries = await sdk.store.recorded_deliveries("c", job_id)
         assert any(row["kind"] == "notice" and row["retrieved_at"] is None

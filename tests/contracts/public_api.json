@@ -228,6 +228,7 @@
     "extra_body": "dict[str, typing.Any]",
     "model": "<class 'str'>",
     "retries": "<class 'int'>",
+    "retry_ambiguous_transport": "<class 'bool'>",
     "retry_base_seconds": "<class 'float'>",
     "revision": "<class 'str'>",
     "timeout_seconds": "<class 'float'>"
@@ -241,6 +242,7 @@
     "extra_body": "dict[str, typing.Any]",
     "model": "<class 'str'>",
     "retries": "<class 'int'>",
+    "retry_ambiguous_transport": "<class 'bool'>",
     "retry_base_seconds": "<class 'float'>",
     "timeout_seconds": "<class 'float'>"
    },

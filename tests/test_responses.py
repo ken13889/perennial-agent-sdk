@@ -400,6 +400,53 @@ async def test_a_waiting_run_is_in_progress_and_completes_when_resumed_elsewhere
         assert done.status == "completed" and done.output_text == "build is finished"
 
 
+async def _force_run_state(sdk, run_id, status, reason):
+    from continuum_agent import schema as s
+    await sdk.store.call(lambda conn: conn.execute(
+        s.runs.update().where(s.runs.c.id == run_id).values(status=status, reason=reason)))
+
+
+async def test_a_run_paused_for_the_host_is_in_progress_with_its_reason(config):
+    """A pause the SDK will not resolve is visible, and clears when the run finishes."""
+    async def instant(arguments, context):
+        return ToolResult("ok")
+
+    limited = config.model_copy(update={
+        "agent": config.agent.model_copy(update={"max_steps": 1})})
+    model = ScriptedModel([tool_completion("run_command", {"command": "x"}, "a")])
+    async with serving(limited, model, run_command=instant) as (sdk, _, client_for, _):
+        client = client_for()
+        made = await client.responses.create(model="continuum-local", input="loop", background=True)
+        row = await sdk.store.responses.get(made.id)
+        run_id = row["run_id"]
+        for _ in range(500):
+            run = await sdk.store.get_run(run_id) if run_id else None
+            if run and run["status"] == "paused":
+                break
+            await asyncio.sleep(0.02)
+            run_id = (await sdk.store.responses.get(made.id))["run_id"]
+        assert run["status"] == "paused" and run["reason"] == "step_limit"
+        paused = await client.responses.retrieve(made.id)
+        assert paused.status == "in_progress"
+        assert paused.incomplete_details is not None
+        assert paused.incomplete_details.reason == "step_limit"
+        # The reason is derived, never stored: the table gained no terminal state.
+        assert (await sdk.store.responses.get(made.id))["status"] == "in_progress"
+
+        # The same read reflects a different pause, then recovers once the run is done.
+        await _force_run_state(sdk, run_id, "paused", "context_configuration_required")
+        again = await client.responses.retrieve(made.id)
+        assert again.incomplete_details.reason == "context_configuration_required"
+        await _force_run_state(sdk, run_id, "needs_recovery", None)
+        assert (await client.responses.retrieve(made.id)).incomplete_details.reason == "needs_recovery"
+        await _force_run_state(sdk, run_id, "paused", "awaiting_background_jobs")
+        waiting = await client.responses.retrieve(made.id)
+        assert waiting.status == "in_progress" and waiting.incomplete_details is None
+        await _force_run_state(sdk, run_id, "completed", None)
+        done = await client.responses.retrieve(made.id)
+        assert done.status == "completed" and done.incomplete_details is None
+
+
 async def test_a_failed_run_is_a_terminal_failed_response(config):
     from continuum_agent import ProviderError
     async with serving(config, ScriptedModel([ProviderError("down")])) as (_, _, client_for, _):

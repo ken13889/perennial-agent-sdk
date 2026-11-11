@@ -35,7 +35,7 @@ from uuid import uuid4
 
 from .errors import AgentError, ConversationBusy, PendingRun
 from .responses_store import TERMINAL_RESPONSE_STATES
-from .sdk import AgentSDK
+from .sdk import RESUMABLE_WAIT_REASONS, AgentSDK
 from .types import JSON, ExecutionIdentity, json_text
 
 logger = logging.getLogger("continuum_agent")
@@ -470,7 +470,13 @@ class ResponsesService:
             return updated or await self._row(row["id"])
         if row["status"] == "queued" and status not in {"queued"}:
             await self.sdk.store.responses.update(row["id"], status="in_progress")
-            return await self._row(row["id"])
+            row = await self._row(row["id"])
+        # Derived on every read and never stored: the run is host-resumable, so the
+        # response must stay non-terminal and report the pause only while it lasts.
+        if status in {"paused", "needs_recovery", "failed"}:
+            reason = run.get("reason") or status
+            if not (status == "paused" and reason in RESUMABLE_WAIT_REASONS):
+                return {**row, "_paused_reason": reason}
         return row
 
     async def _output(self, row: JSON, run: JSON) -> list[JSON]:
@@ -530,7 +536,12 @@ class ResponsesService:
             "id": row["id"], "object": "response", "created_at": int(row["created_at"]),
             "status": row["status"], "background": bool(row["background"]),
             "completed_at": int(row["completed_at"]) if row["completed_at"] else None,
-            "error": row["error"], "incomplete_details": None, "instructions": None,
+            "error": row["error"],
+            # Deliberate extension: while a run is paused for host action the response
+            # stays in_progress and names why, so a client can tell it from progress.
+            "incomplete_details": ({"reason": row["_paused_reason"]}
+                                   if row.get("_paused_reason") else None),
+            "instructions": None,
             "max_output_tokens": None, "max_tool_calls": None,
             "metadata": dict(row["metadata"] or {}), "model": row["model"],
             "output": row["output"] if completed and row["output"] else [],

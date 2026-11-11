@@ -61,8 +61,20 @@ sparse-embedding model.
 
 ## Failure behavior
 
-Model transport/429/selected 5xx errors retry with bounded exponential backoff.
-Authentication and invalid protocol responses do not retry. Model context-overflow
+Model 408/425/429/5xx responses retry with bounded exponential backoff; `Retry-After`
+is honoured in either delta-seconds or HTTP-date form, capped at 30 s. Authentication
+and invalid protocol responses do not retry.
+
+Transport-level failures (timeout, dropped connection) are **not** retried for chat
+generation by default. The server may have finished the completion before the connection
+failed, so a retry can bill a second full generation for work already done, and only the
+surviving attempt appears in usage records. The call fails with a `ProviderError` whose
+message says the request may have been processed; `resume()` after checking the endpoint.
+An HTTP-status rejection is different — the server answered without a completion — so it
+stays retryable. To opt a generation endpoint back in, set
+`EndpointConfig(retry_ambiguous_transport=True)`. Embeddings are idempotent and cheap, so
+`EmbeddingConfig` retries transport failures by default.
+ Model context-overflow
 errors can trigger a foreground compaction when a safe boundary is available.
 There is no infinite silent discard/retry loop. Inspect the stored run and resume
 after correcting an operational issue.
@@ -91,6 +103,13 @@ Do not shorten the TTL below realistic event-loop/DB stall tolerances. Keep
 observers and callbacks nonblocking; blocking synchronous application code can
 prevent lease renewal. Fencing protects durable state, but cannot undo an
 external action already sent to another service.
+
+## Event followers
+
+`AgentSDK.events(..., follow=True)` polls SQL every 250 ms per follower
+(`EventBus.watch`), so many concurrent followers translate directly into database read
+load. External consumers at scale should poll `read_events` pages on their own cadence
+and keep a cursor, instead of holding many live watchers.
 
 ## Supervised job operations
 

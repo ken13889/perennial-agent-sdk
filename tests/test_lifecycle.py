@@ -7,7 +7,7 @@ from pydantic import ValidationError
 
 from continuum_agent import AgentSDK
 from continuum_agent.config import AgentConfig, EndpointConfig, MemoryConfig, SDKConfig
-from continuum_agent.errors import ConversationBusy, LeaseLost, ProtocolError
+from continuum_agent.errors import ConversationBusy, LeaseLost
 from continuum_agent.events import EventBus
 from continuum_agent.leases import run_leased
 from continuum_agent.tools import TOOL_SCHEMAS, parse_arguments
@@ -171,10 +171,10 @@ def test_configuration_and_env(monkeypatch):
 
 
 async def test_invalid_model_finish_reason_and_usage_not_logged(config):
-    model=ScriptedModel([Completion("text",finish_reason="tool_calls")])
+    # A `tool_calls` finish with no calls is an empty response, not a failed run.
+    model=ScriptedModel([Completion("text",finish_reason="tool_calls"),Completion("recovered")])
     async with AgentSDK(config,model=model,embedder=FakeEmbedder(),index=FakeIndex(),token_counter=TestCounter()) as sdk:
-        with pytest.raises(ProtocolError):
-            await sdk.run("bad","request")
+        assert (await sdk.run("bad","request")).status=="completed"
     model=ScriptedModel([Completion("ok",usage={"total_tokens":10,"private":"NEVER LOG ME"})])
     async with AgentSDK(config,model=model,embedder=FakeEmbedder(),index=FakeIndex(),token_counter=TestCounter()) as sdk:
         await sdk.run("good","request")

@@ -6,6 +6,8 @@ import math
 import random
 import re
 from collections.abc import Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -88,6 +90,25 @@ def provider_error_from_body(status_code: int, body: object) -> ProviderError | 
     return None
 
 
+def _retry_after_seconds(header: str) -> float | None:
+    """Parse ``Retry-After`` (delta-seconds or HTTP-date), capped at 30 s.
+
+    An unparseable value returns ``None`` so the caller falls back to its own backoff
+    instead of trusting a header it cannot interpret.
+    """
+    try:
+        return min(30.0, max(0.0, float(header)))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(header)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)
+    return min(30.0, max(0.0, (when - datetime.now(UTC)).total_seconds()))
+
+
 class OpenAICompatible:
     """Small asynchronous Chat Completions / Embeddings adapter; no hosted service dependency."""
 
@@ -135,11 +156,7 @@ class OpenAICompatible:
                         raise normalised
                     if response.status_code not in {408, 425, 429, 500, 502, 503, 504}:
                         raise ProviderError("Model endpoint rejected request", status_code=response.status_code)
-                    header = response.headers.get("Retry-After", "")
-                    try:
-                        retry_after = min(30.0, max(0.0, float(header)))
-                    except ValueError:
-                        pass
+                    retry_after = _retry_after_seconds(response.headers.get("Retry-After", ""))
                     if attempt == self.config.retries:
                         raise ProviderError("Model endpoint transient failures exhausted retries", status_code=response.status_code)
                 else:
@@ -151,6 +168,12 @@ class OpenAICompatible:
                         raise ProtocolError("Model response must be a JSON object")
                     return result
             except (httpx.TimeoutException, httpx.TransportError) as exc:
+                if not self.config.retry_ambiguous_transport:
+                    # The server may have finished generating before the connection
+                    # failed; a retry could bill and record a second full completion.
+                    raise ProviderError(
+                        "Model endpoint transport failure; the request may have been processed"
+                    ) from exc
                 if attempt == self.config.retries:
                     raise ProviderError("Model endpoint transport retries exhausted") from exc
             delay = retry_after if retry_after is not None else self.config.retry_base_seconds * 2**attempt
@@ -199,8 +222,11 @@ class OpenAICompatible:
                 ids.add(call["id"])
                 if not isinstance(call["function"]["name"], str) or not isinstance(call["function"]["arguments"], str):
                     raise ValueError("tool call fields")
+            finish_reason = choice.get("finish_reason") or "stop"
+            if not isinstance(finish_reason, str):
+                raise ValueError("finish_reason")
             # Preserve the complete provider response, including any extra reasoning fields.
-            return Completion(content, reasoning, tool_calls, choice.get("finish_reason") or "stop", data.get("usage") or {}, data)
+            return Completion(content, reasoning, tool_calls, finish_reason, data.get("usage") or {}, data)
         except (KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
             raise ProtocolError("Malformed Chat Completions response") from exc
 

@@ -332,18 +332,17 @@ async def test_history_failure_is_a_tool_error_not_external_recovery(config, mon
         assert (await sdk.status("c"))["status"] == "completed"
 
 
-@pytest.mark.parametrize("response", [Completion("",finish_reason="content_filter")])
-async def test_invalid_model_response_rejected(config,response):
-    """An unsupported finish reason is a protocol violation, not a transient glitch.
+async def test_unsupported_finish_reason_pauses_instead_of_failing(config):
+    """A model-authored response never fails the run; a persistent streak pauses it.
 
-    An empty `stop` is different: hosted endpoints do that transiently, so it is
-    bounded-retried (see tests/test_async_hardening.py) instead of failing the run.
+    Recovery and the exact causes are covered in tests/test_unusable_responses.py.
     """
-    from continuum_agent import ProtocolError
-    async with sdk_for(config,ScriptedModel([response])) as sdk:
-        with pytest.raises(ProtocolError):
-            await sdk.run("c","work")
-        assert (await sdk.status("c"))["status"] == "failed"
+    stalled = config.agent.max_stalled_responses
+    model = ScriptedModel([Completion("",finish_reason="content_filter") for _ in range(stalled)])
+    async with sdk_for(config,model) as sdk:
+        result = await sdk.run("c","work")
+        assert result.status == "paused" and result.reason == "model_stalled"
+        assert (await sdk.status("c"))["status"] != "failed"
 
 
 async def test_callback_timeout_becomes_uncertain(config):

@@ -247,7 +247,7 @@ class Compactor:
                 "specific tests that fail rather than summarizing them."
             )
         if self.preserve_jobs:
-            # PLAN §10: a summary is the durable record. Losing a job id or claiming a
+            # A summary is the durable record. Losing a job id or claiming a
             # result it does not have forces the model to guess, and a guess about
             # whether work finished is the exact failure mode supervised execution
             # exists to prevent.

@@ -41,6 +41,11 @@ class EndpointConfig(FrozenConfig):
     retries: int = Field(default=3, ge=0, le=10)
     retry_base_seconds: float = Field(default=0.25, ge=0)
     extra_body: dict[str, Any] = Field(default_factory=dict)
+    # A transport failure (timeout, dropped connection) leaves the server's processing
+    # state unknown. Retrying such a request on a generation endpoint can bill a second
+    # full completion for work the first request may have finished, so the chat default
+    # refuses it. Embeddings are idempotent and cheap, so their subclass default is True.
+    retry_ambiguous_transport: bool = False
 
     @model_validator(mode="after")
     def validate_endpoint(self) -> EndpointConfig:
@@ -58,6 +63,7 @@ class EmbeddingConfig(EndpointConfig):
     dimensions: int = Field(default=768, gt=0)
     revision: str = "1"
     timeout_seconds: float = Field(default=45, gt=0)
+    retry_ambiguous_transport: bool = True
 
     @property
     def vector_name(self) -> str:
