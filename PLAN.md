@@ -1,714 +1,1425 @@
-Current implementation note: schema v7 permits immutable summary refinements at the same
-boundary. Context recovery retains learned previews across successes/restarts and retries
-only when the total input/output request shrinks. See docs/operations.md for migration.
+# Implementation Task: Extend Continuum Agent SDK for Distributed Agent Orchestration
 
-# Implementation plan: supervised tool and skill execution
+## 1. Project objective
 
-Status: implemented, opt-in (`SDKConfig.async_tools.enabled=False` by default).
-Schema version: **6**. Updated: 2026-11-07.
+You are working on **Continuum Agent SDK**, an asynchronous Python agent runtime with durable PostgreSQL conversations, automatic context compaction, Qdrant-based historical retrieval, supervised tool execution, and crash recovery.
 
-The second-audit remediation adds durable consuming-request coverage, permanent
-result archives anchored in the execution journal, fenced SQL lifecycle operations,
-transactional admission, bounded cancellation/shutdown, and fair maintenance.
-See `FIX_REPORT.md` for the finding-by-finding implementation and verification.
-The historical `plan_fix.md` and `plan_fix2.md` describe the earlier revisions.
+We are building a separate **Local Agentic Coding Platform** that will use this SDK as its agent execution engine.
 
-v5 adds the per-conversation `history_search` flag: a conversation can skip chunking,
-BM25 and embedding work entirely and is then never offered `search_history` /
-`read_history`. The migration backfills `TRUE`, so existing conversations keep the
-behaviour they had. All steps are additive and re-runnable; run
-`python -m continuum_agent.manage migrate` before deploying.
+The platform's infrastructure will eventually include:
 
-v6 adds `context_checkpoints`: the effective request capacity a conversation learned
-from real endpoint rejections, per endpoint profile and request kind, with the estimate,
-the reserved output, the summary identity and boundary, and the provider usage behind
-the last decision. It is purely additive (a new table, no backfill) and stores no prompt
-text. See `docs/architecture.md` ("Context recovery") and `docs/api.md` ("Context overflow
-recovery"); the finding-by-finding remediation is `plan_fix3.md`.
+- OpenSandbox with Kata Containers and Firecracker.
+- Kubernetes (K3s) and Docker-based workloads.
+- A local Forgejo Git server.
+- Independent sandboxes containing code-server and development tools.
+- A shared project infrastructure with databases, APIs, and other services.
+- Centralized agent scheduling and execution.
+- A platform-wide event and trigger engine.
+- REST and MCP interfaces for human and AI-driven operations.
+- A local OpenAI-compatible Responses endpoint.
 
-Before deploying v4, stop older workers and run `python -m continuum_agent.manage migrate`.
-The v3-to-v4 migration conservatively invalidates legacy retrieval/archival eligibility
-because v3 acknowledgements were not bound to successful consuming requests. Outputs
-already lost by an earlier purge cannot be reconstructed by this migration.
+Your task is to extend Continuum so it can integrate cleanly into this architecture.
 
-## 1. Objective and agreed behavior
+**Important:** You are modifying the SDK, not building the orchestration platform.
 
-Extend `AgentSDK` with one supervised execution lifecycle for application tools
-and executable skills. Preserve the existing PostgreSQL transcript, run leases,
-recovery rules, compaction, and Qdrant history retrieval.
+The SDK must remain independently usable by other Python applications.
 
-The agent chooses an execution mode in each eligible tool call:
+The primary design goal is:
 
-| Mode | Behavior |
-| --- | --- |
-| `foreground` | Default when omitted. Wait for the result until the internal foreground wait threshold; if still running, return a background job handle and continue the same execution. |
-| `background` | Return a job handle after durable registration, without waiting for the handler to finish. |
+> Any external orchestration system should be able to start an agent, suspend it, observe its activity, deliver external events, resolve pending tools, and resume its execution without losing state or duplicating side effects.
 
-`foreground_yield_after_seconds` defaults to **30 seconds** and is editable by
-the application through SDK configuration. It is not a model-facing argument.
-There is no third model-facing `auto` mode. The threshold limits foreground
-waiting, not execution lifetime, and crossing it must not cancel or restart work.
+### Fundamental architectural boundary
 
-The SDK must also:
+**Continuum owns:**
 
-- Register background executions in a conversation-scoped, queryable job list.
-- Deliver results and resume eligible agent runs without relying on model polling.
-- Allow the agent to wait on an existing job when it blocks further work.
-- Support progress, cooperative cancellation, backend termination where supported,
-  and explicit recovery when an external outcome is unknown.
-- Remove completed, retrieved jobs from the operational list through a cleanup
-  tool and automatic retention, while preserving permanent transcript history.
+- Agent reasoning and autonomous tool loops.
+- Conversation lifecycle.
+- Durable conversation and execution state.
+- Model invocation.
+- Context compaction and history retrieval.
+- Tool call lifecycle.
+- Pre/post/error hooks.
+- Execution suspension and continuation.
+- Conversation event persistence.
+- Idempotency and recovery.
+- A reusable Responses API adapter.
 
-The async tool lab is a behavioral reference, not an implementation contract.
-Port generic orchestration ideas; exclude its procurement domain, dashboard, and
-artifact writer. The invariants below take precedence over lab parity.
+**The external orchestration platform owns:**
 
-## 2. Scope and compatibility
+- Scheduling agents.
+- Deciding which external events trigger which agents.
+- Docker and sandbox lifecycle.
+- Git events and repository management.
+- Multi-agent workflows.
+- Agent profile and skill distribution.
+- Network policy enforcement.
+- Tool implementations and their actual execution.
+- Cross-agent dependencies and global permissions.
+- Dashboard, deployment, and infrastructure management.
 
-### Included in the first release
+Continuum must never depend directly on Forgejo, Docker, Kubernetes, OpenSandbox, or a particular MCP implementation.
 
-- An opt-in tool registry and per-skill execution capability registry.
-- Agent-selected foreground/background execution and automatic foreground handoff.
-- In-process supervision with durable execution records and fenced ownership.
-- Durable completion events, retryable conversation wakeups, and reconciliation.
-- List/get/wait/cancel/cleanup tools and corresponding host APIs.
-- Atomic delivery acknowledgement, retention, migration, and operational tooling.
-- An adapter contract for application-owned subprocesses and remote operations.
+Use interfaces and dependency injection.
 
-### Deferred
+---
 
-- A packaged distributed worker service and deployment topology.
-- Streaming model tokens or interruption of an in-flight model request.
-- A hosted execution environment or security sandbox.
-- Immediate Qdrant indexing outside the existing compaction archive path.
+## 2. First inspect the existing codebase
 
-An in-process execution is not restartable merely because its record is durable.
-After process loss, reconnect through a supported backend or mark the outcome
-`uncertain`; never silently rerun an arbitrary side effect.
+Before making modifications:
 
-When the feature is disabled, preserve the existing four tool schemas and callback
-behavior. Enabling it explicitly changes eligible execution schemas and adds job
-tools. `TOOL_SCHEMAS` remains the legacy constant; `sdk.tool_schemas` exposes the
-effective registry used consistently for inference and token accounting.
+1. Read the current README and architecture documentation.
+2. Inspect `AgentSDK`, `SDKConfig`, `ToolContext`, `ToolResult`, and `Event`.
+3. Inspect the existing generation hooks.
+4. Inspect supervised foreground/background tool execution.
+5. Inspect job persistence, execution journals, leases, fencing, recovery, and idempotency.
+6. Inspect `run()`, `resume()`, `status()`, `events()`, and `resolve_tool()`.
+7. Inspect database migrations and test coverage.
+8. Identify existing interfaces that can be extended rather than duplicated.
 
-## 3. SDK invariants
+Create a brief implementation inventory identifying:
 
-1. Every model tool call receives exactly one `role="tool"` response. That response
-   is either its final result or a job envelope. Later completion never reuses the
-   originating `tool_call_id`.
-2. Only the current conversation run lease holder appends transcript messages.
-   Job workers update their fenced execution records and durable events, not the
-   transcript or conversation run status.
-3. Preserve `Store.finish_tool()` ordering. Do not inject a completion event in
-   the middle of an assistant tool-call round with outstanding tool responses.
-4. Register execution before dispatch. Once a background envelope is committed,
-   recovery must not invoke the originating callback again as a new execution.
-5. Job execution state, result delivery state, and archival state are independent.
-6. Completion, cancellation, recovery, and cleanup use transactional conditional
-   updates. Stale workers cannot overwrite a newer attempt or host resolution.
-7. External side effects have no general exactly-once guarantee. Preserve a stable
-   idempotency key; retries require an explicit idempotency/reconciliation policy.
-8. All job operations enforce conversation scope and application authorization.
-   A job ID alone is not an access capability.
+- Already implemented requirements.
+- Requirements requiring extensions.
+- Truly new components.
+- Existing public APIs that must be preserved.
 
-## 4. Public contracts
+Do not rewrite working components unnecessarily.
 
-All APIs in this section are proposed additions, not existing functionality.
+Preserve the SDK's existing context compaction, PostgreSQL transcript, BM25/dense retrieval, embedding workers, and recovery behavior.
 
-### 4.1 Tool and skill registration
+---
 
-```python
-ToolSpec(
-    name="fetch_report",
-    description="Fetch and prepare a report.",
-    arguments=ReportArgs,
-    handler=fetch_report,
-    background_supported=True,
-    execution_timeout_seconds=3600,
-)
+# 3. Durable agent lifecycle management
 
-SkillSpec(
-    name="research",
-    handler=research,
-    background_supported=True,
-)
-```
+Extend the SDK to support external scheduling and event-driven execution.
 
-`background_supported=True` is the application/skill author's async capability
-flag. It means the execution can safely outlive the foreground wait and supplies
-the required supervisor/backend contract. It does not choose the invocation mode.
-The agent chooses that mode, with `foreground` as the universal default.
+### Required capabilities
 
-- `ToolSpec.arguments` accepts a Pydantic model or raw JSON Schema. Raw schemas
-  require an explicit standards-compliant validator dependency, not a best-effort
-  structural check. Reject invalid registrations before accepting runs.
-- Existing `run_command=` and `execute_skill=` callbacks remain supported.
-- Skill capability resolution uses a host-registered `SkillSpec`, a validated
-  manifest, or a host resolver. Do not import code or infer permissions from
-  arbitrary `SKILL.md` prose.
-- Instructions-only skills do not independently run in the background. They need
-  an executable handler or an application-owned child-agent/backend run.
-- For `execute_skill`, validate the named skill's capability before dispatch.
-  A skill marked foreground-only rejects `background` with a normal validation
-  response and retains its bounded legacy execution path.
-- Foreground-only integrations cannot promise automatic handoff; documentation
-  must identify that exception. Registered background-capable external handlers
-  receive the 30-second behavior by default when the feature is enabled.
+An external application must be able to:
 
-### 4.2 Model-facing invocation
+- Create a conversation.
+- Start an agent run.
+- Inspect the current state.
+- Request cooperative suspension.
+- Resume a suspended run.
+- Cancel a run.
+- Add an external signal.
+- Determine whether a conversation has pending work.
+- Resume an agent after a process or machine restart.
+- Identify runs awaiting external tools or authorization.
+- Retrieve completed execution results.
 
-Add the optional reserved argument `execution_mode` to eligible tool schemas:
+### Proposed states
 
-```json
-{
-  "skill": "research",
-  "arguments": {"topic": "battery supply chains"},
-  "execution_mode": "background"
-}
-```
+Separate conversation state, run state, and individual tool execution state.
 
-Schema: `enum: ["foreground", "background"]`, default `foreground`. Some model
-providers may require all schema fields to be supplied; document that compatibility
-mapping while retaining the runtime default for omitted values.
-
-The SDK extracts orchestration arguments before validating/passing the business
-payload to existing handlers. Reject conflicting custom argument names at
-registration. For `execute_skill`, preserve its existing nested `arguments` shape.
-History and job-management tools do not receive `execution_mode` and cannot
-recursively background themselves. Handler `async def` syntax does not determine
-foreground/background behavior.
-
-Example handoff envelope, persisted as the original call's only tool response:
-
-```json
-{
-  "job_id": "<uuid>",
-  "state": "running",
-  "execution_mode": "foreground",
-  "background_reason": "foreground_wait_exceeded",
-  "elapsed_seconds": 30.01,
-  "progress": {"message": "Preparing report", "fraction": 0.6},
-  "message": "Execution continues. Continue independent work or wait on this job."
-}
-```
-
-Use `background_reason="requested"` for explicit background calls. Report the
-actual state, including `queued`, rather than claiming work has started. Progress
-is nullable and timestamped; elapsed time is not evidence of meaningful progress.
-Avoid repeating full arguments or secrets in envelopes and events.
-
-### 4.3 Execution context and wrapper
-
-Extend `ToolContext` additively with an execution controller (default `None` for
-legacy callers). The controller provides these methods:
-
-```python
-async def research(arguments, context):
-    execution = context.execution
-    await execution.report_progress(message="Collecting sources", fraction=0.2)
-    execution.raise_if_cancelled()
-    return await produce_report(arguments)
-```
-
-Controller contract:
-
-- Stable `job_id`, existing `idempotency_key`, attempt generation, deadline,
-  and cancellation-request visibility.
-- Async `report_progress(...)` with bounded payload, throttling, and monotonic
-  revision numbers; synchronous `raise_if_cancelled()` using local token state.
-- Access to the application adapter's declared cancellation/reconnection
-  capabilities. Never expose mutable database internals or completion credentials
-  to model-generated arguments.
-
-The SDK wrapper registers, dispatches, supervises, normalizes `ToolResult`, and
-persists completion. A normal handler returns once; it does not also call
-`complete()` or send its own orchestration signal.
-
-For remote operations, define a separate `ExecutionAdapter` protocol with
-`start`, `status`, `cancel`, and optional `reconnect`. Store the remote operation
-ID and adapter/version identity. An optional authenticated completion ingress
-calls a fenced SDK host API with job ID, attempt, event ID, and outcome. It must
-validate scope, reject stale attempts, and deduplicate callbacks. Transport and
-credentials are application-owned; a public webhook server is not part of v1.
-
-Blocking Python work must not run on the event-loop thread. Thread execution
-supports cooperative cancellation only; applications needing hard termination
-must supply a subprocess or other terminable backend. A subprocess adapter must
-own and reap its process tree using platform-appropriate facilities.
-
-## 5. Execution and foreground handoff
-
-### 5.1 Lifecycle
+A run should support logical states equivalent to:
 
 ```text
-queued -> running -> completed | failed | cancelled | uncertain
-queued -> cancelled
-running -> awaiting_external -> running
-awaiting_external -> completed | failed | cancelled | uncertain
-uncertain -> host/backend reconciliation -> completed | failed | cancelled
-uncertain -> explicit authorized retry -> queued (new fenced attempt)
+queued
+running
+waiting_tool
+waiting_authorization
+suspended
+needs_recovery
+completed
+failed
+cancelled
 ```
 
-`cancel_requested_at` is orthogonal to execution state until termination is
-confirmed. `uncertain` requires attention and is not cleanup-eligible. Store
-append-only resolution/attempt events rather than erasing the uncertain outcome.
+You may adapt the internal naming to fit the existing state machine.
 
-### 5.2 Registration and dispatch ordering
+Do not conflate these states:
 
-For each eligible external invocation:
+- `waiting_tool`: An external executor accepted a job, but the result is not available.
+- `waiting_authorization`: A tool is deliberately blocked pending a policy decision.
+- `needs_recovery`: An external side effect might already have occurred, and its outcome is uncertain.
+- `suspended`: The run was paused intentionally at a safe boundary.
 
-1. Validate business arguments, mode, scope, and capabilities before side effects.
-2. In one transaction under the run lease, create or locate the unique execution
-   record associated with `tool_execution_key`; persist its requested mode,
-   effective limits, backend identity, and stable idempotency key.
-3. For explicit background mode, atomically commit the job envelope and dispatch
-   readiness with the tool journal. Dispatch only after this commit.
-4. For foreground mode, a supervisor claims and starts the registered execution
-   once; the tool journal remains pending until a result or handoff is committed.
-5. At the threshold, atomically choose the tool response from current state:
-   a final result if available, otherwise a background envelope. Mark the execution
-   background-visible in the same transaction as `finish_tool()`.
+An ordinary pending job is not an uncertain side effect.
 
-The foreground wait must not cancel the supervised task: use `asyncio.wait()` or
-an equivalent non-cancelling wait. Keep strong task references in the supervisor.
-Do not wrap the handoff wait in the existing cancellation-based tool timeout.
-The supervisor separately enforces the execution deadline from actual dispatch.
-Admission/queue waiting has its own bound and is included in caller-visible
-foreground elapsed time; use monotonic clocks for local duration measurement.
-The threshold is a scheduling target, not a hard real-time guarantee. Blocking
-handlers must run through a suitable adapter so they cannot prevent the event
-loop from observing the threshold or renewing leases.
+### Suspension requirements
 
-Recover all crash windows: before dispatch, after dispatch/before envelope,
-after outcome/before tool response, and after envelope/before worker pickup.
-A prepared/queued job with a confirmed never-dispatched claim can be picked up;
-an expired started attempt cannot be blindly restarted.
+Suspension must be cooperative and durable.
 
-Foreground completions use their original tool reply as their result-delivery
-channel. Do not also emit an automatic completion message for them. Explicit
-background calls return an envelope even if they finish quickly; their result
-uses the background channel. A threshold/completion race chooses exactly one
-response path transactionally.
+When suspension is requested:
 
-### 5.3 Admission and concurrent work
+1. Persist the request.
+2. Reach a safe execution boundary.
+3. Record all necessary continuation state.
+4. Transition to `suspended`.
+5. Release the active runner lease.
+6. Return control to the caller.
 
-Enforce global and per-conversation running/queued limits. Admission failure
-returns an explicit capacity response before side effects. Bound waiting and do
-not create unlimited detached tasks behind a semaphore. Completion/progress
-bookkeeping and lease heartbeats must remain responsive at capacity.
+Never discard an in-flight tool call or model response.
 
-Tool response commits remain ordered. Background handlers overlap; sequential
-foreground dispatch may still delay later calls within the same tool round.
-Do not claim concurrent dispatch for every tool call in v1.
+If the model request or external tool cannot be interrupted safely, record the suspension request and apply it at the next safe point.
 
-## 6. Completion, delivery, and continuation
+### Resume requirements
 
-### 6.1 Durable completion and wakeups
+`resume()` must restore the exact logical continuation point.
 
-The worker conditionally commits the outcome using `(job_id, owner, generation)`
-and valid ownership. In that same transaction, write a durable completion event
-and upsert pending conversation work. A separate best-effort `EventBus` callback
-or in-memory event is an optimization, never the sole completion signal.
+It must not:
 
-The existing `EventBus.emit()` is not by itself this transaction boundary.
-Add store-level atomic completion/outbox operations, then publish observer
-callbacks after commit. Use one transactional lock order for job, conversation,
-and event-counter writes to avoid deadlocks; retry transient DB conflicts.
+- Regenerate a previously committed tool call.
+- Redispatch an external command with uncertain outcome.
+- Duplicate previously recorded model output.
+- Lose pending tool references.
+- Reapply an already committed tool result.
 
-A live scheduler consumes pending conversation work with retry/backoff. If the
-run lease is busy, retain the request. Never discard it just because a runner is
-active. Before pausing, the runner atomically records its wait reason and checks
-pending completion work. A completion racing with pause must leave durable work
-for the scheduler. Startup and periodic reconciliation scan for missed wakeups.
+Preserve the existing lease and fencing mechanism.
 
-Wakeups are at-least-once; handling is idempotent. Coalesce them by conversation
-using increasing work revisions. A scheduler may acknowledge only the revision
-it handled, without clearing newer arrivals.
+Only one active runner is permitted per conversation.
 
-Automatic model continuation requires a live SDK supervisor or worker process.
-Closing the application does not leave a magic autonomous continuation service.
+Different conversations must remain independently executable.
 
-### 6.2 Delivery policy
+### Cancellation
 
-Default to `automatic`: at a safe inference boundary, batch available background
-outcomes into an SDK-generated data message. Never interrupt a pending tool round
-or mutate an in-flight model request. Support optional `notifications` and
-`manual` policies, but all use the same execution and acknowledgement model.
+Add cooperative cancellation with durable state.
 
-- Automatic delivery uses a conversation-scoped message with
-  `raw={"sdk_generated":"background_job_result", "delivery_id": ..., ...}`.
-- Notifications use a compact SDK-generated data notice at a safe boundary;
-  fetch payloads through job tools. Do not append suffixes to old tool results.
-- Manual mode delivers payloads only through get/wait tools.
-- Label external payloads as untrusted data. SDK event metadata does not make
-  a handler's result trusted instructions.
-- Include completed, failed, and confirmed-cancelled outcomes. An uncertain
-  outcome produces an attention notice, never a success result.
+Cancellation means that the SDK will stop scheduling additional work and attempt to cancel active operations when supported.
 
-Persist materialization and job-to-delivery links together under the run lease.
-Use a stable delivery key incorporating job ID, result revision, channel, and
-chunk/range identity to deduplicate automatic materialization during recovery.
-Repeated explicit get/wait calls may reuse stored range coverage while linking
-each new tool reply separately. One batch per boundary is useful, but batches must be bounded by job
-count and the remaining context budget. Paginate remaining work.
+Do not claim that cancelling a run guarantees rollback of already executed commands.
 
-### 6.3 Retrieval acknowledgement
+Document the distinction between cancellation requested, cancellation acknowledged, and terminal cancellation.
 
-Distinguish `available`, `materialized`, and `retrieved` delivery states.
+---
 
-- Committing a notice, listing status, or returning data to a host observer does
-  not mean the model retrieved a result.
-- Persist get/wait tool payloads and delivery links atomically with their tool
-  response; never mark a job retrieved before that transaction commits.
-- Record the exact delivery IDs/result ranges included in each model request.
-  Determine coverage after rendering, truncation, and compaction; a range removed
-  from the outgoing prompt cannot be acknowledged as retrieved.
-  Mark those delivered ranges retrieved only when that model response is durably
-  recorded. A provider error or crash before response persistence leaves them
-  unacknowledged and safe to replay.
-- Fully acknowledged outcomes discharge the corresponding run dependencies in
-  that same transaction. This permits subsequent cleanup without retaining a
-  dependency forever; the permanent transcript keeps the outcome available.
-- For paginated/truncated results, acknowledge only ranges actually supplied.
-  Cleanup requires complete retrieval coverage, or an explicit bounded terminal
-  artifact manifest contract defined by the tool. A status preview is insufficient.
-- Acknowledgement proves delivery to a successful model request, not human-like
-  comprehension. Store this definition in API documentation.
+# 4. Durable asynchronous tool execution
 
-Host-only workflows can use an explicit `acknowledge_job_result` API after
-retrieving the full result; ordinary `get_job()` calls must not silently acknowledge.
-This is an alternative host-consumer contract, not evidence of model retrieval.
+The existing SDK already supports supervised foreground/background execution.
 
-### 6.4 Final answers and eligible resume
+Extend it rather than introducing another incompatible execution system.
 
-Treat foreground calls handed off and explicit background calls as required work
-for the current run by default. A premature final answer is a persisted draft,
-not a completed run. Deliver available outcomes; otherwise pause with
-`reason="awaiting_background_jobs"` and release the run lease. Avoid the previous
-five-minute final-answer hold as the default.
+We need three behaviors.
 
-On completion, resume only the same active run paused for that reason. Do not
-automatically resume a run paused for user input, manual intervention, cancellation,
-recovery, or exhausted budgets. Preserve cumulative model/step budgets across
-automatic resumes; a wakeup must not reset them. Coalesce multiple completions.
+### A. Immediate execution
 
-Update the existing `_drive()` crash recovery shortcut that treats the last
-assistant `stop` message as final. Recovery must consult persisted draft state,
-required jobs, pending deliveries, and current work revision before finalizing.
-Checking those conditions and committing final status must be race-safe with
-completion registration. After all required outcomes are retrieved, give the
-model a chance to use them before accepting a final answer.
+The tool completes and returns its result.
 
-For notifications/manual mode, pause rather than force a final answer or spin if
-results remain unread. The model can use get/wait after an explicit resume;
-automatic mode is the default that provides unattended completion.
+The SDK records the result and continues the model loop.
 
-## 7. Job management and cancellation
+### B. Detached background execution
 
-Expose these tools only when supervised execution is enabled:
+The external executor starts a job and returns a job reference.
 
-| Tool | Contract |
-| --- | --- |
-| `list_background_jobs(state?, cursor?, limit=50)` | Status/progress only. Default view contains active, uncertain, and not-fully-retrieved terminal jobs; excludes archived and fully retrieved terminal jobs. Maximum page size 100. |
-| `get_background_job(job_id, cursor?, max_chars?)` | Read status and paginated terminal result; persist delivery links for returned ranges. |
-| `wait_for_background_job(job_id, timeout_seconds?)` | Attach to the existing execution, then return status/result. Default 30 seconds; host-configured maximum 60 seconds. A wait timeout never cancels or reruns work. |
-| `cancel_background_job(job_id, reason?)` | Persist an idempotent cancellation request and report supported action/current outcome. |
-| `cleanup_background_jobs(job_ids?, older_than_seconds?)` | Archive eligible terminal jobs whose results have been fully retrieved. Return archived IDs/counts and skipped counts/reasons, using bounded batches. |
+The model may continue while that job runs.
 
-Every list uses stable keyset pagination with a deterministic tie-breaker.
-Explicit filters can show retrieved terminal and archived jobs while retained.
-Cleanup does not run as a side effect of list/get/wait.
+Preserve the existing supervised background behavior, including job inspection and configurable foreground-to-background handoff.
 
-Equivalent scoped host APIs: `jobs`, `get_job`, `wait_for_job`, `cancel_job`,
-`cleanup_jobs`, `resolve_async_job`, and `acknowledge_job_result`. The application
-authorizes access and may disable model cancellation or cleanup independently.
+### C. Blocking asynchronous execution
 
-Cancellation behavior:
+This is the important new capability.
 
-- Before dispatch: atomically revoke dispatch eligibility and confirm `cancelled`.
-- After dispatch: set `cancel_requested_at`; notify the owning supervisor/backend.
-- Cooperative handlers observe a token and return/raise through the wrapper.
-- Terminable backends stop and reap owned work, then confirm the terminal outcome.
-- If an external side effect may continue, report `uncertain` or the still-running
-  cancellation request. A local await cancellation is not remote termination.
-- Completion racing cancellation is resolved by one fenced conditional terminal
-  write; return the actual winner. Cancellation does not undo completed effects.
-- Requests to cancel another process's job are durable and picked up by its owner;
-  cancellation is not limited to a local task dictionary.
+A tool dispatches a long-running external operation, but the agent cannot continue until the operation finishes.
 
-`close()` stops admission, drains for a configurable interval, and requests
-cancellation for owned in-process work. Confirm cancellation where possible;
-otherwise mark started work uncertain. Do not cancel application-owned remote
-operations merely because an SDK client closes unless configured to do so.
-Bound shutdown and do not wait forever for a handler suppressing cancellation.
+Example:
 
-## 8. Cleanup, retention, and storage bounds
+```text
+Agent requests Docker image build
+       |
+SDK dispatches tool
+       |
+Executor returns pending job ID
+       |
+SDK saves waiting_tool
+       |
+Agent runner is released
+       |
+External platform builds image
+       |
+Completion event arrives
+       |
+SDK records final tool result
+       |
+Scheduler resumes agent
+       |
+Agent continues with actual build result
+```
 
-Cleanup is lifecycle maintenance, not transcript deletion.
+No continuously running agent process should be required while waiting for the external job.
 
-A job is eligible only if all these conditions hold transactionally:
+### Tool dispatch contract
 
-1. State is `completed`, `failed`, or confirmed `cancelled`.
-2. Its final result revision is fully retrieved by the model, or explicitly
-   acknowledged through the documented host-consumer contract.
-3. Its full bounded result (or durable artifact manifest) has a permanent
-   transcript representation; pagination alone must not leave missing content.
-4. No pending delivery, unresolved cancellation, active waiter reference, or
-   required run dependency needs the operational record.
+Define a typed result representing:
 
-The model cleanup tool archives eligible records immediately and is idempotent.
-It cannot force-delete running, awaiting, uncertain, unread, or partially retrieved
-jobs. Automatic cleanup uses the same eligibility checks after a configurable
-retention interval, default seven days after retrieval. Process bounded batches;
-never scan or return an unbounded list in a model response.
+```text
+completed
+pending
+rejected
+```
 
-Archived jobs disappear from operational lists. A periodic host retention task
-may physically purge archived job rows and redundant result blobs after a further
-30 days, once callback, outbox, delivery, and foreign-key references are safely
-settled. Preserve the original tool execution journal and an authoritative terminal
-deduplication anchor there (job ID, final generation/revision, outcome,
-transcript pointer, archive time). Late callbacks must never recreate a purged job
-or redispatch its tool execution. Do not retain a second unbounded tombstone table
-when the permanent execution journal can supply that anchor.
+A pending result should include:
 
-Historical lookups of purged jobs use the journal/transcript pointer and report
-that operational details expired. Cleanup does not delete permanent messages,
-summaries, or Qdrant history. Permanent transcript retention remains an independent
-application policy; this feature bounds the operational job store, not all history.
+- Stable execution key.
+- External job ID.
+- Conversation ID.
+- Run ID.
+- Tool call ID.
+- Dispatch timestamp.
+- Optional deadline.
+- Executor reference.
+- Optional non-sensitive metadata.
 
-Enforce separate limits for result bytes, progress bytes, queued jobs, retained
-operational rows, and model preview tokens. A preview limit is not a storage limit.
-Oversized outputs require a host-owned durable artifact reference/manifest or a
-clear `result_too_large` failure, with any unknown side-effect outcome recorded.
-Artifact authorization, durability, and retention are part of that adapter contract.
+These fields should be persisted before transitioning into the waiting state.
 
-## 9. Storage and migration
+The stable execution key must not change across recovery of the same logical tool operation.
 
-Migrate schema versions 1 through 4 with ordered, restart-safe migrations for PostgreSQL
-and SQLite. `check_schema()` continues to reject unsupported versions; document
-the explicit `python -m continuum_agent.manage migrate` deployment step.
+### Tool completion
 
-### 9.1 `async_jobs`
-
-Despite the name, create a record for every supervised eligible invocation before
-dispatch, including foreground work. Only background-visible records appear in
-the background list. Retain foreground records only until their journal/delivery
-and retention obligations are satisfied.
-
-Fields grouped by purpose:
-
-- Identity: UUID ID, conversation ID, run ID, unique `tool_execution_key`, tool
-  name, optional skill name, backend/handler version, validated arguments.
-- Execution: requested mode, background reason/time, state, state revision,
-  attempt generation, owner, lease expiry, heartbeat, attempts, effective deadline,
-  creation/start/finish timestamps, remote operation ID.
-- Status: bounded progress with timestamp/revision, cancellation request/reason,
-  awaiting-external description, error classification, side-effect certainty.
-- Result: content or artifact manifest, byte count, result revision, `is_error`,
-  result digest, permanent transcript pointer.
-- Delivery/retention: full retrieval acknowledgement time/revision, archive time,
-  purge eligibility time. Detailed coverage belongs in delivery records.
-
-Use constraints and compound foreign keys that enforce conversation-local message
-pointers; `messages.id` alone is not globally unique in the existing schema.
-Index conversation/state/archive visibility and keyset ordering, claim eligibility,
-lease expiry, and retention eligibility. Require generation checks even in v1.
-
-### 9.2 Delivery and pending-work records
-
-- `async_job_deliveries`: delivery ID, job/result revision, kind, returned range or
-  manifest coverage, conversation/message pointer, materialized/retrieved times,
-  and model-request correlation. Persist deduplication constraints.
-- A durable model-request delivery association, including acknowledgement when
-  `record_completion()` commits. Extend the current request/event representation
-  or add a table; do not rely on local memory to reconstruct acknowledgements.
-- `async_job_outbox`: unique event identity, job/result or state revision, event
-  kind, payload metadata, claim generation, retry/backoff, publication status.
-- `conversation_work`: conversation key, pending/handled revisions, eligible run
-  ID, claim/retry state. Separate wakeup intent from whether a run may resume.
-- Extend run metadata for draft message, required job dependencies, waiting reason,
-  and continuation budgets; extend the execution journal for purge-safe anchors.
-
-Commit each group atomically: outcome/outbox/pending work; message append/delivery
-materialization under the run lease; model response/retrieval acknowledgements/
-discharged dependencies; and cleanup eligibility/archival. Implement these as
-store primitives, not sequences of independent public store calls.
-
-Use PostgreSQL row locking/`SKIP LOCKED` where appropriate; SQLite needs a tested
-transactional claim strategy rather than copied PostgreSQL SQL. Heartbeats renew
-execution leases independently of run leases. Reconcile only expired ownership,
-not every running job observed by a newly opened SDK instance.
-
-## 10. Compaction, memory, and prompt budgeting
-
-- Change `select_boundary()` to identify actual user requests through message
-  metadata/run association. SDK result/notification/continuation messages must
-  not silently redefine the current user request.
-- Keep the original request, relevant job dependencies, and durable retrieval
-  pointers represented in active context or its summary.
-- Preserve valid assistant/tool pairs across handoff, delivery, and compaction.
-- Inject the effective schema registry into inference, token counting, and the
-  compactor. Reserve budget for result batches and notices before rendering.
-- Apply bounded previews to SDK result messages as well as tool messages;
-  the current `Message.wire()` only truncates `role="tool"` content.
-- Paginated retrieval must not repeatedly return the same truncated full result.
-  Include stable cursors and permanent transcript/artifact references.
-- Summaries preserve job IDs, outcome certainty, unresolved dependencies, and
-  retrieval pointers. Summarization is not retrieval acknowledgement.
-- Archive delivered result messages through normal compaction/Qdrant indexing.
-  Operational cleanup must not remove the only retrievable copy of a result.
-
-## 11. Configuration and observability
-
-Proposed `SDKConfig.async_tools` settings:
+Provide a public method equivalent to:
 
 ```python
-class AsyncToolConfig(FrozenConfig):
-    enabled: bool = False
-    foreground_yield_after_seconds: float = 30
-    default_delivery: Literal["automatic", "notifications", "manual"] = "automatic"
-    execution_timeout_seconds: float = 3600
-    max_running_jobs: int = 16
-    max_running_jobs_per_conversation: int = 4
-    max_queued_jobs: int = 128
-    wait_default_seconds: float = 30
-    wait_max_seconds: float = 60
-    result_preview_chars: int = 12000
-    max_result_bytes: int = 1_000_000
-    max_progress_bytes: int = 4096
-    max_retained_jobs_per_conversation: int = 10000
-    cleanup_batch_size: int = 100
-    retrieved_retention_seconds: float = 7 * 86400
-    archived_retention_seconds: float = 30 * 86400
-    scheduler_poll_seconds: float = 1
-    reconcile_interval_seconds: float = 30
-    shutdown_grace_seconds: float = 10
-    expose_job_tools: bool = True
-    allow_model_cancel: bool = True
-    allow_model_cleanup: bool = True
+await agent.submit_tool_result(
+    conversation_id=conversation_id,
+    execution_key=execution_key,
+    result=tool_result,
+)
 ```
 
-Validate finite positive timing/size bounds, capacity relationships, and wait
-defaults. Individual execution limits can override host defaults within host
-policy. No model argument can change the foreground threshold or execution
-deadline. Keep execution timeout semantics distinct from the existing inline
-`agent.tool_timeout_seconds`, which remains for legacy foreground-only callbacks.
-Document environment mappings and read them only in `SDKConfig.from_env()`.
+This is a proposed interface. Adapt its name and implementation to the existing SDK.
 
-When retained storage reaches its bound, run eligible cleanup or reject admission;
-never discard unread outcomes to make room. Expose counters and reasons so the
-host can resolve blocked retention.
+Retain the current `resolve_tool()` contract for uncertain outcomes. Do not silently overload its meaning if that would weaken recovery guarantees.
 
-Emit durable, versioned events for registration, dispatch, handoff, progress,
-cancellation request/confirmation, terminal outcome, uncertain reconciliation,
-delivery, retrieval acknowledgement, wakeup retry, archival, and purge. Observer
-failures must not cause execution retries. Bound/redact event payloads.
+The completion method must:
 
-`status()` should report active/queued/uncertain/unretrieved counts, oldest running
-age, pending wakeup age, cancellation age, retained result bytes, and cleanup
-backlog. Add scoped `manage jobs`, `manage jobs reconcile`, and
-`manage jobs cleanup --dry-run` operational commands.
+1. Validate the execution key.
+2. Verify that the tool is awaiting completion.
+3. Verify the authorized caller.
+4. Persist the result.
+5. Apply the result at most once.
+6. Transition the run to a resumable state.
+7. Persist an event indicating that the run can continue.
 
-## 12. Implementation sequence
+Repeated submissions of the identical result must be idempotent.
 
-Each stage must leave legacy operation working. Enable the feature for users only
-after lifecycle, recovery, and acknowledgement tests pass together.
+Conflicting submissions must be rejected and audited.
 
-1. **Contracts and schemas** — `tools.py`, `types.py`, `config.py`, `__init__.py`:
-   registry, skill capabilities, reserved mode argument, execution controller,
-   adapter protocol, job-tool models, and effective schema export.
-2. **Durable foundation** — `schema.py`, `store.py`: versioned migrations,
-   execution rows, attempt fencing, draft/dependency metadata, outbox, pending work,
-   delivery/request associations, retention anchors, atomic store primitives.
-3. **Execution supervisor** — new `execution.py` / `async_jobs.py`: bounded
-   admission, dispatch, foreground wait/handoff, progress, deadlines, cancellation,
-   heartbeats, backend recovery, and bounded shutdown.
-4. **Agent integration** — `sdk.py`: resolve per-skill capability, dispatch once,
-   preserve ordered tool replies, handle pending execution recovery, persist
-   drafts, pause eligible runs, schedule durable continuation, preserve budgets.
-5. **Delivery and memory** — new delivery/scheduler modules plus `events.py` and
-   `compaction.py`: safe boundaries, batch budgeting, transactional retrieval
-   acknowledgement, semantic boundary selection, observer publication.
-6. **Job control and retention** — get/list/wait/cancel/cleanup tools and host APIs,
-   periodic cleanup/purge, late callback deduplication, CLI diagnostics/dry-run.
-7. **Examples and documentation** — foreground default and background skill
-   examples, a handoff/blocker example, remote adapter cancellation, lifecycle and
-   retention docs, updated API/architecture/operations docs and schema fixtures.
-8. **Integration and release** — legacy suite, deterministic race/crash suite,
-   PostgreSQL/Qdrant integration, package/export/schema checks, and migration
-   deployment instructions.
+A late result must not revive a cancelled or superseded run.
 
-A future distributed worker must use the same fenced store and adapter contracts,
-handler/version matching, and explicit uncertain-outcome policy. It must not
-introduce automatic retries of non-idempotent work.
+### Important guarantees
 
-## 13. Required verification and acceptance criteria
+Do not promise exactly-once execution of arbitrary external commands.
 
-Use scripted models, fake adapters, controlled futures/events, and an injectable
-clock. Avoid tests that sleep for the real 30-second threshold. Live-model tests
-remain optional and cannot substitute for deterministic lifecycle tests.
+Provide durable deduplication at the SDK boundary and retain existing uncertain-outcome recovery.
 
-### Agent contract and compatibility
+External executors must guarantee their own idempotency if automatic dispatch retries are permitted.
 
-- Omitted mode means foreground; explicit background returns a durable envelope.
-- No model-facing `auto` mode or configurable handoff threshold exists.
-- Mode is stripped before legacy callback/business validation.
-- Skill capability is resolved per name; reject unsupported background requests
-  without side effects. Instructions-only skills are not falsely executable.
-- Legacy disabled-feature behavior and four schemas remain unchanged.
-- Effective schemas are used everywhere token accounting/inference require them.
+Never retry a potentially side-effecting tool merely because an HTTP request timed out.
 
-### Handoff and dispatch
+---
 
-- Fast foreground work returns one normal tool reply and no duplicate delivery.
-- Slow foreground work hands off at the configured threshold and invokes its
-  handler exactly once in the uninterrupted attempt.
-- Threshold/completion races produce exactly one original tool reply.
-- Explicit background work finishing immediately still follows its envelope path.
-- Capacity, queue timeouts, execution deadlines, and task references are bounded.
-- Crash injection covers each registration/dispatch/envelope/outcome boundary.
+# 5. Tool execution hooks
 
-### Completion and recovery
+The SDK already provides generation hooks.
 
-- Crash after outcome commit/before notification still delivers after restart.
-- Completion during model inference or between final check and pause cannot lose
-  the wakeup. Busy leases retain pending work.
-- Coalesced events do not clear newer work revisions; duplicate callbacks and
-  outbox publication are harmless.
-- Expired started attempts become uncertain or reconnect; live ownership is not
-  stolen. Stale completion/progress writes are rejected after generation changes.
-- Premature final-answer drafts survive restart without bypassing required jobs.
-- User/manual/budget/recovery pauses are never silently auto-resumed.
-- Automatic continuation does not reset cumulative budgets or repeat completed
-  tool actions.
+Add a corresponding tool hook interface.
 
-### Retrieval, context, and cleanup
+### Required hooks
 
-- Materialized notices and host reads do not imply model retrieval.
-- Crash before model-response commit leaves retrieval unacknowledged; response
-  persistence and acknowledgement are atomic.
-- Partial ranges/previews cannot authorize cleanup of a full result.
-- Tool-round pairing and true user-request boundaries survive repeated background
-  batches and compaction; oversized batches are paginated within token budgets.
-- Archived/purged operational jobs remain readable through permanent history.
-- Cleanup skips active, uncertain, unread, partly retrieved, and referenced jobs;
-  repeated cleanup is harmless and scoped to the authorized conversation.
-- Automatic retention and purge are bounded; late callbacks cannot recreate jobs.
-- List pagination remains stable with simultaneous completion and cleanup.
+```python
+ToolHooks(
+    before_tool=...,
+    after_tool=...,
+    on_tool_error=...,
+)
+```
 
-### Cancellation and deployment
+This is an illustrative interface, not a requirement to use these exact class names.
 
-- Queued cancellation prevents dispatch; running cancellation reports actual
-  capabilities and confirmed/unknown outcome honestly.
-- Completion/cancellation races preserve one authoritative outcome.
-- Cross-process cancellation requests reach the owner; shutdown cannot hang on
-  an uncooperative handler.
-- Migration v1 to v2 is repeatable and tested on SQLite and PostgreSQL, including
-  compound message references and claim/reconciliation semantics.
-- Real PostgreSQL/Qdrant integration confirms lease fencing, durable continuation,
-  compaction, and result search/read after operational cleanup.
+Hooks must be optional.
 
-Release gate: no known lost-wakeup path, duplicate dispatch on ordinary resume,
-premature result deletion, or finalization bypass. Document remaining limitations:
-in-process work may become uncertain on process loss, cancellation depends on
-backend capabilities, and automatic continuation needs a live supervisor.
+Without hooks, existing SDK behavior should remain functional.
+
+### before_tool
+
+Execute before an external operation is dispatched.
+
+Provide:
+
+- Conversation ID.
+- Run ID.
+- Tool call ID.
+- Tool name.
+- Validated tool arguments.
+- Execution key.
+- Agent identity.
+- Project/module identity, if supplied.
+- Sandbox identity, if supplied.
+- Correlation ID.
+- Relevant immutable execution context.
+
+Return one of:
+
+```text
+allow
+deny
+defer
+```
+
+`allow`: Proceed with dispatch.
+
+`deny`: Record a structured denial and return an appropriate tool failure to the agent.
+
+`defer`: Persist an authorization-waiting state and suspend the run.
+
+A deferred decision must have a stable authorization request ID.
+
+Provide an explicit method to resolve the deferred decision and continue.
+
+The SDK only manages the waiting lifecycle.
+
+The application supplies the actual authorization policy and decision.
+
+Do not implement a permissions dashboard or a separate policy engine.
+
+### after_tool
+
+Execute after a definitive tool result is committed.
+
+Useful for:
+
+- Usage accounting.
+- Audit logging.
+- Tool metrics.
+- External event notification.
+- Future orchestration triggers.
+
+The callback should receive the original execution reference, final outcome, duration, and any available usage data.
+
+### on_tool_error
+
+Execute for tool execution failures.
+
+Distinguish:
+
+- Tool returned an ordinary error.
+- Dispatch failed before execution.
+- External execution may have occurred but outcome is uncertain.
+- Authorization was denied.
+- Authorization failed.
+- Tool timed out.
+- Tool was cancelled.
+
+Do not collapse these into one generic exception type.
+
+### Hook correctness
+
+Authorization hooks must run before side effects.
+
+When an authorization hook is configured and fails unexpectedly, external execution must fail closed.
+
+Post-execution observer failures must not retroactively corrupt a committed tool result.
+
+Define and document:
+
+- Hook execution ordering.
+- Which hooks are blocking.
+- Which hook failures stop execution.
+- Whether hooks may be reattempted.
+- Idempotency expectations.
+- Crash behavior between hook invocation and state persistence.
+
+Do not execute network side effects while holding database transactions open.
+
+The external tool gateway must still enforce its own authorization rules. SDK hooks are not a replacement for sandbox isolation, network restrictions, or filesystem permissions.
+
+---
+
+# 6. Generation hooks and usage accounting
+
+Preserve the existing `GenerationHooks` functionality.
+
+Review its behavior and ensure it is suitable for:
+
+- Authorization checks.
+- Token usage accounting.
+- Billing events.
+- Latency monitoring.
+- Error analysis.
+- Model usage quotas.
+
+Do not build a billing engine into the SDK.
+
+The SDK should produce reliable structured usage information that an external billing application can consume.
+
+### Required information
+
+Where available:
+
+- Conversation ID.
+- Run ID.
+- Generation ID.
+- Model identifier.
+- Generation purpose: normal, summary, recovery, etc.
+- Input token usage.
+- Output token usage.
+- Total token usage.
+- Cached token usage, if supplied.
+- Reasoning token usage, if supplied.
+- Timing.
+- Success/failure status.
+- Attempt number.
+- Correlation ID.
+
+Do not fabricate usage values when a local inference server does not report them.
+
+If token counts are estimates, clearly identify them as estimates rather than provider-reported usage.
+
+Each usage record must have a stable identity to support idempotent downstream accounting.
+
+A retried model generation must not be silently treated as the same physical invocation.
+
+Document the difference between:
+
+- Logical generation.
+- Physical model attempt.
+- Committed generation output.
+- Chargeable or reportable usage.
+
+Reuse the existing generation-hook implementation where possible.
+
+---
+
+# 7. External signals and agent wake-up
+
+We need agents to react to external events without making the SDK an orchestration engine.
+
+Examples:
+
+```text
+git.commit.created
+git.pull_request.merged
+docker.build.completed
+service.version.released
+tool.execution.completed
+agent.review.requested
+timer.triggered
+```
+
+These event names are illustrative.
+
+### SDK responsibility
+
+Provide a generic API that accepts a durable external signal.
+
+The signal contract must contain:
+
+- Event ID.
+- Event type.
+- Schema version.
+- Source.
+- Timestamp.
+- Target conversation or agent identity.
+- Correlation ID.
+- Causation ID.
+- Structured payload.
+- Optional delivery metadata.
+
+The SDK must not assume anything about the meaning of the event.
+
+### Signal ingestion
+
+Implement a method equivalent to:
+
+```python
+await agent.submit_signal(
+    conversation_id=conversation_id,
+    signal=signal,
+)
+```
+
+The SDK should:
+
+1. Validate the signal.
+2. Persist it.
+3. Deduplicate repeated event IDs within their defined scope.
+4. Associate it with the intended conversation.
+5. Expose pending signals to the orchestrator.
+6. Make the signal available to the agent at the appropriate execution boundary.
+
+Signal submission must not implicitly create uncontrolled concurrent runs.
+
+### Signal delivery semantics
+
+Define deterministic behavior for a signal arriving when the conversation is:
+
+- Idle.
+- Running.
+- Waiting for a tool.
+- Waiting for authorization.
+- Suspended.
+- Recovering.
+- Completed.
+
+For example, a signal received during an active run may be queued for a subsequent turn rather than interrupting the current model request.
+
+An unrelated external signal must not be confused with the completion of a pending tool.
+
+If a conversation has unresolved execution state, do not append an event as a new user turn in a way that would overwrite or corrupt that state.
+
+### Wake-up versus scheduling
+
+The SDK persists signals and provides execution-ready state.
+
+The external orchestrator decides:
+
+- Which agent receives the signal.
+- When the agent is scheduled.
+- Whether the signal should trigger a new run.
+- Whether multiple signals should be batched.
+- Which worker executes the agent.
+
+Do not embed cron, Git listeners, Docker listeners, or cross-agent routing rules into Continuum.
+
+---
+
+# 8. Durable SDK event contracts
+
+The existing SDK already persists status events.
+
+Extend the current event mechanism instead of creating a second independent event database.
+
+We need a versioned, machine-readable event contract usable by an external orchestration system.
+
+### Suggested event structure
+
+```json
+{
+  "schema_version": "1.0",
+  "event_id": "evt_example",
+  "kind": "agent.run.completed",
+  "occurred_at": "2026-11-10T12:00:00Z",
+  "conversation_id": "conv_example",
+  "run_id": "run_example",
+  "correlation_id": "corr_example",
+  "causation_id": "evt_parent",
+  "actor_id": "agent_example",
+  "payload": {}
+}
+```
+
+The exact schema should follow the project's existing conventions.
+
+### Required event families
+
+At minimum, expose events for:
+
+**Agent lifecycle**
+- Run started.
+- Run suspended.
+- Run resumed.
+- Run completed.
+- Run failed.
+- Cancellation requested.
+- Run cancelled.
+
+**Tools**
+- Tool requested.
+- Tool authorized/denied/deferred.
+- Tool dispatched.
+- Tool awaiting completion.
+- Tool completed.
+- Tool failed.
+- Tool requires recovery.
+
+**Models**
+- Generation started.
+- Generation completed.
+- Generation failed.
+- Usage recorded.
+
+**Signals**
+- Signal received.
+- Signal deduplicated.
+- Signal queued.
+- Signal consumed.
+
+Prefer extending existing event names where appropriate rather than renaming everything.
+
+### Event delivery guarantees
+
+Implement:
+
+- Durable persistence.
+- Stable event IDs.
+- Per-conversation event ordering.
+- Incremental retrieval using a cursor.
+- Safe replay.
+- Idempotent consumption.
+- Documented at-least-once delivery expectations.
+
+The event and the state transition it describes should be committed atomically.
+
+If required, use a PostgreSQL transactional outbox pattern, preferably by extending the existing event tables.
+
+Do not add Kafka, Redis Streams, RabbitMQ, or a new event broker inside the SDK.
+
+The external platform can independently publish SDK events to other transports.
+
+Avoid callbacks that can block the agent indefinitely merely because an external observer is unavailable.
+
+---
+
+# 9. OpenAI-compatible Responses endpoint
+
+We want applications to interact with Continuum through an OpenAI-compatible Responses endpoint.
+
+The client should only need to retain the last response ID to continue a conversation.
+
+Continuum will internally retain its PostgreSQL history and Qdrant-based memory.
+
+The current SDK uses Chat Completions-compatible model backends. Preserve that implementation.
+
+The Responses endpoint is an **inbound adapter** around Continuum, not a requirement to replace the underlying inference client.
+
+### Required endpoint behavior
+
+Implement an optional local HTTP adapter supporting at least:
+
+```text
+POST /v1/responses
+GET  /v1/responses/{response_id}
+```
+
+Support `background: true` with durable response retrieval.
+
+Provide cancellation through the documented Responses API cancellation convention when background execution is supported.
+
+Use the current official Responses API schemas and status semantics for supported fields.
+
+Do not claim complete compatibility with API features that Continuum does not implement.
+
+### Minimal request support
+
+Support:
+
+- `model`
+- `input`
+- `previous_response_id`
+- `background`
+- `metadata`, where applicable
+
+Handle `instructions` according to the platform's trusted agent-profile policy.
+
+A client must not be able to override privileged agent instructions or inject unauthorized tools merely by supplying request fields.
+
+Unsupported functionality should return a clear validation error.
+
+### Response ID persistence
+
+Do not reuse SDK conversation message IDs as public response IDs.
+
+The existing message IDs are conversation-local.
+
+Introduce globally unique, opaque response IDs with durable mappings to:
+
+- Conversation ID.
+- SDK run ID.
+- Response lineage.
+- Response status.
+- Output items.
+- Timestamps.
+- Usage metadata.
+- Error information.
+
+Maintain these mappings transactionally.
+
+### Continuation behavior
+
+This must work:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://localhost:8000/v1",
+    api_key="local-api-token",
+)
+
+first = client.responses.create(
+    model="continuum-local",
+    input="Inspect the project architecture.",
+)
+
+second = client.responses.create(
+    model="continuum-local",
+    previous_response_id=first.id,
+    input="Now propose improvements.",
+)
+```
+
+The second request must continue the same durable Continuum conversation.
+
+It must not reconstruct history from the HTTP client.
+
+Original agent instructions and context policies must be preserved according to the SDK's existing rules.
+
+### Response lineage
+
+For the initial implementation, support linear conversation continuation.
+
+Reject conflicting or unsupported conversation forks explicitly.
+
+Do not silently mutate conversation history when two clients attempt to continue the same response concurrently.
+
+Use the existing concurrency and lease mechanism.
+
+### Background behavior
+
+For `background: true`:
+
+1. Create a durable response record.
+2. Associate the response with a run.
+3. Return an appropriate queued/in-progress response.
+4. Allow the worker to continue independently of the HTTP connection.
+5. Expose progress through retrieval.
+6. Eventually expose a terminal response.
+
+A disconnected client must not cause the run state to disappear.
+
+Background Responses execution and detached background tool execution are separate concepts. Model them separately.
+
+### Streaming
+
+Evaluate the existing model/runtime streaming capabilities.
+
+Implement standard Responses SSE streaming if the underlying SDK can support it correctly.
+
+Do not fabricate token-level deltas.
+
+If complete streaming cannot be implemented without major changes, document it as a separate follow-up phase and return an explicit unsupported-feature error for streaming requests.
+
+### API security
+
+The optional HTTP server must:
+
+- Require configurable authentication.
+- Bind conversation and response IDs to authorized principals.
+- Reject cross-agent or cross-tenant access.
+- Avoid exposing private reasoning by default.
+- Protect tool execution credentials.
+- Restrict requested models and tools to authorized configurations.
+- Validate input size and supported content types.
+
+Keep the transport layer optional so applications can continue importing `AgentSDK` directly without running an HTTP server.
+
+---
+
+# 10. Execution identity and sandbox integration
+
+The orchestration platform will run agents with different identities and permissions.
+
+A sandbox might contain several Linux users sharing project code, while each agent has its own protected skill directory.
+
+The SDK must carry sufficient trusted execution context to the external executor.
+
+### Execution identity fields
+
+Where appropriate, support:
+
+```text
+agent_id
+agent_profile_revision
+project_id
+module_id
+sandbox_id
+execution_identity
+conversation_id
+run_id
+tool_call_id
+execution_key
+correlation_id
+```
+
+These values should originate from authenticated application configuration, not from arbitrary model-generated tool arguments.
+
+Do not make every field mandatory for independent SDK usage.
+
+### Tool executor
+
+Continue using application-supplied execution callbacks.
+
+Do not embed a local shell runner or Docker client.
+
+Example integration:
+
+```python
+async def run_command(arguments, context):
+    return await platform_tool_gateway.execute(
+        sandbox_id=context.sandbox_id,
+        execution_identity=context.execution_identity,
+        command=arguments["command"],
+        cwd=arguments["cwd"],
+        timeout=arguments["timeout_seconds"],
+        idempotency_key=context.idempotency_key,
+    )
+```
+
+Adapt this example to the actual SDK interfaces.
+
+### MCP compatibility
+
+The SDK must remain compatible with tool execution callbacks backed by MCP servers.
+
+Do not introduce an implicit MCP server or implement a generic platform MCP registry in the SDK.
+
+If useful, provide a reference adapter demonstrating how to dispatch existing SDK tool calls to an externally managed MCP gateway.
+
+### Skills
+
+Preserve the application's responsibility for skill registration and execution.
+
+The SDK should not clone Git repositories, install skills, or write protected skill directories.
+
+Skill execution should continue through the existing `execute_skill` abstraction.
+
+---
+
+# 11. Hookable lifecycle boundaries
+
+In addition to generation and tool hooks, expose lifecycle events at the main execution boundaries.
+
+Suggested boundaries:
+
+```text
+before_run
+after_run
+on_run_error
+
+before_suspend
+after_suspend
+
+before_resume
+after_resume
+
+on_signal_received
+on_signal_consumed
+```
+
+Do not introduce a separate callback framework for every operation.
+
+Prefer a small, consistent hook dispatcher with typed context objects.
+
+Avoid redundant hooks if an existing durable event already provides the necessary observation capability.
+
+Separate:
+
+- **Blocking decision hooks**, which can influence execution.
+- **Durable observation events**, which report committed changes.
+
+Avoid treating an observer callback as a reliable substitute for a database-backed event.
+
+All hooks should be optional and independently configurable.
+
+---
+
+# 12. Integration with external orchestration
+
+Define a small public interface that an external scheduler can use.
+
+It must be possible for an orchestration worker to:
+
+1. Acquire a runnable conversation.
+2. Start or resume its run.
+3. Detect when it must wait.
+4. Release the worker.
+5. Retrieve progress.
+6. Submit a completed tool result.
+7. Submit external signals.
+8. Resume the conversation on a later worker.
+
+Prefer using existing methods with minimal extensions.
+
+Do not build a scheduler into the SDK.
+
+### Worker restart scenario
+
+The following must work:
+
+```text
+Worker A starts agent
+       |
+Agent starts long Docker build
+       |
+SDK persists waiting_tool
+       |
+Worker A terminates
+       |
+Docker build completes
+       |
+Platform submits result
+       |
+Worker B resumes conversation
+       |
+Agent continues correctly
+```
+
+There must be no dependence on Worker A's process memory.
+
+### Idle resource usage
+
+When an agent is waiting for an external event or tool, its model loop should not consume CPU continuously.
+
+No busy polling.
+
+Persist the continuation state and let the external scheduler wake the process when appropriate.
+
+---
+
+# 13. Error handling and recovery
+
+Preserve and extend the existing recovery guarantees.
+
+### Cases to handle
+
+**Model invocation failure**
+
+Persist the appropriate failure or resumable state without corrupting conversation history.
+
+**Tool dispatch timeout**
+
+Do not assume the operation failed.
+
+Use the existing uncertain-execution recovery flow.
+
+**Tool completed while SDK was offline**
+
+Accept the completion idempotently and make the conversation resumable.
+
+**Duplicate event delivery**
+
+Do not create duplicate agent runs or tool results.
+
+**Concurrent resume attempts**
+
+Only one runner may acquire the conversation.
+
+**Authorization hook failure**
+
+Fail closed before dispatching the tool.
+
+**External event during active generation**
+
+Queue or reject deterministically; do not interrupt conversation state unsafely.
+
+**Cancellation during tool execution**
+
+Record cancellation intent, reconcile the external result, and avoid repeating side effects.
+
+**Post-execution hook failure**
+
+Preserve the already committed execution result and record the observer failure separately.
+
+**Database interruption**
+
+Use the existing lease, retry, and fencing infrastructure to recover safely.
+
+Every state transition must be explicit and tested.
+
+---
+
+# 14. Database and persistence
+
+Use the existing PostgreSQL persistence layer.
+
+Extend existing tables when appropriate.
+
+New logical entities may include:
+
+- Public Responses mappings.
+- External signal inbox.
+- Pending authorization decisions.
+- Pending tool continuations.
+- Durable lifecycle events.
+- Cancellation requests.
+
+Do not automatically create a separate table for every concept.
+
+Inspect the current schema and normalize only where necessary.
+
+### Requirements
+
+- Transactional migrations.
+- Appropriate indexes.
+- Uniqueness constraints for idempotency.
+- Stable cursor-based event retrieval.
+- Foreign-key integrity.
+- Retention policies that respect existing permanent transcript guarantees.
+- No dependence on process-local state for durable operations.
+
+Preserve SQLite development/test support wherever practical.
+
+If PostgreSQL-specific behavior is required for production correctness, document the difference explicitly.
+
+---
+
+# 15. Public SDK API design
+
+Expose typed Python interfaces for the new functionality.
+
+Prefer a small, coherent public API over many loosely related convenience methods.
+
+Illustrative interface:
+
+```python
+async with AgentSDK(
+    config,
+    run_command=run_command,
+    execute_skill=execute_skill,
+    generation_hooks=generation_hooks,
+    tool_hooks=tool_hooks,
+    on_event=on_event,
+) as agent:
+
+    result = await agent.run(
+        conversation_id,
+        prompt,
+        request_id=request_id,
+    )
+
+    status = await agent.status(conversation_id)
+
+    await agent.submit_signal(
+        conversation_id,
+        signal=external_signal,
+    )
+
+    await agent.submit_tool_result(
+        conversation_id,
+        execution_key=execution_key,
+        result=tool_result,
+    )
+
+    result = await agent.resume(conversation_id)
+```
+
+Also provide cooperative suspension and cancellation methods.
+
+The exact signatures should reflect the existing SDK.
+
+### API design requirements
+
+- Python 3.12+.
+- Native async/await.
+- Typed public objects.
+- Explicit validation.
+- Structured exceptions.
+- No global singleton dependency.
+- No hidden orchestration server.
+- No implicit execution of external commands.
+- No deprecated interfaces.
+- No `parse_args()`.
+- Minimal new dependencies.
+
+Avoid introducing a new framework where standard Python constructs and the existing project architecture are sufficient.
+
+---
+
+# 16. Example integrations
+
+Create working examples demonstrating the interfaces.
+
+### Example A: Basic Responses conversation
+
+Start a conversation using the local endpoint.
+
+Continue using `previous_response_id`.
+
+Verify the SDK restores the correct history.
+
+### Example B: Asynchronous Docker build
+
+Use a fake external executor that returns a pending job.
+
+The SDK persists the pending tool, releases the runner, receives a later result, and resumes.
+
+### Example C: Authorization hook
+
+A command requests access to an external package repository.
+
+The hook defers authorization.
+
+A later decision permits the operation, and the SDK continues safely.
+
+Do not implement the firewall or package proxy.
+
+### Example D: Git event wakes an agent
+
+An application submits a synthetic `git.commit.created` signal.
+
+The SDK persists and deduplicates it.
+
+An external scheduler starts the next run.
+
+No Forgejo integration is required in this example.
+
+### Example E: Crash recovery
+
+Terminate a worker between tool dispatch and completion.
+
+Restart the SDK in another process.
+
+Recover without duplicate external execution.
+
+### Example F: Multiple independent agents
+
+Run several conversations concurrently.
+
+Verify that each retains its own identity, history, pending tools, and execution state.
+
+---
+
+# 17. Testing requirements
+
+Add comprehensive automated tests.
+
+### Lifecycle tests
+
+- Run → suspend → resume → complete.
+- Run → waiting tool → complete → resume.
+- Run → waiting authorization → allow → resume.
+- Run → waiting authorization → deny.
+- Run → cancel.
+- Crash during suspension.
+- Crash during resume.
+
+### Tool tests
+
+- Immediate completion.
+- Detached background execution.
+- Blocking pending execution.
+- Duplicate completion event.
+- Conflicting completion event.
+- Timeout with uncertain side effect.
+- External executor unavailable.
+- Late result after cancellation.
+- Hook failure before dispatch.
+- Hook failure after committed execution.
+
+### Signal tests
+
+- Duplicate signal delivery.
+- Signal during active generation.
+- Signal during pending tool.
+- Signal while idle.
+- Repeated scheduler wake-ups.
+- Signal delivery after process restart.
+
+### Responses API tests
+
+- Initial response creation.
+- Continuation through `previous_response_id`.
+- Durable response retrieval.
+- Background response completion.
+- Invalid response ID.
+- Unauthorized response access.
+- Concurrent continuation conflicts.
+- Unsupported request fields.
+- Request retry and idempotency behavior.
+- Correct response status and output serialization.
+
+Where possible, use the actual official OpenAI Python client against the local endpoint.
+
+### Persistence tests
+
+- Database restart.
+- Worker restart.
+- Lease expiry.
+- Fencing-token rejection.
+- Durable event replay.
+- Idempotency constraints.
+- Migration upgrade.
+
+Retain the existing integration tests for PostgreSQL, Qdrant, compaction, and memory retrieval.
+
+Do not replace real integration tests with mocks and claim equivalent verification.
+
+---
+
+# 18. Documentation requirements
+
+Update the project documentation.
+
+Create or update documents covering:
+
+1. SDK architecture and responsibilities.
+2. Lifecycle state machine.
+3. Async tool execution contract.
+4. Authorization and tool hooks.
+5. Event and signal contracts.
+6. Responses API compatibility.
+7. Recovery and idempotency guarantees.
+8. External scheduler integration.
+9. Security and trusted identity handling.
+10. Runnable integration examples.
+
+Include explicit diagrams for:
+
+- Agent lifecycle.
+- Waiting for tool completion.
+- Waiting for authorization.
+- External event delivery.
+- Crash recovery.
+- Responses API continuation.
+
+Document which capabilities are implemented, unsupported, or deferred.
+
+Do not mark an interface as supported until there is a working implementation and tests.
+
+---
+
+# 19. Implementation order
+
+Implement in this order to minimize regressions and architectural duplication.
+
+### Phase 1 — SDK assessment and contracts
+
+- Inspect current implementation.
+- Identify reusable components.
+- Define lifecycle and state-transition contracts.
+- Define event and signal schemas.
+- Design database changes.
+- Establish compatibility tests for current behavior.
+
+### Phase 2 — Tool hooks and execution identities
+
+- Add pre/post/error tool hooks.
+- Add trusted execution metadata.
+- Add structured allow/deny/defer decisions.
+- Add durable authorization waiting and resolution.
+- Test authorization and failure behavior.
+
+### Phase 3 — Durable suspension and asynchronous tools
+
+- Add cooperative suspension.
+- Add blocking pending-tool mode.
+- Add external completion submission.
+- Add cancellation.
+- Reuse existing background job and recovery infrastructure.
+- Verify crash-safe continuation.
+
+### Phase 4 — External signals and durable events
+
+- Add signal ingestion.
+- Add durable deduplication.
+- Extend lifecycle events.
+- Add pending-work visibility.
+- Verify external worker restart and wake-up behavior.
+
+### Phase 5 — Responses adapter
+
+- Implement durable response IDs and lineage.
+- Implement the supported HTTP endpoints.
+- Add continuation via `previous_response_id`.
+- Add background response retrieval and cancellation.
+- Validate compatibility with the official OpenAI Python client.
+- Address streaming separately if required by existing model capabilities.
+
+### Phase 6 — Integration and verification
+
+- Add complete examples.
+- Run all unit tests.
+- Run PostgreSQL/Qdrant integration tests.
+- Test concurrent execution.
+- Test crash and recovery scenarios.
+- Review migrations and security.
+- Update README and API documentation.
+
+---
+
+# 20. Explicitly out of scope
+
+Do not implement:
+
+- Kubernetes scheduler.
+- Docker scheduler.
+- OpenSandbox management.
+- Git server.
+- Git webhook routing.
+- Cross-agent workflow definitions.
+- Multi-agent task planner.
+- REST/MCP platform control plane.
+- Permissions dashboard.
+- Billing service.
+- Network firewall or egress proxy.
+- Secrets vault.
+- Skill registry or Git-based skill installer.
+- Full OCI/container image management.
+- Custom message broker.
+- New memory or summarization architecture.
+
+These belong to other components.
+
+Continuum must expose the necessary integration points without implementing their business logic.
+
+---
+
+# 21. Acceptance criteria
+
+The task is complete when all of the following are demonstrated:
+
+**A. Durable continuation**
+
+An agent can start a long-running tool, release its worker, and continue on another worker after the result arrives.
+
+**B. External wake-up**
+
+An external event can be persisted, deduplicated, and delivered to the appropriate conversation without breaking the active run.
+
+**C. Hook control**
+
+A tool invocation can be allowed, denied, or deferred before execution, and its outcome can be observed afterward.
+
+**D. Correct recovery**
+
+Repeated tool completions, repeated wake-up requests, and process restarts do not duplicate committed tool results or blindly repeat uncertain side effects.
+
+**E. Responses compatibility**
+
+An external Python application can create a response, retain only its returned response ID, and continue the conversation through `previous_response_id`.
+
+**F. Existing SDK preserved**
+
+Automatic summarization, Qdrant retrieval, permanent transcripts, generation hooks, supervised execution, and existing recovery behavior continue working.
+
+**G. Independent architecture**
+
+Continuum remains usable without Docker, Kubernetes, Forgejo, OpenSandbox, or an orchestration platform.
+
+**H. Verified implementation**
+
+New features have automated tests, database migrations where needed, documentation, and working integration examples.
+
+---
+
+# 22. Final instructions
+
+Work directly in the existing repository.
+
+Prioritize correct persistence, execution semantics, and integration contracts over unnecessary abstractions.
+
+Do not introduce multiple competing state machines, event databases, or tool execution systems.
+
+Prefer reusing and extending existing mechanisms.
+
+Make reasonable implementation decisions based on the actual codebase. Record important decisions and any deviations from the proposed interfaces.
+
+Implement functionality incrementally, running appropriate tests after each phase.
+
+Do not silently skip hard requirements or replace them with placeholder implementations.
+
+When the implementation is complete, provide:
+
+1. Summary of implemented features.
+2. New and modified public APIs.
+3. Database migrations.
+4. Updated lifecycle state diagrams.
+5. Responses API compatibility matrix.
+6. Supported hooks and events.
+7. Tests executed and results.
+8. Breaking changes, if any.
+9. Remaining limitations.
+10. Recommended integration steps for the external orchestration platform.
+
+**Ultimate goal:** Continuum should be a robust, externally controllable, crash-recoverable agent runtime that can participate in complex distributed coding workflows without having any knowledge of how those workflows are orchestrated.

@@ -31,6 +31,7 @@ from uuid import uuid4
 
 from .async_utils import WaitBudgetExceeded, bounded
 from .config import AgentConfig, AsyncToolConfig
+from .control import continuation_record
 from .errors import ExecutionIdentityError, RecoveryRequired
 from .events import EventBus
 from .json_logging import safe_error_metadata
@@ -42,7 +43,11 @@ from .types import (
     ExecutionAdapter,
     JobCancelled,
     Lease,
+    PendingToolRecord,
     RemoteOperation,
+    ToolCompleted,
+    ToolPending,
+    ToolRejected,
     ToolResult,
     json_text,
 )
@@ -105,16 +110,30 @@ class ExecutionOutcome:
     state: str = "completed"
     side_effects_certain: bool = True
     error_type: str | None = None
+    # Executor-reported accounting, kept in memory for ``after_tool``.
+    usage: JSON = field(default_factory=dict)
+    # ``state == "pending"``: the executor accepted the work and will report later.
+    pending: ToolPending | None = None
 
     def __post_init__(self) -> None:
-        if self.state not in OUTCOME_STATES:
+        if self.state not in OUTCOME_STATES and self.state != "pending":
             raise ValueError(f"Unknown execution state {self.state!r}")
 
     @classmethod
-    def from_value(cls, value: ToolResult | str | JSON) -> ExecutionOutcome:
+    def from_value(cls, value: ToolResult | str | JSON | ToolCompleted | ToolPending
+                   | ToolRejected) -> ExecutionOutcome:
+        """Interpret a callback's return value, including the typed dispatch results."""
+        if isinstance(value, ToolPending):
+            return cls("", False, "pending", True, None, {}, value)
+        if isinstance(value, ToolRejected):
+            # The executor says it declined before acting, so the failure is certain.
+            text = f"{value.reason} (code: {value.code})" if value.code else value.reason
+            return cls(text, True, "failed", True, "ToolRejected")
+        if isinstance(value, ToolCompleted):
+            value = value.result
         result = ToolResult.from_value(value)
         return cls(result.content, result.is_error,
-                   "failed" if result.is_error else "completed")
+                   "failed" if result.is_error else "completed", usage=dict(result.usage))
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +143,9 @@ class DispatchOutcome:
     result: ToolResult | None = None
     envelope: JSON | None = None
     job_id: str | None = None
+    # The executor accepted the work but has not finished: the call is waiting externally.
+    pending: PendingToolRecord | None = None
+    usage: JSON = field(default_factory=dict)
 
     @property
     def is_envelope(self) -> bool:
@@ -154,6 +176,7 @@ class _Running:
     authority_expired: bool = False
     authority_until: float | None = None
     cancel_task: asyncio.Task[ExecutionOutcome | None] | None = None
+    usage: JSON = field(default_factory=dict)
 
 
 class ExecutionSupervisor:
@@ -299,6 +322,9 @@ class ExecutionSupervisor:
         if job["state"] in {"completed", "failed", "cancelled", "uncertain"}:
             # A recovered tool journal entry can point at an already-resolved job.
             return DispatchOutcome(result=result_from_job(job), job_id=job["id"])
+        if job["state"] == "pending":
+            # The executor already accepted this exact operation. It is never redispatched.
+            return await self._pending_verdict(job, {})
         if job["cancel_requested_at"] is not None:
             return DispatchOutcome(
                 result=ToolResult("Execution was cancelled before it started.", True),
@@ -358,7 +384,8 @@ class ExecutionSupervisor:
 
         finished = await self._wait_foreground(running, target)
         if finished:
-            return await self._foreground_verdict(conversation_id, job["id"], execution_key)
+            return await self._foreground_verdict(conversation_id, job["id"], execution_key,
+                                                  usage=running.usage)
         if not target.background_supported:
             # Foreground-only capability: never outlive the promised caller lifetime by
             # silently promoting to background. The call stays synchronous but bounded.
@@ -375,18 +402,21 @@ class ExecutionSupervisor:
                 # terminal write). A foreground reply must never invent an outcome, and
                 # the pending tool journal is what recovery needs, so the run pauses.
                 raise RecoveryRequired(execution_key)
-            return await self._foreground_verdict(conversation_id, job["id"], execution_key)
+            return await self._foreground_verdict(conversation_id, job["id"], execution_key,
+                                                  usage=running.usage)
         # Threshold reached: hand off in the same transaction that made the job visible.
         handed = await self.store.promote_to_background(
             job["id"], self.owner, int(claimed["claim_generation"] or 0),
             reason="foreground_wait_exceeded",
         )
         current = handed or await self.store.get_job(conversation_id, job["id"]) or claimed
-        if current.get("state") in TERMINAL_JOB_STATES or current.get("state") == "uncertain":
+        if (current.get("state") in TERMINAL_JOB_STATES
+                or current.get("state") in {"uncertain", "pending"}):
             # The task settled between the threshold expiring and the promotion. Reporting
             # a handoff here would tell the model to go and collect work that is already
             # in hand, and its `job_handoff` event would contradict the stored state.
-            return await self._foreground_verdict(conversation_id, job["id"], execution_key)
+            return await self._foreground_verdict(conversation_id, job["id"], execution_key,
+                                                  usage=running.usage)
         await self.events.emit(
             conversation_id, "job_handoff",
             {"job_id": job["id"], "tool": target.tool_name,
@@ -398,8 +428,16 @@ class ExecutionSupervisor:
         await self.store.commit_background_reply(lease, current, envelope)
         return DispatchOutcome(envelope=envelope, job_id=job["id"])
 
+    async def _pending_verdict(self, job: JSON, usage: JSON) -> DispatchOutcome:
+        cont = await self.store.control.get_continuation(job["execution_key"])
+        if cont is None:
+            # A pending job without its reference cannot be waited on; recovery decides.
+            raise RecoveryRequired(job["execution_key"])
+        return DispatchOutcome(pending=continuation_record(cont), job_id=job["id"], usage=usage)
+
     async def _foreground_verdict(self, conversation_id: str, job_id: str,
-                                  execution_key: str) -> DispatchOutcome:
+                                  execution_key: str, *, usage: JSON | None = None
+                                  ) -> DispatchOutcome:
         """Answer a foreground call only from the durable terminal record.
 
         The local task may have observed a result before its terminal write committed,
@@ -411,7 +449,10 @@ class ExecutionSupervisor:
         if job is None:
             raise RecoveryRequired(execution_key)
         if job["state"] in TERMINAL_JOB_STATES:
-            return DispatchOutcome(result=result_from_job(job), job_id=job_id)
+            return DispatchOutcome(result=result_from_job(job), job_id=job_id,
+                                   usage=usage or {})
+        if job["state"] == "pending":
+            return await self._pending_verdict(job, usage or {})
         if job["state"] == "uncertain" and self.config.enabled:
             # Background execution is enabled, so the uncertain outcome has a delivery
             # path: report it and let the run pause at the next safe boundary for host
@@ -496,13 +537,14 @@ class ExecutionSupervisor:
             await self._emit_failure(conversation_id, job_id, exc)
             outcome = ToolResult(f"Execution failed: {type(exc).__name__}", True)
         else:
+            running.usage = settlement.usage
             authoritative = await self._settle(job_id, generation, settlement)
-            outcome = result_from_job(authoritative) if authoritative else outcome
+            outcome = _job_outcome(authoritative) if authoritative else outcome
         finally:
             # Waiter completion must never depend on the terminal SQL write succeeding:
             # a foreground caller would otherwise wait for an event that never arrives.
             if authoritative is not None:
-                outcome = result_from_job(authoritative)
+                outcome = _job_outcome(authoritative)
             running.outcome = outcome
             running.settled = True
             running.done.set()
@@ -762,6 +804,15 @@ class ExecutionSupervisor:
                 logger.warning("final_progress_write_failed", extra={"job_id": job_id})
         if outcome is None:
             outcome = ExecutionOutcome("Execution produced no result.", True, "failed")
+        if outcome.state == "pending" and outcome.pending is not None:
+            # The reference is made durable before anything waits on it. If the claim was
+            # lost meanwhile, nothing is recorded and reconciliation decides.
+            parked = await self.store.control.park_pending(
+                job_id, self.owner, generation, outcome.pending)
+            if parked is None:
+                return None
+            await self.events.publish(parked["events"])
+            return parked["job"]
         if len(outcome.content.encode("utf-8")) > self.config.max_result_bytes:
             outcome = ExecutionOutcome(
                 "ResultTooLarge: output exceeded the configured result limit. "
@@ -1280,6 +1331,13 @@ async def _wait_event(event: asyncio.Event, timeout: float) -> bool:  # noqa: AS
         return True
     except TimeoutError:
         return False
+
+
+def _job_outcome(job: JSON) -> ToolResult:
+    """What a local waiter should see: a pending job has no result yet."""
+    if job.get("state") == "pending":
+        return ToolResult("Execution is pending external completion.")
+    return result_from_job(job)
 
 
 def result_from_job(job: JSON) -> ToolResult:

@@ -118,13 +118,13 @@ function makeEvent(record) {
   } else if (record.type === "event") {
     if (record.kind === "compaction_completed" || record.kind === "compaction_started") {
       body.textContent = compactData(record.data);
-    } else if (record.kind === "model_response") {
+    } else if (record.kind === "model.generation.completed") {
       body.textContent = `${record.data?.finish_reason || ""} · tool_calls=${record.data?.tool_calls ?? 0} · usage=${jsonPreview(record.data?.usage, 260)}`;
-    } else if (record.kind === "tool_started") {
+    } else if (record.kind === "tool.dispatched") {
       body.textContent = `${record.data?.name || "tool"} · ${String(record.data?.execution_key || "").slice(0, 12)}…`;
-    } else if (record.kind === "tool_completed") {
+    } else if ((record.kind === "tool.completed" || record.kind === "tool.failed")) {
       body.textContent = `${record.data?.name || "tool"} · result_chars=${record.data?.result_chars ?? "?"} · is_error=${record.data?.is_error}`;
-    } else if (record.kind === "model_request") {
+    } else if (record.kind === "model.generation.started") {
       body.textContent = `estimated_input_bytes=${number.format(record.data?.estimated_input_tokens ?? 0)} · step=${record.data?.invocation_step ?? "?"}`;
     } else {
       body.textContent = compactData(record.data) || "(no data)";

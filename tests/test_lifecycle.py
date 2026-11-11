@@ -179,7 +179,7 @@ async def test_invalid_model_finish_reason_and_usage_not_logged(config):
     async with AgentSDK(config,model=model,embedder=FakeEmbedder(),index=FakeIndex(),token_counter=TestCounter()) as sdk:
         await sdk.run("good","request")
         events=await sdk.store.list_events("good")
-        event=next(e for e in events if e.kind=="model_response")
+        event=next(e for e in events if e.kind=="model.generation.completed")
         assert event.data["usage"]=={"total_tokens":10}
 
 

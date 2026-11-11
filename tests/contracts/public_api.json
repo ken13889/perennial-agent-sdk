@@ -1,0 +1,919 @@
+{
+ "package": {
+  "AdapterStatus": {
+   "fields": {
+    "content": "str | None",
+    "detail": "JSON",
+    "is_error": "bool",
+    "state": "JobState"
+   },
+   "kind": "class"
+  },
+  "AfterGenerationFailure": {
+   "kind": "_CallableGenericAlias"
+  },
+  "AfterGenerationSuccess": {
+   "kind": "_CallableGenericAlias"
+  },
+  "AgentConfig": {
+   "fields": {
+    "compaction_ratio": "<class 'float'>",
+    "context_recovery_attempts": "<class 'int'>",
+    "context_recovery_floor_tokens": "<class 'int'>",
+    "context_recovery_memory_seconds": "<class 'float'>",
+    "context_recovery_min_input_tokens": "<class 'int'>",
+    "context_recovery_min_output_tokens": "<class 'int'>",
+    "context_recovery_min_tool_chars": "<class 'int'>",
+    "context_recovery_ratio": "<class 'float'>",
+    "context_window": "<class 'int'>",
+    "event_callback_timeout": "<class 'float'>",
+    "lease_ttl": "<class 'float'>",
+    "max_output_tokens": "<class 'int'>",
+    "max_pending_signals": "<class 'int'>",
+    "max_signal_payload_bytes": "<class 'int'>",
+    "max_stalled_responses": "<class 'int'>",
+    "max_steps": "<class 'int'>",
+    "max_tool_calls_per_response": "<class 'int'>",
+    "max_tool_context_chars": "<class 'int'>",
+    "max_truncated_responses": "<class 'int'>",
+    "replay_reasoning_field": "typing.Optional[typing.Literal['reasoning_content', 'reasoning']]",
+    "safety_tokens": "<class 'int'>",
+    "signal_batch_size": "<class 'int'>",
+    "signal_render_chars": "<class 'int'>",
+    "skills_directory": "<class 'str'>",
+    "summary_output_tokens": "<class 'int'>",
+    "system_prompt": "<class 'str'>",
+    "tool_timeout_seconds": "<class 'float'>"
+   },
+   "kind": "class",
+   "methods": {
+    "validate_budget": "(self) -> 'AgentConfig'"
+   }
+  },
+  "AgentError": {
+   "kind": "class"
+  },
+  "AgentSDK": {
+   "kind": "class",
+   "methods": {
+    "acknowledge_job_result": "async (self, conversation_id: 'str', job_id: 'str') -> 'JSON | None'",
+    "cancel": "async (self, conversation_id: 'str', *, reason: 'str | None' = None) -> 'CancelReceipt'",
+    "cancel_job": "async (self, conversation_id: 'str', job_id: 'str', reason: 'str | None' = None) -> 'JSON | None'",
+    "cleanup_jobs": "async (self, conversation_id: 'str', job_ids: 'list[str] | None' = None, *, older_than_seconds: 'float | None' = None) -> 'JSON'",
+    "close": "async (self) -> 'None'",
+    "create_conversation": "async (self, conversation_id: 'str', *, identity: 'ExecutionIdentity | None' = None, history_search: 'bool | None' = None) -> 'JSON'",
+    "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None) -> 'RunResult'",
+    "events": "(self, conversation_id: 'str', after: 'int' = 0, *, follow: 'bool' = True) -> 'AsyncIterator[Event]'",
+    "get_job": "async (self, conversation_id: 'str', job_id: 'str', *, preview_chars: 'int | None' = None, cursor: 'str | None' = None, max_chars: 'int | None' = None) -> 'JSON | None'",
+    "get_run_result": "async (self, conversation_id: 'str', run_id: 'str') -> 'RunResult'",
+    "jobs": "async (self, conversation_id: 'str', *, view: 'str' = 'active', cursor: 'str | None' = None, limit: 'int' = 50) -> 'JSON'",
+    "list_pending_authorizations": "async (self, conversation_id: 'str | None' = None, *, limit: 'int' = 100) -> 'list[PendingAuthorization]'",
+    "list_pending_tools": "async (self, conversation_id: 'str | None' = None, *, limit: 'int' = 100) -> 'list[PendingToolRecord]'",
+    "list_runnable": "async (self, limit: 'int' = 50) -> 'list[RunnableConversation]'",
+    "pending_signals": "async (self, conversation_id: 'str', *, limit: 'int' = 100) -> 'list[JSON]'",
+    "pending_work": "async (self, conversation_id: 'str') -> 'PendingWork'",
+    "prune_orchestration_records": "async (self, *, older_than_seconds: 'float', dry_run: 'bool' = False) -> 'JSON'",
+    "read_events": "async (self, conversation_id: 'str', after: 'int' = 0, *, limit: 'int' = 200) -> 'EventPage'",
+    "reconcile_pending_tools": "async (self) -> 'int'",
+    "reconfigure_history_search": "async (self, conversation_id: 'str', enabled: 'bool') -> 'JSON'",
+    "reconfigure_identity": "async (self, conversation_id: 'str', identity: 'ExecutionIdentity | None') -> 'JSON'",
+    "resolve_async_job": "async (self, conversation_id: 'str', job_id: 'str', result: 'ToolResult | str | JSON') -> 'JSON | None'",
+    "resolve_authorization": "async (self, conversation_id: 'str', authorization_request_id: 'str', decision: \"Literal['allow', 'deny']\", *, decided_by: 'str | None' = None, reason: 'str | None' = None) -> 'AuthorizationReceipt'",
+    "resolve_tool": "async (self, conversation_id: 'str', execution_key: 'str', result: 'ToolResult | str | JSON') -> 'int'",
+    "resume": "async (self, conversation_id: 'str') -> 'RunResult'",
+    "run": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None) -> 'RunResult'",
+    "status": "async (self, conversation_id: 'str') -> 'JSON'",
+    "submit_signal": "async (self, conversation_id: 'str', signal: 'ExternalSignal') -> 'SignalReceipt'",
+    "submit_tool_result": "async (self, conversation_id: 'str', *, execution_key: 'str', result: 'ToolResult | str | JSON', executor_ref: 'str | None' = None, external_job_id: 'str | None' = None, completed_by: 'str | None' = None) -> 'ToolResultReceipt'",
+    "suspend": "async (self, conversation_id: 'str', *, reason: 'str | None' = None) -> 'SuspendReceipt'",
+    "wait_for_job": "async (self, conversation_id: 'str', job_id: 'str', timeout_seconds: 'float | None' = None) -> 'JSON | None'"
+   }
+  },
+  "AsyncJobController": {
+   "kind": "class",
+   "methods": {
+    "raise_if_cancelled": "(self) -> 'None'",
+    "report_progress": "async (self, *, message: 'str | None' = None, fraction: 'float | None' = None) -> 'None'",
+    "request_cancel": "(self) -> 'None'"
+   }
+  },
+  "AsyncToolConfig": {
+   "fields": {
+    "allow_model_cancel": "<class 'bool'>",
+    "allow_model_cleanup": "<class 'bool'>",
+    "archived_retention_seconds": "<class 'float'>",
+    "cancel_confirm_seconds": "<class 'float'>",
+    "cleanup_batch_size": "<class 'int'>",
+    "default_delivery": "typing.Literal['automatic', 'notifications', 'manual']",
+    "enabled": "<class 'bool'>",
+    "execution_timeout_seconds": "<class 'float'>",
+    "expose_job_tools": "<class 'bool'>",
+    "foreground_yield_after_seconds": "<class 'float'>",
+    "heartbeat_seconds": "<class 'float'>",
+    "max_concurrent_resumes": "<class 'int'>",
+    "max_progress_bytes": "<class 'int'>",
+    "max_queued_jobs": "<class 'int'>",
+    "max_result_bytes": "<class 'int'>",
+    "max_retained_jobs_per_conversation": "<class 'int'>",
+    "max_retained_result_bytes": "<class 'int'>",
+    "max_running_jobs": "<class 'int'>",
+    "max_running_jobs_per_conversation": "<class 'int'>",
+    "outbox_publish_seconds": "<class 'float'>",
+    "reconcile_interval_seconds": "<class 'float'>",
+    "result_preview_chars": "<class 'int'>",
+    "retrieved_retention_seconds": "<class 'float'>",
+    "scheduler_poll_seconds": "<class 'float'>",
+    "shutdown_grace_seconds": "<class 'float'>",
+    "unread_grace_turns": "<class 'int'>",
+    "wait_default_seconds": "<class 'float'>",
+    "wait_max_seconds": "<class 'float'>"
+   },
+   "kind": "class",
+   "methods": {
+    "validate_async": "(self) -> 'AsyncToolConfig'"
+   }
+  },
+  "AuthorizationConflict": {
+   "kind": "class"
+  },
+  "AuthorizationError": {
+   "kind": "class"
+  },
+  "AuthorizationReceipt": {
+   "fields": {
+    "authorization_request_id": "str",
+    "conversation_id": "str",
+    "decision": "str | None",
+    "run_state": "str | None",
+    "status": "Literal['applied', 'duplicate', 'late_ignored']"
+   },
+   "kind": "class"
+  },
+  "BeforeGeneration": {
+   "kind": "_CallableGenericAlias"
+  },
+  "CancelReceipt": {
+   "fields": {
+    "conversation_id": "str",
+    "run_id": "str | None",
+    "state": "Literal['requested', 'acknowledged', 'cancelled', 'no_active_run', 'completed']"
+   },
+   "kind": "class"
+  },
+  "CancellableExecutionAdapter": {
+   "kind": "class",
+   "methods": {
+    "cancel": "async (self, operation: 'RemoteOperation') -> 'AdapterStatus | None'"
+   }
+  },
+  "CompactionError": {
+   "kind": "class"
+  },
+  "Completion": {
+   "fields": {
+    "content": "str",
+    "finish_reason": "str",
+    "raw": "JSON",
+    "reasoning": "str",
+    "tool_calls": "list[JSON]",
+    "usage": "JSON"
+   },
+   "kind": "class"
+  },
+  "CompletionRequest": {
+   "fields": {
+    "completed_by": "str | None",
+    "conversation_id": "str",
+    "execution_key": "str",
+    "executor_ref": "str | None",
+    "external_job_id": "str",
+    "is_error": "bool",
+    "run_id": "str"
+   },
+   "kind": "class"
+  },
+  "ConfigurationError": {
+   "kind": "class"
+  },
+  "ConservativeTokenCounter": {
+   "kind": "class",
+   "methods": {
+    "count": "(self, messages: 'list[JSON]', tools: 'list[JSON] | None' = None) -> 'int'"
+   }
+  },
+  "ContextBudgetExceeded": {
+   "kind": "class"
+  },
+  "ConversationBusy": {
+   "kind": "class"
+  },
+  "DatabaseConfig": {
+   "fields": {
+    "auto_migrate": "<class 'bool'>",
+    "connect_timeout_seconds": "<class 'float'>",
+    "statement_timeout_seconds": "<class 'float'>",
+    "url": "<class 'str'>",
+    "workers": "<class 'int'>"
+   },
+   "kind": "class"
+  },
+  "EVENT_SCHEMA_VERSION": {
+   "kind": "str"
+  },
+  "EmbeddingConfig": {
+   "fields": {
+    "api_key": "pydantic.types.SecretStr | None",
+    "base_url": "<class 'str'>",
+    "dimensions": "<class 'int'>",
+    "extra_body": "dict[str, typing.Any]",
+    "model": "<class 'str'>",
+    "retries": "<class 'int'>",
+    "retry_base_seconds": "<class 'float'>",
+    "revision": "<class 'str'>",
+    "timeout_seconds": "<class 'float'>"
+   },
+   "kind": "class"
+  },
+  "EndpointConfig": {
+   "fields": {
+    "api_key": "pydantic.types.SecretStr | None",
+    "base_url": "<class 'str'>",
+    "extra_body": "dict[str, typing.Any]",
+    "model": "<class 'str'>",
+    "retries": "<class 'int'>",
+    "retry_base_seconds": "<class 'float'>",
+    "timeout_seconds": "<class 'float'>"
+   },
+   "kind": "class",
+   "methods": {
+    "validate_endpoint": "(self) -> 'EndpointConfig'"
+   }
+  },
+  "Event": {
+   "fields": {
+    "actor_id": "str | None",
+    "causation_id": "str | None",
+    "conversation_id": "str",
+    "correlation_id": "str | None",
+    "created_at": "float",
+    "data": "JSON",
+    "id": "int",
+    "kind": "str",
+    "run_id": "str | None",
+    "uid": "str"
+   },
+   "kind": "class",
+   "methods": {
+    "envelope": "(self) -> 'JSON'"
+   }
+  },
+  "EventPage": {
+   "fields": {
+    "conversation_id": "str",
+    "events": "list[Event]",
+    "next_cursor": "int"
+   },
+   "kind": "class",
+   "methods": {
+    "envelopes": "(self) -> 'list[JSON]'"
+   }
+  },
+  "ExecutionAdapter": {
+   "kind": "class",
+   "methods": {
+    "start": "async (self, arguments: 'JSON', controller: 'AsyncJobController') -> 'RemoteOperation'",
+    "status": "async (self, operation: 'RemoteOperation') -> 'AdapterStatus'"
+   }
+  },
+  "ExecutionIdentity": {
+   "fields": {
+    "agent_id": "str | None",
+    "agent_profile_revision": "str | None",
+    "execution_identity": "str | None",
+    "module_id": "str | None",
+    "project_id": "str | None",
+    "sandbox_id": "str | None"
+   },
+   "kind": "class",
+   "methods": {
+    "from_json": "(cls, value: 'JSON | None') -> 'ExecutionIdentity | None'",
+    "to_json": "(self) -> 'JSON'"
+   }
+  },
+  "ExecutionIdentityError": {
+   "kind": "class"
+  },
+  "ExternalSignal": {
+   "fields": {
+    "causation_id": "str | None",
+    "correlation_id": "str | None",
+    "delivery": "JSON",
+    "event_id": "str",
+    "event_type": "str",
+    "occurred_at": "datetime | float | str | None",
+    "payload": "JSON",
+    "schema_version": "str",
+    "source": "str",
+    "target_agent": "str | None"
+   },
+   "kind": "class",
+   "methods": {
+    "digest": "(self) -> 'str'"
+   }
+  },
+  "GenerationFailure": {
+   "fields": {
+    "cancelled": "bool",
+    "elapsed_seconds": "float",
+    "error": "BaseException",
+    "finished_at": "datetime",
+    "model_elapsed_seconds": "float | None",
+    "model_invoked": "bool",
+    "phase": "Literal['before_generation', 'model']",
+    "request": "GenerationRequest",
+    "usage": "UsageRecord | None"
+   },
+   "kind": "class"
+  },
+  "GenerationHookError": {
+   "kind": "class"
+  },
+  "GenerationHooks": {
+   "fields": {
+    "after_generation_failure": "AfterGenerationFailure | None",
+    "after_generation_success": "AfterGenerationSuccess | None",
+    "before_generation": "BeforeGeneration | None",
+    "metadata": "JSON",
+    "timeout_seconds": "float"
+   },
+   "kind": "class"
+  },
+  "GenerationRequest": {
+   "fields": {
+    "adapter": "str",
+    "attempt": "int",
+    "configured_endpoint": "str",
+    "configured_model": "str",
+    "conversation_id": "str",
+    "correlation_id": "str | None",
+    "details": "JSON",
+    "estimated_input_tokens": "int",
+    "generation_id": "str",
+    "kind": "Literal['agent', 'summary']",
+    "max_output_tokens": "int",
+    "messages": "list[JSON]",
+    "metadata": "JSON",
+    "model_is_injected": "bool",
+    "provider_options": "JSON",
+    "request_id": "str | None",
+    "run_id": "str",
+    "started_at": "datetime",
+    "step": "int | None",
+    "tools": "list[JSON] | None"
+   },
+   "kind": "class"
+  },
+  "GenerationSuccess": {
+   "fields": {
+    "completion": "Completion",
+    "elapsed_seconds": "float",
+    "finished_at": "datetime",
+    "model_elapsed_seconds": "float",
+    "request": "GenerationRequest",
+    "usage": "UsageRecord | None"
+   },
+   "kind": "class"
+  },
+  "HuggingFaceTokenCounter": {
+   "kind": "class",
+   "methods": {
+    "count": "(self, messages: 'list[JSON]', tools: 'list[JSON] | None' = None) -> 'int'"
+   }
+  },
+  "IndexUnavailable": {
+   "kind": "class"
+  },
+  "InvalidSignal": {
+   "kind": "class"
+  },
+  "JOB_TOOL_SCHEMAS": {
+   "kind": "list"
+  },
+  "JobCancelled": {
+   "kind": "class"
+  },
+  "LeaseLost": {
+   "kind": "class"
+  },
+  "LifecycleContext": {
+   "fields": {
+    "conversation_id": "str",
+    "correlation_id": "str | None",
+    "error_type": "str | None",
+    "hook": "str",
+    "identity": "ExecutionIdentity | None",
+    "reason": "str | None",
+    "result": "RunResult | None",
+    "run_id": "str | None",
+    "signal": "JSON | None",
+    "state": "str | None"
+   },
+   "kind": "class"
+  },
+  "LifecycleHookRejected": {
+   "kind": "class"
+  },
+  "LifecycleHooks": {
+   "fields": {
+    "after_resume": "LifecycleHook | None",
+    "after_run": "LifecycleHook | None",
+    "after_suspend": "LifecycleHook | None",
+    "before_resume": "LifecycleHook | None",
+    "before_run": "LifecycleHook | None",
+    "before_suspend": "LifecycleHook | None",
+    "on_run_error": "LifecycleHook | None",
+    "on_signal_consumed": "LifecycleHook | None",
+    "on_signal_received": "LifecycleHook | None",
+    "timeout_seconds": "float"
+   },
+   "kind": "class"
+  },
+  "MemoryConfig": {
+   "fields": {
+    "chunk_chars": "<class 'int'>",
+    "collection": "<class 'str'>",
+    "embedding_attempts": "<class 'int'>",
+    "embedding_batch_size": "<class 'int'>",
+    "embedding_job_ttl": "<class 'float'>",
+    "embedding_workers": "<class 'int'>",
+    "history_search": "<class 'bool'>",
+    "max_chunks_per_conversation": "<class 'int'>",
+    "overlap_chars": "<class 'int'>",
+    "poll_seconds": "<class 'float'>",
+    "qdrant_api_key": "pydantic.types.SecretStr | None",
+    "qdrant_timeout_seconds": "<class 'float'>",
+    "qdrant_url": "<class 'str'>",
+    "query_cache_size": "<class 'int'>",
+    "query_embedding_timeout": "<class 'float'>",
+    "retry_base_seconds": "<class 'float'>"
+   },
+   "kind": "class",
+   "methods": {
+    "validate_memory": "(self) -> 'MemoryConfig'"
+   }
+  },
+  "Message": {
+   "fields": {
+    "content": "str",
+    "conversation_id": "str",
+    "created_at": "float",
+    "finish_reason": "str | None",
+    "id": "int",
+    "name": "str | None",
+    "raw": "JSON",
+    "reasoning": "str",
+    "role": "Role",
+    "run_id": "str | None",
+    "tool_call_id": "str | None",
+    "tool_calls": "list[JSON]"
+   },
+   "kind": "class",
+   "methods": {
+    "wire": "(self, *, max_tool_chars: 'int | None' = None, reasoning_field: 'str | None' = None, history_search: 'bool' = True) -> 'JSON'"
+   }
+  },
+  "OpenAICompatible": {
+   "kind": "class",
+   "methods": {
+    "close": "async (self) -> 'None'",
+    "complete": "async (self, messages: 'list[JSON]', *, tools: 'list[JSON] | None' = None, max_output_tokens: 'int', summarizing: 'bool' = False) -> 'Completion'",
+    "embed": "async (self, texts: 'list[str]') -> 'list[list[float]]'"
+   }
+  },
+  "PendingAuthorization": {
+   "fields": {
+    "authorization_request_id": "str",
+    "conversation_id": "str",
+    "execution_key": "str",
+    "metadata": "JSON",
+    "reason": "str | None",
+    "requested_at": "float",
+    "run_id": "str",
+    "tool_name": "str"
+   },
+   "kind": "class"
+  },
+  "PendingRun": {
+   "kind": "class"
+  },
+  "PendingToolRecord": {
+   "fields": {
+    "blocking": "bool",
+    "conversation_id": "str",
+    "deadline_at": "float | None",
+    "dispatched_at": "float",
+    "execution_key": "str",
+    "executor_ref": "str | None",
+    "external_job_id": "str",
+    "metadata": "JSON",
+    "run_id": "str",
+    "state": "str",
+    "tool_call_id": "str",
+    "tool_name": "str"
+   },
+   "kind": "class",
+   "methods": {
+    "to_json": "(self) -> 'JSON'"
+   }
+  },
+  "PendingWork": {
+   "fields": {
+    "cancel_requested": "bool",
+    "conversation_id": "str",
+    "pending_authorizations": "tuple[PendingAuthorization, ...]",
+    "pending_signals": "int",
+    "reason": "str",
+    "run_id": "str | None",
+    "run_state": "str | None",
+    "runnable": "bool",
+    "runner_live": "bool",
+    "suspend_requested": "bool",
+    "uncertain_executions": "tuple[str, ...]",
+    "waiting_tools": "tuple[PendingToolRecord, ...]"
+   },
+   "kind": "class"
+  },
+  "ProtocolError": {
+   "kind": "class"
+  },
+  "ProviderContextOverflow": {
+   "kind": "class"
+  },
+  "ProviderError": {
+   "kind": "class"
+  },
+  "RUN_STATES": {
+   "kind": "tuple"
+  },
+  "RUN_TRANSITIONS": {
+   "kind": "dict"
+  },
+  "ReconnectableExecutionAdapter": {
+   "kind": "class",
+   "methods": {
+    "reconnect": "async (self, operation: 'RemoteOperation') -> 'RemoteOperation | None'"
+   }
+  },
+  "RecoveryRequired": {
+   "kind": "class"
+  },
+  "RemoteOperation": {
+   "fields": {
+    "detail": "JSON",
+    "operation_id": "str",
+    "state": "str"
+   },
+   "kind": "class"
+  },
+  "RunResult": {
+   "fields": {
+    "content": "str",
+    "conversation_id": "str",
+    "message_id": "int | None",
+    "reason": "str | None",
+    "run_id": "str",
+    "status": "Literal['completed', 'paused', 'queued', 'suspended', 'waiting_tool', 'waiting_authorization', 'cancelled']",
+    "steps": "int",
+    "waiting_on": "tuple[str, ...]"
+   },
+   "kind": "class"
+  },
+  "RunStateError": {
+   "kind": "class"
+  },
+  "RunnableConversation": {
+   "fields": {
+    "conversation_id": "str",
+    "reason": "Literal['queued', 'runner_lost', 'interrupted', 'cancel_pending', 'signals_pending']",
+    "run_id": "str | None"
+   },
+   "kind": "class"
+  },
+  "SDKConfig": {
+   "fields": {
+    "agent": "<class 'continuum_agent.config.AgentConfig'>",
+    "async_tools": "<class 'continuum_agent.config.AsyncToolConfig'>",
+    "database": "<class 'continuum_agent.config.DatabaseConfig'>",
+    "embedding": "<class 'continuum_agent.config.EmbeddingConfig'>",
+    "memory": "<class 'continuum_agent.config.MemoryConfig'>",
+    "model": "<class 'continuum_agent.config.EndpointConfig'>"
+   },
+   "kind": "class",
+   "methods": {
+    "from_env": "(cls) -> 'SDKConfig'"
+   }
+  },
+  "SignalConflict": {
+   "kind": "class"
+  },
+  "SignalError": {
+   "kind": "class"
+  },
+  "SignalInboxFull": {
+   "kind": "class"
+  },
+  "SignalReceipt": {
+   "fields": {
+    "conversation_id": "str",
+    "disposition": "str",
+    "event_id": "str",
+    "run_state": "str | None",
+    "seq": "int",
+    "status": "str"
+   },
+   "kind": "class"
+  },
+  "SkillSpec": {
+   "fields": {
+    "adapter": "ExecutionAdapter | None",
+    "background_supported": "bool",
+    "execution_timeout_seconds": "float | None",
+    "foreground_only_reason": "str",
+    "handler": "Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON]] | None",
+    "name": "str",
+    "own_adapter": "bool",
+    "version": "str"
+   },
+   "kind": "class"
+  },
+  "SuspendReceipt": {
+   "fields": {
+    "conversation_id": "str",
+    "run_id": "str | None",
+    "state": "Literal['requested', 'suspended', 'no_active_run', 'completed', 'cancelled']"
+   },
+   "kind": "class"
+  },
+  "TERMINAL_RUN_STATES": {
+   "kind": "frozenset"
+  },
+  "TOOL_SCHEMAS": {
+   "kind": "list"
+  },
+  "ToolCompleted": {
+   "fields": {
+    "result": "ToolResult"
+   },
+   "kind": "class"
+  },
+  "ToolCompletionError": {
+   "kind": "class"
+  },
+  "ToolCompletionRejected": {
+   "kind": "class"
+  },
+  "ToolContext": {
+   "fields": {
+    "call_id": "str",
+    "conversation_id": "str",
+    "correlation_id": "str | None",
+    "execution": "AsyncJobController | None",
+    "idempotency_key": "str",
+    "identity": "ExecutionIdentity | None",
+    "message_id": "int",
+    "run_id": "str"
+   },
+   "kind": "class"
+  },
+  "ToolDecision": {
+   "fields": {
+    "code": "str | None",
+    "kind": "Literal['allow', 'deny', 'defer']",
+    "metadata": "JSON",
+    "reason": "str | None"
+   },
+   "kind": "class",
+   "methods": {
+    "allow": "(cls, *, reason: 'str | None' = None, metadata: 'JSON | None' = None) -> 'ToolDecision'",
+    "defer": "(cls, reason: 'str | None' = None, *, metadata: 'JSON | None' = None) -> 'ToolDecision'",
+    "deny": "(cls, reason: 'str', *, code: 'str | None' = None, metadata: 'JSON | None' = None) -> 'ToolDecision'"
+   }
+  },
+  "ToolDispatchResult": {
+   "kind": "UnionType"
+  },
+  "ToolError": {
+   "fields": {
+    "category": "ToolErrorCategory",
+    "decision": "ToolDecision | None",
+    "duration_seconds": "float | None",
+    "error_type": "str | None",
+    "message": "str",
+    "request": "ToolRequest",
+    "side_effects_possible": "bool"
+   },
+   "kind": "class"
+  },
+  "ToolHooks": {
+   "fields": {
+    "after_tool": "AfterTool | None",
+    "authorize_completion": "AuthorizeCompletion | None",
+    "before_tool": "BeforeTool | None",
+    "metadata": "JSON",
+    "on_tool_error": "OnToolError | None",
+    "timeout_seconds": "float"
+   },
+   "kind": "class"
+  },
+  "ToolNotAwaiting": {
+   "kind": "class"
+  },
+  "ToolOutcome": {
+   "fields": {
+    "completed_via": "Literal['immediate', 'external_completion', 'recovered', 'host_resolution']",
+    "duration_seconds": "float | None",
+    "external_job_id": "str | None",
+    "is_error": "bool",
+    "request": "ToolRequest",
+    "result_chars": "int",
+    "result_message_id": "int | None",
+    "usage": "JSON"
+   },
+   "kind": "class"
+  },
+  "ToolPending": {
+   "fields": {
+    "deadline_seconds": "float | None",
+    "executor_ref": "str | None",
+    "external_job_id": "str",
+    "metadata": "JSON"
+   },
+   "kind": "class"
+  },
+  "ToolRejected": {
+   "fields": {
+    "code": "str | None",
+    "reason": "str"
+   },
+   "kind": "class"
+  },
+  "ToolRequest": {
+   "fields": {
+    "arguments": "JSON",
+    "attempt": "int",
+    "authorization_request_id": "str",
+    "conversation_id": "str",
+    "correlation_id": "str | None",
+    "execution_key": "str",
+    "execution_mode": "str",
+    "identity": "ExecutionIdentity | None",
+    "message_id": "int",
+    "metadata": "JSON",
+    "run_id": "str",
+    "tool_call_id": "str",
+    "tool_name": "str"
+   },
+   "kind": "class"
+  },
+  "ToolResult": {
+   "fields": {
+    "content": "str",
+    "is_error": "bool",
+    "usage": "JSON"
+   },
+   "kind": "class",
+   "methods": {
+    "from_value": "(cls, value: 'ToolResult | str | JSON') -> 'ToolResult'"
+   }
+  },
+  "ToolResultConflict": {
+   "kind": "class"
+  },
+  "ToolResultReceipt": {
+   "fields": {
+    "conversation_id": "str",
+    "detail": "str | None",
+    "execution_key": "str",
+    "run_id": "str",
+    "run_state": "str | None",
+    "status": "Literal['accepted', 'duplicate', 'late_ignored']"
+   },
+   "kind": "class"
+  },
+  "ToolSpec": {
+   "fields": {
+    "adapter": "ExecutionAdapter | None",
+    "arguments": "type[BaseModel] | JSON",
+    "background_supported": "bool",
+    "description": "str",
+    "execution_timeout_seconds": "float | None",
+    "handler": "Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON]] | None",
+    "name": "str",
+    "own_adapter": "bool",
+    "version": "str"
+   },
+   "kind": "class",
+   "methods": {
+    "schema": "(self) -> 'JSON'"
+   }
+  },
+  "UnknownAuthorization": {
+   "kind": "class"
+  },
+  "UnknownConversation": {
+   "kind": "class"
+  },
+  "UnknownExecution": {
+   "kind": "class"
+  },
+  "UsageRecord": {
+   "fields": {
+    "attempt": "int",
+    "cached_tokens": "int | None",
+    "conversation_id": "str",
+    "correlation_id": "str | None",
+    "elapsed_seconds": "float",
+    "error_type": "str | None",
+    "estimated_input_tokens": "int",
+    "finish_reason": "str | None",
+    "finished_at": "str",
+    "generation_id": "str",
+    "input_tokens": "int | None",
+    "kind": "str",
+    "logical_generation_id": "str",
+    "model": "str",
+    "model_elapsed_seconds": "float | None",
+    "model_invoked": "bool",
+    "output_tokens": "int | None",
+    "provider_response_id": "str | None",
+    "purpose": "str",
+    "reasoning_tokens": "int | None",
+    "response_model": "str | None",
+    "run_id": "str",
+    "started_at": "str",
+    "status": "Literal['success', 'failure', 'cancelled']",
+    "step": "int | None",
+    "total_tokens": "int | None",
+    "usage_id": "str",
+    "usage_source": "Literal['provider', 'unavailable']"
+   },
+   "kind": "class",
+   "methods": {
+    "to_json": "(self) -> 'JSON'"
+   }
+  }
+ },
+ "responses": {
+  "Authenticator": {
+   "kind": "_CallableGenericAlias"
+  },
+  "BearerTokenAuthenticator": {
+   "kind": "class",
+   "methods": {
+    "__call__": "async (self, headers: 'Mapping[str, str]') -> 'Principal | None'"
+   }
+  },
+  "Principal": {
+   "fields": {
+    "id": "str",
+    "identity": "ExecutionIdentity | None",
+    "models": "frozenset[str] | None"
+   },
+   "kind": "class"
+  },
+  "ResponsesConfig": {
+   "fields": {
+    "busy_retry_seconds": "float",
+    "cancel_wait_seconds": "float",
+    "instructions": "Literal['reject', 'ignore']",
+    "max_body_bytes": "int",
+    "max_input_chars": "int",
+    "max_metadata_items": "int",
+    "models": "frozenset[str]",
+    "required_content_type": "str"
+   },
+   "kind": "class"
+  },
+  "ResponsesError": {
+   "kind": "class",
+   "methods": {
+    "body": "(self) -> 'JSON'"
+   }
+  },
+  "ResponsesService": {
+   "kind": "class",
+   "methods": {
+    "cancel": "async (self, principal: 'Principal', response_id: 'str') -> 'JSON'",
+    "close": "async (self) -> 'None'",
+    "create": "async (self, principal: 'Principal', body: 'Any', *, idempotency_key: 'str | None' = None) -> 'JSON'",
+    "get": "async (self, principal: 'Principal', response_id: 'str') -> 'JSON'",
+    "parse": "(self, body: 'Any', principal: 'Principal') -> '_Parsed'",
+    "start": "async (self) -> 'None'"
+   }
+  },
+  "create_responses_app": {
+   "kind": "function",
+   "signature": "(service: 'ResponsesService', authenticator: 'Authenticator') -> 'Callable[[Scope, Receive, Send], Awaitable[None]]'"
+  }
+ }
+}

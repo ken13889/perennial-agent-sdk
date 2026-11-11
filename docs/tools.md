@@ -1,0 +1,183 @@
+# Asynchronous tools, hooks and usage accounting
+
+## The three execution behaviours
+
+The model-facing tools do not change. What an executor callback **returns** decides how the
+call behaves, and the agent's `execution_mode` argument decides whether the model waits.
+
+| Behaviour | Executor returns | The model... |
+| --- | --- | --- |
+| **A. Immediate** | `ToolResult` / `str` / dict (or `ToolCompleted`) | gets the result and continues. |
+| **B. Detached background** | anything, with `execution_mode="background"` | gets a job handle at once and continues; the job is read later. If the executor returns `ToolPending`, the job stays `pending` until `submit_tool_result()`, and the SDK's own wake-up resumes the run. Existing foreground→background handoff is unchanged. |
+| **C. Blocking asynchronous** | `ToolPending(...)` for a foreground call | waits. The run goes to `waiting_tool`, the lease is released, and **no process is needed** until the result is submitted. |
+
+### Dispatch contract
+
+```python
+ToolCompleted(result)                 # finished
+ToolPending(external_job_id, deadline_seconds=None, executor_ref=None, metadata={})
+ToolRejected(reason, code=None)       # declined before acting; certain, no side effect
+```
+
+A pending result is persisted **before** the run waits, together with: the stable execution
+key (derived from conversation, message and call ID, so it is identical after any recovery),
+the external job ID, conversation, run and tool-call IDs, the dispatch time, the optional
+deadline, the executor reference and the non-sensitive metadata. Inspect them with
+`list_pending_tools()`; they are the `PendingToolRecord` objects.
+
+`ToolContext.idempotency_key` **is** the execution key. An executor that retries internally
+must deduplicate on it. The SDK never retries a possibly side-effecting dispatch because a
+request timed out: that outcome is `uncertain` and goes through `resolve_tool()`.
+
+### Completing a pending tool
+
+```python
+receipt = await agent.submit_tool_result(
+    conversation_id, execution_key=key, result=ToolResult("..."),
+    executor_ref=ref, external_job_id=job, completed_by="build-service")
+```
+
+In order, and each step re-checked inside one locked transaction:
+
+1. the key must belong to a pending execution **of this conversation** (`UnknownExecution`);
+2. it must still be waiting;
+3. the caller must be authorized: `executor_ref` must equal the stored one (constant-time
+   compare, mandatory when the executor supplied one), `external_job_id` must match when given,
+   and `ToolHooks.authorize_completion` must return `True` (fail closed). Refusals raise
+   `ToolCompletionRejected` and are audited (`tool.result_rejected`). `executor_ref` is **not**
+   in any event, because it is the capability. Authenticate the caller in your own transport
+   too;
+4. the result is stored once; the job is settled; an event `tool.result_submitted` is written;
+5. the run becomes `queued` (resumable) — unless it is `suspended`, which stays suspended;
+6. the **next `resume()` applies the result to the transcript exactly once** (the reply
+   and the `applied` mark commit together).
+
+| Situation | Outcome |
+| --- | --- |
+| Identical resubmission (same digest and error flag), before or after applying | `duplicate` — a no-op. |
+| A different result | `ToolResultConflict`, audited as `tool.result_conflict` (digests only). First wins. |
+| Run cancelled, or the wait expired | `late_ignored` — stored for audit as `tool.result_late`, never applied, never revives the run. |
+| Result arrives before the runner parked | The runner finds it and continues in place; it never waits. |
+
+`resolve_tool()` keeps its contract: it is for an **uncertain** execution and refuses a
+healthy pending one. A deadline passing turns the wait `uncertain`
+(`ToolDeadlineExceeded`, run `needs_recovery`, event `tool.requires_recovery`); nothing is
+redispatched and a late `submit_tool_result` is reported with a pointer to `resolve_tool()`.
+`reconcile_pending_tools()` does this and runs in the SDK's maintenance cycle.
+
+Calls of one model round are ordered: a waiting call holds back the ones after it, because
+replies are appended in call order.
+
+## Tool hooks
+
+```python
+ToolHooks(before_tool=..., after_tool=..., on_tool_error=..., authorize_completion=...,
+          timeout_seconds=5.0, metadata={})
+```
+
+Pass them as `AgentSDK(..., tool_hooks=hooks)`. All are optional; with none configured
+dispatch is exactly as before.
+
+### Ordering
+
+```
+model response committed (tool.requested)
+  -> before_tool            decision hook; runs OUTSIDE any transaction
+       allow  -> decision persisted (tool.authorized)
+       deny   -> decision persisted (tool.denied); structured error reply; never dispatched
+       defer  -> decision persisted (tool.deferred); run -> waiting_authorization
+       raise / timeout / wrong return type -> fail closed (tool.authorization_failed)
+  -> dispatch to the executor (tool.dispatched)
+  -> reply committed with its event (tool.completed | tool.failed)
+  -> after_tool / on_tool_error   observers; bounded; cannot change the result
+```
+
+* **`before_tool` is blocking and fails closed.** It sees a `ToolRequest`: conversation,
+  run, tool-call ID, tool name, the *validated* arguments (a copy), the execution key,
+  execution mode, attempt, correlation ID, the trusted `ExecutionIdentity` (agent, profile
+  revision, project, module, sandbox, execution identity), the stable authorization request
+  ID and your `metadata`. It returns `ToolDecision.allow() / .deny(reason, code=) /
+  .defer(reason, metadata=)`.
+* **A decision is durable and final.** After a crash or on another worker, the stored decision
+  is used and the hook is **not asked again** (so it need not be idempotent *after*
+  persistence; it should be *before*: a crash between the hook returning and the decision
+  committing re-asks it). The authorization request ID is derived from the execution key.
+* **`resolve_authorization(conversation_id, request_id, "allow"|"deny", decided_by=, reason=)`**
+  settles a deferral exactly once; the same decision twice is a no-op, the opposite is
+  `AuthorizationConflict` and audited. The SDK only manages the waiting lifecycle; the policy
+  and the decision are yours. There is no permission dashboard or policy engine here.
+* **`after_tool` and `on_tool_error` are observers.** They run after the reply is committed,
+  are bounded by `timeout_seconds`, and a failure is logged and recorded as a separate
+  `tool.hook_failed` event — it never alters the committed result. They are **not a delivery
+  guarantee**: if the process dies between the commit and the callback, the callback does not
+  run; the durable event is the reliable record. Do accounting from events.
+* **`on_tool_error` categories are not collapsed.** `ToolError.category` is one of
+  `tool_error` (the tool ran and said no), `dispatch_failed` (declined before doing anything),
+  `outcome_uncertain` (the effect may have happened), `authorization_denied`,
+  `authorization_failed` (the hook failed; the call was blocked), `timeout`, `cancelled`.
+  `side_effects_possible` is `False` only for the ones that provably did nothing.
+* **`after_tool`** receives the request, `is_error`, result size, the result message ID, the
+  duration, executor-reported `usage` (`ToolResult.usage`, never shown to the model) and how
+  it completed (`immediate`, `external_completion`, `recovered`). It is not called for
+  uncertain, timed-out or cancelled outcomes, which are not definitive.
+* No network call is made while a database transaction is open: hooks and executors always
+  run between transactions.
+
+**Hooks are not a sandbox.** The gateway behind your executor must still enforce its own
+authorization, network policy and filesystem permissions.
+
+## Trusted execution identity
+
+```python
+await agent.run(conversation_id, prompt, identity=ExecutionIdentity(
+    agent_id="coder-1", agent_profile_revision="7", project_id="shop",
+    module_id="api", sandbox_id="sbx-9", execution_identity="agent-coder-1"))
+```
+
+All fields are optional. The identity is stored with the conversation, so a different worker
+resumes with the same one, and it reaches the executor as `ToolContext.sandbox_id`,
+`.execution_identity`, `.project_id`, `.agent_id`, ... plus `.correlation_id` and
+`.execution_key`. It must come from authenticated application configuration, never from
+model arguments: the model cannot set or override it. Passing a *different* identity for an
+existing conversation raises `ConfigurationError`; change it deliberately with
+`reconfigure_identity()` (allowed only when no run is unfinished; audited as
+`conversation.identity_changed`).
+
+An MCP gateway is just an executor callback; see
+[examples/orchestration/mcp_gateway_adapter.py](../examples/orchestration/mcp_gateway_adapter.py).
+
+## Generation hooks and usage accounting
+
+`GenerationHooks` is unchanged. Every physical model attempt now also produces a
+`UsageRecord`, delivered on `GenerationSuccess.usage` / `GenerationFailure.usage` **and**
+recorded durably as a `model.usage.recorded` event (with or without hooks), so a billing
+service can consume either. The SDK reports; it does not bill.
+
+| Field | Notes |
+| --- | --- |
+| `usage_id` | Stable (`usage_` + hash of `generation_id`). Deduplicate on it. |
+| `generation_id` | One **physical attempt** (the model-request ID). |
+| `logical_generation_id` | Stable across retries of the same step. |
+| `conversation_id`, `run_id`, `correlation_id`, `kind`, `purpose`, `attempt`, `step` | `purpose` is `normal`, `summary` or `recovery`. |
+| `model`, `response_model`, `provider_response_id` | Configured model; what the server reported. |
+| `status`, `model_invoked`, `error_type`, `finish_reason` | `success` / `failure` / `cancelled`. A rejected pre-hook has `model_invoked=False`. |
+| `input_tokens`, `output_tokens`, `total_tokens`, `cached_tokens`, `reasoning_tokens` | **Provider-reported or `None`.** Never invented; `None` is unknown, not zero. |
+| `usage_source` | `provider` or `unavailable`. |
+| `estimated_input_tokens` | The local counter's estimate, **explicitly an estimate**. |
+| `started_at`, `finished_at`, `elapsed_seconds`, `model_elapsed_seconds` | Timing. |
+
+Vocabulary:
+
+* **Logical generation** — "the model's reply to the transcript ending at message N". Its ID
+  is stable across retries because retrying does not advance the transcript.
+* **Physical model attempt** — one call to the chat model, with its own `generation_id` and
+  `usage_id`. An overflow-recovery retry, a resume after a failure, or a re-run after a
+  rejected hook is a *new* attempt of the same logical generation, never silently the same
+  one. Transport retries inside the HTTP adapter are not visible and not counted.
+* **Committed generation output** — the assistant message that was persisted. Not every
+  attempt commits; `model.generation.completed` (with `generation_id` and `message_id`) marks
+  the ones that did.
+* **Reportable usage** — what the provider said an attempt consumed, attached to the attempt
+  whether or not its output was committed.
+
+A failing `usage_sink` or hook never changes the generation's outcome.

@@ -88,3 +88,73 @@ class RecoveryRequired(AgentError):
             f"Tool outcome is unknown for execution {execution_key}. "
             "Resolve it through resolve_tool(), or use an executor that deduplicates idempotency keys."
         )
+
+
+class UnknownConversation(AgentError, KeyError):
+    """The conversation does not exist; create it before using it."""
+
+
+class LifecycleHookRejected(AgentError):
+    """A blocking lifecycle hook refused the operation; no state was changed."""
+
+    def __init__(self, hook: str) -> None:
+        self.hook = hook
+        super().__init__(f"The {hook} hook refused this operation")
+
+
+class RunStateError(AgentError):
+    """The run is not in a state that permits the requested transition."""
+
+    def __init__(self, message: str, *, state: str | None = None) -> None:
+        super().__init__(message)
+        self.state = state
+
+
+class SignalError(AgentError):
+    """Base class for signal submission failures."""
+
+
+class InvalidSignal(SignalError, ValueError):
+    """The signal failed validation and was not persisted."""
+
+
+class SignalInboxFull(SignalError):
+    """The conversation already holds the maximum number of undelivered signals."""
+
+
+class SignalConflict(SignalError):
+    """An event ID was reused with different content; the original is kept and the
+    conflict is audited."""
+
+
+class ToolCompletionError(AgentError):
+    """Base class for failures completing a pending external tool."""
+
+
+class UnknownExecution(ToolCompletionError):
+    """No pending tool exists for this conversation and execution key."""
+
+
+class ToolResultConflict(ToolCompletionError):
+    """A different result was already recorded for this execution; it was audited."""
+
+
+class ToolCompletionRejected(ToolCompletionError):
+    """The caller was not authorized to complete this execution."""
+
+
+class ToolNotAwaiting(ToolCompletionError):
+    """The execution is not waiting for a result (already resolved, expired, or not
+    an externally pending tool)."""
+
+
+class AuthorizationError(AgentError):
+    """Base class for failures resolving a deferred authorization."""
+
+
+class UnknownAuthorization(AuthorizationError):
+    """No deferred authorization exists for this conversation and request ID."""
+
+
+class AuthorizationConflict(AuthorizationError):
+    """A different decision was already recorded; it was audited."""

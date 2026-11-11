@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 JSON = dict[str, Any]
@@ -76,14 +78,95 @@ class Completion:
     raw: JSON = field(default_factory=dict)
 
 
+EVENT_SCHEMA_VERSION = "1.0"
+
+
 @dataclass(frozen=True, slots=True)
 class Event:
+    """A committed, ordered fact about one conversation.
+
+    ``id`` is the per-conversation sequence and the replay cursor; ``uid`` is the
+    globally unique identity a consumer deduplicates on. An event is written in the same
+    transaction as the state change it describes, so the events table is the outbox:
+    an external publisher reads it by cursor and forwards it at least once.
+    """
+
     conversation_id: str
     id: int
     kind: str
     created_at: float
     run_id: str | None = None
     data: JSON = field(default_factory=dict)
+    uid: str = ""
+    correlation_id: str | None = None
+    causation_id: str | None = None
+    actor_id: str | None = None
+
+    def envelope(self) -> JSON:
+        """The versioned, machine-readable form for an external consumer."""
+        occurred = datetime.fromtimestamp(self.created_at, UTC).isoformat().replace("+00:00", "Z")
+        return {
+            "schema_version": EVENT_SCHEMA_VERSION,
+            "event_id": self.uid,
+            "sequence": self.id,
+            "kind": self.kind,
+            "occurred_at": occurred,
+            "conversation_id": self.conversation_id,
+            "run_id": self.run_id,
+            "correlation_id": self.correlation_id,
+            "causation_id": self.causation_id,
+            "actor_id": self.actor_id,
+            "payload": self.data,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class EventSpec:
+    """An event to be committed in the same transaction as a state change."""
+
+    kind: str
+    data: JSON = field(default_factory=dict)
+    causation_id: str | None = None
+
+
+_IDENTITY_FIELDS = ("agent_id", "agent_profile_revision", "project_id", "module_id",
+                    "sandbox_id", "execution_identity")
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionIdentity:
+    """Trusted execution context supplied by the embedding application.
+
+    Every field is optional so the SDK stays usable on its own. Values must come from
+    authenticated application configuration: they are persisted with the conversation
+    and handed to the executor, and are never read from model-generated arguments.
+    """
+
+    agent_id: str | None = None
+    agent_profile_revision: str | None = None
+    project_id: str | None = None
+    module_id: str | None = None
+    sandbox_id: str | None = None
+    execution_identity: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in _IDENTITY_FIELDS:
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if (not isinstance(value, str) or not 1 <= len(value) <= 256
+                    or any(ord(ch) < 32 for ch in value)):
+                raise ValueError(f"{name} must be 1..256 printable characters")
+
+    def to_json(self) -> JSON:
+        return {name: getattr(self, name) for name in _IDENTITY_FIELDS
+                if getattr(self, name) is not None}
+
+    @classmethod
+    def from_json(cls, value: JSON | None) -> ExecutionIdentity | None:
+        if not value:
+            return None
+        return cls(**{name: value.get(name) for name in _IDENTITY_FIELDS})
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,16 +185,53 @@ class ToolContext:
     call_id: str
     idempotency_key: str
     execution: AsyncJobController | None = None
+    identity: ExecutionIdentity | None = None
+    correlation_id: str | None = None
+
+    @property
+    def execution_key(self) -> str:
+        """The stable key of this logical operation (same value as ``idempotency_key``)."""
+        return self.idempotency_key
+
+    @property
+    def agent_id(self) -> str | None:
+        return self.identity.agent_id if self.identity else None
+
+    @property
+    def agent_profile_revision(self) -> str | None:
+        return self.identity.agent_profile_revision if self.identity else None
+
+    @property
+    def project_id(self) -> str | None:
+        return self.identity.project_id if self.identity else None
+
+    @property
+    def module_id(self) -> str | None:
+        return self.identity.module_id if self.identity else None
+
+    @property
+    def sandbox_id(self) -> str | None:
+        return self.identity.sandbox_id if self.identity else None
+
+    @property
+    def execution_identity(self) -> str | None:
+        return self.identity.execution_identity if self.identity else None
 
 
 @dataclass(frozen=True, slots=True)
 class ToolResult:
+    """A tool's reply. ``usage`` is optional, executor-reported accounting data
+    (for example CPU seconds); it reaches ``after_tool`` and is never shown to the model."""
+
     content: str
     is_error: bool = False
+    usage: JSON = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, str) or not isinstance(self.is_error, bool):
             raise TypeError("ToolResult requires string content and a boolean is_error")
+        if not isinstance(self.usage, dict):
+            raise TypeError("ToolResult.usage must be a JSON object")
 
     @classmethod
     def from_value(cls, value: ToolResult | str | JSON) -> ToolResult:
@@ -122,6 +242,96 @@ class ToolResult:
         if isinstance(value, dict):
             return cls(json_text(value))
         raise TypeError("Tool callbacks must return ToolResult, str, or a JSON object")
+
+
+MAX_PENDING_METADATA_BYTES = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class ToolCompleted:
+    """The executor finished: ``result`` is the tool's definitive reply."""
+
+    result: ToolResult
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.result, ToolResult):
+            raise TypeError("ToolCompleted.result must be a ToolResult")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolPending:
+    """The executor accepted the work; the result will be submitted later.
+
+    ``external_job_id`` is the executor's own handle. ``executor_ref`` identifies which
+    executor owns it and doubles as a capability: when set, only a completion that
+    presents the same reference is accepted. ``metadata`` is persisted and echoed in
+    events, so it must not carry secrets.
+    """
+
+    external_job_id: str
+    deadline_seconds: float | None = None
+    executor_ref: str | None = None
+    metadata: JSON = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.external_job_id, str)
+                or not 1 <= len(self.external_job_id) <= 2048):
+            raise ValueError("external_job_id must be 1..2048 characters")
+        if self.executor_ref is not None and (
+                not isinstance(self.executor_ref, str) or not 1 <= len(self.executor_ref) <= 256):
+            raise ValueError("executor_ref must be 1..256 characters")
+        if self.deadline_seconds is not None and (
+                isinstance(self.deadline_seconds, bool)
+                or not isinstance(self.deadline_seconds, int | float)
+                or not math.isfinite(self.deadline_seconds) or self.deadline_seconds <= 0):
+            raise ValueError("deadline_seconds must be a positive finite number")
+        if not isinstance(self.metadata, dict):
+            raise TypeError("metadata must be a JSON object")
+        if len(json_text(self.metadata).encode()) > MAX_PENDING_METADATA_BYTES:
+            raise ValueError(f"metadata exceeds {MAX_PENDING_METADATA_BYTES} bytes")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolRejected:
+    """The executor declined before doing anything. Certain: no side effect occurred."""
+
+    reason: str
+    code: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.reason, str) or not self.reason:
+            raise ValueError("ToolRejected requires a reason")
+
+
+ToolDispatchResult = ToolCompleted | ToolPending | ToolRejected
+
+
+@dataclass(frozen=True, slots=True)
+class PendingToolRecord:
+    """Durable reference to an external operation the run is waiting on."""
+
+    execution_key: str
+    external_job_id: str
+    conversation_id: str
+    run_id: str
+    tool_call_id: str
+    tool_name: str
+    dispatched_at: float
+    deadline_at: float | None
+    executor_ref: str | None
+    metadata: JSON
+    state: str
+    blocking: bool = True
+
+    def to_json(self) -> JSON:
+        return {
+            "execution_key": self.execution_key, "external_job_id": self.external_job_id,
+            "conversation_id": self.conversation_id, "run_id": self.run_id,
+            "tool_call_id": self.tool_call_id, "tool_name": self.tool_name,
+            "dispatched_at": self.dispatched_at, "deadline_at": self.deadline_at,
+            "executor_ref": self.executor_ref, "metadata": self.metadata,
+            "state": self.state, "blocking": self.blocking,
+        }
 
 
 class AsyncJobController:
@@ -181,13 +391,23 @@ class JobCancelled(Exception):
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
+    """Outcome of one ``run``/``resume`` call.
+
+    Anything other than ``completed`` means the call returned control without a final
+    answer: the run is durable and ``status`` says what it is waiting for. ``waiting_on``
+    names the execution keys (``waiting_tool``) or authorization request IDs
+    (``waiting_authorization``) that must be resolved before the run can continue.
+    """
+
     conversation_id: str
     run_id: str
-    status: Literal["completed", "paused"]
+    status: Literal["completed", "paused", "queued", "suspended", "waiting_tool",
+                    "waiting_authorization", "cancelled"]
     content: str
     message_id: int | None
     steps: int
     reason: str | None = None
+    waiting_on: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,7 +457,8 @@ ToolCallback = Callable[[JSON, ToolContext], Awaitable[ToolResult | str | JSON]]
 EventCallback = Callable[[Event], Awaitable[None]]
 ExecutionMode = Literal["foreground", "background"]
 JobState = Literal[
-    "queued", "running", "awaiting_external", "completed", "failed", "cancelled", "uncertain"
+    "queued", "running", "awaiting_external", "pending", "completed", "failed", "cancelled",
+    "uncertain",
 ]
 
 # Terminal states never change again; `uncertain` needs host reconciliation.

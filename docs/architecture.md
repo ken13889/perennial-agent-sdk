@@ -312,6 +312,17 @@ is unavailable, expired leases drive reconciliation on restart; external termina
 is confirmed only when the backend establishes it.
 
 
+## Orchestration layer
+
+Run control, external tool continuations, authorizations, signals and the Responses mapping
+extend the same SQL store: `runs` gained control columns, `events` gained stable IDs and
+correlation fields, and `tool_continuations`, `tool_authorizations`, `signals` and `responses` were
+added. Each external-facing state change is **one transaction that also writes its events**, so
+the event log is a transactional outbox. Fencing still protects every runner write; external actors
+(a result, a decision, a suspend request) are compare-and-set on the row they change and lock it
+first. See [orchestration](orchestration.md), [lifecycle](lifecycle.md), [tools](tools.md) and
+[events](events.md).
+
 ## v4 lifecycle guarantees
 
 Model requests persist final rendered result coverage. `record_completion` commits

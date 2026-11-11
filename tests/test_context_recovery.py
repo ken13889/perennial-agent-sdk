@@ -322,11 +322,11 @@ async def test_irreducible_system_prompt_pauses_and_names_the_component(config):
         assert result.reason == "context_configuration_required"
         assert model.accepted == [] and model.rejected == []
         events = [event async for event in sdk.events("c", follow=False)]
-        paused = [event for event in events if event.kind == "paused"][-1]
+        paused = [event for event in events if event.kind == "agent.run.paused"][-1]
         assert paused.data["limiting_component"] == "system_prompt_and_tools"
         assert paused.data["component_tokens"]["retained_messages"] > 0
         # Bounded: a pause is not a retry loop.
-        assert len([event for event in events if event.kind == "paused"]) == 1
+        assert len([event for event in events if event.kind == "agent.run.paused"]) == 1
 
 
 # -- C03: error-shape normalisation --------------------------------------- #

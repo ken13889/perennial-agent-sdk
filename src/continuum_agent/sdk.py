@@ -1,20 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
-from typing import Any, cast
+from dataclasses import dataclass
+from typing import Any, Literal, cast
 from uuid import uuid4
 
 from .async_utils import bounded
 from .compaction import Compactor, render_context, select_boundary
 from .config import SDKConfig
 from .context import ContextBudgetPolicy, Projection, RequestProfile
+from .control import authorization_request_id
 from .delivery import rendered_coverage, result_span
 from .errors import (
+    AuthorizationConflict,
     CompactionError,
     ConfigurationError,
     ContextBudgetExceeded,
@@ -24,6 +28,12 @@ from .errors import (
     ProtocolError,
     ProviderContextOverflow,
     RecoveryRequired,
+    SignalConflict,
+    ToolCompletionRejected,
+    ToolResultConflict,
+    UnknownAuthorization,
+    UnknownConversation,
+    UnknownExecution,
 )
 from .events import EventBus
 from .execution import (
@@ -38,12 +48,34 @@ from .execution import (
     page_result,
     result_from_job,
 )
-from .generation import GenerationHooks, GenerationLifecycle
+from .generation import GenerationHooks, GenerationLifecycle, UsageRecord
+from .hooks import (
+    CompletionRequest,
+    HookDispatcher,
+    LifecycleContext,
+    LifecycleHooks,
+    ToolDecision,
+    ToolError,
+    ToolHooks,
+    ToolOutcome,
+    ToolRequest,
+)
 from .json_logging import safe_error_metadata
 from .leases import CLEANUP_SECONDS, run_leased
+from .lifecycle import (
+    AuthorizationReceipt,
+    CancelReceipt,
+    EventPage,
+    PendingAuthorization,
+    PendingWork,
+    RunnableConversation,
+    SuspendReceipt,
+    ToolResultReceipt,
+)
 from .memory import Memory
 from .providers import ConservativeTokenCounter, OpenAICompatible
 from .qdrant import HistoryIndex, QdrantIndex
+from .signals import ExternalSignal, SignalReceipt, signal_view
 from .store import Store
 from .tools import (
     EXECUTION_MODE_FIELD,
@@ -65,8 +97,11 @@ from .types import (
     Embedder,
     Event,
     EventCallback,
+    EventSpec,
+    ExecutionIdentity,
     Lease,
     Message,
+    PendingToolRecord,
     RunResult,
     TokenCounter,
     ToolCallback,
@@ -152,6 +187,16 @@ def _accepts_third_positional(callback: object) -> bool:
     return len(positional) >= 3
 
 
+@dataclass(frozen=True, slots=True)
+class _Blocked:
+    """A call that was stopped before dispatch, with the reply the model will see."""
+
+    result: ToolResult
+    category: str
+    error_type: str
+    decision: ToolDecision | None = None
+
+
 class AgentSDK:
     """Importable async SDK. One instance can run many independent conversations.
 
@@ -168,6 +213,8 @@ class AgentSDK:
         idempotent_executors: frozenset[str] = frozenset(),
         on_event: EventCallback | None = None,
         generation_hooks: GenerationHooks | None = None,
+        tool_hooks: ToolHooks | None = None,
+        lifecycle_hooks: LifecycleHooks | None = None,
         token_counter: TokenCounter | None = None,
         model: ChatModel | None = None,
         embedder: Embedder | None = None,
@@ -187,8 +234,10 @@ class AgentSDK:
         self._owned_embedder = embedder is None
         self._owned_index = index is None
         self.counter = token_counter or ConservativeTokenCounter()
+        self.hooks = HookDispatcher(tool_hooks, lifecycle_hooks)
         self.generation = GenerationLifecycle(self.model, self.counter, config.model,
-            generation_hooks, model_is_injected=model is not None)
+            generation_hooks, model_is_injected=model is not None,
+            usage_sink=self._record_usage)
         self.memory = Memory(self.store, self.index, self.embedder, config.memory, config.embedding,
                              self.events_bus, config.agent.lease_ttl)
         self.callbacks = {"run_command": run_command, "execute_skill": execute_skill}
@@ -483,9 +532,58 @@ class AgentSDK:
             + history_sentence
         )
 
+    async def _ensure_conversation(self, conversation_id: str, history_search: bool | None,
+                                   identity: ExecutionIdentity | None) -> None:
+        enabled = self.config.memory.history_search if history_search is None else bool(history_search)
+        context = {"identity": identity.to_json()} if identity is not None else None
+        try:
+            await self.store.create_conversation(
+                conversation_id, self._system_prompt(enabled), history_search=enabled,
+                context=context)
+        except ConfigurationError as exc:
+            # Either the conversation exists with a different prompt (the same tool
+            # surface changed), a different history setting, or a different identity.
+            # All are explicit reconfigurations, so surface the reason, not a guess.
+            existing = await self.store.conversation(conversation_id)
+            if "identity" in str(exc):
+                raise
+            raise ConfigurationError(
+                "Conversation {!r} is already configured with history_search={}; pass the "
+                "same value or call reconfigure_history_search() first".format(
+                    conversation_id, bool(existing["history_search"]))
+            ) from None
+
+    async def create_conversation(self, conversation_id: str, *,
+                                  identity: ExecutionIdentity | None = None,
+                                  history_search: bool | None = None) -> JSON:
+        """Create a conversation (idempotent) and persist its trusted execution identity.
+
+        Optional: ``run()`` creates the conversation implicitly. Use this when the
+        orchestrator creates conversations before any prompt exists, or to attach an
+        identity (agent, project, sandbox) that every later worker will inherit.
+        """
+        self._require_started()
+        await self._ensure_conversation(conversation_id, history_search, identity)
+        return await self.store.conversation(conversation_id)
+
+    async def reconfigure_identity(self, conversation_id: str,
+                                   identity: ExecutionIdentity | None) -> JSON:
+        """Explicitly replace the identity of a conversation that has no unfinished run."""
+        self._require_started()
+        row = await self.store.reconfigure_identity(
+            conversation_id, {"identity": identity.to_json()} if identity else None)
+        await self.events_bus.emit(conversation_id, "conversation.identity_changed", {
+            "identity": identity.to_json() if identity else None})
+        return row
+
     async def run(self, conversation_id: str, user_message: str, *, request_id: str | None = None,
-                  history_search: bool | None = None) -> RunResult:
-        """Start a run.
+                  history_search: bool | None = None, correlation_id: str | None = None,
+                  identity: ExecutionIdentity | None = None) -> RunResult:
+        """Start a run and drive it until it completes or must wait.
+
+        The result's ``status`` is ``completed`` or says what the run is waiting for
+        (``waiting_tool``, ``waiting_authorization``, ``suspended``, ``paused``...). A run
+        that waits is durable: any worker can continue it with :meth:`resume`.
 
         ``history_search`` controls whether this conversation indexes its history and is
         offered the history tools. ``None`` uses ``config.memory.history_search`` for a
@@ -493,25 +591,56 @@ class AgentSDK:
         that differs from a persisted setting on an existing conversation raises: a
         silent change would leave the stored prompt describing tools the model no longer
         has. Call :meth:`reconfigure_history_search` to change it deliberately.
+
+        ``identity`` is the trusted execution context (agent, project, sandbox). It is
+        stored with the conversation; pass it from authenticated application state.
         """
         self._require_started()
         if not isinstance(user_message, str) or not user_message.strip():
             raise ValueError("user_message must be nonempty text")
-        enabled = self.config.memory.history_search if history_search is None else bool(history_search)
+        # A refusing gate must leave no trace, so it runs before the conversation exists.
+        await self.hooks.gate("before_run", await self._lifecycle_context(
+            "before_run", conversation_id, correlation_id=correlation_id, identity=identity))
+        await self._ensure_conversation(conversation_id, history_search, identity)
         try:
-            await self.store.create_conversation(
-                conversation_id, self._system_prompt(enabled), history_search=enabled)
-        except ConfigurationError:
-            # Either the conversation exists with a different prompt (the same tool
-            # surface changed) or with a different history setting. Both are explicit
-            # reconfigurations, so surface the reason instead of guessing.
-            existing = await self.store.conversation(conversation_id)
-            raise ConfigurationError(
-                "Conversation {!r} is already configured with history_search={}; pass the "
-                "same value or call reconfigure_history_search() first".format(
-                    conversation_id, bool(existing["history_search"]))
-            ) from None
-        return await self._with_runner(conversation_id, user_message, request_id or str(uuid4()))
+            result = await self._with_runner(conversation_id, user_message,
+                                             request_id or str(uuid4()),
+                                             correlation_id=correlation_id)
+        except Exception as exc:
+            await self._observe_lifecycle("on_run_error", conversation_id,
+                                          correlation_id=correlation_id,
+                                          error_type=type(exc).__name__)
+            raise
+        await self._observe_lifecycle("after_run", conversation_id, result=result)
+        return result
+
+    async def enqueue(self, conversation_id: str, user_message: str, *,
+                      request_id: str | None = None, history_search: bool | None = None,
+                      correlation_id: str | None = None,
+                      identity: ExecutionIdentity | None = None) -> RunResult:
+        """Durably accept a run without executing it (``status == "queued"``).
+
+        A scheduler uses this to separate *accepting* work from *running* it: the run is
+        visible in :meth:`list_runnable` and any worker starts it with :meth:`resume`.
+        Repeating the call with the same ``request_id`` returns the same run.
+        """
+        self._require_started()
+        if not isinstance(user_message, str) or not user_message.strip():
+            raise ValueError("user_message must be nonempty text")
+        await self.hooks.gate("before_run", await self._lifecycle_context(
+            "before_run", conversation_id, correlation_id=correlation_id, identity=identity))
+        await self._ensure_conversation(conversation_id, history_search, identity)
+        rid = request_id or str(uuid4())
+
+        async def operation(lease: Lease) -> RunResult:
+            run = await self.store.start_run(
+                lease, conversation_id, user_message, rid, status="queued",
+                correlation_id=correlation_id,
+                events=[EventSpec("agent.run.queued", {"reason": "enqueued"})])
+            await self.events_bus.publish(run["_events"])
+            return await self._result(run)
+        return await run_leased(self.store, "run:" + conversation_id,
+                                self.config.agent.lease_ttl, operation)
 
     async def reconfigure_history_search(self, conversation_id: str, enabled: bool) -> JSON:
         """Turn history search on or off for an existing conversation.
@@ -526,15 +655,33 @@ class AgentSDK:
             system_prompt=self._system_prompt(bool(enabled)))
 
     async def resume(self, conversation_id: str) -> RunResult:
+        """Continue the conversation's unfinished run from its exact stored position.
+
+        Nothing already committed is repeated: a committed tool call is not regenerated,
+        a tool with an uncertain outcome is not redispatched, a recorded model response
+        is not requested again and an applied tool result is not applied twice. A run
+        that is still waiting (for a tool result or an authorization) returns its
+        waiting status without calling the model.
+        """
         self._require_started()
-        # Only a resume may join the SDK's own automatic resume; a new user message must
-        # never be satisfied by another request's result.
-        return await self._with_runner(conversation_id, None, None, join_scheduler=True)
+        await self.hooks.gate("before_resume", await self._lifecycle_context(
+            "before_resume", conversation_id))
+        try:
+            # Only a resume may join the SDK's own automatic resume; a new user message
+            # must never be satisfied by another request's result.
+            result = await self._with_runner(conversation_id, None, None, join_scheduler=True)
+        except Exception as exc:
+            await self._observe_lifecycle("on_run_error", conversation_id,
+                                          error_type=type(exc).__name__)
+            raise
+        await self._observe_lifecycle("after_resume", conversation_id, result=result)
+        return result
 
     async def _with_runner(self, conversation_id: str, user_message: str | None,
                            request_id: str | None, *, automatic: bool = False,
                            join_scheduler: bool = False,
-                           expected_run_id: str | None = None) -> RunResult:
+                           expected_run_id: str | None = None,
+                           correlation_id: str | None = None) -> RunResult:
         # A host call must not fail merely because this SDK's own scheduler is already
         # driving that conversation: the collision is internal, so reporting
         # ConversationBusy would push an implementation detail onto the caller. Waiting
@@ -557,7 +704,8 @@ class AgentSDK:
         try:
             async def operation(lease: Lease) -> RunResult:
                 return await self._owned_run(lease, conversation_id, user_message, request_id,
-                                             automatic=automatic, expected_run_id=expected_run_id)
+                                             automatic=automatic, expected_run_id=expected_run_id,
+                                             correlation_id=correlation_id)
             result = await run_leased(self.store, "run:" + conversation_id,
                                       self.config.agent.lease_ttl, operation)
             if tracked is not None and not tracked.done():
@@ -575,18 +723,25 @@ class AgentSDK:
 
     async def _owned_run(self, lease: Lease, conversation_id: str, user_message: str | None,
                          request_id: str | None, *, automatic: bool = False,
-                         expected_run_id: str | None = None) -> RunResult:
+                         expected_run_id: str | None = None,
+                         correlation_id: str | None = None) -> RunResult:
         run: JSON | None = None
         try:
             if user_message is not None:
-                run = await self.store.start_run(lease, conversation_id, user_message, request_id or str(uuid4()))
+                run = await self.store.start_run(lease, conversation_id, user_message,
+                                                 request_id or str(uuid4()),
+                                                 correlation_id=correlation_id)
             else:
                 conversation = await self.store.conversation(conversation_id)
                 if not conversation["active_run_id"]:
                     raise PendingRun("No unfinished run exists to resume")
                 run = await self.store.get_run(conversation["active_run_id"])
-            if run["status"] == "completed":
+            if run["status"] in {"completed", "cancelled"}:
                 return await self._result(run)
+            if run.get("cancel_requested_at") is not None:
+                # A cancellation request outlives the runner that saw it. Finish it
+                # instead of resuming work the host asked to stop.
+                return await self._finalize_cancel(lease, conversation_id, run["id"])
             if automatic:
                 # Revalidate under the lease: between the wakeup claim and this point a
                 # host may have paused the run for reasons this scheduler must not
@@ -600,11 +755,22 @@ class AgentSDK:
                     return await self._result(run, reason="not_paused")
                 if (state or {}).get("waiting_reason") not in RESUMABLE_WAIT_REASONS:
                     return await self._result(run, reason="not_resumable")
+            elif run["status"] in {"waiting_tool", "waiting_authorization"}:
+                # Still waiting on something external: answer from the durable records
+                # without taking a model turn or rewriting the run's state.
+                waiting = await self._result(run)
+                if waiting.waiting_on:
+                    return waiting
             # A different SDK process may have updated the learned target since this
             # instance last owned the conversation. Reload it under the run lease.
             self._budgets.pop(conversation_id, None)
-            await self.store.set_run_status(lease, run["id"], "running")
-            await self.events_bus.emit(conversation_id, "run_started_or_resumed", {"steps_so_far": run["steps"]}, run["id"], lease=lease, status="running")
+            first = run.get("started_at") is None
+            events = await self.store.set_run_status(
+                lease, run["id"], "running", clear_suspend=True,
+                events=[EventSpec("agent.run.started" if first else "agent.run.resumed",
+                                  {"steps_so_far": run["steps"], "from_state": run["status"],
+                                   "automatic": automatic})])
+            await self.events_bus.publish(events)
             return await self._drive(lease, conversation_id, run, automatic=automatic)
         except asyncio.CancelledError:
             if run:
@@ -614,20 +780,31 @@ class AgentSDK:
                 with suppress(Exception):
                     await asyncio.wait_for(
                         self.supervisor.cancel_conversation(conversation_id), 1.0)
-                await self._mark_interrupted(lease, conversation_id, run["id"], "cancelled", "CancelledError")
+                await self._mark_interrupted(lease, conversation_id, run["id"],
+                                             "interrupted", "CancelledError")
             raise
         except Exception as exc:
             if run:
                 status = "needs_recovery" if isinstance(exc, (RecoveryRequired, ExecutionIdentityError)) else "failed"
-                await self._mark_interrupted(lease, conversation_id, run["id"], status, type(exc).__name__)
+                await self._mark_interrupted(lease, conversation_id, run["id"], status,
+                                             type(exc).__name__,
+                                             execution_key=getattr(exc, "execution_key", None))
             raise
 
-    async def _mark_interrupted(self, lease: Lease, conversation_id: str, run_id: str, status: str, error_type: str) -> None:
+    async def _mark_interrupted(self, lease: Lease, conversation_id: str, run_id: str,
+                                status: str, error_type: str, *,
+                                execution_key: str | None = None) -> None:
         async def persist() -> None:
             current = await self.store.get_run(run_id)
-            if current["status"] != "completed":
-                await self.store.set_run_status(lease, run_id, status, reason=error_type)
-                await self.events_bus.emit(conversation_id, status, {"error_type": error_type}, run_id, lease=lease, status=status)
+            if current["status"] not in {"completed", "cancelled"}:
+                specs = []
+                if execution_key:
+                    specs.append(EventSpec("tool.requires_recovery", {
+                        "execution_key": execution_key, "reason": "outcome_unknown"}))
+                specs.append(EventSpec(f"agent.run.{status}", {"error_type": error_type}))
+                events = await self.store.set_run_status(lease, run_id, status,
+                                                         reason=error_type, events=specs)
+                await self.events_bus.publish(events)
         # A lost lease cannot overwrite the new owner's state. Its durable journal is
         # sufficient for the successor to see pending/uncertain tool execution.
         with suppress(Exception):
@@ -639,13 +816,168 @@ class AgentSDK:
         if message_id is not None:
             messages = await self.store.read_messages(run["conversation_id"], message_id, message_id)
             content = messages[0].content if messages else ""
-        return RunResult(run["conversation_id"], run["id"], "completed" if run["status"] == "completed" else "paused",
-                         content, message_id, run["steps"], reason or run.get("reason"))
+        state = run["status"]
+        mapped = state if state in {"completed", "cancelled", "suspended", "waiting_tool",
+                                    "waiting_authorization", "queued"} else "paused"
+        waiting_on: tuple[str, ...] = ()
+        if mapped == "waiting_tool":
+            waiting_on = tuple(r.execution_key for r in await self.store.control.list_continuations(
+                run_id=run["id"], states=("waiting",)) if r.blocking)
+        elif mapped == "waiting_authorization":
+            waiting_on = tuple(r["request_id"] for r in await self.store.control.list_authorizations(
+                run_id=run["id"], states=("deferred",)))
+        reason = reason or run.get("reason")
+        if mapped == "suspended":
+            reason = run.get("suspend_reason") or reason
+        return RunResult(run["conversation_id"], run["id"],
+                         cast(Any, mapped), content, message_id, run["steps"], reason, waiting_on)
 
     async def _complete_run(self, lease: Lease, conversation_id: str, run_id: str, message: Message) -> RunResult:
-        await self.store.set_run_status(lease, run_id, "completed", final_message_id=message.id)
-        await self.events_bus.emit(conversation_id, "completed", {"message_id": message.id}, run_id, lease=lease, status="completed")
+        events = await self.store.set_run_status(
+            lease, run_id, "completed", final_message_id=message.id,
+            events=[EventSpec("agent.run.completed", {"message_id": message.id})])
+        await self.events_bus.publish(events)
         return await self._result(await self.store.get_run(run_id))
+
+    # ---- hooks, usage and control boundaries ------------------------------
+    async def _lifecycle_context(self, hook: str, conversation_id: str, *,
+                                 correlation_id: str | None = None,
+                                 result: RunResult | None = None,
+                                 error_type: str | None = None, reason: str | None = None,
+                                 signal: JSON | None = None,
+                                 identity: ExecutionIdentity | None = None) -> LifecycleContext:
+        """Typed context for a lifecycle hook (cheap no-op shape when none is configured)."""
+        if self.hooks.lifecycle is None:
+            return LifecycleContext(hook, conversation_id)
+        run_id = result.run_id if result is not None else None
+        state = result.status if result is not None else None
+        try:
+            conversation = await self.store.conversation(conversation_id)
+            identity = identity or self._identity_of(conversation)
+            run_id = run_id or conversation.get("active_run_id")
+            if run_id:
+                run = await self.store.get_run(run_id)
+                correlation_id = correlation_id or run.get("correlation_id")
+                state = state or run["status"]
+        except KeyError:
+            pass  # a hook before the conversation exists simply sees no run
+        return LifecycleContext(hook, conversation_id, run_id, correlation_id, identity, state,
+                                reason, result, error_type, signal)
+
+    async def _observe_lifecycle(self, hook: str, conversation_id: str, *,
+                                 correlation_id: str | None = None,
+                                 result: RunResult | None = None,
+                                 error_type: str | None = None, reason: str | None = None,
+                                 signal: JSON | None = None) -> None:
+        if self.hooks.lifecycle is None or getattr(self.hooks.lifecycle, hook, None) is None:
+            return
+        await self.hooks.observe_lifecycle(hook, await self._lifecycle_context(
+            hook, conversation_id, correlation_id=correlation_id, result=result,
+            error_type=error_type, reason=reason, signal=signal))
+
+    @staticmethod
+    def _identity_of(conversation: JSON) -> ExecutionIdentity | None:
+        return ExecutionIdentity.from_json((conversation.get("context") or {}).get("identity"))
+
+    async def _record_usage(self, usage: UsageRecord) -> None:
+        """Durable usage record for one physical model attempt (``model.usage.recorded``)."""
+        await self.events_bus.emit(usage.conversation_id, "model.usage.recorded",
+                                   usage.to_json(), usage.run_id)
+
+    async def _control_boundary(self, lease: Lease, conversation_id: str, run_id: str, *,
+                                finishing_ok: bool = False) -> RunResult | None:
+        """Apply a recorded suspend/cancel request at a point where it loses nothing.
+
+        ``finishing_ok`` lets a run whose final answer is already committed complete
+        instead of suspending: suspending it would only force a pointless extra resume.
+        Cancellation is always honoured.
+        """
+        control = await self.store.control.run_control(run_id)
+        if control["cancel_requested_at"] is not None:
+            return await self._finalize_cancel(lease, conversation_id, run_id)
+        if control["suspend_requested_at"] is not None:
+            if finishing_ok:
+                conversation = await self.store.conversation(conversation_id)
+                last = await self.store.read_messages(
+                    conversation_id, int(conversation["next_message_id"]) - 1)
+                if (last and last[-1].run_id == run_id and last[-1].role == "assistant"
+                        and not last[-1].tool_calls and last[-1].finish_reason == "stop"):
+                    return None
+            return await self._suspend_at_boundary(lease, conversation_id, run_id)
+        return None
+
+    async def _suspend_at_boundary(self, lease: Lease, conversation_id: str,
+                                   run_id: str) -> RunResult:
+        run = await self.store.get_run(run_id)
+        events = await self.store.set_run_status(
+            lease, run_id, "suspended", reason=run.get("suspend_reason") or "requested",
+            events=[EventSpec("agent.run.suspended", {
+                "reason": run.get("suspend_reason"), "steps": run["steps"],
+                "requested_at": run.get("suspend_requested_at")})])
+        await self.events_bus.publish(events)
+        result = await self._result(await self.store.get_run(run_id))
+        await self._observe_lifecycle("after_suspend", conversation_id, result=result,
+                                      reason=run.get("suspend_reason"))
+        return result
+
+    async def _cancel_run_jobs(self, conversation_id: str, run_id: str) -> None:
+        """Ask every unfinished execution of this run to stop (best effort, honest)."""
+        for job in await self.store.unfinished_run_jobs(conversation_id, run_id):
+            with suppress(Exception):
+                await self.supervisor.cancel_job(conversation_id, job["id"], "run cancelled")
+
+    async def _finalize_cancel(self, lease: Lease, conversation_id: str,
+                               run_id: str) -> RunResult:
+        """Drive a requested cancellation to its terminal state.
+
+        Safe to repeat after a crash: each step is idempotent, and the run only becomes
+        ``cancelled`` (releasing the conversation) in the last transaction. Cancelling does
+        not roll anything back — an execution that may have run is reported as unknown.
+        """
+        await self.events_bus.publish(await self.store.control.acknowledge_cancel(lease, run_id))
+        await self._cancel_run_jobs(conversation_id, run_id)
+        await self.events_bus.publish(await self.store.control.cancel_dependents(lease, run_id))
+        note = ("Tool call was cancelled by the host before it completed. Cancellation does "
+                "not undo effects that may already have occurred.")
+        for tool in await self.store.pending_tools(run_id):
+            result = ToolResult(note, True)
+            sink: list[Event] = []
+            await self.store.finish_tool(
+                lease, tool["key"], result,
+                events=self._tool_events(tool["name"], tool["key"], result, cancelled=True),
+                sink=sink)
+            await self.events_bus.publish(sink)
+        run = await self.store.get_run(run_id)
+        events = await self.store.set_run_status(
+            lease, run_id, "cancelled", reason=run.get("cancel_reason") or "cancelled",
+            events=[EventSpec("agent.run.cancelled", {
+                "reason": run.get("cancel_reason"),
+                "note": "Effects already produced by executors are not rolled back."})])
+        await self.events_bus.publish(events)
+        return await self._result(await self.store.get_run(run_id))
+
+    async def _deliver_signals(self, lease: Lease, conversation_id: str, run_id: str) -> bool:
+        """Show pending signals to the model before its next request, never mid-round."""
+        if not await self.store.signals.count_pending(conversation_id):
+            return False
+        claimed = await self.store.signals.claim(
+            lease, conversation_id, run_id, limit=self.config.agent.signal_batch_size,
+            per_signal_chars=self.config.agent.signal_render_chars)
+        if claimed is None:
+            return False
+        message, events = claimed
+        await self.events_bus.publish(events)
+        for event in events:
+            await self._observe_lifecycle("on_signal_consumed", conversation_id,
+                                          signal=dict(event.data))
+        logger.debug("signals_delivered", extra={"message_id": message.id})
+        return True
+
+    @staticmethod
+    def _tool_events(name: str, key: str, result: ToolResult, **extra: Any) -> list[EventSpec]:
+        return [EventSpec("tool.failed" if result.is_error else "tool.completed", {
+            "name": name, "execution_key": key, "is_error": result.is_error,
+            "result_chars": len(result.content), **extra})]
 
     async def _drive(self, lease: Lease, conversation_id: str, run: JSON, *,
                      automatic: bool = False) -> RunResult:
@@ -675,7 +1007,19 @@ class AgentSDK:
             history_search = bool(conversation.get("history_search", True))
             schemas = self._schemas_for(history_search)
             exposed = self._exposed_for(history_search)
-            await self._execute_pending(lease, conversation_id, run["id"], exposed)
+            stop = await self._control_boundary(lease, conversation_id, run["id"],
+                                                finishing_ok=True)
+            if stop is not None:
+                return stop
+            waiting = await self._execute_pending(lease, conversation_id, run["id"], exposed)
+            if waiting is not None:
+                return waiting
+            # A request made while the round's tools were running is applied now: their
+            # results are committed, and no further model request has been started.
+            stop = await self._control_boundary(lease, conversation_id, run["id"],
+                                                finishing_ok=True)
+            if stop is not None:
+                return stop
             if self.config.async_tools.enabled:
                 # A safe boundary: never mutate an in-flight request or a tool round.
                 await self._deliver_background_results(lease, conversation_id, run["id"])
@@ -774,6 +1118,13 @@ class AgentSDK:
             if base_steps + generated >= self.config.agent.max_steps:
                 return await self._pause_step_limit(lease, conversation_id, run["id"])
 
+            # External signals are shown only here: every tool call of the previous round
+            # has its reply, the run is about to call the model anyway, and the step budget
+            # allows it. Anywhere else would interleave a user turn with unresolved
+            # execution state.
+            if await self._deliver_signals(lease, conversation_id, run["id"]):
+                conversation, active = await self._reload(conversation_id)
+
             # Effective capacity: the configured window is a claim, so this policy may
             # already hold a smaller target learned from a real rejection. One policy per
             # conversation and per request kind, so a summary request's failure never
@@ -837,13 +1188,14 @@ class AgentSDK:
                     break
                 if base_steps + generated >= self.config.agent.max_steps:
                     return await self._pause_step_limit(lease, conversation_id, run["id"])
-                await self.events_bus.emit(conversation_id, "model_request", {
-                    "estimated_input_tokens": count, "invocation_step": generated + 1,
-                    "projection": projection.as_event(),
-                }, run["id"], lease=lease, status="model_call")
                 model_request_id = await self.store.prepare_model_request(
                     lease, conversation_id, run["id"],
                     rendered_coverage(active, projection.max_tool_context_chars))
+                await self.events_bus.emit(conversation_id, "model.generation.started", {
+                    "generation_id": model_request_id,
+                    "estimated_input_tokens": count, "invocation_step": generated + 1,
+                    "projection": projection.as_event(),
+                }, run["id"], lease=lease, status="model_call")
                 try:
                     completion = await self.generation.complete(
                         prompt, tools=schemas, max_output_tokens=projection.max_output_tokens,
@@ -851,11 +1203,18 @@ class AgentSDK:
                         request_id=run.get("request_id"), generation_id=model_request_id,
                         kind="agent", step=base_steps + generated + 1,
                         attempt=projection.attempt + 1,
-                        details={"automatic": automatic, "projection": projection.as_event()})
+                        correlation_id=run.get("correlation_id"),
+                        estimated_input_tokens=count,
+                        details={"automatic": automatic, "projection": projection.as_event(),
+                                 "reply_to_message_id": active[-1].id if active else 0})
                 except ProviderContextOverflow as exc:
                     # A rejected request consumed nothing: the coverage row is dropped so
                     # no job result is ever acknowledged for a prompt the model never saw.
                     await self.store.discard_model_request(model_request_id)
+                    with suppress(Exception):
+                        await self.events_bus.emit(conversation_id, "model.generation.failed", {
+                            "generation_id": model_request_id, "error_type": type(exc).__name__,
+                            "context_overflow": True}, run["id"], lease=lease)
                     await self.events_bus.emit(conversation_id, "context_overflow", {
                         "estimated_input": count, "limit_tokens": exc.limit_tokens,
                         "projection": projection.as_event(),
@@ -871,6 +1230,12 @@ class AgentSDK:
                     # produces rejections must not be unbounded.
                     generated += 1
                     continue
+                except Exception as exc:
+                    with suppress(Exception):
+                        await self.events_bus.emit(conversation_id, "model.generation.failed", {
+                            "generation_id": model_request_id, "error_type": type(exc).__name__,
+                            "context_overflow": False}, run["id"], lease=lease)
+                    raise
                 break
             if completion.finish_reason not in {"stop", "tool_calls", "length"}:
                 raise ProtocolError("Unsupported/incomplete model finish reason")
@@ -884,7 +1249,9 @@ class AgentSDK:
             unusable = (not (completion.content or "").strip()
                         and not completion.tool_calls
                         and completion.finish_reason in {"stop", "length"})
-            message = await self.store.record_completion(lease, conversation_id, run["id"], completion, request_id=model_request_id)
+            requested: list[Event] = []
+            message = await self.store.record_completion(lease, conversation_id, run["id"], completion, request_id=model_request_id, sink=requested)
+            await self.events_bus.publish(requested)
             budget.on_success("agent", input_tokens=count,
                               output_tokens=_reported_completion_tokens(completion.usage),
                               provider_usage=completion.usage if isinstance(completion.usage, dict) else None)
@@ -947,7 +1314,8 @@ class AgentSDK:
             else:
                 stalled_responses = 0
                 truncated_responses = 0
-            await self.events_bus.emit(conversation_id, "model_response", {
+            await self.events_bus.emit(conversation_id, "model.generation.completed", {
+                "generation_id": model_request_id,
                 "message_id": message.id, "finish_reason": completion.finish_reason,
                 "tool_calls": len(completion.tool_calls), "usage": {
                     key: completion.usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
@@ -969,20 +1337,23 @@ class AgentSDK:
                 lease, run_id, reason="step_limit",
                 required_jobs=list((state or {}).get("required_jobs") or []),
                 draft_message_id=(state or {}).get("draft_message_id"))
-        await self.store.set_run_status(lease, run_id, "paused", reason="step_limit")
-        await self.events_bus.emit(conversation_id, "paused", {"reason": "step_limit"},
-                                   run_id, lease=lease, status="paused")
+        events = await self.store.set_run_status(
+            lease, run_id, "paused", reason="step_limit",
+            events=[EventSpec("agent.run.paused", {"reason": "step_limit"})])
+        await self.events_bus.publish(events)
         return await self._result(await self.store.get_run(run_id))
 
     async def _pause_stalled(self, lease: Lease, conversation_id: str, run_id: str, *,
                              reason: str, event: JSON) -> RunResult:
         """Pause a run whose model keeps producing responses with nothing usable in them."""
-        await self.events_bus.emit(conversation_id, "model_stalled", event, run_id,
-                                   lease=lease, status="paused")
         state = await self.store.run_async_state(run_id)
         await self.store.set_run_waiting(lease, run_id, reason=reason,
             required_jobs=list((state or {}).get("required_jobs") or []))
-        await self.store.set_run_status(lease, run_id, "paused", reason=reason)
+        events = await self.store.set_run_status(
+            lease, run_id, "paused", reason=reason,
+            events=[EventSpec("model_stalled", event),
+                    EventSpec("agent.run.paused", {"reason": reason})])
+        await self.events_bus.publish(events)
         return await self._result(await self.store.get_run(run_id), reason=reason)
 
     async def _reload(self, conversation_id: str) -> tuple[JSON, list[Message]]:
@@ -1085,20 +1456,222 @@ class AgentSDK:
         a smaller tool preview, a shorter system prompt) is named in the event payload.
         """
         reason = "context_configuration_required"
-        await self.events_bus.emit(conversation_id, "paused",
-                                   {"reason": reason, **detail}, run_id,
-                                   lease=lease, status="paused")
         state = await self.store.run_async_state(run_id)
         await self.store.set_run_waiting(
             lease, run_id, reason=reason,
             required_jobs=list((state or {}).get("required_jobs") or []))
-        await self.store.set_run_status(lease, run_id, "paused", reason=reason)
+        events = await self.store.set_run_status(
+            lease, run_id, "paused", reason=reason,
+            events=[EventSpec("agent.run.paused", {"reason": reason, **detail})])
+        await self.events_bus.publish(events)
         return await self._result(await self.store.get_run(run_id), reason=reason)
 
+    async def _finish(self, lease: Lease, tool: JSON, result: ToolResult, name: str, *,
+                      spans: list[JSON] | None = None,
+                      extra: JSON | None = None) -> Message:
+        """Commit a tool's reply together with its ``tool.completed``/``tool.failed`` event."""
+        sink: list[Event] = []
+        message = await self.store.finish_tool(
+            lease, tool["key"], result,
+            spans=spans if spans is not None else tool.get("_spans"),
+            events=self._tool_events(name, tool["key"], result, **(extra or {})), sink=sink)
+        await self.events_bus.publish(sink)
+        return message
+
+    def _tool_request(self, tool: JSON, arguments: JSON, mode: str, identity: ExecutionIdentity | None,
+                      correlation_id: str | None) -> ToolRequest:
+        return ToolRequest(
+            conversation_id=tool["conversation_id"], run_id=tool["run_id"],
+            tool_call_id=tool["call_id"], tool_name=tool["name"],
+            arguments=copy.deepcopy(arguments), execution_key=tool["key"],
+            execution_mode=mode, message_id=tool["assistant_message_id"],
+            attempt=int(tool.get("attempts") or 0) + 1, correlation_id=correlation_id,
+            identity=identity, authorization_request_id=authorization_request_id(tool["key"]),
+            metadata=copy.deepcopy(self.hooks.tool_hooks.metadata) if self.hooks.tool_hooks else {})
+
+    async def _request_from_row(self, tool: JSON) -> ToolRequest | None:
+        """Rebuild the hook request for a call finished by recovery or external completion."""
+        if self.hooks.tool_hooks is None:
+            return None
+        try:
+            arguments, mode = self._validated_arguments(tool["name"], tool["arguments"])
+            conversation = await self.store.conversation(tool["conversation_id"])
+            run = await self.store.get_run(tool["run_id"])
+        except (ValueError, TypeError, KeyError):
+            return None
+        return self._tool_request(tool, arguments, mode, self._identity_of(conversation),
+                                  run.get("correlation_id"))
+
+    @staticmethod
+    def _category_for_job(job: JSON) -> str | None:
+        """Map a settled job to the hook taxonomy. Never collapses distinct causes."""
+        state, error_type = job.get("state"), job.get("error_type")
+        if state == "cancelled":
+            return "cancelled"
+        if state == "uncertain":
+            return "timeout" if error_type in {"ExecutionTimeout", "ToolDeadlineExceeded"} \
+                else "outcome_uncertain"
+        if state == "failed" or job.get("is_error"):
+            return "dispatch_failed" if error_type == "ToolRejected" else "tool_error"
+        return None
+
+    async def _report_tool(self, request: ToolRequest | None, tool: JSON, result: ToolResult,
+                           message_id: int | None, duration: float | None, via: str, *,
+                           category: str | None, error_type: str | None = None,
+                           decision: ToolDecision | None = None,
+                           external_job_id: str | None = None) -> None:
+        """Run the observers for a committed reply. Their failure is recorded, not raised."""
+        if request is None or self.hooks.tool_hooks is None:
+            return
+        failures: list[tuple[str, str]] = []
+        if category is not None:
+            failed = await self.hooks.observe_tool("on_tool_error", ToolError(
+                request, cast(Any, category), error_type, result.content[:500], duration,
+                side_effects_possible=category not in {
+                    "dispatch_failed", "authorization_denied", "authorization_failed"},
+                decision=decision))
+            if failed:
+                failures.append(("on_tool_error", failed))
+        if category in {None, "tool_error", "dispatch_failed"}:
+            failed = await self.hooks.observe_tool("after_tool", ToolOutcome(
+                request, result.is_error, len(result.content), message_id, duration,
+                dict(result.usage), cast(Any, via), external_job_id))
+            if failed:
+                failures.append(("after_tool", failed))
+        for hook, error in failures:
+            # Recorded separately: the committed result stays exactly as it was.
+            with suppress(Exception):
+                await self.events_bus.emit(request.conversation_id, "tool.hook_failed", {
+                    "hook": hook, "execution_key": request.execution_key,
+                    "error_type": error}, request.run_id)
+
+    async def _authorize(self, lease: Lease, conversation_id: str, run: JSON, tool: JSON,
+                         request: ToolRequest) -> RunResult | _Blocked | None:
+        """Decide, durably and before any side effect, whether this call may be dispatched.
+
+        ``None`` means proceed. A prior decision is honoured without asking again, so a
+        crash or a second worker can never change the answer. Any failure of the policy
+        hook blocks the call (fail closed).
+        """
+        key = tool["key"]
+        row = await self.store.control.get_authorization(key)
+        if row is None:
+            hooks = self.hooks.tool_hooks
+            if hooks is None or hooks.before_tool is None:
+                return None
+            state: str = "failed"
+            reason: str | None = None
+            code: str | None = None
+            metadata: JSON = {}
+            try:
+                decision = await self.hooks.decide_tool(request)
+                state = {"allow": "allowed", "deny": "denied", "defer": "deferred"}[decision.kind]
+                reason, code, metadata = decision.reason, decision.code, dict(decision.metadata)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("tool_authorization_failed", extra={
+                    "operation": "before_tool", "error_type": type(exc).__name__,
+                    "conversation_id": conversation_id})
+            if code:
+                metadata["code"] = code
+            recorded = await self.store.control.record_authorization(
+                lease, tool=tool, state=state, source="hook", reason=reason, metadata=metadata)
+            await self.events_bus.publish(recorded["events"])
+            row = recorded["row"]
+        state = row["state"]
+        if state == "allowed":
+            return None
+        if state == "deferred":
+            entered = await self.store.control.enter_waiting_authorization(lease, run["id"], key)
+            await self.events_bus.publish(entered["events"])
+            outcome = entered["outcome"]
+            if outcome == "ready":
+                return await self._authorize(lease, conversation_id, run, tool, request)
+            if outcome == "cancel_requested":
+                return await self._finalize_cancel(lease, conversation_id, run["id"])
+            if outcome in {"waiting_authorization", "suspended"}:
+                result = await self._result(await self.store.get_run(run["id"]))
+                if outcome == "suspended":
+                    await self._observe_lifecycle("after_suspend", conversation_id, result=result)
+                return result
+            return _Blocked(ToolResult(json_text({
+                "error": "AuthorizationCancelled",
+                "message": "The authorization request was cancelled. No action was taken."}),
+                True), "cancelled", "AuthorizationCancelled")
+        if state == "denied":
+            decision_view = ToolDecision("deny", row["reason"])
+            return _Blocked(ToolResult(json_text({
+                "error": "AuthorizationDenied",
+                "authorization_request_id": row["request_id"], "reason": row["reason"],
+                "message": "This call was not permitted. No action was taken."}), True),
+                "authorization_denied", "AuthorizationDenied", decision_view)
+        return _Blocked(ToolResult(json_text({
+            "error": "AuthorizationFailed", "authorization_request_id": row["request_id"],
+            "message": "Authorization could not be verified, so the call was blocked. "
+                       "No action was taken."}), True),
+            "authorization_failed", "AuthorizationFailed")
+
+    async def _continue_waiting(self, lease: Lease, conversation_id: str, run_id: str,
+                                tool: JSON, *, request: ToolRequest | None = None,
+                                duration: float | None = None) -> RunResult | None:
+        """Advance a tool whose executor accepted the job and has not answered yet.
+
+        Returns a :class:`RunResult` when the run must stay released (the result has not
+        arrived, or suspension was requested); ``None`` once the result was applied.
+        """
+        key = tool["key"]
+        for _ in range(3):
+            cont = await self.store.control.get_continuation(key)
+            if cont is None:
+                raise RecoveryRequired(key)
+            if cont["state"] in {"submitted", "applied"}:
+                job = await self.store.get_job_by_execution_key(conversation_id, key)
+                if job is None or job["state"] not in TERMINAL_JOB_STATES:
+                    raise RecoveryRequired(key)
+                await self._resolve_from_job(
+                    lease, conversation_id, run_id, tool, job, via="external_completion",
+                    request=request, usage=cont.get("result_usage") or {},
+                    external_job_id=cont["external_job_id"],
+                    duration=(float(cont["submitted_at"]) - float(cont["dispatched_at"])
+                              if cont["submitted_at"] is not None else duration))
+                return None
+            if cont["state"] in {"cancelled", "expired"}:
+                raise RecoveryRequired(key)
+            entered = await self.store.control.enter_waiting_tool(lease, run_id, key)
+            await self.events_bus.publish(entered["events"])
+            outcome = entered["outcome"]
+            if outcome == "ready":
+                continue  # the answer landed between the read and the park
+            if outcome == "cancel_requested":
+                return await self._finalize_cancel(lease, conversation_id, run_id)
+            if outcome in {"waiting_tool", "suspended"}:
+                result = await self._result(await self.store.get_run(run_id))
+                if outcome == "suspended":
+                    await self._observe_lifecycle("after_suspend", conversation_id, result=result)
+                return result
+            raise RecoveryRequired(key)
+        raise RecoveryRequired(key)
+
     async def _execute_pending(self, lease: Lease, conversation_id: str, run_id: str,
-                               exposed: frozenset[str] | None = None) -> None:
+                               exposed: frozenset[str] | None = None) -> RunResult | None:
+        """Run the pending tool calls of the latest model response, in order.
+
+        Returns a :class:`RunResult` when the run must stop here (waiting on an external
+        result or authorization, suspended, or cancelled) and ``None`` once every call has
+        its reply. Calls are strictly ordered: a call that waits holds back the ones after
+        it, because replies are appended to the transcript in call order.
+        """
         allowed = self._exposed if exposed is None else exposed
-        for tool in await self.store.pending_tools(run_id):
+        pending = await self.store.pending_tools(run_id)
+        if not pending:
+            return None
+        conversation = await self.store.conversation(conversation_id)
+        run = await self.store.get_run(run_id)
+        identity = self._identity_of(conversation)
+        correlation_id = run.get("correlation_id")
+        processed = 0
+        for tool in pending:
             name = tool["name"]
             internal = name in HISTORY_TOOL_NAMES
             job_tool = name in JOB_TOOL_NAMES
@@ -1108,8 +1681,19 @@ class AgentSDK:
             # `allowed` is per conversation: history tools are absent when the
             # conversation has history search disabled.
             if name not in allowed:
-                await self.store.finish_tool(lease, tool["key"], ToolResult(
-                    f"Tool {name!r} is not available in this configuration.", True))
+                await self._finish(lease, tool, ToolResult(
+                    f"Tool {name!r} is not available in this configuration.", True), name)
+                continue
+            if processed and tool["status"] == "prepared":
+                # Between two calls of one round is a safe boundary for suspend/cancel.
+                stop = await self._control_boundary(lease, conversation_id, run_id)
+                if stop is not None:
+                    return stop
+            processed += 1
+            if tool["status"] == "waiting" and not internal:
+                stop = await self._continue_waiting(lease, conversation_id, run_id, tool)
+                if stop is not None:
+                    return stop
                 continue
             if tool["status"] in {"running", "uncertain", "background"} and not internal:
                 # A background job now owns the outcome: never re-dispatch its callback.
@@ -1125,18 +1709,42 @@ class AgentSDK:
                         await self.store.reopen_job(
                             job["id"], expected_generation=int(job["claim_generation"] or 0))
                         job = await self.store.get_job(conversation_id, job["id"]) or job
+                    if job["state"] == "pending":
+                        stop = await self._continue_waiting(lease, conversation_id, run_id, tool)
+                        if stop is not None:
+                            return stop
+                        continue
                     if job["state"] != "queued":
                         await self._resolve_from_job(lease, conversation_id, run_id, tool, job)
                         continue
             try:
                 arguments, mode = self._validated_arguments(name, tool["arguments"])
             except (ValueError, TypeError) as exc:
-                await self.store.finish_tool(lease, tool["key"], ToolResult(str(exc), True))
+                await self._finish(lease, tool, ToolResult(str(exc), True), name)
                 continue
             context = ToolContext(conversation_id, run_id, tool["assistant_message_id"],
-                                  tool["call_id"], tool["key"])
-            await self.store.mark_tool_running(lease, tool["key"])
-            await self.events_bus.emit(conversation_id, "tool_started", {"name": name, "execution_key": tool["key"]}, run_id, lease=lease, status="tool_call")
+                                  tool["call_id"], tool["key"], identity=identity,
+                                  correlation_id=correlation_id)
+            external = not internal and not job_tool
+            request: ToolRequest | None = None
+            if external:
+                request = self._tool_request(tool, arguments, mode, identity, correlation_id)
+                gate = await self._authorize(lease, conversation_id, run, tool, request)
+                if isinstance(gate, RunResult):
+                    return gate
+                if isinstance(gate, _Blocked):
+                    message = await self._finish(lease, tool, gate.result, name,
+                                                 extra={"blocked": gate.category})
+                    await self._report_tool(request, tool, gate.result, message.id, None,
+                                            "immediate", category=gate.category,
+                                            error_type=gate.error_type, decision=gate.decision)
+                    continue
+            await self.events_bus.publish(await self.store.mark_tool_running(
+                lease, tool["key"], events=[EventSpec("tool.dispatched", {
+                    "name": name, "execution_key": tool["key"], "external": external,
+                    "attempt": int(tool.get("attempts") or 0) + 1})]))
+            started = time.monotonic()
+            result: ToolResult | PendingToolRecord
             if internal:
                 try:
                     value = await self._history_result(conversation_id, name, arguments)
@@ -1148,16 +1756,34 @@ class AgentSDK:
             elif job_tool:
                 result = await self._job_tool(lease, conversation_id, run_id, name, arguments, tool)
             else:
-                result = await self._dispatch_external(lease, conversation_id, run_id, name,
-                                                       arguments, mode, tool, context)
-            message = await self.store.finish_tool(lease, tool["key"], result, spans=tool.get("_spans"))
+                try:
+                    result = await self._dispatch_external(lease, conversation_id, run_id, name,
+                                                           arguments, mode, tool, context)
+                except RecoveryRequired:
+                    # The effect may have happened; the run pauses and nothing is retried.
+                    job = await self.store.get_job_by_execution_key(conversation_id, tool["key"])
+                    await self._report_tool(
+                        request, tool, ToolResult("Outcome unknown.", True), None,
+                        time.monotonic() - started, "immediate",
+                        category=(self._category_for_job(job) if job else None)
+                        or "outcome_uncertain",
+                        error_type=(job or {}).get("error_type") or "RecoveryRequired")
+                    raise
+            if isinstance(result, PendingToolRecord):
+                stop = await self._continue_waiting(lease, conversation_id, run_id, tool,
+                                                    request=request,
+                                                    duration=time.monotonic() - started)
+                if stop is not None:
+                    return stop
+                continue
+            message = await self._finish(lease, tool, result, name)
             anchor_job_id = tool.get("_job_id")
             if anchor_job_id:
                 await self.store.anchor_job_archive(anchor_job_id, message.id)
-            await self.events_bus.emit(conversation_id, "tool_completed", {
-                "name": name, "execution_key": tool["key"], "message_id": message.id,
-                "is_error": result.is_error, "result_chars": len(result.content),
-            }, run_id, lease=lease, status="running")
+            await self._report_tool(
+                request, tool, result, message.id, time.monotonic() - started, "immediate",
+                category=tool.get("_category"), error_type=tool.get("_error_type"))
+        return None
 
 
     def _is_exposed(self, name: str, history_search: bool = True) -> bool:
@@ -1179,28 +1805,43 @@ class AgentSDK:
 
     async def _dispatch_external(self, lease: Lease, conversation_id: str, run_id: str,
                                  name: str, arguments: JSON, mode: str, tool: JSON,
-                                 context: ToolContext) -> ToolResult:
-        """Run an external call through the one supervised execution lifecycle."""
+                                 context: ToolContext) -> ToolResult | PendingToolRecord:
+        """Run an external call through the one supervised execution lifecycle.
+
+        Returns the reply, or the durable record of an operation the executor accepted and
+        will complete later. ``tool["_category"]`` receives the hook classification.
+        """
+        def refuse(message: str) -> ToolResult:
+            tool["_category"] = "dispatch_failed"
+            tool["_error_type"] = "DispatchRefused"
+            return ToolResult(message, True)
+
         if mode == "background" and not self.config.async_tools.enabled:
-            return ToolResult(
-                "Background execution is disabled in this deployment. "
-                "Retry with execution_mode='foreground'.", True)
+            return refuse("Background execution is disabled in this deployment. "
+                          "Retry with execution_mode='foreground'.")
 
         target = self._execution_target(name, arguments, mode, context)
         if target is None:
-            return ToolResult(f"Unknown tool: {name}", True)
+            return refuse(f"Unknown tool: {name}")
         if isinstance(target, ToolResult):
             # A capability validation failure is a normal tool reply, with no side effect.
+            tool["_category"] = "dispatch_failed"
+            tool["_error_type"] = "DispatchRefused"
             return target
 
         outcome = await self.supervisor.dispatch(
             lease, conversation_id=conversation_id, run_id=run_id,
             execution_key=tool["key"], arguments=arguments, target=target, mode=mode,
         )
+        if outcome.pending is not None:
+            tool["_external_job_id"] = outcome.pending.external_job_id
+            return outcome.pending
         if outcome.envelope is not None:
             await self._record_required_job(lease, run_id, outcome.job_id)
             return ToolResult(json_text(outcome.envelope))
         answer = outcome.result or ToolResult("Execution produced no result.", True)
+        if outcome.usage:
+            answer = ToolResult(answer.content, answer.is_error, dict(outcome.usage))
         if outcome.job_id:
             # A foreground result travels in its own tool reply, so that reply is the
             # delivery channel: acknowledge exactly the characters it carried.
@@ -1212,6 +1853,8 @@ class AgentSDK:
                     # continuing as if the call had failed. The async path records the
                     # uncertainty and pauses at the next safe boundary instead.
                     raise RecoveryRequired(tool["key"])
+                tool["_category"] = self._category_for_job(job)
+                tool["_error_type"] = job.get("error_type")
                 if job["state"] in TERMINAL_JOB_STATES and job["result"] == answer.content:
                     tool["_spans"] = [result_span(job, answer.content, answer.content)]
                     # The tool message is this result's permanent copy, so the job is
@@ -1219,6 +1862,10 @@ class AgentSDK:
                     # fully read foreground result could never be archived or purged.
                     tool["_job_id"] = job["id"]
                 await self._record_required_job(lease, run_id, outcome.job_id)
+        elif answer.is_error:
+            # No job exists: the SDK refused the call (capacity) before dispatching it.
+            tool["_category"] = "dispatch_failed"
+            tool["_error_type"] = "DispatchRefused"
         return answer
 
     def _static_target(self, name: str, spec: ToolSpec) -> ExecutionTarget:
@@ -1298,7 +1945,10 @@ class AgentSDK:
         return static
 
     async def _resolve_from_job(self, lease: Lease, conversation_id: str, run_id: str,
-                                tool: JSON, job: JSON) -> None:
+                                tool: JSON, job: JSON, *, via: str = "recovered",
+                                request: ToolRequest | None = None, usage: JSON | None = None,
+                                external_job_id: str | None = None,
+                                duration: float | None = None) -> None:
         """Recover a pending tool reply from its durable execution record.
 
         Only a terminal record (or a job that was genuinely promoted to the background
@@ -1309,6 +1959,8 @@ class AgentSDK:
         spans = []
         if job["state"] in TERMINAL_JOB_STATES:
             result = result_from_job(job)
+            if usage:
+                result = ToolResult(result.content, result.is_error, dict(usage))
             spans = [result_span(job, result.content, result.content)]
         elif job["background_visible"]:
             # This job really was handed off, so the envelope is its response channel.
@@ -1316,13 +1968,17 @@ class AgentSDK:
         else:
             raise RecoveryRequired(tool["key"])
         await self._record_required_job(lease, run_id, job["id"])
-        message = await self.store.finish_tool(lease, tool["key"], result, spans=spans)
+        message = await self._finish(lease, tool, result, tool["name"], spans=spans,
+                                     extra={"recovered_from_job": job["id"], "via": via})
         if job["state"] in TERMINAL_JOB_STATES:
             await self.store.anchor_job_archive(job["id"], message.id)
-        await self.events_bus.emit(conversation_id, "tool_completed", {
-            "name": tool["name"], "execution_key": tool["key"], "message_id": message.id,
-            "is_error": result.is_error, "recovered_from_job": job["id"],
-        }, run_id, lease=lease, status="running")
+            if self.hooks.tool_hooks is not None and tool["name"] not in (
+                    HISTORY_TOOL_NAMES | JOB_TOOL_NAMES):
+                request = request or await self._request_from_row(tool)
+                await self._report_tool(
+                    request, tool, result, message.id, duration, via,
+                    category=self._category_for_job(job), error_type=job.get("error_type"),
+                    external_job_id=external_job_id)
 
     async def _record_required_job(self, lease: Lease, run_id: str, job_id: str | None) -> None:
         if not job_id:
@@ -1701,6 +2357,8 @@ class AgentSDK:
                 if now >= next_sweep:
                     next_sweep = now + interval
                     next_publish = now + self.config.async_tools.outbox_publish_seconds
+                    # Waits whose deadline passed become uncertain; nothing is redispatched.
+                    await self.reconcile_pending_tools()
                     if background:
                         await self.supervisor.reconcile_expired()
                     # Storage hygiene applies to foreground-only deployments too.
@@ -1775,7 +2433,9 @@ class AgentSDK:
         run = await self.store.get_run(run_id)
         state = await self.store.run_async_state(run_id)
         reason = (state or {}).get("waiting_reason")
-        if run["status"] in {"completed", "failed", "cancelled", "needs_recovery"} or (
+        if run["status"] in {"completed", "failed", "cancelled", "needs_recovery", "suspended",
+                             "waiting_tool", "waiting_authorization", "queued",
+                             "interrupted"} or (
                 run["status"] == "paused" and reason not in RESUMABLE_WAIT_REASONS):
             # Retire the wakeup, not the result. Explicit resume still reads SQL jobs.
             await self.store.ack_work(conversation_id, revision, generation)
@@ -1828,11 +2488,11 @@ class AgentSDK:
             lease, run_id, reason=reason, required_jobs=required,
             draft_message_id=draft.id if draft else None,
         )
-        await self.store.set_run_status(lease, run_id, "paused", reason=reason)
-        await self.events_bus.emit(conversation_id, "paused",
-                                   {"reason": reason,
-                                    "draft_message_id": draft.id if draft else None},
-                                   run_id, lease=lease, status="paused")
+        events = await self.store.set_run_status(
+            lease, run_id, "paused", reason=reason,
+            events=[EventSpec("agent.run.paused", {
+                "reason": reason, "draft_message_id": draft.id if draft else None})])
+        await self.events_bus.publish(events)
         # This run can no longer collect results itself, so any deferral recorded while
         # it was still live is stale. Re-arm the wakeup instead of waiting it out.
         await self.store.rearm_work(conversation_id)
@@ -1851,23 +2511,346 @@ class AgentSDK:
             resolved = await self.store.resolve_tool_outcome(
                 lease, conversation_id, execution_key, ToolResult.from_value(result))
             await self.events_bus.emit(
-                conversation_id, "tool_resolved_by_host",
+                conversation_id, "tool.resolved_by_host",
                 {"execution_key": execution_key, "message_id": resolved["message_id"],
                  "job_id": resolved["job_id"], "job_state": resolved["state"]},
                 tool["run_id"], lease=lease)
             return int(resolved["message_id"])
         return await run_leased(self.store, "run:" + conversation_id, self.config.agent.lease_ttl, operation)
 
+    # ---- orchestration API: control, completion, authorization, signals ----
+    async def _conversation(self, conversation_id: str) -> JSON:
+        try:
+            return await self.store.conversation(conversation_id)
+        except KeyError:
+            raise UnknownConversation(conversation_id) from None
+
+    async def suspend(self, conversation_id: str, *, reason: str | None = None) -> SuspendReceipt:
+        """Ask the active run to pause at its next safe boundary, durably.
+
+        The request is persisted first. A run that is not executing (queued, waiting,
+        recovering, or abandoned by a dead worker) suspends immediately; a live runner
+        finishes its current model response or tool call first and then releases the
+        lease. Nothing in flight is discarded. ``resume()`` continues from the stored
+        position.
+        """
+        self._require_started()
+        conversation = await self._conversation(conversation_id)
+        run_id = conversation["active_run_id"]
+        if not run_id:
+            return SuspendReceipt(conversation_id, None, "no_active_run")
+        await self._observe_lifecycle("before_suspend", conversation_id, reason=reason)
+        change = await self.store.control.request_control(run_id, "suspend", reason)
+        await self.events_bus.publish(change["events"])
+        status = change["run"]["status"]
+        if status in {"completed", "cancelled"}:
+            return SuspendReceipt(conversation_id, run_id, cast(Any, status))
+        if status == "suspended":
+            return SuspendReceipt(conversation_id, run_id, "suspended")
+
+        async def apply(lease: Lease) -> JSON:
+            current = await self.store.get_run(run_id)
+            if current["status"] in {"completed", "cancelled", "suspended"}:
+                return current
+            events = await self.store.set_run_status(
+                lease, run_id, "suspended",
+                reason=current.get("suspend_reason") or reason or "requested",
+                events=[EventSpec("agent.run.suspended", {
+                    "reason": current.get("suspend_reason") or reason,
+                    "steps": current["steps"], "from_state": current["status"]})])
+            await self.events_bus.publish(events)
+            return await self.store.get_run(run_id)
+        try:
+            final = await run_leased(self.store, "run:" + conversation_id,
+                                     self.config.agent.lease_ttl, apply)
+        except ConversationBusy:
+            return SuspendReceipt(conversation_id, run_id, "requested")
+        if final["status"] == "suspended":
+            await self._observe_lifecycle("after_suspend", conversation_id,
+                                          result=await self._result(final), reason=reason)
+            return SuspendReceipt(conversation_id, run_id, "suspended")
+        return SuspendReceipt(conversation_id, run_id, cast(Any, final["status"]))
+
+    async def cancel(self, conversation_id: str, *, reason: str | None = None) -> CancelReceipt:
+        """Cooperatively cancel the active run.
+
+        Cancellation has three durable stages: *requested* (recorded), *acknowledged* (a
+        runner saw it and is winding down) and *cancelled* (terminal; the conversation can
+        start a new run). With no live runner the call finishes all three. It stops new
+        work and asks running executions to stop; it never claims that effects an executor
+        already produced were rolled back, and a result delivered afterwards is recorded as
+        late and never applied.
+        """
+        self._require_started()
+        conversation = await self._conversation(conversation_id)
+        run_id = conversation["active_run_id"]
+        if not run_id:
+            return CancelReceipt(conversation_id, None, "no_active_run")
+        change = await self.store.control.request_control(run_id, "cancel", reason)
+        await self.events_bus.publish(change["events"])
+        if change["run"]["status"] == "cancelled":
+            return CancelReceipt(conversation_id, run_id, "cancelled")
+        if change["run"]["status"] == "completed":
+            return CancelReceipt(conversation_id, run_id, "completed")
+
+        async def finalize(lease: Lease) -> JSON:
+            current = await self.store.get_run(run_id)
+            if current["status"] not in {"completed", "cancelled"}:
+                await self._finalize_cancel(lease, conversation_id, run_id)
+            return await self.store.get_run(run_id)
+        try:
+            final = await run_leased(self.store, "run:" + conversation_id,
+                                     self.config.agent.lease_ttl, finalize)
+        except ConversationBusy:
+            # A live runner owns the run. Executions it is waiting on are asked to stop now
+            # so it reaches its boundary promptly; it finishes the cancellation itself.
+            await self._cancel_run_jobs(conversation_id, run_id)
+            current = await self.store.get_run(run_id)
+            state = "acknowledged" if current.get("cancel_acknowledged_at") else "requested"
+            return CancelReceipt(conversation_id, run_id, cast(Any, state))
+        return CancelReceipt(conversation_id, run_id, cast(Any, final["status"]))
+
+    async def submit_tool_result(self, conversation_id: str, *, execution_key: str,
+                                 result: ToolResult | str | JSON,
+                                 executor_ref: str | None = None,
+                                 external_job_id: str | None = None,
+                                 completed_by: str | None = None) -> ToolResultReceipt:
+        """Deliver the final result of a tool the executor accepted as pending.
+
+        Idempotent and safe to call from any process, including while no worker is
+        running: the result is stored durably, the run becomes ``queued`` (resumable), and
+        a later ``resume()`` applies it to the transcript exactly once. An identical
+        resubmission is a no-op; a different one is rejected (``ToolResultConflict``) and
+        audited. A result for a cancelled run or an expired wait is kept for audit and
+        never applied (``late_ignored``). ``resolve_tool()`` stays the way to supply the
+        outcome of an *uncertain* execution; it is a different contract.
+
+        The caller is authorized by presenting the ``executor_ref`` the executor returned
+        when it accepted the work (checked in constant time), and optionally by
+        ``ToolHooks.authorize_completion``. Authenticate the caller in your own transport
+        as well: this is not a replacement for that.
+        """
+        self._require_started()
+        value = ToolResult.from_value(result)
+        if len(value.content.encode("utf-8")) > self.config.async_tools.max_result_bytes:
+            raise ValueError("ResultTooLarge: submit a bounded result or an artifact manifest")
+        cont = await self.store.control.get_continuation(execution_key)
+        if cont is None or cont["conversation_id"] != conversation_id:
+            raise UnknownExecution("No pending tool execution matches this conversation and key")
+        permitted = await self.hooks.authorize_completion(CompletionRequest(
+            conversation_id, cont["run_id"], execution_key, cont["external_job_id"],
+            executor_ref, completed_by, value.is_error))
+        if not permitted:
+            await self.events_bus.publish([await self.store.control.audit_rejection(
+                conversation_id, execution_key, "completion_not_authorized", completed_by)])
+            raise ToolCompletionRejected("The caller is not authorized to complete this execution")
+        outcome = await self.store.control.submit_result(
+            conversation_id, execution_key, content=value.content, is_error=value.is_error,
+            usage=dict(value.usage), completed_by=completed_by, executor_ref=executor_ref,
+            external_job_id=external_job_id)
+        await self.events_bus.publish(outcome["events"])
+        kind = outcome["outcome"]
+        if kind == "unknown":
+            raise UnknownExecution("No pending tool execution matches this conversation and key")
+        if kind == "conflict":
+            raise ToolResultConflict(
+                "A different result was already recorded for this execution; the attempt "
+                "was audited and nothing changed")
+        if kind == "rejected":
+            raise ToolCompletionRejected(
+                f"The completion was rejected ({outcome['reason']})")
+        status = {"accepted": "accepted", "duplicate": "duplicate",
+                  "late": "late_ignored"}[kind]
+        detail = None
+        if kind == "late":
+            detail = ("expired_requires_recovery: use resolve_tool() with the known outcome"
+                      if outcome.get("reason") == "expired"
+                      else "the run was cancelled; the result was recorded for audit only")
+        return ToolResultReceipt(conversation_id, execution_key, cont["run_id"],
+                                 cast(Any, status), outcome.get("run_state"), detail)
+
+    async def resolve_authorization(self, conversation_id: str, authorization_request_id: str,
+                                    decision: Literal["allow", "deny"], *,
+                                    decided_by: str | None = None,
+                                    reason: str | None = None) -> AuthorizationReceipt:
+        """Settle a deferred ``before_tool`` decision, exactly once.
+
+        The SDK only manages the waiting lifecycle; the policy and the decision are the
+        application's. ``allow`` lets the next ``resume()`` dispatch the call; ``deny``
+        gives the model a structured denial and no dispatch ever happens. Repeating the
+        same decision is a no-op; the opposite decision is rejected and audited.
+        """
+        self._require_started()
+        outcome = await self.store.control.resolve_authorization(
+            conversation_id, authorization_request_id, decision,
+            decided_by=decided_by, reason=reason)
+        await self.events_bus.publish(outcome["events"])
+        kind = outcome["outcome"]
+        if kind == "unknown":
+            raise UnknownAuthorization("No deferred authorization matches this request")
+        if kind == "conflict":
+            raise AuthorizationConflict(
+                f"The authorization was already decided ({outcome.get('existing')}); the "
+                "attempt was audited and nothing changed")
+        status = {"applied": "applied", "duplicate": "duplicate", "late": "late_ignored"}[kind]
+        return AuthorizationReceipt(conversation_id, authorization_request_id, cast(Any, status),
+                                    outcome.get("state"), outcome.get("run_state"))
+
+    async def submit_signal(self, conversation_id: str, signal: ExternalSignal) -> SignalReceipt:
+        """Persist an external event for the conversation. Never starts or interrupts a run.
+
+        Duplicates (same ``event_id`` and content) are recognised; a reused ``event_id``
+        with different content raises :class:`SignalConflict` after being audited. The
+        signal is shown to the model before the run's next model request, or at the start
+        of the next run; see ``docs/events.md`` for the rule per conversation state.
+        """
+        self._require_started()
+        receipt, events, conflict = await self.store.signals.submit(
+            conversation_id, signal, max_payload_bytes=self.config.agent.max_signal_payload_bytes,
+            max_pending=self.config.agent.max_pending_signals)
+        await self.events_bus.publish(events)
+        if conflict:
+            raise SignalConflict(
+                f"Signal {signal.event_id!r} was already received with different content; "
+                "the original was kept and the conflict audited")
+        if receipt.status == "queued":
+            await self._observe_lifecycle("on_signal_received", conversation_id, signal={
+                "event_id": signal.event_id, "event_type": signal.event_type,
+                "seq": receipt.seq, "disposition": receipt.disposition})
+        return receipt
+
+    async def pending_signals(self, conversation_id: str, *, limit: int = 100) -> list[JSON]:
+        """Signals persisted for this conversation that the agent has not seen yet."""
+        self._require_started()
+        await self._conversation(conversation_id)
+        return [signal_view(row) for row in await self.store.signals.list(
+            conversation_id, status="pending", limit=max(1, min(int(limit), 500)))]
+
+    async def pending_work(self, conversation_id: str) -> PendingWork:
+        """What an external scheduler needs to know: runnable? waiting on what? signals?"""
+        self._require_started()
+        try:
+            overview = await self.store.control.overview(conversation_id)
+        except KeyError:
+            raise UnknownConversation(conversation_id) from None
+        run, live = overview["run"], overview["runner_live"]
+        signals = int(overview["pending_signals"])
+        waiting = tuple(await self.store.control.list_continuations(
+            conversation_id=conversation_id, states=("waiting",)))
+        deferred = tuple(PendingAuthorization(
+            row["request_id"], row["execution_key"], row["conversation_id"], row["run_id"],
+            row["tool_name"], row["reason"], dict(row["metadata"] or {}),
+            float(row["requested_at"]))
+            for row in await self.store.control.list_authorizations(
+                conversation_id=conversation_id, states=("deferred",)))
+        if run is None:
+            runnable, reason, state = signals > 0, ("signals_pending" if signals else "idle"), None
+        else:
+            state = run["status"]
+            cancel_pending = run["cancel_requested_at"] is not None and not live
+            if cancel_pending:
+                runnable, reason = True, "cancel_pending"
+            elif state == "queued":
+                runnable, reason = True, "queued"
+            elif state in {"running", "interrupted"} and not live:
+                runnable, reason = True, ("interrupted" if state == "interrupted" else "runner_lost")
+            else:
+                runnable, reason = False, ("running" if state == "running" else state)
+        return PendingWork(
+            conversation_id=conversation_id, run_id=run["id"] if run else None,
+            run_state=state, runnable=runnable, reason=reason, runner_live=live,
+            waiting_tools=waiting, pending_authorizations=deferred,
+            uncertain_executions=tuple(overview["uncertain"]), pending_signals=signals,
+            suspend_requested=bool(run and run["suspend_requested_at"] is not None),
+            cancel_requested=bool(run and run["cancel_requested_at"] is not None))
+
+    async def list_runnable(self, limit: int = 50) -> list[RunnableConversation]:
+        """Conversations a worker can pick up right now, oldest first.
+
+        Includes queued runs, runs whose worker died, and idle conversations holding
+        undelivered signals. Excludes anything intentionally parked: suspended runs, runs
+        waiting for a tool result or an authorization, and runs needing recovery.
+        """
+        self._require_started()
+        return [RunnableConversation(row["conversation_id"], row["run_id"], row["reason"])
+                for row in await self.store.control.list_runnable(max(1, min(int(limit), 500)))]
+
+    async def list_pending_tools(self, conversation_id: str | None = None, *,
+                                 limit: int = 100) -> list[PendingToolRecord]:
+        """Executions an external executor accepted and has not completed."""
+        self._require_started()
+        return await self.store.control.list_continuations(
+            conversation_id=conversation_id, states=("waiting",),
+            limit=max(1, min(int(limit), 500)))
+
+    async def list_pending_authorizations(self, conversation_id: str | None = None, *,
+                                          limit: int = 100) -> list[PendingAuthorization]:
+        """Tool calls deliberately blocked until a decision is supplied."""
+        self._require_started()
+        return [PendingAuthorization(
+            row["request_id"], row["execution_key"], row["conversation_id"], row["run_id"],
+            row["tool_name"], row["reason"], dict(row["metadata"] or {}),
+            float(row["requested_at"]))
+            for row in await self.store.control.list_authorizations(
+                conversation_id=conversation_id, states=("deferred",),
+                limit=max(1, min(int(limit), 500)))]
+
+    async def reconcile_pending_tools(self) -> int:
+        """Mark waits whose deadline passed as uncertain (never as failed or retried).
+
+        Runs automatically with the SDK's maintenance cycle; call it directly from a
+        worker that does not keep an SDK open for long.
+        """
+        self._require_started()
+        events = await self.store.control.expire_overdue()
+        await self.events_bus.publish(events)
+        return len([e for e in events if e.kind == "tool.requires_recovery"])
+
+    async def get_run_result(self, conversation_id: str, run_id: str) -> RunResult:
+        """The stored result of any run of this conversation (completed answer included)."""
+        self._require_started()
+        run = await self.store.get_run(run_id) if run_id else None
+        if run is None or run["conversation_id"] != conversation_id:
+            raise UnknownConversation(conversation_id)
+        return await self._result(run)
+
+    async def prune_orchestration_records(self, *, older_than_seconds: float,
+                                          dry_run: bool = False) -> JSON:
+        """Remove closed bookkeeping older than the cutoff (see ``ControlRepository.prune``)."""
+        self._require_started()
+        return await self.store.control.prune(older_than_seconds=older_than_seconds,
+                                              dry_run=dry_run)
+
+    async def read_events(self, conversation_id: str, after: int = 0, *,
+                          limit: int = 200) -> EventPage:
+        """One page of the durable event log; resume from ``next_cursor`` after a restart.
+
+        Events are ordered per conversation, immutable, and safe to re-read. Delivery to an
+        external system is at-least-once: deduplicate on ``event.uid``.
+        """
+        self._require_started()
+        if after < 0:
+            raise ValueError("after must not be negative")
+        events = await self.store.list_events(conversation_id, after, max(1, min(int(limit), 1000)))
+        return EventPage(conversation_id, events, events[-1].id if events else after)
+
     async def status(self, conversation_id: str) -> JSON:
         self._require_started()
-        conversation = await self.store.conversation(conversation_id)
+        conversation = await self._conversation(conversation_id)
         runner = await self.store.lease_status("run:" + conversation_id)
+        run_state = None
+        if conversation["active_run_id"]:
+            run_state = (await self.store.get_run(conversation["active_run_id"]))["status"]
+        identity = self._identity_of(conversation)
         result: JSON = {"conversation_id": conversation_id, "status": conversation["status"],
                         "runner_live": runner["live"],
                         "requires_resume": bool(conversation["active_run_id"] and not runner["live"]),
                         "active_run_id": conversation["active_run_id"],
+                        "run_state": run_state,
                         "last_message_id": conversation["next_message_id"] - 1,
                         "summary_until": conversation["summary_until"],
+                        "pending_signals": await self.store.signals.count_pending(conversation_id),
+                        "identity": identity.to_json() if identity else None,
                         "memory": await self.store.memory_stats(conversation_id)}
         if self.config.async_tools.enabled:
             result["jobs"] = await self.store.job_stats(conversation_id)
@@ -2018,8 +3001,11 @@ class AgentSDK:
             tool = await self.store.tool_execution(job["execution_key"])
         except Exception:
             return None
+        run = await self.store.get_run(job["run_id"])
         context = ToolContext(job["conversation_id"], job["run_id"],
-            tool["assistant_message_id"], tool["call_id"], job["execution_key"])
+            tool["assistant_message_id"], tool["call_id"], job["execution_key"],
+            identity=self._identity_of(conversation),
+            correlation_id=run.get("correlation_id"))
         target = self._execution_target(job["tool_name"], job["arguments"],
                                          job["requested_mode"], context)
         if not isinstance(target, ExecutionTarget):

@@ -219,6 +219,15 @@ class AgentConfig(FrozenConfig):
     context_recovery_min_tool_chars: int = Field(default=512, ge=32)
     context_recovery_min_output_tokens: int = Field(default=256, ge=1)
     lease_ttl: float = Field(default=90, ge=1)
+    # External signals: how many are shown to the model per boundary, how much of each
+    # payload is rendered into the transcript (the host keeps the full payload), and the
+    # largest payload a producer may submit.
+    signal_batch_size: int = Field(default=20, ge=1, le=200)
+    signal_render_chars: int = Field(default=4000, ge=64)
+    max_signal_payload_bytes: int = Field(default=65536, ge=64, le=1_000_000)
+    # A producer that floods a conversation cannot grow its inbox without bound; the
+    # submission is refused (nothing is dropped) until the agent consumes some.
+    max_pending_signals: int = Field(default=1000, ge=1)
     tool_timeout_seconds: float = Field(default=300, gt=0)
     event_callback_timeout: float = Field(default=2, gt=0)
     replay_reasoning_field: Literal["reasoning_content", "reasoning"] | None = None

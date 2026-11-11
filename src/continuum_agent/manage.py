@@ -21,7 +21,8 @@ from .store import Store
 
 HELP = (
     "Usage: python -m continuum_agent.manage "
-    "{migrate|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]}"
+    "{migrate|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
+    "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]}"
 )
 
 
@@ -123,6 +124,33 @@ async def jobs_command(config: SDKConfig, arguments: list[str]) -> dict[str, obj
         await store.close()
 
 
+async def orchestration_command(config: SDKConfig, arguments: list[str]) -> dict[str, object]:
+    """Read-only overview of runnable/waiting work, or prune closed bookkeeping."""
+    subcommand = arguments[0] if arguments else "status"
+    if subcommand not in {"status", "prune"}:
+        raise ValueError("orchestration subcommand must be status or prune")
+    store = Store(config.database)
+    try:
+        await store.check_schema()
+        if subcommand == "status":
+            return {"command": "orchestration status",
+                    "runnable": await store.control.list_runnable(500),
+                    "waiting_tools": [r.to_json() for r in await store.control.list_continuations(
+                        limit=500)],
+                    "pending_authorizations": [
+                        {"authorization_request_id": a["request_id"],
+                         "conversation_id": a["conversation_id"], "tool": a["tool_name"]}
+                        for a in await store.control.list_authorizations(limit=500)]}
+        seconds = 7 * 86400.0
+        if "--older-than-seconds" in arguments:
+            seconds = float(arguments[arguments.index("--older-than-seconds") + 1])
+        report = await store.control.prune(older_than_seconds=seconds,
+                                           dry_run="--dry-run" in arguments)
+        return {"command": "orchestration prune", **report}
+    finally:
+        await store.close()
+
+
 async def initialize(config: SDKConfig, *, migrate: bool, wait_seconds: float = 120) -> None:
     """Wait for service startup, fail fast on an incompatible schema/index configuration."""
     store = Store(config.database)
@@ -179,6 +207,9 @@ async def main(arguments: list[str] | None = None) -> int:
         # Job records exist for foreground executions too, so diagnostics and cleanup are
         # not gated on background execution being enabled.
         print(json.dumps(await jobs_command(config, arguments[1:])))
+        return 0
+    if command == "orchestration":
+        print(json.dumps(await orchestration_command(SDKConfig.from_env(), arguments[1:])))
         return 0
     if len(arguments) != 1 or command not in {"migrate", "initialize", "check", "worker", "probe-model"}:
         print(HELP, file=sys.stderr)

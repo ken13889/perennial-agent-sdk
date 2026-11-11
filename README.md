@@ -32,12 +32,55 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
   request idempotency, interrupted-run recovery, uncertain-side-effect handling,
   bounded retries, and resumable embedding jobs.
 - Optional SQLite for development, tests, Docker Compose, and CI.
+- **Distributed orchestration** for an external scheduler (docs/orchestration.md): durable
+  `suspend` / `resume` / `cancel`; blocking **asynchronous tools** whose executor answers
+  later (`ToolPending` -> `waiting_tool` -> `submit_tool_result`), released from any worker;
+  `before_tool` / `after_tool` / `on_tool_error` hooks with durable allow / deny / **defer**
+  authorization; trusted execution identity passed to executors; lifecycle hooks; a durable
+  external **signal** inbox with deduplication; a versioned, cursor-replayable event log
+  (transactional outbox); structured per-attempt **usage records**; and an optional,
+  dependency-free **OpenAI-compatible Responses** endpoint.
 
 There is no manual compaction command, speculative/background summarization,
 implicit skill registry, sandbox, local shell runner, or hidden MCP server. Skills
 are supplied by your application. Their instructions are read on demand through
 your command executor. An MCP-backed executor can be added without changing the
 agent loop or adding more model-facing tools.
+
+## Orchestrating agents from an external scheduler
+
+The SDK does not schedule, route, sandbox or authorize anything itself; it exposes the
+checkpoints a platform needs. Every call below works from any process, because all state is in
+the database.
+
+```python
+result = await agent.run("conv-1", "Build the image.", identity=ExecutionIdentity(
+    agent_id="coder-1", sandbox_id="sbx-9"))             # may return waiting_tool, suspended, ...
+
+for item in await agent.list_runnable():                 # queued, worker died, signals pending
+    await agent.resume(item.conversation_id)             # any worker; one runner per conversation
+
+await agent.submit_tool_result("conv-1", execution_key=key, result=ToolResult("built"),
+                               executor_ref=ref)         # idempotent; makes the run resumable
+await agent.resolve_authorization("conv-1", request_id, "allow", decided_by="alice")
+await agent.submit_signal("conv-1", ExternalSignal(event_id="e1", event_type="git.commit.created",
+                                                    source="forgejo", payload={"sha": "9f2c1ab"}))
+await agent.suspend("conv-1"); await agent.cancel("conv-1")
+page = await agent.read_events("conv-1", after=cursor)   # replay with a saved cursor
+```
+
+An executor callback returns `ToolPending(external_job_id=...)` to say "accepted, answer later";
+the agent's worker is then released with **nothing running** until the result arrives. See
+[orchestration](docs/orchestration.md), [lifecycle](docs/lifecycle.md),
+[tools and hooks](docs/tools.md), [events and signals](docs/events.md) and the six runnable
+[examples](examples/orchestration/).
+
+## Responses endpoint (optional)
+
+`continuum_agent.responses` is an ASGI app: `POST /v1/responses`, `GET /v1/responses/{id}`,
+`POST /v1/responses/{id}/cancel`, with `previous_response_id` continuing the same durable
+conversation, `background: true`, mandatory authentication and per-principal isolation. Tools,
+instructions and streaming are not accepted. See [docs/responses-api.md](docs/responses-api.md).
 
 ## Requirements
 
@@ -211,6 +254,7 @@ does not prevent lexical history retrieval.
 ```sh
 python -m pip install -e '.[test]'
 python -m pytest -q -m 'not integration' --cov=continuum_agent
+# the Responses tests use the official `openai` client and a live `uvicorn` (both in the test extra)
 
 # Separate ephemeral PostgreSQL/Qdrant containers; mandatory live integration tests.
 docker compose -f compose.test.yaml up --build --abort-on-container-exit --exit-code-from tests
@@ -229,6 +273,9 @@ measure learned semantic quality.
 [Architecture](docs/architecture.md) explains storage, compaction, and crash behavior.
 [Operations](docs/operations.md) covers recovery, scaling, configuration, and backups.
 [API](docs/api.md) documents the SDK and its tool surface.
+[Orchestration](docs/orchestration.md), [lifecycle](docs/lifecycle.md),
+[tools/hooks/usage](docs/tools.md), [events/signals](docs/events.md) and the
+[Responses endpoint](docs/responses-api.md) document the distributed-execution layer.
 [Upstream provenance](docs/upstream.md) maps the Python implementation to Copilot.
 The model-facing JSON schemas are also exported in [docs/tool-schemas.json](docs/tool-schemas.json).
 

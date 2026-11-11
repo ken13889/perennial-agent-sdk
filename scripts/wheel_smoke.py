@@ -27,7 +27,16 @@ def main() -> int:
         GenerationHooks,
         SDKConfig,
     )
+    from continuum_agent import ExternalSignal, LifecycleHooks, ToolHooks, ToolPending
+    from continuum_agent.responses import ResponsesConfig, create_responses_app
     from continuum_agent.store import Store
+
+    # The orchestration surface and the optional ASGI adapter must ship in the wheel and
+    # import without any extra dependency.
+    assert ToolPending("job").external_job_id == "job"
+    assert ExternalSignal(event_id="e", event_type="timer.triggered", source="s").digest()
+    assert ToolHooks().timeout_seconds == LifecycleHooks().timeout_seconds == 5.0
+    assert ResponsesConfig().models and callable(create_responses_app)
 
     origin = pathlib.Path(continuum_agent.__file__).resolve()
     if origin.is_relative_to(checkout):

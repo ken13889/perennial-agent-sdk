@@ -1,0 +1,148 @@
+# Durable events and external signals
+
+## Event contract
+
+Events extend the existing per-conversation event log (`events` table). There is no second
+event database, no broker, and no callback that can stall the agent: a state change and
+the events describing it are written **in the same database transaction**, so the log is a
+transactional outbox. An external platform tails it and republishes to whatever transport
+it uses.
+
+```python
+page = await agent.read_events(conversation_id, after=cursor, limit=200)
+for event in page.events:
+    publish(event.envelope())          # versioned, machine-readable
+cursor = page.next_cursor              # persist it; resume from here after a restart
+```
+
+`agent.events(conversation_id, after=cursor, follow=...)` is the same log as an async
+iterator, and `on_event=` still receives each event after it commits (best effort).
+
+### Envelope (`Event.envelope()`, schema `1.0`)
+
+```json
+{
+  "schema_version": "1.0",
+  "event_id": "evt_3f9c0a...",
+  "sequence": 42,
+  "kind": "agent.run.waiting_tool",
+  "occurred_at": "2026-11-10T12:00:00.123456Z",
+  "conversation_id": "conv_example",
+  "run_id": "9d5c...",
+  "correlation_id": "corr_example",
+  "causation_id": "evt_parent",
+  "actor_id": "coder-1",
+  "payload": {}
+}
+```
+
+* `event_id` — globally unique and stable; **deduplicate on it**.
+* `sequence` — the per-conversation, gap-free order and the replay cursor.
+* `correlation_id` — the run's correlation ID (what you passed to `run(correlation_id=...)`,
+  else the run ID). Signals carry the producer's own.
+* `causation_id` — the `event_id` that caused this one where the SDK knows it (a result
+  submission causes `agent.run.queued`; a signal's `received` causes its `queued`).
+* `actor_id` — the conversation's `agent_id`, when an identity was supplied.
+* `payload` — metadata only. **Events never contain tool arguments, tool output, prompts or
+  executor credentials.**
+
+### Guarantees
+
+| Property | Guarantee |
+| --- | --- |
+| Durable | Committed with the state change; a crash can neither lose the event nor leave one for a rolled-back change. |
+| Ordered | Gap-free and strictly increasing **per conversation**. There is no global order across conversations. |
+| Replayable | Immutable rows; reading is repeatable and side-effect free; any cursor works. |
+| Delivery to you | **At least once** — if you crash after publishing and before saving your cursor, you re-read some events. Consume idempotently by `event_id`. |
+| Observers | `on_event` is bounded by `event_callback_timeout`; a hanging or failing observer is logged and skipped and never blocks or undoes the agent. It is a convenience, not a substitute for the log. |
+
+### Catalog
+
+Families that are part of the contract (names are stable within schema `1.0`):
+
+| Family | Kinds |
+| --- | --- |
+| Run lifecycle | `agent.run.queued`, `.started`, `.resumed`, `.suspend_requested`, `.suspended`, `.waiting_tool`, `.waiting_authorization`, `.paused`, `.cancel_requested`, `.cancel_acknowledged`, `.cancelled`, `.completed`, `.failed`, `.needs_recovery`, `.interrupted` |
+| Tools | `tool.requested`, `.authorized`, `.denied`, `.deferred`, `.authorization_failed`, `.authorization_resolved`, `.authorization_conflict`, `.authorization_late`, `.dispatched`, `.awaiting_completion`, `.result_submitted`, `.result_conflict`, `.result_rejected`, `.result_late`, `.completed`, `.failed`, `.cancelled`, `.requires_recovery`, `.resolved_by_host`, `.hook_failed` |
+| Models | `model.generation.started`, `.completed`, `.failed`, `model.usage.recorded` |
+| Signals | `signal.received`, `.deduplicated`, `.queued`, `.consumed`, `.conflict` |
+| Conversation | `conversation.identity_changed` |
+
+Operational events (`job_*`, `compaction_*`, `history_*`, `embedding_*`, `context_*`,
+`background_*`, `model_stalled`) keep their existing names; they use the same envelope but
+are not part of the stability promise.
+
+This build **renamed** the earlier run/tool/model events to the dotted names above
+(`run_started_or_resumed` → `agent.run.started` / `.resumed`, `completed` →
+`agent.run.completed`, `paused` → `agent.run.paused`, `model_request` →
+`model.generation.started`, `model_response` → `model.generation.completed`,
+`tool_started` → `tool.dispatched`, `tool_completed` → `tool.completed` / `tool.failed`,
+`tool_resolved_by_host` → `tool.resolved_by_host`). A host-task cancellation is now
+`agent.run.interrupted` (status `interrupted`); `cancelled` is reserved for the terminal,
+requested cancellation.
+
+## External signals
+
+Signals let outside events reach an agent without making the SDK an orchestrator. The SDK
+assigns **no meaning** to a signal: it validates the envelope, stores it, drops exact
+duplicates, and — only when a run is about to make another model request — shows it to the
+model as clearly labelled untrusted data. It never starts a run, never routes by event type,
+and never mistakes a signal for a tool result.
+
+```python
+await agent.submit_signal(conversation_id, ExternalSignal(
+    event_id="evt-9", event_type="git.commit.created", source="forgejo/shop",
+    schema_version="1", occurred_at="2026-11-10T12:00:00Z",
+    correlation_id="push-4411", causation_id="webhook-77",
+    payload={"repo": "shop", "sha": "9f2c1ab"}, delivery={"attempt": 2}))
+```
+
+Fields: event ID, event type, schema version, source, timestamp, target (the conversation, and
+optionally `target_agent`, which must match the conversation's `agent_id`), correlation and
+causation IDs, a structured payload (default limit 64 KiB), and optional delivery metadata.
+Invalid input raises `InvalidSignal` and is not stored.
+
+**Deduplication** is scoped to `(conversation, event_id)`. The same event with the same
+content (type, schema version, source, target, payload — not delivery metadata) returns
+`status="deduplicated"` and the original sequence number. A reused ID with *different*
+content raises `SignalConflict` and is audited as `signal.conflict`; the original is kept. A
+consumed signal remains a duplicate until it is pruned.
+
+### Delivery, per conversation state
+
+Pending signals are shown to the model in **one SDK-generated user message**, in sequence order,
+only at a boundary where every tool call of the previous round already has its reply and a
+model request is about to be made. They are consumed in the same transaction that appends the
+message (`signal.consumed`), so a crash neither loses nor repeats one.
+
+| Conversation state | What happens | Receipt `disposition` |
+| --- | --- | --- |
+| Idle / completed | Stored. Visible via `pending_signals()` and `list_runnable()` (`signals_pending`). Delivered at the start of the **next** run, after its prompt. Nothing is started. | `next_run` |
+| Running (model call in flight) | Stored. The request already in flight is **never altered**. Delivered before the run's next model request. | `next_boundary` |
+| Running, and that response is the final answer | Stored for the next run; a signal does not extend a run that is already done. | `next_boundary` |
+| `waiting_tool` / `waiting_authorization` | Stored. A signal is never a tool result, even if its payload names an execution key. Delivered after the run continues. | `after_resume` |
+| `suspended` / `needs_recovery` / `paused` / `failed` | Stored. Delivered after the run continues. | `after_resume` |
+
+If a conversation has unresolved execution state the SDK never appends a user turn into the
+middle of it. A conversation holds at most `max_pending_signals` (default 1000) undelivered
+signals; beyond that `submit_signal` raises `SignalInboxFull` rather than dropping anything.
+
+### Wake-up versus scheduling
+
+The SDK persists signals and exposes execution-ready state (`list_runnable()`,
+`pending_work()`). **Your scheduler** decides which agent receives a signal, when it runs,
+whether several signals are batched, and which worker executes it. Cron, Git listeners, Docker
+listeners and cross-agent routing are not in the SDK. See
+[examples/orchestration/d_git_event_wakes_agent.py](../examples/orchestration/d_git_event_wakes_agent.py).
+
+## Retention
+
+The permanent transcript is never pruned. Events, signals, continuations and authorizations
+are kept until you remove them, because only your consumers know their cursors.
+`agent.prune_orchestration_records(older_than_seconds=...)` (or
+`python -m continuum_agent.manage orchestration prune --older-than-seconds N [--dry-run]`)
+deletes only closed bookkeeping: applied/cancelled continuations (their result is in the
+transcript), authorizations whose tool already has its reply, and consumed signals. It never
+touches open waits, deferrals, uncertain executions, unseen signals, events or messages.
+Removing a consumed signal ends its deduplication window, so keep the age longer than your
+producers' retry horizon.

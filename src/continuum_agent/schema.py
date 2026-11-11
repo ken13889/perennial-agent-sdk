@@ -25,7 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 metadata = MetaData()
 versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
 conversations = Table(
@@ -43,6 +43,13 @@ conversations = Table(
     # indexing work entirely, which is the expensive part of compaction. The value is
     # durable because the persisted system prompt and the tool list must agree.
     Column("history_search", Boolean, nullable=False, default=True),
+    # Trusted execution context (agent/project/sandbox identity). It comes from the
+    # application's authenticated configuration, never from model output, and is
+    # persisted so a different worker resumes the conversation with the same identity.
+    Column("context", JSON),
+    # Per-conversation signal sequence. Allocated in SQL so concurrent submissions
+    # cannot receive the same number.
+    Column("next_signal_id", BigInteger, nullable=False, default=1),
     Column("created_at", Float, nullable=False),
 )
 leases = Table(
@@ -63,6 +70,17 @@ runs = Table(
     Column("final_message_id", BigInteger),
     Column("steps", Integer, nullable=False, default=0),
     Column("reason", String(100)),
+    Column("correlation_id", String(128)),
+    # Durable control intent. A request is recorded first and applied by the runner at
+    # its next safe boundary, so neither suspension nor cancellation can discard an
+    # in-flight model response or tool call.
+    Column("suspend_requested_at", Float),
+    Column("suspend_reason", String(200)),
+    Column("cancel_requested_at", Float),
+    Column("cancel_acknowledged_at", Float),
+    Column("cancel_reason", String(200)),
+    Column("started_at", Float),
+    Column("updated_at", Float),
     Column("created_at", Float, nullable=False),
     UniqueConstraint("conversation_id", "request_id", name="uq_run_request"),
 )
@@ -89,6 +107,12 @@ events = Table(
     Column("kind", String(60), nullable=False),
     Column("data", JSON, nullable=False),
     Column("created_at", Float, nullable=False),
+    # Stable, globally unique event identity for idempotent downstream consumption. The
+    # per-conversation `id` is the replay cursor; `uid` is what a consumer deduplicates.
+    Column("uid", String(40), nullable=False, unique=True),
+    Column("correlation_id", String(128)),
+    Column("causation_id", String(64)),
+    Column("actor_id", String(256)),
 )
 summary_attempts = Table(
     "summary_attempts", metadata,
@@ -344,3 +368,114 @@ context_checkpoints = Table(
     Column("usage", JSON, nullable=False),
     Column("updated_at", Float, nullable=False),
 )
+
+# --- v10: distributed orchestration --------------------------------------- #
+# A blocking external tool: the executor accepted the work and returned a job reference,
+# and the run is released until the result is submitted. One row per execution key. The
+# row is written in the same transaction that parks the job, before the run waits.
+tool_continuations = Table(
+    "tool_continuations", metadata,
+    Column("execution_key", String(64), primary_key=True),
+    Column("conversation_id", ForeignKey("conversations.id"), nullable=False),
+    Column("run_id", ForeignKey("runs.id"), nullable=False),
+    Column("tool_call_id", String(256), nullable=False),
+    Column("tool_name", String(256), nullable=False),
+    Column("external_job_id", Text, nullable=False),
+    Column("executor_ref", String(256)),
+    Column("metadata", JSON, nullable=False),
+    Column("dispatched_at", Float, nullable=False),
+    Column("deadline_at", Float),
+    # waiting -> submitted -> applied; waiting -> cancelled | expired. Terminal rows are
+    # never revived, which is what makes a late result harmless.
+    Column("state", String(16), nullable=False),
+    # False for a detached background tool: its reply already exists, so the result
+    # completes a job instead of a tool call.
+    Column("blocking", Boolean, nullable=False, default=True),
+    Column("result", Text),
+    Column("result_is_error", Boolean, nullable=False, default=False),
+    Column("result_digest", String(64)),
+    Column("result_usage", JSON),
+    Column("completed_by", String(256)),
+    Column("submitted_at", Float),
+    Column("applied_at", Float),
+    Column("late_at", Float),
+    Column("duplicate_count", Integer, nullable=False, default=0),
+    Column("updated_at", Float, nullable=False),
+)
+Index("ix_continuation_run", tool_continuations.c.run_id, tool_continuations.c.state)
+Index("ix_continuation_state", tool_continuations.c.state, tool_continuations.c.deadline_at)
+
+# A deliberate policy decision that blocks a tool before any side effect. The request ID
+# is derived from the execution key, so it is stable across crashes and re-asks.
+tool_authorizations = Table(
+    "tool_authorizations", metadata,
+    Column("execution_key", String(64), primary_key=True),
+    Column("conversation_id", ForeignKey("conversations.id"), nullable=False),
+    Column("run_id", ForeignKey("runs.id"), nullable=False),
+    Column("request_id", String(64), nullable=False, unique=True),
+    Column("tool_name", String(256), nullable=False),
+    # deferred -> allowed | denied | cancelled; a hook may also decide allowed, denied or
+    # failed directly. A decision is final: it is never asked twice.
+    Column("state", String(16), nullable=False),
+    Column("source", String(16), nullable=False),
+    Column("reason", String(500)),
+    Column("metadata", JSON, nullable=False),
+    Column("decided_by", String(256)),
+    Column("requested_at", Float, nullable=False),
+    Column("decided_at", Float),
+)
+Index("ix_authorization_run", tool_authorizations.c.run_id, tool_authorizations.c.state)
+
+# Durable inbox for external signals. Deduplication scope is (conversation, event_id).
+signals = Table(
+    "signals", metadata,
+    Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
+    Column("seq", BigInteger, primary_key=True),
+    Column("event_id", String(128), nullable=False),
+    Column("event_type", String(128), nullable=False),
+    Column("schema_version", String(32), nullable=False),
+    Column("source", String(256), nullable=False),
+    Column("occurred_at", Float, nullable=False),
+    Column("target_agent", String(256)),
+    Column("correlation_id", String(128)),
+    Column("causation_id", String(128)),
+    Column("payload", JSON, nullable=False),
+    Column("delivery", JSON, nullable=False),
+    Column("payload_digest", String(64), nullable=False),
+    Column("received_at", Float, nullable=False),
+    Column("status", String(12), nullable=False),
+    Column("consumed_run_id", String(36)),
+    Column("consumed_message_id", BigInteger),
+    Column("consumed_at", Float),
+    UniqueConstraint("conversation_id", "event_id", name="uq_signal_event"),
+)
+Index("ix_signal_pending", signals.c.status, signals.c.conversation_id, signals.c.seq)
+
+# Public Responses API mapping. Public IDs are opaque and globally unique; SDK message
+# IDs are conversation-local integers and are never reused as public identifiers.
+responses = Table(
+    "responses", metadata,
+    Column("id", String(64), primary_key=True),
+    Column("principal_id", String(128), nullable=False),
+    Column("conversation_id", ForeignKey("conversations.id"), nullable=False),
+    Column("sequence", Integer, nullable=False),
+    Column("previous_response_id", String(64), unique=True),
+    Column("run_id", String(36)),
+    Column("idempotency_key", String(128)),
+    Column("request_hash", String(64), nullable=False),
+    Column("model", String(128), nullable=False),
+    Column("background", Boolean, nullable=False, default=False),
+    Column("status", String(16), nullable=False),
+    Column("input_text", Text, nullable=False),
+    Column("metadata", JSON, nullable=False),
+    Column("output", JSON),
+    Column("usage", JSON),
+    Column("error", JSON),
+    Column("cancel_requested", Boolean, nullable=False, default=False),
+    Column("created_at", Float, nullable=False),
+    Column("updated_at", Float, nullable=False),
+    Column("completed_at", Float),
+    UniqueConstraint("conversation_id", "sequence", name="uq_response_sequence"),
+    UniqueConstraint("principal_id", "idempotency_key", name="uq_response_idempotency"),
+)
+Index("ix_response_status", responses.c.status, responses.c.background)

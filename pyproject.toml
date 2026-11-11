@@ -20,7 +20,11 @@ dependencies = [
 [project.optional-dependencies]
 postgres = ["psycopg[binary]>=3.2,<4"]
 tokenizer = ["transformers>=4.51,<6"]
-test = ["pytest>=8.3,<10", "pytest-asyncio>=1.0,<2", "pytest-cov>=6,<8", "PyYAML>=6,<7"]
+test = ["pytest>=8.3,<10", "pytest-asyncio>=1.0,<2", "pytest-cov>=6,<8", "PyYAML>=6,<7",
+        "openai>=1.60,<3", "uvicorn>=0.30,<1"]
+# The Responses adapter itself is a plain ASGI application and needs nothing extra; this
+# extra only adds a server to run it with.
+responses = ["uvicorn>=0.30,<1"]
 dev = ["ruff>=0.11,<1", "mypy>=1.15,<2", "build>=1.2,<2", "types-jsonschema"]
 
 [tool.setuptools.packages.find]

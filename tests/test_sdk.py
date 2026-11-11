@@ -55,7 +55,7 @@ async def test_tool_loop_and_external_executor_contract(config):
         # Publication of durable job events is independent of the run, so the run's own
         # terminal event is not guaranteed to be the newest one. Assert its presence and
         # the metadata-only contract rather than an ordering that timing can change.
-        assert "completed" in [event.kind for event in events]
+        assert "agent.run.completed" in [event.kind for event in events]
         assert "ls /skills" not in json.dumps([e.data for e in events])
 
 
@@ -132,7 +132,7 @@ async def test_cancellation_marks_external_tool_uncertain(config):
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert (await sdk.status("c"))["status"] == "cancelled"
+        assert (await sdk.status("c"))["status"] == "interrupted"
         with pytest.raises(RecoveryRequired) as error:
             await sdk.resume("c")
         await sdk.resolve_tool("c", error.value.execution_key, ToolResult("Host confirmed cancellation", True))
@@ -216,7 +216,7 @@ async def test_giant_initial_request_pauses_without_dropping_text(config):
         assert (await sdk.store.read_messages("c"))[0].content == text
         assert model.calls == [] and sdk.index.points == {}
         events = [event async for event in sdk.events("c", follow=False)]
-        paused = [event for event in events if event.kind == "paused"]
+        paused = [event for event in events if event.kind == "agent.run.paused"]
         assert paused and paused[-1].data["reason"] == "context_configuration_required"
         assert paused[-1].data["limiting_component"] in {
             "system_prompt_and_tools", "retained_messages", "summary"}

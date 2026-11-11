@@ -161,10 +161,10 @@ async def build_report(
     failed = kinds.get("compaction_failed", 0)
     summary_attempt_failures = kinds.get("summarization_attempt_failed", 0)
     terminal_failures = [
-        event for event in events if event["kind"] in {"failed", "needs_recovery"}
+        event for event in events if event["kind"] in {"agent.run.failed", "agent.run.needs_recovery"}
     ]
     embedding_warnings = kinds.get("embedding_retry_or_dead_letter", 0)
-    paused_events = [event for event in events if event["kind"] == "paused"]
+    paused_events = [event for event in events if event["kind"] == "agent.run.paused"]
     checks: list[dict[str, Any]] = []
 
     # The memory path is only reachable after a compaction: `memory.archive()` is

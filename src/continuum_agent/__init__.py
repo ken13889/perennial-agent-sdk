@@ -10,6 +10,8 @@ from .config import (
 )
 from .errors import (
     AgentError,
+    AuthorizationConflict,
+    AuthorizationError,
     CompactionError,
     ConfigurationError,
     ContextBudgetExceeded,
@@ -17,12 +19,25 @@ from .errors import (
     ExecutionIdentityError,
     GenerationHookError,
     IndexUnavailable,
+    InvalidSignal,
     LeaseLost,
+    LifecycleHookRejected,
     PendingRun,
     ProtocolError,
     ProviderContextOverflow,
     ProviderError,
     RecoveryRequired,
+    RunStateError,
+    SignalConflict,
+    SignalError,
+    SignalInboxFull,
+    ToolCompletionError,
+    ToolCompletionRejected,
+    ToolNotAwaiting,
+    ToolResultConflict,
+    UnknownAuthorization,
+    UnknownConversation,
+    UnknownExecution,
 )
 from .generation import (
     AfterGenerationFailure,
@@ -32,9 +47,34 @@ from .generation import (
     GenerationHooks,
     GenerationRequest,
     GenerationSuccess,
+    UsageRecord,
+)
+from .hooks import (
+    CompletionRequest,
+    LifecycleContext,
+    LifecycleHooks,
+    ToolDecision,
+    ToolError,
+    ToolHooks,
+    ToolOutcome,
+    ToolRequest,
+)
+from .lifecycle import (
+    RUN_STATES,
+    RUN_TRANSITIONS,
+    TERMINAL_RUN_STATES,
+    AuthorizationReceipt,
+    CancelReceipt,
+    EventPage,
+    PendingAuthorization,
+    PendingWork,
+    RunnableConversation,
+    SuspendReceipt,
+    ToolResultReceipt,
 )
 from .providers import ConservativeTokenCounter, HuggingFaceTokenCounter, OpenAICompatible
 from .sdk import AgentSDK
+from .signals import ExternalSignal, SignalReceipt
 from .tools import (
     JOB_TOOL_SCHEMAS,
     TOOL_SCHEMAS,
@@ -42,18 +82,25 @@ from .tools import (
     ToolSpec,
 )
 from .types import (
+    EVENT_SCHEMA_VERSION,
     AdapterStatus,
     AsyncJobController,
     CancellableExecutionAdapter,
     Completion,
     Event,
     ExecutionAdapter,
+    ExecutionIdentity,
     JobCancelled,
     Message,
+    PendingToolRecord,
     ReconnectableExecutionAdapter,
     RemoteOperation,
     RunResult,
+    ToolCompleted,
     ToolContext,
+    ToolDispatchResult,
+    ToolPending,
+    ToolRejected,
     ToolResult,
 )
 
@@ -61,7 +108,7 @@ __all__ = [
     "CancellableExecutionAdapter", "ReconnectableExecutionAdapter",
     "AgentSDK", "SDKConfig", "AgentConfig", "AsyncToolConfig", "DatabaseConfig",
     "EndpointConfig", "EmbeddingConfig", "MemoryConfig", "ToolContext", "ToolResult",
-    "RunResult", "Event", "Message", "Completion", "TOOL_SCHEMAS",
+    "RunResult", "Event", "EVENT_SCHEMA_VERSION", "Message", "Completion", "TOOL_SCHEMAS",
     "JOB_TOOL_SCHEMAS", "ToolSpec", "SkillSpec",
     "AsyncJobController", "JobCancelled", "ExecutionAdapter", "RemoteOperation",
     "AdapterStatus", "OpenAICompatible", "ConservativeTokenCounter",
@@ -72,5 +119,16 @@ __all__ = [
     "RecoveryRequired",
     "GenerationHooks", "GenerationRequest", "GenerationSuccess", "GenerationFailure",
     "BeforeGeneration", "AfterGenerationSuccess", "AfterGenerationFailure",
-    "GenerationHookError",
+    "GenerationHookError", "UsageRecord",
+    # orchestration
+    "ExecutionIdentity", "ToolCompleted", "ToolPending", "ToolRejected", "ToolDispatchResult",
+    "PendingToolRecord", "ToolHooks", "ToolRequest", "ToolDecision", "ToolOutcome",
+    "ToolError", "CompletionRequest", "LifecycleHooks", "LifecycleContext",
+    "ExternalSignal", "SignalReceipt", "RUN_STATES", "RUN_TRANSITIONS", "TERMINAL_RUN_STATES",
+    "CancelReceipt", "SuspendReceipt", "ToolResultReceipt", "AuthorizationReceipt",
+    "PendingAuthorization", "PendingWork", "RunnableConversation", "EventPage",
+    "AuthorizationConflict", "AuthorizationError", "InvalidSignal", "LifecycleHookRejected",
+    "RunStateError", "SignalConflict", "SignalError", "SignalInboxFull", "ToolCompletionError",
+    "ToolCompletionRejected", "ToolNotAwaiting", "ToolResultConflict",
+    "UnknownAuthorization", "UnknownConversation", "UnknownExecution",
 ]

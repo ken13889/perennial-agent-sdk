@@ -130,8 +130,8 @@ start PostgreSQL, Qdrant, a model server, an editor, or a sandbox. Use Compose f
 the storage services and integrate the SDK into your own process.
 
 Constructor injection points: `run_command`, `execute_skill`,
-`idempotent_executors`, `on_event`, `generation_hooks`, `token_counter`, `model`,
-`embedder`, and `index`.
+`idempotent_executors`, `on_event`, `generation_hooks`, `tool_hooks`, `lifecycle_hooks`,
+`token_counter`, `model`, `embedder`, and `index`.
 Injected model/embedder/index clients remain caller-owned. SDK-created clients
 are closed on exit. Tool and skill adapters follow the same rule: an injected
 adapter is caller-owned and is **not** closed by `AgentSDK.close()` unless the
@@ -161,15 +161,33 @@ digest; a row without one is from an unsupported schema and is refused, never re
 
 ## Agent methods
 
-- `await run(conversation_id, user_message, request_id=None, history_search=None) -> RunResult`
+- `await run(conversation_id, user_message, request_id=None, history_search=None, correlation_id=None, identity=None) -> RunResult`
 - `await resume(conversation_id) -> RunResult`
 - `await reconfigure_history_search(conversation_id, enabled) -> dict`
-- `await resolve_tool(conversation_id, execution_key, result) -> int`
-- `await status(conversation_id) -> dict`
+- `await resolve_tool(conversation_id, execution_key, result) -> int` (uncertain outcomes only)
+- `await status(conversation_id) -> dict` (adds `run_state`, `pending_signals`, `identity`)
 - `events(conversation_id, after=0, follow=True) -> AsyncIterator[Event]`
 
-`RunResult` has conversation ID, run ID, status (`completed` or `paused`), final
-content, final message ID, cumulative generation steps, and optional pause reason.
+Orchestration (see [orchestration](orchestration.md)):
+
+- `await create_conversation(conversation_id, identity=None, history_search=None) -> dict`,
+  `await reconfigure_identity(conversation_id, identity) -> dict`
+- `await enqueue(conversation_id, user_message, request_id=None, ...) -> RunResult` (`status="queued"`)
+- `await suspend(conversation_id, reason=None) -> SuspendReceipt`,
+  `await cancel(conversation_id, reason=None) -> CancelReceipt`
+- `await submit_tool_result(conversation_id, *, execution_key, result, executor_ref=None, external_job_id=None, completed_by=None) -> ToolResultReceipt`
+- `await resolve_authorization(conversation_id, request_id, "allow"|"deny", *, decided_by=None, reason=None) -> AuthorizationReceipt`
+- `await submit_signal(conversation_id, signal) -> SignalReceipt`,
+  `await pending_signals(conversation_id) -> list[dict]`
+- `await pending_work(conversation_id) -> PendingWork`, `await list_runnable() -> list[RunnableConversation]`,
+  `await list_pending_tools(...)`, `await list_pending_authorizations(...)`
+- `await read_events(conversation_id, after=0) -> EventPage`, `await get_run_result(conversation_id, run_id) -> RunResult`
+- `await reconcile_pending_tools() -> int`, `await prune_orchestration_records(older_than_seconds=...) -> dict`
+
+`RunResult` has conversation ID, run ID, status (`completed`, `paused`, `queued`, `suspended`,
+`waiting_tool`, `waiting_authorization` or `cancelled`), final content, final message ID,
+cumulative generation steps, an optional reason, and `waiting_on` (the execution keys or
+authorization request IDs a waiting run needs).
 A `max_steps` limit pauses rather than silently ending the task; the next resume
 has a fresh per-invocation step allowance. Operational failures raise typed errors
 and persist the run's state.
@@ -579,17 +597,24 @@ be supplied in `EndpointConfig.extra_body`, except SDK-controlled fields.
 
 ## Durable states and events
 
-Conversation states include `idle`, `running`, `model_call`, `tool_call`,
-`compacting`, `paused`, `completed`, `failed`, `cancelled`, and `needs_recovery`.
+Conversation states mirror the active run (see [lifecycle](lifecycle.md) for the run state
+machine: `queued`, `running`, `waiting_tool`, `waiting_authorization`, `suspended`, `paused`,
+`needs_recovery`, `failed`, `interrupted`, `completed`, `cancelled`) and add `idle`,
+`model_call`, `tool_call` and `compacting` while work is in progress.
 `runner_live` and `requires_resume` distinguish a live operation from a stale state
 left by a killed process. A just-killed runner remains leased until its TTL expires.
 
-Event kinds include `run_started_or_resumed`, `model_request`, `model_response`,
-`tool_started`, `tool_completed`, `tool_resolved_by_host`, `compaction_started`,
+Event kinds are the versioned contract in [events](events.md): `agent.run.*`, `tool.*`,
+`model.generation.*`, `model.usage.recorded` and `signal.*`, plus operational events such as
+`compaction_started`,
 `history_indexing`, `history_lexical_ready`, `summarization_request`,
 `summarization_attempt_failed`, `compaction_completed`, `compaction_failed`,
 `embedding_started`, `embedding_ready`, `embedding_retry_or_dead_letter`,
 `history_search_degraded`, `history_reconciled`, and terminal state events.
+
+The orchestration surface (`enqueue`, `suspend`, `cancel`, `submit_tool_result`,
+`resolve_authorization`, `submit_signal`, `list_runnable`, `pending_work`, `read_events`) is
+documented in [orchestration](orchestration.md), [tools](tools.md) and [events](events.md).
 
 Callbacks are awaited with a timeout. Their errors are logged but do not undo
 committed work. Event rows are authoritative; a process can die between saving an

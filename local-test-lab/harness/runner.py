@@ -299,9 +299,9 @@ class EventRecorder:
         try:
             if event.kind == "compaction_completed":
                 await self._compaction_completed(event)
-            elif event.kind == "model_response":
+            elif event.kind == "model.generation.completed":
                 await self._model_turn(event)
-            elif event.kind == "tool_completed":
+            elif event.kind in {"tool.completed", "tool.failed"}:
                 await self._tool_result(event)
         except Exception as exc:
             log.warning("event_enrichment_failed kind=%s error=%s", event.kind, type(exc).__name__)

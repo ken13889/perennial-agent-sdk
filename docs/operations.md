@@ -232,6 +232,47 @@ admission is re-read immediately afterwards. Repeated publication failures are l
 `outbox_publish_failed` with metadata only, and a backlog larger than one cycle's page
 budget is reported as `outbox_backlog_remaining` rather than silently deferred.
 
+## Distributed-orchestration operations
+
+* **Discovery:** `python -m continuum_agent.manage orchestration status` prints runnable
+  conversations, open external waits and deferred authorizations (read-only).
+* **Waiting runs hold nothing.** A `waiting_tool` / `waiting_authorization` run owns no lease, task
+  or poll. Alert on *age* of `list_pending_tools()` / `list_pending_authorizations()` instead.
+* **Deadlines** of pending tools are enforced by the maintenance cycle of any running SDK, or by
+  calling `reconcile_pending_tools()` from your own worker; an expired wait becomes `uncertain`.
+* **Recovery:** `needs_recovery` is resolved with `resolve_tool()` then `resume()`; a pending wait
+  never needs it unless its deadline passed.
+* **Retention:** events, signals, continuations and authorizations are never deleted automatically.
+  `python -m continuum_agent.manage orchestration prune --older-than-seconds N [--dry-run]` removes
+  only closed bookkeeping (see [events](events.md#retention)). The permanent transcript and event
+  log are untouched.
+* **Schema:** this build has no upgrade path. Version 10 adds the orchestration tables; an older
+  database is rejected with an instruction to drop and recreate it.
+
+### Retention, backup and upgrade policy for persistent use
+
+Recommended starting policy (tune to your producers' retry horizon and audit needs):
+
+| Record | Policy |
+| --- | --- |
+| Messages, summaries, `events` | Kept. Archive or delete only through your own retention job; export events with `read_events` and keep your cursor. |
+| Applied / cancelled continuations, resolved authorizations, consumed signals | `prune_orchestration_records(older_than_seconds=...)` daily; keep the age **above** the longest time a producer may redeliver the same signal or result (default suggestion: 7 days). |
+| Open waits, deferrals, uncertain executions, unseen signals | Never pruned. Alert on their age instead. |
+
+Backups: everything orchestration depends on lives in the SQL database, so one consistent
+PostgreSQL backup (`pg_dump` or a physical snapshot) covers runs, waits, authorizations, signals,
+events and responses. After restoring an older backup: external executors may have finished work
+the restored database does not know about. `submit_tool_result` is idempotent, so re-deliver the
+results; consumers must deduplicate events by `event_id` because sequences after the restore
+point are re-issued.
+
+Upgrades: **this build has no migration path (schema v10) and that is a release blocker for
+persistent production data.** Before the first deployment that must keep its data, add a
+migration step to `migrate` for every later schema change, test it against a database created by
+the previous release, and bump `SCHEMA_VERSION`. Until then, treat each schema change as a reset
+and drain or re-create state through your orchestrator. Pin the public contract with
+`tests/test_contracts.py`; a deliberate change to it is a breaking change to integrators.
+
 ## Data retention and confidentiality
 
 The 1,000-chunk cap bounds the current search index **per conversation**, not the

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable
 
 from .async_utils import WaitBudgetExceeded, bounded
 from .store import Store
@@ -22,6 +22,15 @@ class EventBus:
         event = await self.store.emit(conversation_id, kind, data, run_id, lease=lease, status=status)
         await self.notify(event)
         return event
+
+    async def publish(self, events: Iterable[Event]) -> None:
+        """Announce events that a state transition already committed, in order.
+
+        The rows are authoritative; this only tells in-process observers. A slow or
+        failing observer is bounded and cannot undo the transition.
+        """
+        for event in events:
+            await self.notify(event)
 
     async def notify(self, event: Event) -> None:
         """Publish a committed event to observers; the SQL event is authoritative."""

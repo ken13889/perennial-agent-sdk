@@ -33,12 +33,14 @@ from .async_utils import bounded
 from .config import AsyncToolConfig, DatabaseConfig
 from .delivery import result_span
 from .errors import ConfigurationError, ExecutionIdentityError, LeaseLost, PendingRun, ProtocolError
+from .lifecycle import check_transition
 from .types import (
     JSON,
     TERMINAL_JOB_STATES,
     Chunk,
     Completion,
     Event,
+    EventSpec,
     Lease,
     Message,
     ToolResult,
@@ -145,6 +147,14 @@ class Store:
         self._closing = False
         self._slots = asyncio.Semaphore(config.workers)
         self._inflight: set[asyncio.Task[Any]] = set()
+        # Domain repositories share this store's transactions, clock, fencing and event
+        # counters. They are separate modules so this file does not absorb every feature.
+        from .control import ControlRepository
+        from .responses_store import ResponseRepository
+        from .signals import SignalRepository
+        self.control = ControlRepository(self)
+        self.signals = SignalRepository(self)
+        self.responses = ResponseRepository(self)
 
     async def call(self, fn: Callable[[Connection], T], *, write: bool = True) -> T:
         """Run one short transaction on a database thread.
@@ -343,7 +353,8 @@ class Store:
         return await self.call(operation, write=False)
 
     async def create_conversation(self, conversation_id: str, system_prompt: str, *,
-                                  history_search: bool = True) -> None:
+                                  history_search: bool = True,
+                                  context: JSON | None = None) -> None:
         """Create the conversation, or verify it matches the requested configuration.
 
         Both the system prompt and the history-search flag are durable: the prompt text
@@ -358,10 +369,12 @@ class Store:
             conn.execute(self._insert_ignore(s.conversations, {
                 "id": conversation_id, "system_prompt": system_prompt, "next_message_id": 1,
                 "next_event_id": 1, "summary_until": 0, "status": "idle",
-                "history_search": history_search, "created_at": self._now(conn),
+                "history_search": history_search, "context": context or None,
+                "next_signal_id": 1, "created_at": self._now(conn),
             }))
             existing = conn.execute(select(
                 s.conversations.c.system_prompt, s.conversations.c.history_search,
+                s.conversations.c.context,
             ).where(s.conversations.c.id == conversation_id)).mappings().first()
             if existing is None:
                 raise KeyError("Unknown conversation")
@@ -371,7 +384,28 @@ class Store:
                 raise ConfigurationError(
                     "A conversation's history-search setting cannot change implicitly; "
                     "call reconfigure_history_search() to change it explicitly")
+            # A caller that states an identity must state the one on record: a silent
+            # change would let a different sandbox inherit the conversation's authority.
+            if context is not None and (existing["context"] or None) != (context or None):
+                raise ConfigurationError(
+                    "A conversation's execution identity cannot change implicitly; "
+                    "call reconfigure_identity() to change it explicitly")
         await self.call(operation)
+
+    async def reconfigure_identity(self, conversation_id: str, context: JSON | None) -> JSON:
+        """Explicitly replace the trusted execution context of an idle conversation."""
+        def operation(conn: Connection) -> JSON:
+            row = conn.execute(select(s.conversations).where(
+                s.conversations.c.id == conversation_id).with_for_update()).mappings().first()
+            if row is None:
+                raise KeyError("Unknown conversation")
+            if row["active_run_id"]:
+                raise PendingRun("The execution identity cannot change while a run is unfinished")
+            conn.execute(update(s.conversations).where(
+                s.conversations.c.id == conversation_id).values(context=context or None))
+            return dict(conn.execute(select(s.conversations).where(
+                s.conversations.c.id == conversation_id)).mappings().one())
+        return await self.call(operation)
 
     async def reconfigure_history_search(self, conversation_id: str, *, history_search: bool,
                                          system_prompt: str) -> JSON:
@@ -433,17 +467,40 @@ class Store:
             return dict(row) if row else None
         return await self.call(operation, write=False)
 
-    def _event(self, conn: Connection, conversation_id: str, kind: str, data: JSON, run_id: str | None, status: str | None = None) -> Event:
+    def _event(self, conn: Connection, conversation_id: str, kind: str, data: JSON,
+               run_id: str | None, status: str | None = None, *,
+               correlation_id: str | None = None, causation_id: str | None = None,
+               actor_id: str | None = None) -> Event:
+        """Append one event inside the caller's transaction.
+
+        Events share the transaction of the state change they describe, which is what
+        makes the events table a transactional outbox: a committed state change always
+        has its event, and a rolled-back one never leaves a phantom.
+        """
         changes: JSON = {"next_event_id": s.conversations.c.next_event_id + 1}
         if status:
             changes["status"] = status
-        next_id = conn.scalar(update(s.conversations).where(s.conversations.c.id == conversation_id).values(**changes).returning(s.conversations.c.next_event_id))
-        if next_id is None:
+        row = conn.execute(update(s.conversations).where(
+            s.conversations.c.id == conversation_id).values(**changes).returning(
+                s.conversations.c.next_event_id, s.conversations.c.context)).first()
+        if row is None:
             raise KeyError("Unknown conversation")
+        next_id, context = row
+        if correlation_id is None and run_id:
+            correlation_id = conn.scalar(select(s.runs.c.correlation_id).where(s.runs.c.id == run_id))
+        if actor_id is None and context:
+            actor_id = (context.get("identity") or {}).get("agent_id")
         values: JSON = dict(conversation_id=conversation_id, id=int(next_id) - 1, kind=kind,
-                      data=data, run_id=run_id, created_at=self._now(conn))
+                      data=data, run_id=run_id, created_at=self._now(conn),
+                      uid="evt_" + uuid4().hex, correlation_id=correlation_id,
+                      causation_id=causation_id, actor_id=actor_id)
         conn.execute(insert(s.events).values(**values))
         return Event(**values)
+
+    def _emit_specs(self, conn: Connection, conversation_id: str, run_id: str | None,
+                    specs: list[EventSpec] | None) -> list[Event]:
+        return [self._event(conn, conversation_id, spec.kind, spec.data, run_id,
+                            causation_id=spec.causation_id) for spec in specs or []]
 
     async def emit(self, conversation_id: str, kind: str, data: JSON | None = None, run_id: str | None = None,
                    *, lease: Lease | None = None, status: str | None = None) -> Event:
@@ -460,9 +517,18 @@ class Store:
             s.events.c.conversation_id == conversation_id, s.events.c.id > after,
         ).order_by(s.events.c.id).limit(limit)).mappings()], write=False)
 
-    async def start_run(self, lease: Lease, conversation_id: str, text: str, request_id: str) -> JSON:
+    async def start_run(self, lease: Lease, conversation_id: str, text: str, request_id: str, *,
+                        status: str = "running", correlation_id: str | None = None,
+                        events: list[EventSpec] | None = None) -> JSON:
+        """Create the run and its input message, or return the run this request ID made.
+
+        ``_created`` in the result says which happened. A queued run is durable and
+        runnable by any worker; ``running`` is the immediate-execution default.
+        """
         if not request_id or len(request_id) > 128:
             raise ValueError("request_id must contain 1..128 characters")
+        if correlation_id is not None and not 1 <= len(correlation_id) <= 128:
+            raise ValueError("correlation_id must contain 1..128 characters")
         input_hash = hashlib.sha256(text.encode()).hexdigest()
         def operation(conn: Connection) -> JSON:
             self._assert_scope(conn, lease, conversation_id)
@@ -470,31 +536,40 @@ class Store:
             if previous:
                 if previous["input_hash"] != input_hash:
                     raise ProtocolError("request_id was already used for different input")
-                return dict(previous)
+                return {**dict(previous), "_created": False, "_events": []}
             conversation = conn.execute(select(s.conversations).where(s.conversations.c.id == conversation_id)).mappings().one()
             if conversation["active_run_id"]:
                 raise PendingRun("An unfinished run exists; call resume() before submitting another request")
             run_id = str(uuid4())
+            now = self._now(conn)
             values = dict(id=run_id, conversation_id=conversation_id, request_id=request_id,
-                          input_hash=input_hash, status="running", steps=0, created_at=self._now(conn))
+                          input_hash=input_hash, status=status, steps=0, created_at=now,
+                          correlation_id=correlation_id or run_id, updated_at=now)
             conn.execute(insert(s.runs).values(**values))
             message = self._append(conn, conversation_id, role="user", content=text, run_id=run_id)
             conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(input_message_id=message.id))
-            conn.execute(update(s.conversations).where(s.conversations.c.id == conversation_id).values(active_run_id=run_id, status="running"))
-            return {**values, "input_message_id": message.id, "final_message_id": None, "reason": None}
+            conn.execute(update(s.conversations).where(s.conversations.c.id == conversation_id).values(active_run_id=run_id, status=status))
+            emitted = self._emit_specs(conn, conversation_id, run_id, events)
+            return {**values, "input_message_id": message.id, "final_message_id": None,
+                    "reason": None, "started_at": None, "suspend_requested_at": None,
+                    "suspend_reason": None, "cancel_requested_at": None,
+                    "cancel_acknowledged_at": None, "cancel_reason": None,
+                    "_created": True, "_events": emitted}
         return await self.call(operation)
 
     async def get_run(self, run_id: str) -> JSON:
         return await self.call(lambda c: dict(c.execute(select(s.runs).where(s.runs.c.id == run_id)).mappings().one()), write=False)
 
-    async def record_completion(self, lease: Lease, conversation_id: str, run_id: str, completion: Completion, *, request_id: str | None = None) -> Message:
-        def operation(conn: Connection) -> Message:
+    async def record_completion(self, lease: Lease, conversation_id: str, run_id: str, completion: Completion, *, request_id: str | None = None,
+                                sink: list[Event] | None = None) -> Message:
+        def operation(conn: Connection) -> tuple[Message, list[Event]]:
             self._assert_scope(conn, lease, conversation_id)
             run_conversation = conn.scalar(select(s.runs.c.conversation_id).where(s.runs.c.id == run_id))
             if run_conversation != conversation_id:
                 raise ProtocolError("Run belongs to a different conversation")
             message = self._append(conn, conversation_id, role="assistant", content=completion.content,
                                    reasoning=completion.reasoning, tool_calls=completion.tool_calls, raw=completion.raw, run_id=run_id, finish_reason=completion.finish_reason)
+            requested: list[Event] = []
             for ordinal, call in enumerate(completion.tool_calls):
                 key = hashlib.sha256(f"{conversation_id}\0{message.id}\0{call['id']}".encode()).hexdigest()
                 conn.execute(insert(s.tool_executions).values(
@@ -502,6 +577,11 @@ class Store:
                     ordinal=ordinal, call_id=call["id"], name=call["function"]["name"],
                     arguments=call["function"]["arguments"], status="prepared", attempts=0,
                 ))
+                requested.append(self._event(
+                    conn, conversation_id, "tool.requested",
+                    {"execution_key": key, "tool_call_id": call["id"],
+                     "name": call["function"]["name"], "ordinal": ordinal,
+                     "message_id": message.id}, run_id))
             conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(steps=s.runs.c.steps + 1))
             if request_id:
                 request = conn.execute(select(s.model_requests).where(
@@ -518,8 +598,11 @@ class Store:
                         expected_revision=item["revision"])
                 conn.execute(update(s.model_requests).where(s.model_requests.c.id == request_id)
                              .values(response_message_id=message.id))
-            return message
-        return await self.call(operation)
+            return message, requested
+        message, requested_events = await self.call(operation)
+        if sink is not None:
+            sink.extend(requested_events)
+        return message
 
     async def pending_tools(self, run_id: str) -> list[JSON]:
         return await self.call(lambda c: [dict(r) for r in c.execute(select(s.tool_executions).where(
@@ -529,14 +612,18 @@ class Store:
     async def tool_execution(self, key: str) -> JSON:
         return await self.call(lambda c: dict(c.execute(select(s.tool_executions).where(s.tool_executions.c.key == key)).mappings().one()), write=False)
 
-    async def mark_tool_running(self, lease: Lease, key: str) -> None:
-        def operation(conn: Connection) -> None:
+    async def mark_tool_running(self, lease: Lease, key: str, *,
+                                events: list[EventSpec] | None = None) -> list[Event]:
+        def operation(conn: Connection) -> list[Event]:
             tool = conn.execute(select(s.tool_executions).where(s.tool_executions.c.key == key)).mappings().one()
             self._assert_scope(conn, lease, tool["conversation_id"])
             conn.execute(update(s.tool_executions).where(s.tool_executions.c.key == key, s.tool_executions.c.status != "completed").values(
                 status="running", attempts=s.tool_executions.c.attempts + 1,
             ))
-        await self.call(operation)
+            conn.execute(update(s.conversations).where(
+                s.conversations.c.id == tool["conversation_id"]).values(status="tool_call"))
+            return self._emit_specs(conn, tool["conversation_id"], tool["run_id"], events)
+        return await self.call(operation)
 
     async def mark_tool_uncertain(self, lease: Lease, key: str, error_type: str) -> None:
         def operation(conn: Connection) -> None:
@@ -547,11 +634,29 @@ class Store:
             ))
         await self.call(operation)
 
-    async def finish_tool(self, lease: Lease, key: str, result: ToolResult, *, spans: list[JSON] | None = None) -> Message:
-        def operation(conn: Connection) -> Message:
-            message, _ = self._finish_tool_row(conn, lease, key, result, spans)
-            return message
-        return await self.call(operation)
+    async def finish_tool(self, lease: Lease, key: str, result: ToolResult, *,
+                          spans: list[JSON] | None = None,
+                          events: list[EventSpec] | None = None,
+                          sink: list[Event] | None = None) -> Message:
+        """Commit the tool's reply and the events describing it in one transaction.
+
+        Each event carries ``message_id`` automatically. Re-finishing an already completed
+        call returns its existing reply and emits nothing, so a replay is harmless.
+        """
+        def operation(conn: Connection) -> tuple[Message, list[Event]]:
+            tool_before = conn.execute(select(s.tool_executions.c.status).where(
+                s.tool_executions.c.key == key)).scalar()
+            message, tool = self._finish_tool_row(conn, lease, key, result, spans)
+            emitted: list[Event] = []
+            if tool_before != "completed":
+                specs = [EventSpec(spec.kind, {**spec.data, "message_id": message.id},
+                                   spec.causation_id) for spec in events or []]
+                emitted = self._emit_specs(conn, tool["conversation_id"], tool["run_id"], specs)
+            return message, emitted
+        message, emitted = await self.call(operation)
+        if sink is not None:
+            sink.extend(emitted)
+        return message
 
     def _finish_tool_row(self, conn: Connection, lease: Lease, key: str, result: ToolResult,
                          spans: list[JSON] | None) -> tuple[Message, JSON]:
@@ -575,6 +680,12 @@ class Store:
         message = self._append(conn, tool["conversation_id"], role="tool", content=result.content,
                                tool_call_id=tool["call_id"], name=tool["name"], raw={"is_error": result.is_error, "result_spans": spans or []}, run_id=tool["run_id"])
         conn.execute(update(s.tool_executions).where(s.tool_executions.c.key == key).values(status="completed", result_message_id=message.id))
+        # The reply and the "applied" mark commit together, so a submitted result can be
+        # applied to the transcript at most once however many workers race to resume.
+        conn.execute(update(s.tool_continuations).where(
+            s.tool_continuations.c.execution_key == key,
+            s.tool_continuations.c.state == "submitted",
+        ).values(state="applied", applied_at=self._now(conn)))
         return message, dict(tool)
 
     async def resolve_tool_outcome(self, lease: Lease, conversation_id: str,
@@ -756,17 +867,36 @@ class Store:
         message, _ = self._finish_tool_row(conn, lease, tool["key"], result, spans)
         return message
 
-    async def set_run_status(self, lease: Lease, run_id: str, status: str, *, reason: str | None = None, final_message_id: int | None = None) -> None:
-        def operation(conn: Connection) -> None:
+    async def set_run_status(self, lease: Lease, run_id: str, status: str, *,
+                             reason: str | None = None, final_message_id: int | None = None,
+                             events: list[EventSpec] | None = None,
+                             clear_suspend: bool = False) -> list[Event]:
+        """Change the run's state, and commit the events describing it atomically.
+
+        ``completed`` and ``cancelled`` are terminal and release the conversation's
+        active-run slot; every other status leaves the run resumable.
+        """
+        def operation(conn: Connection) -> list[Event]:
             self._assert_lease(conn, lease)
-            run = conn.execute(select(s.runs).where(s.runs.c.id == run_id)).mappings().one()
+            run = conn.execute(select(s.runs).where(s.runs.c.id == run_id).with_for_update()).mappings().one()
             self._assert_scope(conn, lease, run["conversation_id"])
-            conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(status=status, reason=reason, final_message_id=final_message_id))
+            check_transition(run["status"], status)
+            now = self._now(conn)
+            values: JSON = dict(status=status, reason=reason, final_message_id=final_message_id,
+                                updated_at=now)
+            if status == "running" and run["started_at"] is None:
+                values["started_at"] = now
+            if clear_suspend:
+                values.update(suspend_requested_at=None, suspend_reason=None)
+            if status == "cancelled" and run["cancel_acknowledged_at"] is None:
+                values["cancel_acknowledged_at"] = now
+            conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(**values))
             changes: JSON = {"status": status}
-            if status == "completed":
+            if status in {"completed", "cancelled"}:
                 changes["active_run_id"] = None
             conn.execute(update(s.conversations).where(s.conversations.c.id == run["conversation_id"]).values(**changes))
-        await self.call(operation)
+            return self._emit_specs(conn, run["conversation_id"], run_id, events)
+        return await self.call(operation)
 
     async def record_summary_attempt(self, lease: Lease, conversation_id: str, run_id: str, through_id: int,
                                      mode: str, raw: JSON, error: str | None, elapsed_ms: int) -> str:
@@ -1626,6 +1756,16 @@ class Store:
                 rows = rows[:limit]
                 next_cursor = (float(rows[-1]["created_at"]), rows[-1]["id"])
             return rows, next_cursor
+        return await self.call(operation, write=False)
+
+    async def unfinished_run_jobs(self, conversation_id: str, run_id: str) -> list[JSON]:
+        """Executions of one run that are still queued or executing (not merely unread)."""
+        def operation(conn: Connection) -> list[JSON]:
+            return [dict(r) for r in conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.conversation_id == conversation_id,
+                s.async_jobs.c.run_id == run_id,
+                s.async_jobs.c.state.in_(["queued", "running", "awaiting_external"]),
+            ).order_by(s.async_jobs.c.created_at)).mappings()]
         return await self.call(operation, write=False)
 
     async def append_delivery_message(

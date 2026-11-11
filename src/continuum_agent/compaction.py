@@ -485,6 +485,7 @@ class Compactor:
                             prompt, tools=tools, max_output_tokens=budget.max_output_tokens,
                             conversation_id=conversation["id"], run_id=run_id,
                             request_id=run.get("request_id"), kind="summary",
+                            correlation_id=run.get("correlation_id"),
                             step=int(run["steps"]) + 1, attempt=budget.attempt + 1,
                             details={"summary_mode": mode, "refine": refine,
                                      "through_message_id": through_id,
