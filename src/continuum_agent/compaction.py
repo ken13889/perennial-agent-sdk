@@ -484,12 +484,13 @@ class Compactor:
             # chunk/BM25/embedding cost is skipped. A refinement re-covers a range that is
             # already archived, so it must not pay for indexing again.
             if not refine:
-                # A branch indexes only its own messages; inherited rows are searched
-                # through the lineage and must not be duplicated into this conversation.
-                parent_until = int(conversation.get("parent_until") or 0)
-                own_prefix = [m for m in prefix if m.id > parent_until]
+                # A branch indexes the prefix it summarizes, including messages it
+                # inherited. The parent indexes its own copy when it compacts, so
+                # without this an uncompacted parent's inherited content could end up
+                # in no index at all. Search deduplicates excerpts by message/channel,
+                # so a message present in two conversations yields one hit.
                 await self.memory.archive(
-                    conversation["id"], own_prefix, run_id, enabled=history_search)
+                    conversation["id"], prefix, run_id, enabled=history_search)
             last_error: Exception | None = None
             overflow_error: ProviderContextOverflow | None = None
             for mode in ("full", "simple"):

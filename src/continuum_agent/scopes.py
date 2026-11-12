@@ -70,7 +70,8 @@ class _Scope:
     async def fork_conversation(self, source_id: str, new_id: str, *, through_message_id: int | None = None) -> JSON:
         owner_id = await self._authorize(source_id)
         assert owner_id is not None
-        return await self._sdk.conversations.fork(source_id, new_id, through_message_id, owner_id, self._owner_id)
+        return await self._sdk.conversations.fork(
+            source_id, new_id, through_message_id, expected_owner=self._owner_id)
 
     async def reconfigure_identity(
         self, conversation_id: str, identity: ExecutionIdentity | None
@@ -500,12 +501,11 @@ class SystemScope(_Scope):
             conversation_id, owner_id=owner_id, identity=identity, history_search=history_search
         )
 
-    async def fork_conversation(self, source_id: str, new_id: str, *, through_message_id: int | None = None,
-                                owner_id: str | None = None) -> JSON:
-        source_owner = await self._authorize(source_id)
-        assert source_owner is not None
-        return await self._sdk.conversations.fork(source_id, new_id, through_message_id,
-                                                owner_id if owner_id is not None else source_owner)
+    async def fork_conversation(self, source_id: str, new_id: str, *,
+                                through_message_id: int | None = None) -> JSON:
+        """Create a branch. It always belongs to the parent's owner."""
+        await self._authorize(source_id)
+        return await self._sdk.conversations.fork(source_id, new_id, through_message_id)
 
     async def list_runs(self, *, state: str | None = None, reason: str | None = None,
                         older_than_seconds: float | None = None, owner_id: str | None = None,

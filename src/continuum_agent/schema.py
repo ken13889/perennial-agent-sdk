@@ -25,7 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 metadata = MetaData()
 versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
 conversations = Table(
@@ -136,6 +136,9 @@ attachments = Table(
     # Text the model is told about a file it cannot view natively. NULL means the
     # default notice is used. Only ever written by the attachment handler.
     Column("note", Text),
+    # True once the handler has produced an answer. A handler that returns None is
+    # an answer, not a failure, so it must not be retried.
+    Column("note_answered", Boolean, nullable=False, default=False),
     Column("note_attempts", Integer, nullable=False, default=0),
     Column("created_at", Float, nullable=False),
 )

@@ -41,7 +41,16 @@ def test_s3_blob_store_round_trip_against_minio(tmp_path):
     large.write_bytes(b"x" * 200_000)
     store.put_file("large", large)
     assert store.get("large") == b"x" * 200_000
+    # Above the 8 MiB multipart threshold: a whole-object ChecksumSHA256 in
+    # ExtraArgs is rejected here by CreateMultipartUpload, so this path is what
+    # proves the checksum mechanism is valid for a multipart upload.
+    multipart = tmp_path / "multipart.bin"
+    payload = b"y" * (20 * 1024 * 1024)
+    multipart.write_bytes(payload)
+    store.put_file("multipart", multipart)
+    assert store.get("multipart") == payload
     store.delete("one")
     store.delete("large")
+    store.delete("multipart")
     with pytest.raises(ClientError):
         store.get("one")

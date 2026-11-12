@@ -125,17 +125,21 @@ async def test_deleting_a_parent_with_branches_is_refused(config):
         await alice.delete_conversation("source")
 
 
-async def test_cross_owner_branch_is_unknown(config):
+async def test_owner_override_is_not_accepted_and_branch_keeps_the_parent_owner(config):
     model = ScriptedModel([Completion("answer")])
     async with make_sdk(config, model) as sdk:
         alice = sdk.as_owner("alice")
         await alice.run("source", "hello")
-        await sdk.as_system().fork_conversation("source", "bob-copy", owner_id="bob")
-        assert (await sdk.store.conversation("bob-copy"))["owner_id"] == "bob"
+        # The system scope cannot hand a branch to another owner.
+        with pytest.raises(TypeError):
+            await sdk.as_system().fork_conversation("source", "mallory-copy", owner_id="mallory")
+        await sdk.as_system().fork_conversation("source", "copy")
+        assert (await sdk.store.conversation("copy"))["owner_id"] == "alice"
+        assert await sdk.as_owner("mallory").list_conversations() == []
         with pytest.raises(UnknownConversation):
-            await alice.fork_conversation("bob-copy", "steal")
-        with pytest.raises(UnknownConversation):
-            await alice.fork_conversation("source", "bob-copy")
+            await sdk.as_owner("mallory").status("copy")
+        with pytest.raises(ValueError, match="already exists"):
+            await alice.fork_conversation("source", "copy")
 
 
 async def test_branch_reads_a_cold_parent_prefix(config):
@@ -286,3 +290,82 @@ async def test_deleting_a_branch_removes_only_its_own_rows(config):
                         select(func.count()).select_from(table).where(predicate))) == 0
         assert [m.content for m in await sdk.store.read_messages("source")][-2:] == [
             "second", "second"]
+
+
+async def test_branching_a_cold_conversation_reads_no_archive(config):
+    blobs = Blobs()
+    model = ScriptedModel([Completion("answer")])
+    async with make_sdk(config, model, archive_store=blobs) as sdk:
+        alice = sdk.as_owner("alice")
+        await alice.run("source", "question")
+        await age(sdk.store, "source", 2)
+        await sdk.archive.archive("source", "messages")
+        before = blobs.reads
+        await alice.fork_conversation("source", "branch")
+        assert blobs.reads == before, "branch validation must not read cold segments"
+
+
+async def test_branch_is_refused_while_the_parent_is_being_deleted(config):
+    from sqlalchemy import update
+
+    model = ScriptedModel([Completion("answer")])
+    async with make_sdk(config, model) as sdk:
+        alice = sdk.as_owner("alice")
+        await alice.run("source", "hello")
+        await sdk.store.call(lambda conn: conn.execute(
+            update(s.conversations).where(s.conversations.c.id == "source")
+            .values(status="deleting")))
+        with pytest.raises(PendingRun):
+            await alice.fork_conversation("source", "branch")
+
+
+async def test_branch_summary_resolves_through_the_lineage(config):
+    model = ScriptedModel([Completion("one"), Completion("two"), Completion("three")])
+    async with make_sdk(config, model) as sdk:
+        alice = sdk.as_owner("alice")
+        first = await alice.run("source", "first")
+        lease = await sdk.store.acquire("run:source", 30)
+        attempt = await sdk.store.record_summary_attempt(
+            lease, "source", first.run_id, 2, "full", {}, None, 1)
+        source_summary = await sdk.store.commit_summary(
+            lease, "source", 2, "summary one", attempt, None)
+        await sdk.store.release(lease)
+        await alice.run("source", "second")
+        await alice.fork_conversation("source", "a")            # a at 4
+        await alice.run("a", "third")                            # a owns 5,6
+        await alice.fork_conversation("a", "b")                  # b at 6, no own summary
+        branch = await sdk.store.conversation("b")
+        # a never summarized itself; the summary is inherited from source.
+        assert branch["summary_id"] == source_summary
+        assert branch["summary_until"] == 2
+
+
+async def test_branch_compaction_indexes_inherited_messages(config):
+    from continuum_agent.compaction import Compactor
+    from continuum_agent.events import EventBus
+    from tests.helpers import TestCounter
+
+    model = ScriptedModel(
+        [Completion("needle answer")]
+        + [Completion("branch answer " + "x" * 2000) for _ in range(10)])
+    async with make_sdk(config, model) as sdk:
+        alice = sdk.as_owner("alice")
+        await alice.run("source", "needle question")
+        await alice.fork_conversation("source", "branch", through_message_id=2)
+        last = None
+        for index in range(10):
+            last = await alice.run("branch", f"own turn {index} " + "y" * 2000)
+        conversation = await sdk.store.conversation("branch")
+        lease = await sdk.store.acquire("run:branch", 30)
+        compactor = Compactor(sdk.store, model, sdk.memory, TestCounter(),
+                              sdk.config.agent, EventBus(sdk.store))
+        try:
+            await compactor.compact(
+                lease, conversation, await sdk.store.read_messages("branch"),
+                None, last.run_id)
+        finally:
+            await sdk.store.release(lease)
+        scopes = await sdk.store.history_scopes("branch")
+        hits = await sdk.memory.search("branch", "needle", scopes=scopes)
+        assert hits["hits"], "an inherited summarized message must be searchable"
+        assert all(hit["message_id"] <= 2 for hit in hits["hits"])

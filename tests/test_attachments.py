@@ -349,8 +349,12 @@ async def test_max_total_bytes_per_owner_refuses_the_crossing_upload(config, tmp
     async with sdk_for(cfg, model) as sdk:
         owner = sdk.as_owner("owner")
         await owner.run("c", "one", attachments=[Attachment(PNG, "image/png")])
+        assert len(blob_files(tmp_path)) == 1
         with pytest.raises(ValueError, match="quota"):
             await owner.run("c2", "two", attachments=[Attachment(PNG + b"x", "image/png")])
+        # The pre-check refuses before the blob is written.
+        assert len(blob_files(tmp_path)) == 1
+        assert len(await sdk.store.list_files("owner")) == 1
 
 
 def test_backend_selection_and_no_constructor_argument(monkeypatch, config):
@@ -455,3 +459,117 @@ async def test_responses_inline_upload_creates_a_file_row(config, tmp_path):
                 {"type": "input_image", "image_url": f"data:image/png;base64,{encoded}"}]}]}
         await service.create(Principal("owner"), body)
         assert len(await sdk.store.list_files("owner")) == 1
+
+
+async def test_unviewable_attachment_is_never_read_for_generation(config, tmp_path):
+    model = ScriptedModel([Completion("one"), tool_completion("run_command", {"command": "x"}),
+                           Completion("two"), Completion("three")])
+    reads = {"count": 0}
+    cfg = attached_config(config, tmp_path, modalities=("text",))
+
+    async def command(args, context):
+        return "ok"
+
+    async with sdk_for(cfg, model, run_command=command) as sdk:
+        original = sdk.attachment_store.read
+
+        async def counting(key, sha):
+            reads["count"] += 1
+            return await original(key, sha)
+
+        sdk.attachment_store.read = counting
+        owner = sdk.as_owner("owner")
+        await owner.run("c", "see", attachments=[Attachment(ZIP, "application/zip", "big.bin")])
+        await owner.run("c", "again")
+    assert reads["count"] == 0, "an unviewable file must need metadata only"
+
+
+async def test_missing_blob_for_an_unviewable_file_does_not_pause(config, tmp_path):
+    model = ScriptedModel([Completion("one"), Completion("two")])
+    cfg = attached_config(config, tmp_path, modalities=("text",))
+    async with sdk_for(cfg, model) as sdk:
+        owner = sdk.as_owner("owner")
+        await owner.run("c", "see", attachments=[Attachment(ZIP, "application/zip", "z.bin")])
+
+        def broken(_key):
+            raise FileNotFoundError("missing")
+        sdk.attachment_store.blobs.get = broken
+        result = await owner.run("c", "again")
+    assert result.status == "completed"
+
+
+async def test_handler_returning_none_is_an_answer_not_a_retry(config, tmp_path):
+    model = ScriptedModel([Completion("one"), Completion("two"), Completion("three")])
+    calls = {"count": 0}
+
+    async def handler(context):
+        calls["count"] += 1
+        return None
+
+    cfg = attached_config(config, tmp_path, modalities=("text",),
+                          handler_max_attempts=5)
+    async with sdk_for(cfg, model, attachment_handler=handler) as sdk:
+        owner = sdk.as_owner("owner")
+        await owner.run("c", "turn 0", attachments=[Attachment(ZIP, "application/zip")])
+        await owner.run("c", "turn 1")
+        await owner.run("c", "turn 2")
+    assert calls["count"] == 1
+
+
+async def test_concurrent_put_file_for_one_key_is_intact(tmp_path):
+    import asyncio
+
+    from continuum_agent import FilesystemBlobStore
+
+    store = FilesystemBlobStore(tmp_path / "blobs")
+    payload = b"same-bytes" * 10_000
+    sources = []
+    for index in range(4):
+        path = tmp_path / f"source-{index}"
+        path.write_bytes(payload)
+        sources.append(path)
+    await asyncio.gather(*(asyncio.to_thread(store.put_file, "owner/sha", path)
+                           for path in sources))
+    assert store.get("owner/sha") == payload
+
+
+
+async def test_blob_deletion_waits_for_an_in_flight_upload_of_the_same_key(config, tmp_path):
+    """A deterministic barrier: deletion cannot check-and-delete under an uploader."""
+    import asyncio
+
+    model = ScriptedModel([], )
+    cfg = attached_config(config, tmp_path)
+    async with sdk_for(cfg, model) as sdk:
+        owner = sdk.as_owner("owner")
+        uploaded = await owner.upload_file(b"payload", filename="a.bin",
+                                           media_type="application/octet-stream")
+        key = (await sdk.store.get_file(uploaded["id"], "owner"))["key"]
+        checking = asyncio.Event()
+        release = asyncio.Event()
+        original = sdk.store.key_referenced
+
+        async def slow_check(value):
+            checking.set()
+            await release.wait()
+            return await original(value)
+
+        sdk.store.key_referenced = slow_check
+
+        async def uploader():
+            async with sdk.attachment_store.lock(key):
+                checking.set()
+                await release.wait()
+
+        held = asyncio.create_task(uploader())
+        deletion = asyncio.create_task(
+            sdk._delete_uploaded_files([uploaded["id"]]))
+        await checking.wait()
+        # Deletion has reached its reference check but holds the key lock, so the
+        # uploader is still waiting and cannot have inserted a row that the check
+        # misses. Releasing lets both proceed without a row pointing at a deleted blob.
+        await asyncio.sleep(0)
+        assert not held.done()
+        release.set()
+        await asyncio.gather(held, deletion)
+        assert await original(key) is False

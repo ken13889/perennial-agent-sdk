@@ -78,11 +78,16 @@ unknown callback rejection.
 File tests (`tests/test_attachments.py`) cover the owner-scoped registry, any-type
 acceptance (zip, `.docx`, PNG-named zip), one-blob/two-rows naming, cross-owner blob
 isolation, the attachment handler (note rendering, once-only and retry across runs,
-exception/timeout isolation, images never handled), token accounting that never sees
-base64, history notices, missing-blob pause, owner scoping, deletion of unreferenced
-files, the per-owner quota, local/S3 backend selection with fail-closed configuration,
-and the Responses data-URL/file-row path. `tests/test_files_api.py` exercises the
-Files API with the official client plus cross-owner and oversize behaviour.
+exception/timeout isolation, `None` as an answer, images never handled), lazy byte
+loading (an unviewable file causes zero reads and a missing blob for one does not pause),
+token accounting that never sees base64, history notices, owner scoping, deletion of
+unreferenced files, the per-owner quota (refused before the blob is written), local/S3
+backend selection with fail-closed configuration, concurrent `put_file` of one key, and
+serialized blob upload/deletion. `tests/test_multipart.py` covers the upload parser:
+UTF-8 and `filename*`, exactly one bounded file part, bounded fields and headers,
+incremental 413, and cleanup on cancellation. `tests/test_files_api.py` exercises the
+Files API with the official client: round trip, cross-owner, oversize, non-ASCII names,
+streamed content and cursor stability.
 
 The parallel-round suite also proves a handler-raised `CancelledError` is that call's
 outcome and does not cancel its siblings.
@@ -126,13 +131,18 @@ Conversation-operation tests (`tests/test_conversation_operations.py`) verify
 shared-history branching writes no message/chunk/summary/manifest rows, inherited reads
 across hot and cold parent history, divergence, branch-of-branch normalization, depth
 limits, branching while the parent has a run in progress, refusal to delete a parent
-with branches, cross-owner refusal, summary reference without copying, inherited
-attachment notes, search scopes that never cross the branch point, and branch-only row
-cleanup. `tests/test_responses.py` covers in-place continuation versus branching through
-`previous_response_id`, concurrent continuations, and `conversation` append semantics;
-`tests/test_conversations_api.py` covers the Conversations API and item pagination.
-Live tests verify Qdrant deletion by conversation filter preserves branched and
-unrelated points.
+with branches, owner enforcement (no cross-owner override), summary reference through
+the lineage, inherited attachment notes, search scopes that never cross the branch point,
+branch-only row cleanup, no cold read during branch validation, refusal while the parent
+is being deleted, and inherited messages becoming searchable after branch compaction.
+`tests/test_responses.py` covers in-place continuation versus branching through
+`previous_response_id`, three regenerations from one response, replay not branching,
+concurrent continuations, cold-archived branching, `conversation` append semantics, and
+that a refused continuation leaves no empty conversation;
+`tests/test_conversations_api.py` covers the Conversations API, a 250-message walk in
+both directions, pages spanning hot/cold/inherited history, exact-last-page `has_more`,
+and concurrent appends. Live tests verify Qdrant deletion by conversation filter
+preserves branched and unrelated points.
 
 
 Telemetry tests with an in-memory OpenTelemetry SDK verify the run/generation/tool

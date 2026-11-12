@@ -90,9 +90,15 @@ truncated to `note_max_chars` and stored on the link.
 
 A handler exception or timeout never fails the run: the default notice is used,
 `attachment.handler_failed` is emitted (type only), the attempt count increases, and it is
-retried at the start of the next run while `note_attempts < handler_max_attempts`.
+retried at the start of the next run while `note_attempts < handler_max_attempts`. A
+handler that returns `None` is answering "no note"; that is recorded and never retried.
 `attachment.handled` reports the file ID and note length, never the text. A branch reads
 its parent's notes instead of re-running the handler.
+
+Bytes are read only for files the selected endpoint will actually render from bytes (an
+inline text file, or an image/document whose modality it declares). Every other file is
+represented by metadata and its note, so a large unviewable file is never loaded for a
+generation and a missing blob for one does not pause the run.
 
 ## Storage backend (deployment-selected)
 
@@ -109,9 +115,21 @@ embedding code cannot choose it.
 
 `blobstores.py` holds `FilesystemBlobStore` and `S3BlobStore`. Large uploads are spooled
 to a temporary file while hashing and stored from that path; the full content is never
-required in memory. Local storage fsyncs before replace; S3 sends `ChecksumSHA256` and
-does not read the object back. The selected backend is logged once at startup
-(`attachment_backend`, no credentials).
+required in memory. Local storage writes a unique temporary file, fsyncs and atomically
+replaces it (writers of one key are serialized, because `os.replace` to one destination
+is not safe concurrently on Windows). S3 sends `ChecksumAlgorithm=SHA256`, which is
+valid for both a single PUT and a multipart upload; a precomputed whole-object
+`ChecksumSHA256` is rejected by `CreateMultipartUpload` above the threshold. The selected
+backend is logged once at startup (`attachment_backend`, no credentials).
+
+An upload is spooled, classified and hashed off the event loop. An upload and a blob
+deletion of the same key are serialized by a per-key mutex; the deletion re-checks for
+rows while holding it, so a concurrent upload of the same bytes cannot leave a row whose
+blob was just removed.
+
+The owner quota is checked before the blob is written and enforced again under a
+per-owner database lock when the row is inserted, so concurrent uploads cannot both
+take the last slot.
 
 ## Data model
 

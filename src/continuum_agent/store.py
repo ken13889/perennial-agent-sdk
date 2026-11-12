@@ -44,7 +44,7 @@ from .errors import (
     ProtocolError,
     UnknownConversation,
 )
-from .lifecycle import check_transition
+from .lifecycle import TERMINAL_RUN_STATES, check_transition
 from .scopes import validate_owner_id
 from .types import (
     JSON,
@@ -163,6 +163,9 @@ class Store:
         self._closing = False
         self._slots = asyncio.Semaphore(config.workers)
         self._inflight: set[asyncio.Task[Any]] = set()
+        # Set by AgentSDK from AgentConfig; used only to bound lineage walks when a
+        # branch is created.
+        self.max_branch_depth = 256
         # Domain repositories share this store's transactions, clock, fencing and event
         # counters. They are separate modules so this file does not absorb every feature.
         from .control import ControlRepository
@@ -692,12 +695,27 @@ class Store:
     async def read_messages(self, conversation_id: str, start_id: int = 1, end_id: int | None = None) -> list[Message]:
         return [Message(**row) for row in await self._history_rows(conversation_id, "messages", max(1, start_id), end_id)]
 
+    async def owner_total_bytes(self, owner_id: str) -> int:
+        """The summed byte size of every file row this owner currently has."""
+        def operation(conn: Connection) -> int:
+            return int(conn.scalar(select(func.coalesce(func.sum(s.files.c.byte_size), 0)).where(
+                s.files.c.owner_id == owner_id)) or 0)
+        return await self.call(operation, write=False)
+
     async def create_file(self, *, owner_id: str, kind: str, media_type: str,
                           filename: str | None, purpose: str, sha256: str, key: str,
                           byte_size: int, max_total_bytes: int | None = None) -> JSON:
-        """Insert a file row for one upload. Identical bytes stay one blob, many rows."""
+        """Insert a file row for one upload. Identical bytes stay one blob, many rows.
+
+        A configured owner quota is checked and enforced under a per-owner advisory
+        lock, so two concurrent uploads cannot both observe room for the last slot.
+        """
         def operation(conn: Connection) -> JSON:
             if max_total_bytes is not None:
+                if not self.sqlite:
+                    conn.exec_driver_sql(
+                        "SELECT pg_advisory_xact_lock(hashtext(%s))",
+                        ("files-quota:" + owner_id,))
                 total = conn.scalar(select(func.coalesce(func.sum(s.files.c.byte_size), 0)).where(
                     s.files.c.owner_id == owner_id))
                 if int(total or 0) + int(byte_size) > max_total_bytes:
@@ -806,12 +824,200 @@ class Store:
             return result
         return await self.call(operation, write=False)
 
+    def _branch_nearest_valid(self, conn: Connection, source_id: str,
+                              boundary: int) -> int | None:
+        """Return the nearest valid branch point when ``boundary`` is unclean.
+
+        The scan is bounded: it only walks hot rows, and stops at the end of the open
+        tool round. It never loads cold segments, so branching a long archived
+        conversation is O(round) rather than O(history).
+        """
+        unfinished = conn.execute(select(
+            s.runs.c.id, s.runs.c.input_message_id,
+        ).where(
+            s.runs.c.conversation_id == source_id,
+            s.runs.c.status.not_in(TERMINAL_RUN_STATES),
+        )).all()
+        nearest: int | None = None
+        unfinished_ids: set[str] = set()
+        for run_id, input_message_id in unfinished:
+            unfinished_ids.add(run_id)
+            if input_message_id is not None and int(input_message_id) <= boundary:
+                candidate = max(0, int(input_message_id) - 1)
+                nearest = candidate if nearest is None else min(nearest, candidate)
+        watermark = int(conn.scalar(select(s.conversations.c.archived_until).where(
+            s.conversations.c.id == source_id)) or 0)
+        cursor, pending = boundary, set()
+        while cursor >= 1 and cursor > watermark:
+            row = conn.execute(select(s.messages).where(
+                s.messages.c.conversation_id == source_id,
+                s.messages.c.id == cursor,
+            )).mappings().first()
+            if row is None:
+                break
+            if row["run_id"] in unfinished_ids:
+                candidate = cursor - 1
+                nearest = candidate if nearest is None else min(nearest, candidate)
+                return nearest
+            if row["role"] == "tool":
+                pending.add(row["tool_call_id"])
+            elif row["role"] == "assistant" and row["tool_calls"]:
+                ids = {call["id"] for call in row["tool_calls"]}
+                if not ids <= pending:
+                    return nearest if nearest is not None else max(0, cursor - 1)
+                pending -= ids
+                if not pending:
+                    return nearest
+            else:
+                return nearest if not pending else (
+                    nearest if nearest is not None else max(0, cursor - 1))
+            cursor -= 1
+        return nearest
+
+    def create_branch(self, conn: Connection, *, source_id: str, target_id: str,
+                      boundary: int | None = None,
+                      expected_owner: str | None = None,
+                      require_clean: bool = True) -> JSON:
+        """Insert a shared-history branch inside the caller's transaction.
+
+        The single implementation behind both `fork_conversation` and continuations
+        through `previous_response_id`: normalization to the owning ancestor, the depth
+        limit, the clean-boundary check, summary reference through the lineage,
+        checkpoint copy, the delete-race lock and the `conversation.forked` event. The
+        branch always belongs to its parent's owner.
+        """
+        source = conn.execute(select(s.conversations).where(
+            s.conversations.c.id == source_id).with_for_update()).mappings().first()
+        if source is None:
+            raise UnknownConversation(source_id)
+        if expected_owner is not None and source["owner_id"] != expected_owner:
+            raise UnknownConversation(source_id)
+        if source["status"] == "deleting":
+            raise PendingRun("Conversation deletion is in progress")
+        point = int(boundary if boundary is not None else source["next_message_id"] - 1)
+        if point < 1:
+            raise ValueError("A branch needs an existing message to branch from")
+        owner: Any = source
+        depth = 0
+        while point <= int(owner["parent_until"] or 0):
+            if owner["parent_id"] is None:
+                raise ValueError("Unclean fork boundary: the branch point has no owner")
+            parent = conn.execute(select(s.conversations).where(
+                s.conversations.c.id == owner["parent_id"]).with_for_update()).mappings().first()
+            if parent is None:
+                raise UnknownConversation(source_id)
+            owner = parent
+            depth += 1
+            if depth > self.max_branch_depth:
+                raise ValueError(f"Branch depth exceeds {self.max_branch_depth}")
+        if owner["status"] == "deleting":
+            raise PendingRun("Conversation deletion is in progress")
+        if require_clean:
+            nearest = self._branch_nearest_valid(conn, source_id, point)
+            if nearest is not None:
+                raise ValueError(
+                    f"Unclean fork boundary; nearest valid boundary is {nearest}")
+        existing = conn.execute(select(s.conversations.c.id).where(
+            s.conversations.c.id == target_id)).first()
+        if existing is not None:
+            raise ValueError("Fork destination already exists")
+        # The branch references its nearest ancestor's newest summary at or before the
+        # branch point. A summary the parent itself inherited counts.
+        summary = None
+        cursor: str | None = owner["id"]
+        seen: set[str] = set()
+        while cursor is not None and cursor not in seen and summary is None:
+            seen.add(cursor)
+            summary = conn.execute(
+                select(s.summaries)
+                .where(
+                    s.summaries.c.conversation_id == cursor,
+                    s.summaries.c.through_id <= point,
+                )
+                .order_by(s.summaries.c.through_id.desc(), s.summaries.c.created_at.desc())
+                .limit(1)
+            ).mappings().first()
+            cursor = conn.scalar(select(s.conversations.c.parent_id).where(
+                s.conversations.c.id == cursor))
+        summary_id = summary["id"] if summary else None
+        summary_until = int(summary["through_id"]) if summary else 0
+        conn.execute(s.conversations.insert().values(
+            id=target_id, owner_id=owner["owner_id"],
+            system_prompt=source["system_prompt"], metadata=None,
+            parent_id=owner["id"], parent_until=point,
+            next_message_id=point + 1, next_event_id=1,
+            summary_until=summary_until, summary_id=summary_id,
+            archived_until=point, events_archived_until=0,
+            archive_namespace=uuid4().hex, status="idle",
+            history_search=source["history_search"], context=source["context"],
+            next_signal_id=1, created_at=self._now(conn),
+        ))
+        # Small metadata may be copied; messages, manifests, chunks and summary text
+        # must not be.
+        for checkpoint in conn.execute(
+            select(s.context_checkpoints).where(
+                s.context_checkpoints.c.conversation_id == owner["id"],
+                s.context_checkpoints.c.summary_through <= summary_until,
+            )
+        ).mappings():
+            clone = dict(checkpoint)
+            clone["conversation_id"] = target_id
+            conn.execute(insert(s.context_checkpoints).values(**clone))
+        event = self._event(
+            conn, target_id, "conversation.forked",
+            {"source_id": source_id, "through_message_id": point,
+             "parent_id": owner["id"]},
+            None)
+        return {"conversation_id": target_id, "through_message_id": point,
+                "parent_id": owner["id"], "event": event}
+
+    async def delete_conversation_if_empty(self, conversation_id: str,
+                                           owner_id: str | None = None) -> bool:
+        """Remove a conversation that has no runs, messages or responses.
+
+        Used to clean up the conversation a refused or discarded response request
+        created. A branch created for a discarded response is removed the same way, so
+        it cannot appear in a list or block deletion of its parent.
+        """
+        def operation(conn: Connection) -> bool:
+            row = conn.execute(select(
+                s.conversations.c.owner_id, s.conversations.c.next_message_id,
+                s.conversations.c.parent_until,
+            ).where(s.conversations.c.id == conversation_id).with_for_update()).mappings().first()
+            if row is None:
+                return False
+            if owner_id is not None and row["owner_id"] != owner_id:
+                return False
+            # A branch owns the messages after its parent_until; the fresh conversation
+            # created by a response request owns none.
+            if int(row["next_message_id"]) - 1 > int(row["parent_until"] or 0):
+                return False
+            if conn.scalar(select(func.count()).select_from(s.runs).where(
+                    s.runs.c.conversation_id == conversation_id)):
+                return False
+            if conn.scalar(select(func.count()).select_from(s.responses).where(
+                    s.responses.c.conversation_id == conversation_id)):
+                return False
+            if conn.scalar(select(func.count()).select_from(s.conversations).where(
+                    s.conversations.c.parent_id == conversation_id)):
+                return False
+            # Branch creation itself writes a ``conversation.forked`` event and copies
+            # small context metadata. Those rows exist only for this conversation, so
+            # they are removed with it.
+            for table in (s.events, s.context_checkpoints, s.attachments):
+                conn.execute(delete(table).where(
+                    table.c.conversation_id == conversation_id))
+            conn.execute(delete(s.conversations).where(
+                s.conversations.c.id == conversation_id))
+            return True
+        return await self.call(operation)
+
     async def pending_attachment_files(self, conversation_id: str,
                                        max_attempts: int) -> list[JSON]:
-        """Linked files of this conversation whose handler note is still missing.
+        """Linked files whose handler has not answered and may still be retried.
 
-        Retrying across runs uses the durable link, not the current run's input message,
-        so a transient handler failure is eventually offered the same file again.
+        A handler that returns ``None`` has answered, so only a failure or timeout
+        increments ``note_attempts`` and leaves the link eligible for another attempt.
         """
         def operation(conn: Connection) -> list[JSON]:
             rows = conn.execute(
@@ -820,7 +1026,7 @@ class Store:
                     s.files, s.attachments.c.file_id == s.files.c.id))
                 .where(
                     s.attachments.c.conversation_id == conversation_id,
-                    s.attachments.c.note.is_(None),
+                    s.attachments.c.note_answered.is_(False),
                     s.attachments.c.note_attempts < max_attempts,
                 )).mappings()
             result = []
@@ -833,11 +1039,14 @@ class Store:
         return await self.call(operation, write=False)
 
     async def set_attachment_note(self, conversation_id: str, file_id: str,
-                                  note: str | None, *, increment_attempts: bool = False) -> None:
+                                  note: str | None, *, increment_attempts: bool = False,
+                                  answered: bool = False) -> None:
         def operation(conn: Connection) -> None:
             values: JSON = {"note": note}
             if increment_attempts:
                 values["note_attempts"] = s.attachments.c.note_attempts + 1
+            if answered:
+                values["note_answered"] = True
             conn.execute(update(s.attachments).where(
                 s.attachments.c.conversation_id == conversation_id,
                 s.attachments.c.file_id == file_id).values(**values))

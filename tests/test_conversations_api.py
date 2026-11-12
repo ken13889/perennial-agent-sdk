@@ -131,3 +131,114 @@ async def test_cross_owner_conversations_are_404(config):
         assert (await raw.get(
             f"http://testserver/v1/conversations/{conversation.id}/items")).status_code == 404
         await raw.aclose()
+
+
+async def _append_pairs(sdk, conversation_id: str, count: int) -> None:
+    def append(conn):
+        for index in range(count):
+            sdk.store._append(conn, conversation_id, role="user",
+                              content=f"user {index}")
+            sdk.store._append(conn, conversation_id, role="assistant",
+                              content=f"assistant {index}")
+    await sdk.store.call(append)
+
+
+async def test_a_250_message_walk_yields_every_item_once_in_both_orders(config):
+    async with serving(config, ScriptedModel([])) as (sdk, _, client_for, _):
+        client = client_for()
+        await sdk.as_owner("alice").create_conversation("walk")
+        await _append_pairs(sdk, "walk", 125)
+
+        async def walk(order):
+            seen = []
+            after = None
+            while True:
+                kwargs = {"limit": 17, "order": order}
+                if after is not None:
+                    kwargs["after"] = after
+                page = await client.conversations.items.list("walk", **kwargs)
+                appeared = [item.id for item in page.data]
+                if not appeared:
+                    break
+                seen.extend(appeared)
+                after = appeared[-1]
+            return seen
+
+        forward = await walk("asc")
+        backward = await walk("desc")
+        assert len(forward) == 250 and len(set(forward)) == 250
+        assert len(backward) == 250 and len(set(backward)) == 250
+        assert forward == list(reversed(backward))
+
+
+async def test_pages_span_hot_cold_and_inherited_history(config):
+    from tests.test_archive import Blobs, age
+
+    blobs = Blobs()
+    model = ScriptedModel([Completion("parent answer")])
+    async with serving(config, model, archive_store=blobs) as (sdk, _, client_for, _):
+        client = client_for()
+        alice = sdk.as_owner("alice")
+        await alice.run("parent", "parent question")
+        await _append_pairs(sdk, "parent", 6)          # messages 3..14
+        await age(sdk.store, "parent", 6)
+        await sdk.archive.archive("parent", "messages")
+        await alice.fork_conversation("parent", "child")   # branch at the tip
+        await _append_pairs(sdk, "child", 3)           # its own messages
+
+        seen = []
+        after = None
+        while True:
+            kwargs = {"limit": 5, "order": "asc"}
+            if after is not None:
+                kwargs["after"] = after
+            page = await client.conversations.items.list("child", **kwargs)
+            if not page.data:
+                break
+            seen.extend(item.id for item in page.data)
+            after = page.data[-1].id
+        total = int((await sdk.store.conversation("child"))["next_message_id"]) - 1
+        assert len(seen) == len(set(seen))
+        # Every inherited message that produced an item plus the branch's own shows up.
+        assert len(seen) >= total
+        assert any(item for item in seen)
+
+
+async def test_has_more_is_false_on_an_exact_last_page(config):
+    async with serving(config, ScriptedModel([])) as (_, _, client_for, app):
+        client = client_for()
+        await client.conversations.create(metadata={})
+        await client.conversations.create(metadata={})
+        raw = httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                headers={"authorization": f"Bearer {ALICE}"})
+        page = await raw.get("http://testserver/v1/conversations?limit=2")
+        body = page.json()
+        assert len(body["data"]) == 2
+        assert body["has_more"] is False, "an exact last page must not claim more"
+        await raw.aclose()
+
+
+async def test_two_concurrent_appends_never_collide_or_500(config):
+    import asyncio
+
+    model = ScriptedModel([Completion("one"), Completion("two")])
+    async with serving(config, model) as (sdk, _, client_for, _):
+        client = client_for()
+        conversation = await client.conversations.create(metadata={})
+        results = await asyncio.gather(
+            client.responses.create(model="continuum-local", input="a",
+                                    extra_body={"conversation": conversation.id}),
+            client.responses.create(model="continuum-local", input="b",
+                                    extra_body={"conversation": conversation.id}),
+            return_exceptions=True)
+        succeeded = [r for r in results if not isinstance(r, BaseException)]
+        refused = [r for r in results if isinstance(r, BaseException)]
+        assert succeeded, results
+        # A loser is a clean 409 (the conversation admits one live run); never a 500.
+        for error in refused:
+            assert error.status_code == 409, error
+        sequences = [(await sdk.store.responses.get(result.id))["sequence"]
+                     for result in succeeded]
+        # Discarded requests leave a gap, but no two live responses share a sequence.
+        assert len(set(sequences)) == len(sequences)
+        assert all(sequence >= 1 for sequence in sequences)

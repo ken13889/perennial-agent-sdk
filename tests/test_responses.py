@@ -597,3 +597,115 @@ async def test_generation_gate_is_visible_as_an_incomplete_reason(config):
         response = await client_for().responses.create(model="continuum-local", input="start")
         assert response.status == "in_progress"
         assert response.incomplete_details.reason == "awaiting_generation_gate"
+
+
+async def test_three_regenerations_share_history_only_up_to_the_old_response(config):
+    model = ScriptedModel([Completion("first"), Completion("second"),
+                           Completion("branch a"), Completion("branch b"),
+                           Completion("branch c")])
+    async with serving(config, model) as (_, _, client_for, _):
+        client = client_for()
+        first = await client.responses.create(model="continuum-local", input="start")
+        await client.responses.create(model="continuum-local",
+                                      previous_response_id=first.id, input="second")
+        branches = [await client.responses.create(
+            model="continuum-local", previous_response_id=first.id, input=f"branch {i}")
+            for i in range(3)]
+        conversations = {branch.conversation.id for branch in branches}
+        assert len(conversations) == 3
+        assert first.conversation.id not in conversations
+        for call in model.calls[-3:]:
+            text = json.dumps(call["messages"])
+            assert "start" in text and "first" in text
+            assert "second" not in text, "a branch must not see history after the point"
+
+
+async def test_idempotency_replay_never_branches(config):
+    model = ScriptedModel([Completion("first"), Completion("second")])
+    async with serving(config, model) as (_, _, client_for, _):
+        client = client_for()
+        first = await client.responses.create(model="continuum-local", input="start")
+        body = {"model": "continuum-local", "input": "again",
+                "previous_response_id": first.id}
+        second = await client.responses.create(**body,
+                                               extra_headers={"Idempotency-Key": "k"})
+        replay = await client.responses.create(**body,
+                                               extra_headers={"Idempotency-Key": "k"})
+        assert replay.id == second.id
+        assert replay.conversation.id == second.conversation.id
+        # A third, different continuation still branches; the replay added nothing.
+        third = await client.responses.create(model="continuum-local",
+                                              previous_response_id=first.id,
+                                              input="different")
+        assert third.conversation.id != first.conversation.id
+        assert third.conversation.id != second.conversation.id
+
+
+async def test_branch_from_a_cold_archived_response(config):
+    from tests.test_archive import Blobs, age
+
+    blobs = Blobs()
+    model = ScriptedModel([Completion("first"), Completion("second"),
+                           Completion("branched")])
+    async with serving(config, model, archive_store=blobs) as (sdk, _, client_for, _):
+        client = client_for()
+        first = await client.responses.create(model="continuum-local", input="start")
+        await client.responses.create(model="continuum-local",
+                                      previous_response_id=first.id, input="second")
+        await age(sdk.store, first.conversation.id, 2)
+        await sdk.archive.archive(first.conversation.id, "messages")
+        branch = await client.responses.create(model="continuum-local",
+                                               previous_response_id=first.id,
+                                               input="from an old response")
+        assert branch.status == "completed"
+        assert branch.conversation.id != first.conversation.id
+        assert "start" in json.dumps(model.calls[-1]["messages"])
+        assert "second" not in json.dumps(model.calls[-1]["messages"])
+
+
+async def test_a_refused_continuation_leaves_no_empty_conversation(config):
+    from continuum_agent import PendingRun
+
+    model = ScriptedModel([Completion("first"), Completion("second")])
+    async with serving(config, model) as (sdk, _, client_for, _):
+        client = client_for()
+        first = await client.responses.create(model="continuum-local", input="start")
+        await client.responses.create(model="continuum-local",
+                                      previous_response_id=first.id, input="second")
+        before = len(await sdk.store.list_conversations("alice", 100))
+
+        async def refuse(*args, **kwargs):
+            raise PendingRun("synthetic refusal")
+
+        sdk._enqueue = refuse
+        for index in range(3):
+            with pytest.raises(openai.ConflictError) as caught:
+                await client.responses.create(
+                    model="continuum-local", previous_response_id=first.id,
+                    input=f"branch {index}")
+            assert "conversation_busy" in str(caught.value)
+        assert len(await sdk.store.list_conversations("alice", 100)) == before
+        # The empty branch rows are gone, so the parent is deletable again.
+        sdk._enqueue = type(sdk)._enqueue.__get__(sdk)
+        await sdk.as_owner("alice").delete_conversation(first.conversation.id)
+
+
+async def test_a_previous_response_without_a_last_message_is_a_4xx(config):
+    from sqlalchemy import update
+
+    from continuum_agent import schema as s
+
+    model = ScriptedModel([Completion("first"), Completion("second")])
+    async with serving(config, model) as (sdk, _, client_for, _):
+        client = client_for()
+        first = await client.responses.create(model="continuum-local", input="start")
+        await client.responses.create(model="continuum-local",
+                                      previous_response_id=first.id, input="second")
+        await sdk.store.call(lambda conn: conn.execute(
+            update(s.responses).where(s.responses.c.id == first.id)
+            .values(last_message_id=None)))
+        with pytest.raises(openai.BadRequestError) as caught:
+            await client.responses.create(model="continuum-local",
+                                          previous_response_id=first.id,
+                                          input="cannot branch")
+        assert "not_branchable" in str(caught.value)

@@ -52,12 +52,20 @@ There is no `DELETE` route for responses, conversations, items or files, and
 ### Files
 
 `POST /v1/files` streams `multipart/form-data` to a temporary file while hashing it; the
-JSON `max_body_bytes` limit does not apply. The per-file limit is enforced while reading
-and answered with 413 as soon as it is crossed, leaving no file row and no blob. Accepted
-`purpose` values are `user_data`, `assistants` and `vision`; others are 400. A file object
-is `{"id", "object": "file", "bytes", "created_at", "filename", "purpose"}`.
-`GET /v1/files/{id}/content` serves `application/octet-stream` with
-`X-Content-Type-Options: nosniff` and `Content-Disposition: attachment`.
+JSON `max_body_bytes` limit does not apply. Exactly one `file` part is accepted (a second
+is 400), non-file fields and header lines are small-capped, and the total body is bounded
+from `max_bytes_per_file`. The per-file limit is enforced while reading and answered with
+413 as soon as it is crossed, leaving no file row, no blob and no temporary file (cleanup
+also covers a cancelled request). Filenames are decoded as UTF-8 and `filename*` is
+honored. Accepted `purpose` values are `user_data`, `assistants` and `vision`; others are
+400. A file object is `{"id", "object": "file", "bytes", "created_at", "filename",
+"purpose"}`.
+
+`GET /v1/files/{id}/content` streams the object in bounded chunks with the stored size as
+`Content-Length`, `application/octet-stream`, `X-Content-Type-Options: nosniff` and an
+RFC 6266 `Content-Disposition` (ASCII fallback plus `filename*=UTF-8''...`). Integrity is
+established at upload (hash while spooling and the store's checksum); a streamed body is
+not re-hashed, because it cannot be recalled after bytes are sent.
 
 ### Conversations and items
 
@@ -120,6 +128,9 @@ sequence, status, input, output items, usage, error, timestamps and the last mes
   concurrent continuations of the same tip produce one in-place continuation and one
   branch — never an error and never two responses in one slot;
 * an `Idempotency-Key` replay returns the original response and never branches;
+* a request that produces no response (a refused run, an unknown file) also removes the
+  conversation or empty branch it created, so it never appears in a list or blocks
+  deletion of its parent;
 * continuing a response that is not `completed` → 409 `previous_response_not_completed`;
 * continuing while the target conversation has another unfinished run → 409
   `conversation_busy`; the refused attempt leaves nothing behind.

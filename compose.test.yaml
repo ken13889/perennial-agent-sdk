@@ -18,7 +18,9 @@ services:
     tmpfs:
       - /qdrant/storage
   minio:
-    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
+    # The Docker Hub `minio/minio` repository is no longer publicly pullable; this
+    # mirror serves the same binary and command line.
+    image: pgsty/minio:latest
     command: server /data
     environment:
       MINIO_ROOT_USER: minio

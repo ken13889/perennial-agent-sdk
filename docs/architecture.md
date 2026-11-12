@@ -376,11 +376,19 @@ parent's messages, chunks, manifests or summary text. History reads resolve the 
 once into ordered `(conversation, first_id, last_id)` segments and split a requested
 range across them, reading each segment from its owner's hot rows and archive manifests.
 Inherited rows are returned with the requested conversation ID and no run ID. Events are
-not inherited. The branch references the parent's newest summary at or before the branch
-point and starts `archived_until` at that point, so its sweep archives only its own rows
-and history search indexes only its own messages. Search scopes are
+not inherited. The branch references the nearest ancestor's newest summary at or before
+the branch point and starts `archived_until` at that point, so its sweep archives only
+its own rows. History search indexes the prefix a conversation summarizes, inherited
+rows included: an uncompacted parent indexes its own copy when it compacts, and without
+this a branch's inherited content could end up in no index. Search deduplicates excerpts
+by message/channel, so a message present in two conversations yields one hit. Search
+scopes are
 `[(conversation_id, max_message_id | None), ...]`; a Qdrant query uses one filter with a
 `should` clause per scope. Branch normalization attaches a branch at an inherited message
 to the ancestor that owns it, so chains only grow when a branch adds its own messages.
-Creation is validated and inserted in one transaction and takes no parent run lease. A
-parent with branches cannot be deleted until they are (`ConversationHasBranches`).
+Validation walks hot rows from the branch point back to the start of the open tool round
+and never reads cold segments. The single branch implementation (`Store.create_branch`)
+is used by both `fork_conversation` and continuations through `previous_response_id`, and
+it locks the parent row so a branch cannot attach to a conversation being deleted. A
+branch always belongs to its parent's owner. A parent with branches cannot be deleted
+until they are (`ConversationHasBranches`).

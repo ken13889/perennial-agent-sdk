@@ -29,6 +29,7 @@ from .attachments import (
     AttachmentUnavailable,
     FileStore,
     LoadedFile,
+    blob_key,
     classify,
     clean_name,
     counting_view,
@@ -291,6 +292,7 @@ class AgentSDK:
         self.parallel_safe_callbacks = frozenset(parallel_safe_callbacks)
         self.config = config
         self.store = Store(config.database)
+        self.store.max_branch_depth = config.agent.max_branch_depth
         self.archive = ArchiveRepository(self.store, ArchiveReader(
             archive_store if archive_store is not None else FilesystemBlobStore(config.archive.directory),
             config.archive.cache_max_bytes), config.archive, config.agent.lease_ttl)
@@ -704,25 +706,33 @@ class AgentSDK:
             if int(byte_size) > config.max_bytes_per_file:
                 raise ValueError(
                     f"A file may be at most {config.max_bytes_per_file} bytes")
+            if config.max_total_bytes_per_owner is not None:
+                # Checked before the blob is written; the final check inside
+                # ``create_file`` is serialized per owner.
+                existing = await self.store.owner_total_bytes(owner_id)
+                if existing + int(byte_size) > config.max_total_bytes_per_owner:
+                    raise ValueError("The owner's total upload quota would be exceeded")
             kind = await asyncio.to_thread(classify, media_type, source, config)
-            key = await self.attachment_store.store(owner_id, sha256, source)
-            try:
-                return await self.store.create_file(
-                    owner_id=owner_id, kind=kind, media_type=media_type,
-                    filename=clean_name(filename), purpose=purpose, sha256=sha256,
-                    key=key, byte_size=int(byte_size),
-                    max_total_bytes=config.max_total_bytes_per_owner)
-            except BaseException:
-                # The row was never created (for example the owner quota was crossed),
-                # so this upload's blob is unreferenced. Keep it only if another file
-                # row already shares the same key.
+            key = blob_key(owner_id, sha256)
+            async with self.attachment_store.lock(key):
+                key = await self.attachment_store.store(owner_id, sha256, source)
                 try:
-                    if not await self.store.key_referenced(key):
-                        await asyncio.to_thread(self.attachment_store.blobs.delete, key)
-                except Exception as exc:
-                    logger.warning("file_blob_cleanup_failed",
-                                   extra={"error_type": type(exc).__name__})
-                raise
+                    return await self.store.create_file(
+                        owner_id=owner_id, kind=kind, media_type=media_type,
+                        filename=clean_name(filename), purpose=purpose, sha256=sha256,
+                        key=key, byte_size=int(byte_size),
+                        max_total_bytes=config.max_total_bytes_per_owner)
+                except BaseException:
+                    # The row was never created (for example the owner quota was
+                    # crossed), so this upload's blob is unreferenced. Keep it only if
+                    # another file row already shares the same key.
+                    try:
+                        if not await self.store.key_referenced(key):
+                            await asyncio.to_thread(self.attachment_store.blobs.delete, key)
+                    except Exception as exc:
+                        logger.warning("file_blob_cleanup_failed",
+                                       extra={"error_type": type(exc).__name__})
+                    raise
         finally:
             if temporary is not None:
                 await asyncio.to_thread(Path(temporary).unlink, missing_ok=True)
@@ -761,9 +771,10 @@ class AgentSDK:
         await self.store.delete_file_rows(file_ids)
         for key in keys:
             try:
-                if await self.store.key_referenced(key):
-                    continue
-                await asyncio.to_thread(self.attachment_store.blobs.delete, key)
+                async with self.attachment_store.lock(key):
+                    if await self.store.key_referenced(key):
+                        continue
+                    await asyncio.to_thread(self.attachment_store.blobs.delete, key)
             except Exception as exc:
                 logger.warning("file_blob_cleanup_failed",
                                extra={"error_type": type(exc).__name__})
@@ -1549,12 +1560,13 @@ class AgentSDK:
                     projection = budget.projection("agent")
                     ceiling = projection.input_budget(self.config.agent.safety_tokens)
                     summary = await self.store.get_summary(conversation["summary_id"])
+                    endpoint_config = self.router.endpoints[self.router.index]
                     try:
-                        loaded = await self._load_attachments(conversation_id, active)
+                        loaded = await self._load_attachments(
+                            conversation_id, active, endpoint_config.input_modalities)
                     except AttachmentUnavailable:
                         return await self._pause_attachment(
                             lease, conversation_id, run["id"])
-                    endpoint_config = self.router.endpoints[self.router.index]
                     prompt = render_context(conversation["system_prompt"],
                                             summary["text"] if summary else None, active,
                                             self.config.agent, history_search=history_search,
@@ -1931,8 +1943,15 @@ class AgentSDK:
             "recovery_state": budget.describe(),
         }
 
-    async def _load_attachments(self, conversation_id: str,
-                                messages: list[Message]) -> dict[str, LoadedFile]:
+    async def _load_attachments(self, conversation_id: str, messages: list[Message],
+                                modalities: frozenset[str]) -> dict[str, LoadedFile]:
+        """Load bytes only for files the selected endpoint will render from bytes.
+
+        An inline text file, or an image/document whose endpoint declares the modality,
+        needs its content. Every other file is represented by metadata and its note, so
+        a large unviewable file is never read into memory and a missing blob for one
+        does not pause the run.
+        """
         identifiers: list[str] = []
         for message in messages:
             for identifier in message.attachments:
@@ -1944,9 +1963,15 @@ class AgentSDK:
         rows = await self.store.attachments_for(conversation_id, identifiers, lineage)
         loaded: dict[str, LoadedFile] = {}
         for row in rows:
-            data = await self.attachment_store.read(row["key"], row["sha256"])
+            kind = row["kind"]
+            needs_bytes = (kind == "text"
+                           or (kind == "image" and "image" in modalities)
+                           or (kind == "document" and "document" in modalities))
+            data: bytes | None = None
+            if needs_bytes:
+                data = await self.attachment_store.read(row["key"], row["sha256"])
             loaded[row["id"]] = LoadedFile(
-                row["id"], row["kind"], row["media_type"], row.get("filename"), data,
+                row["id"], kind, row["media_type"], row.get("filename"), data,
                 note=row.get("note"), byte_size=int(row["byte_size"]))
         return loaded
 
@@ -2006,8 +2031,10 @@ class AgentSDK:
                         run["id"], lease=lease)
                 continue
             text = note.strip()[:config.note_max_chars] if isinstance(note, str) else ""
+            # ``None`` is a deliberate answer: use the default notice and never ask
+            # again. Only a failure or timeout is retried.
             await self.store.set_attachment_note(
-                conversation_id, row["id"], text or None, increment_attempts=True)
+                conversation_id, row["id"], text or None, answered=True)
             with suppress(Exception):
                 await self.events_bus.emit(
                     conversation_id, "attachment.handled",

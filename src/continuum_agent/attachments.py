@@ -69,12 +69,14 @@ class LoadedFile:
     kind: str
     media_type: str
     filename: str | None
-    data: bytes
+    # ``None`` means the bytes were deliberately not loaded: the selected endpoint will
+    # not receive this file's content, so only its metadata and note are needed.
+    data: bytes | None
     note: str | None = None
     byte_size: int = 0
 
     def __post_init__(self) -> None:
-        if not self.byte_size:
+        if not self.byte_size and self.data is not None:
             object.__setattr__(self, "byte_size", len(self.data))
 
 
@@ -163,6 +165,24 @@ class FileStore:
     def __init__(self, blobs: BlobStore, config: AttachmentConfig) -> None:
         self.blobs = blobs
         self.config = config
+        # An upload writes the blob before its row exists, and deletion removes a blob
+        # after observing no rows. Without a per-key mutex, a concurrent upload and
+        # deletion of the same bytes can leave a row whose blob was just removed.
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def lock(self, key: str) -> asyncio.Lock:
+        """The process-wide mutex for one blob key.
+
+        Serializes the write-blob-then-insert-row and row-check-then-delete-blob
+        sequences. This is process-local; a multi-process deployment additionally
+        relies on the object store's atomic put and on deletion being an operator
+        action.
+        """
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        return lock
 
     async def store(self, owner_id: str, sha256: str, temporary: str) -> str:
         """Store spooled bytes. Returns the blob key. Integrity is verified on read."""
@@ -216,7 +236,7 @@ def message_parts(message: Message, loaded: dict[str, LoadedFile],
         if item is None:
             parts.append({"type": "text", "text": f"[file {identifier}: unavailable]"})
             continue
-        if item.kind == "text":
+        if item.kind == "text" and item.data is not None:
             try:
                 text = item.data.decode("utf-8")
             except UnicodeDecodeError:
@@ -227,12 +247,12 @@ def message_parts(message: Message, loaded: dict[str, LoadedFile],
                 f"[file {item.id}: {item.media_type}"
                 + (f' "{item.filename}"' if item.filename else "") + "]\n" + text)})
             continue
-        if item.kind == "image" and "image" in modalities:
+        if item.kind == "image" and "image" in modalities and item.data is not None:
             encoded = base64.b64encode(item.data).decode("ascii")
             parts.append({"type": "image_url", "image_url": {
                 "url": f"data:{item.media_type};base64,{encoded}"}})
             continue
-        if item.kind == "document" and "document" in modalities:
+        if item.kind == "document" and "document" in modalities and item.data is not None:
             encoded = base64.b64encode(item.data).decode("ascii")
             parts.append({"type": "file", "file": {
                 "filename": item.filename or item.id,

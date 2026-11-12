@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import delete, select, update
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import IntegrityError
 
 from . import schema as s
 from .types import JSON
@@ -37,13 +38,15 @@ class ResponseRepository:
 
     async def create(self, *, principal_id: str, conversation_id: str, model: str,
                      input_text: str, background: bool, metadata: JSON, request_hash: str,
-                     previous_response_id: str | None, idempotency_key: str | None) -> JSON:
+                     previous_response_id: str | None, idempotency_key: str | None,
+                     new_conversation: bool = False) -> JSON:
         """Insert a response, or report why it cannot be created.
 
         ``outcome`` is ``created``, ``replayed`` (same idempotency key and request),
         ``idempotency_mismatch``, ``unknown_previous``, ``previous_not_completed`` or
-        ``conversation_mismatch``. Continuing a non-tip response creates and returns a
-        branch conversation in the returned row.
+        ``sequence_conflict``. Continuing a non-tip response creates and returns a
+        branch conversation; ``created_conversation`` tells the caller whether this
+        request also created the conversation, so it can be removed on discard.
         """
         def operation(conn: Connection) -> JSON:
             if idempotency_key:
@@ -58,8 +61,10 @@ class ResponseRepository:
                 if prior is not None:
                     outcome = "replayed" if prior["request_hash"] == request_hash \
                         else "idempotency_mismatch"
-                    return {"outcome": outcome, "row": dict(prior)}
+                    return {"outcome": outcome, "row": dict(prior),
+                            "created_conversation": False}
             target_conversation = conversation_id
+            branch_created = False
             sequence = 1
             if previous_response_id is not None:
                 previous = conn.execute(select(s.responses).where(
@@ -75,7 +80,15 @@ class ResponseRepository:
                 if tip != previous["id"]:
                     # The previous response already has a later continuation in its
                     # conversation: branch from it instead of refusing.
-                    target_conversation = self._branch(conn, dict(previous))
+                    boundary = int(previous["last_message_id"] or 0)
+                    if boundary < 1:
+                        return {"outcome": "not_branchable"}
+                    target = new_conversation_id()
+                    self.store.create_branch(
+                        conn, source_id=previous["conversation_id"], target_id=target,
+                        boundary=boundary, require_clean=True)
+                    target_conversation = target
+                    branch_created = True
                 else:
                     target_conversation = previous["conversation_id"]
                 last = conn.execute(select(s.responses.c.sequence).where(
@@ -84,7 +97,10 @@ class ResponseRepository:
                 sequence = int(last or 0) + 1
             else:
                 # Appending to an existing conversation (the `conversation` parameter)
-                # continues at its current tip.
+                # continues at its current tip. Locking the conversation row makes the
+                # sequence allocation safe against a concurrent append.
+                conn.execute(select(s.conversations.c.id).where(
+                    s.conversations.c.id == conversation_id).with_for_update())
                 last = conn.execute(select(s.responses.c.sequence).where(
                     s.responses.c.conversation_id == conversation_id
                 ).order_by(s.responses.c.sequence.desc()).limit(1)).scalar()
@@ -99,48 +115,15 @@ class ResponseRepository:
                 metadata=metadata, output=None, usage=None, error=None,
                 cancel_requested=False, created_at=now, updated_at=now, completed_at=None,
                 last_message_id=None)
-            conn.execute(s.responses.insert().values(**row))
-            return {"outcome": "created", "row": row}
+            try:
+                conn.execute(s.responses.insert().values(**row))
+            except IntegrityError:
+                # A concurrent append allocated the same sequence. Report it as a
+                # conflict so the caller can retry instead of surfacing a 500.
+                return {"outcome": "sequence_conflict"}
+            return {"outcome": "created", "row": row,
+                    "created_conversation": bool(new_conversation or branch_created)}
         return await self.store.call(operation)
-
-    def _branch(self, conn: Connection, previous: JSON) -> str:
-        """Create a conversation that inherits the previous response's history."""
-        source = conn.execute(select(s.conversations).where(
-            s.conversations.c.id == previous["conversation_id"])).mappings().one()
-        boundary = int(previous["last_message_id"] or 0)
-        if boundary < 1:
-            # A completed response always records the message it wrote; a row without
-            # one cannot be branched at a clean boundary.
-            raise ValueError("The previous response has no branchable message")
-        owner = conn.execute(select(s.conversations).where(
-            s.conversations.c.id == source["id"])).mappings().one()
-        while boundary <= int(owner["parent_until"]):
-            if owner["parent_id"] is None:
-                raise ValueError("The previous response has no branchable message")
-            owner = conn.execute(select(s.conversations).where(
-                s.conversations.c.id == owner["parent_id"])).mappings().one()
-        summary = conn.execute(
-            select(s.summaries).where(
-                s.summaries.c.conversation_id == owner["id"],
-                s.summaries.c.through_id <= boundary,
-            ).order_by(s.summaries.c.through_id.desc(), s.summaries.c.created_at.desc())
-            .limit(1)
-        ).mappings().first()
-        identifier = new_conversation_id()
-        now = self.store._now(conn)
-        conn.execute(s.conversations.insert().values(
-            id=identifier, owner_id=previous["principal_id"],
-            system_prompt=source["system_prompt"], metadata=None,
-            parent_id=owner["id"], parent_until=boundary,
-            next_message_id=boundary + 1, next_event_id=1,
-            summary_until=int(summary["through_id"]) if summary else 0,
-            summary_id=summary["id"] if summary else None,
-            archived_until=boundary, events_archived_until=0,
-            archive_namespace=secrets.token_hex(16), status="idle",
-            history_search=source["history_search"], context=source["context"],
-            next_signal_id=1, created_at=now,
-        ))
-        return identifier
 
     async def discard(self, response_id: str) -> None:
         """Remove a response whose run was never created, freeing its place in the lineage."""

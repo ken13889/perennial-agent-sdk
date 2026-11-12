@@ -110,3 +110,70 @@ async def test_file_id_and_inline_are_the_same_idempotent_request(config, tmp_pa
             extra_headers={"Idempotency-Key": "k"})
         assert inline.id == first.id
         assert len(await sdk.store.list_files("alice")) == 1, "the replay stored nothing"
+
+
+async def test_non_ascii_filename_round_trips(config, tmp_path):
+    name = "r\u00e9sum\u00e9 \u65e5\u672c.pdf"
+    async with serving(files_config(config, tmp_path), ScriptedModel([])) as (_, _, client_for, app):
+        client = client_for()
+        created = await client.files.create(
+            file=(name, b"%PDF-1.7 data", "application/pdf"), purpose="user_data")
+        assert created.filename == name
+        assert (await client.files.retrieve(created.id)).filename == name
+        assert (await client.files.content(created.id)).content == b"%PDF-1.7 data"
+        raw = await httpx.AsyncClient(transport=httpx.ASGITransport(app=app)).get(
+            f"http://testserver/v1/files/{created.id}/content",
+            headers={"authorization": f"Bearer {ALICE}"})
+        disposition = raw.headers["content-disposition"]
+        assert disposition.startswith("attachment; filename=")
+        assert "filename*=UTF-8''" in disposition
+        assert "%E6%97%A5%E6%9C%AC" in disposition
+
+
+async def test_content_is_streamed_in_bounded_chunks(config, tmp_path):
+    async with serving(files_config(config, tmp_path), ScriptedModel([])) as (sdk, _, client_for, app):
+        client = client_for()
+        created = await client.files.create(
+            file=("a.bin", b"abcdefghij", "application/octet-stream"),
+            purpose="user_data")
+
+        async def chunks(key, chunk_size=1024 * 1024):
+            for piece in (b"abc", b"de", b"fghij"):
+                yield piece
+
+        sdk.attachment_store.iter_bytes = chunks
+        collected = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            collected.append(message)
+
+        scope = {"type": "http", "method": "GET",
+                 "path": f"/v1/files/{created.id}/content", "headers": [
+                     (b"authorization", f"Bearer {ALICE}".encode())],
+                 "query_string": b""}
+        await app(scope, receive, send)
+        assert collected[0]["status"] == 200
+        body_parts = [m["body"] for m in collected[1:] if m["type"] == "http.response.body"]
+        assert body_parts[:3] == [b"abc", b"de", b"fghij"]
+        assert all(m.get("more_body") for m in collected[1:-1])
+        assert collected[-1]["more_body"] is False
+
+
+async def test_files_pagination_is_stable_across_inserts(config, tmp_path):
+    async with serving(files_config(config, tmp_path), ScriptedModel([])) as (_, _, client_for, _):
+        client = client_for()
+        first = await client.files.create(
+            file=("one.txt", b"1", "text/plain"), purpose="user_data")
+        second = await client.files.create(
+            file=("two.txt", b"2", "text/plain"), purpose="user_data")
+        page = await client.files.list(limit=1)
+        assert page.data[0].id == second.id and page.has_more is True
+        # A new insert lands ahead of the cursor and must not disturb the next page.
+        await client.files.create(file=("three.txt", b"3", "text/plain"),
+                                  purpose="user_data")
+        rest = await client.files.list(limit=10, after=page.data[0].id)
+        assert [item.id for item in rest.data] == [first.id]
+        assert rest.has_more is False

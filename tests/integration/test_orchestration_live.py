@@ -139,17 +139,21 @@ async def test_signal_deduplication_and_event_order_under_concurrency(pg_config)
         assert len({e.uid for e in events}) == len(events)
 
 
-async def test_response_lineage_cannot_fork_under_postgres_concurrency(pg_config):
+async def test_response_lineage_branches_share_history_under_postgres_concurrency(pg_config):
     async with worker(pg_config, ScriptedModel([
-            Completion("first"), Completion("winner")])) as sdk:
+            Completion("first")] + [Completion(f"answer {i}") for i in range(4)])) as sdk:
         service = ResponsesService(sdk, ResponsesConfig())
         principal = Principal("pg-" + uuid4().hex)
         first = await service.create(principal, {"model": "continuum-local", "input": "start"})
         outcomes = await asyncio.gather(*(service.create(principal, {
             "model": "continuum-local", "previous_response_id": first["id"],
             "input": f"branch {i}"}) for i in range(4)), return_exceptions=True)
-        assert sum(1 for o in outcomes if isinstance(o, dict)) == 1
-        assert sum(1 for o in outcomes if getattr(o, "status", None) == 409) == 3
+        # Continuing an older response is a branch, never a 409 and never two responses
+        # in one slot: exactly one continuation in place and three new conversations.
+        assert all(not isinstance(o, BaseException) for o in outcomes), outcomes
+        conversations = {o["conversation"]["id"] for o in outcomes}
+        assert len(conversations) == 4
+        assert first["conversation"]["id"] in conversations
         await service.close()
 
 

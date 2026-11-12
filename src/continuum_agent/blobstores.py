@@ -10,14 +10,12 @@ import base64
 import hashlib
 import os
 import tempfile
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 
 from .errors import ConfigurationError
-
-if TYPE_CHECKING:
-    pass
 
 
 class BlobStore(Protocol):
@@ -69,6 +67,19 @@ def _private(path: Path) -> None:
 class FilesystemBlobStore:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).resolve()
+        # ``os.replace`` to one destination is not safe to run concurrently on
+        # Windows (one writer can get ACCESS_DENIED while another replaces the file).
+        # Writes of the same key are therefore serialized inside the store.
+        self._locks: dict[str, threading.Lock] = {}
+        self._locks_guard = threading.Lock()
+
+    def _lock_for(self, key: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._locks[key] = lock
+            return lock
 
     def _path(self, key: str) -> Path:
         path = (self.root / key).resolve()
@@ -76,63 +87,51 @@ class FilesystemBlobStore:
             raise ValueError("Blob key escapes root")
         return path
 
-    def put(self, key: str, data: bytes) -> None:
-        path = self._path(key)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _private(path.parent)
-        fd, temporary = tempfile.mkstemp(dir=path.parent)
-        try:
-            _private(Path(temporary))
-            with os.fdopen(fd, "wb") as output:
-                fd = -1
-                output.write(data)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, path)
-            if os.name != "nt":
-                directory = os.open(path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-            Path(temporary).unlink(missing_ok=True)
+    def _write_atomic(self, key: str, write: Callable[[Any], None]) -> None:
+        """Write to a unique temporary file, fsync, then atomically replace.
 
-    def put_file(self, key: str, path: str | Path) -> None:
-        path_dest = self._path(key)
-        path_dest.parent.mkdir(parents=True, exist_ok=True)
-        _private(path_dest.parent)
-        temporary = path_dest.parent / (path_dest.name + ".tmp")
-        try:
-            if os.path.exists(temporary):
-                temporary.unlink()
-            # Write a private copy, fsync, then atomically replace.
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        A per-destination fixed name let two concurrent writers of the same key
+        unlink each other's temporary file, and a partially written file could be
+        replaced into place. The temporary file is unique, created exclusively, and
+        removed in every failure path; writers of one key are serialized.
+        """
+        with self._lock_for(key):
+            destination = self._path(key)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            _private(destination.parent)
+            fd, temporary = tempfile.mkstemp(dir=destination.parent)
             try:
-                with os.fdopen(fd, "wb", closefd=True) as output:
+                _private(Path(temporary))
+                with os.fdopen(fd, "wb") as output:
                     fd = -1
-                    with open(path, "rb") as source:
-                        while True:
-                            chunk = source.read(1024 * 1024)
-                            if not chunk:
-                                break
-                            output.write(chunk)
+                    write(output)
                     output.flush()
                     os.fsync(output.fileno())
+                os.replace(temporary, destination)
+                if os.name != "nt":
+                    directory = os.open(destination.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
             finally:
                 if fd >= 0:
                     os.close(fd)
-            os.replace(temporary, path_dest)
-            if os.name != "nt":
-                directory = os.open(path_dest.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+                Path(temporary).unlink(missing_ok=True)
+
+    def put(self, key: str, data: bytes) -> None:
+        self._write_atomic(key, lambda output: output.write(data))
+
+    def put_file(self, key: str, path: str | Path) -> None:
+        def write(output: Any) -> None:
+            with open(path, "rb") as source:
+                while True:
+                    chunk = source.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+
+        self._write_atomic(key, write)
 
     def get(self, key: str) -> bytes:
         return self._path(key).read_bytes()
@@ -152,8 +151,11 @@ class FilesystemBlobStore:
 class S3BlobStore:
     """S3/MinIO backend. Credentials come from the standard AWS chain, never config.
 
-    The bytes are sent with a SHA-256 checksum and are not read back: the upload is
-    verified by the provider's response, not by an extra GET.
+    Large files are uploaded through the transfer manager, which switches to a
+    multipart upload above the threshold. A precomputed whole-object ``ChecksumSHA256``
+    is invalid for a multipart upload, so the whole-object checksum is requested with
+    ``ChecksumAlgorithm="SHA256"``, which the transfer manager applies per part and
+    reassembles. Objects are not read back for verification.
     """
 
     def __init__(self, bucket: str, *, prefix: str = "", region: str | None = None,
@@ -174,16 +176,6 @@ class S3BlobStore:
     def _key(self, key: str) -> str:
         return f"{self.prefix}/{key}" if self.prefix else key
 
-    def _sha256(self, path: str | Path) -> str:
-        digest = hashlib.sha256()
-        with open(path, "rb") as source:
-            while True:
-                chunk = source.read(1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        return base64.b64encode(digest.digest()).decode()
-
     def put(self, key: str, data: bytes) -> None:
         self.client.put_object(
             Bucket=self.bucket, Key=self._key(key), Body=data,
@@ -191,9 +183,12 @@ class S3BlobStore:
                 hashlib.sha256(data).digest()).decode())
 
     def put_file(self, key: str, path: str | Path) -> None:
+        # ``ChecksumSHA256`` in ``ExtraArgs`` is rejected by ``CreateMultipartUpload``
+        # ("Invalid checksum provided") for any object above the multipart threshold.
+        # ``ChecksumAlgorithm`` is valid for both a single PUT and a multipart upload.
         self.client.upload_file(
             str(path), self.bucket, self._key(key),
-            ExtraArgs={"ChecksumSHA256": self._sha256(path)})
+            ExtraArgs={"ChecksumAlgorithm": "SHA256"})
 
     def get(self, key: str) -> bytes:
         response = self.client.get_object(Bucket=self.bucket, Key=self._key(key))

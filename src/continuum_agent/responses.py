@@ -34,11 +34,18 @@ import time
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
 from uuid import uuid4
 
 from .attachments import AttachmentUnavailable
-from .errors import AgentError, ArchiveUnavailable, ConfigurationError, ConversationBusy, PendingRun
+from .errors import (
+    AgentError,
+    ArchiveUnavailable,
+    ConfigurationError,
+    ConversationBusy,
+    PendingRun,
+    UnknownConversation,
+)
 from .responses_store import TERMINAL_RESPONSE_STATES
 from .sdk import AgentSDK
 from .types import JSON, Attachment, ExecutionIdentity, FileRef, json_text
@@ -432,6 +439,7 @@ class ResponsesService:
         parsed = self.parse(body, principal)
         request_hash = await self._request_hash(principal, parsed)
         repo = self.sdk.store.responses
+        created_conversation_here = False
         if parsed.previous_response_id is not None:
             previous = await repo.get(parsed.previous_response_id)
             if previous is None or previous["principal_id"] != principal.id:
@@ -444,13 +452,40 @@ class ResponsesService:
             conversation_id = parsed.conversation_id
         else:
             conversation_id = "conv_" + uuid4().hex
-            await self.sdk.as_owner(principal.id).create_conversation(conversation_id, identity=principal.identity)
-        created = await repo.create(
-            principal_id=principal.id, conversation_id=conversation_id, model=parsed.model,
-            input_text=parsed.input_text, background=parsed.background,
-            metadata=parsed.metadata, request_hash=request_hash,
-            previous_response_id=parsed.previous_response_id, idempotency_key=idempotency_key)
+            await self.sdk.as_owner(principal.id).create_conversation(
+                conversation_id, identity=principal.identity)
+            created_conversation_here = True
+
+        async def abandon(reason: ResponsesError) -> ResponsesError:
+            # A request that produced no response must also remove the conversation it
+            # created (a fresh one, or a branch). Otherwise it appears in a list and
+            # blocks deletion of its parent.
+            if created_conversation_here:
+                await self.sdk.store.delete_conversation_if_empty(
+                    conversation_id, principal.id)
+            return reason
+
+        try:
+            created = await repo.create(
+                principal_id=principal.id, conversation_id=conversation_id,
+                model=parsed.model, input_text=parsed.input_text,
+                background=parsed.background, metadata=parsed.metadata,
+                request_hash=request_hash,
+                previous_response_id=parsed.previous_response_id,
+                idempotency_key=idempotency_key,
+                new_conversation=created_conversation_here)
+        except ValueError as exc:
+            raise await abandon(ResponsesError(
+                400, "not_branchable", str(exc), param="previous_response_id")) from exc
+        except PendingRun as exc:
+            raise await abandon(
+                ResponsesError(409, "conversation_busy", str(exc))) from exc
         outcome = created["outcome"]
+        if outcome in {"replayed", "idempotency_mismatch", "unknown_previous",
+                       "previous_not_completed", "not_branchable", "sequence_conflict"}:
+            if created_conversation_here:
+                await self.sdk.store.delete_conversation_if_empty(
+                    conversation_id, principal.id)
         if outcome == "replayed":
             return await self._present(await self._refresh(created["row"]))
         if outcome == "idempotency_mismatch":
@@ -465,29 +500,45 @@ class ResponsesService:
                 409, "previous_response_not_completed",
                 "The previous response has not completed; wait for it before continuing.",
                 param="previous_response_id")
+        if outcome == "not_branchable":
+            raise ResponsesError(
+                400, "not_branchable",
+                "The previous response cannot be branched.", param="previous_response_id")
+        if outcome == "sequence_conflict":
+            raise ResponsesError(
+                409, "conversation_busy",
+                "Another response was appended to the conversation; retry.")
         if outcome != "created":
             raise ResponsesError(400, "invalid_request", "The request could not be created")
         row = created["row"]
         conversation_id = row["conversation_id"]
+        response_created_conversation = bool(created.get("created_conversation"))
+
+        async def discard_response() -> None:
+            await repo.discard(row["id"])
+            if response_created_conversation:
+                await self.sdk.store.delete_conversation_if_empty(
+                    conversation_id, principal.id)
+
         try:
             run = await self.sdk.as_owner(principal.id).enqueue(
                 conversation_id, parsed.input_text, request_id=row["id"],
                 correlation_id=row["id"], attachments=parsed.attachments)
-        except PendingRun:
+        except (PendingRun, ConversationBusy):
             # Nothing ran: release the response's place in the lineage so a retry works.
-            await repo.discard(row["id"])
+            await discard_response()
             raise ResponsesError(
                 409, "conversation_busy",
                 "The conversation has an unfinished run; retry after it completes.") from None
         except (ValueError, ConfigurationError) as exc:
-            await repo.discard(row["id"])
+            await discard_response()
             raise ResponsesError(400, "invalid_attachment", str(exc),
                                  param="input") from None
         except (AttachmentUnavailable, OSError):
             # Attachment storage is unavailable or corrupt. Nothing ran, so release the
             # response's place in the lineage and report the storage failure cleanly
             # instead of leaking a traceback to the caller.
-            await repo.discard(row["id"])
+            await discard_response()
             raise ResponsesError(
                 503, "attachment_storage_unavailable",
                 "Attachment storage is unavailable; retry later.", param="input") from None
@@ -550,13 +601,20 @@ class ResponsesService:
                 "last_id": data[-1]["id"] if data else None,
                 "has_more": has_more}
 
-    async def file_content(self, principal: Principal, file_id: str) -> tuple[bytes, JSON]:
+    async def file_content(self, principal: Principal, file_id: str):
+        """The file row and a bounded async stream of its bytes.
+
+        Integrity is established at upload (a hash while spooling, plus the store's
+        checksum); a streamed download is not re-hashed, because the response body
+        cannot be recalled after bytes have been sent. The declared
+        ``Content-Length`` is the stored size, so a truncated object is detectable by
+        the client.
+        """
         try:
             row = await self.sdk._get_file(principal.id, file_id)
         except ValueError:
             raise ResponsesError(404, "file_not_found", "The file was not found.") from None
-        data = await self.sdk._read_file(principal.id, file_id)
-        return data, row
+        return row, self.sdk.attachment_store.iter_bytes(row["key"])
 
     # -- conversations ---------------------------------------------------------- #
     def _validate_metadata(self, value: Any) -> JSON:
@@ -635,15 +693,15 @@ class ResponsesService:
                                  after: str | None = None) -> JSON:
         try:
             rows = await self.sdk.store.list_conversations(
-                principal.id, max(1, min(limit, 100)), after)
-        except Exception as exc:
-            if type(exc).__name__ == "UnknownConversation":
-                raise ResponsesError(400, "invalid_cursor", "Invalid cursor") from None
-            raise
+                principal.id, max(1, min(limit, 100)) + 1, after)
+        except UnknownConversation:
+            raise ResponsesError(400, "invalid_cursor", "Invalid cursor") from None
+        has_more = len(rows) > limit
+        rows = rows[:limit]
         return {"object": "list", "data": [self.conversation_object(row) for row in rows],
                 "first_id": rows[0]["id"] if rows else None,
                 "last_id": rows[-1]["id"] if rows else None,
-                "has_more": len(rows) >= limit}
+                "has_more": has_more}
 
     @staticmethod
     def _item_id(conversation_id: str, message_id: int, ordinal: int) -> str:
@@ -1009,14 +1067,31 @@ class _Request:
     body: bytes = b""
 
 
+def content_disposition(filename: str | None, fallback: str) -> bytes:
+    """RFC 6266 ``attachment`` header with a UTF-8 name and an ASCII fallback."""
+    from .attachments import clean_name
+
+    name = clean_name(filename) or fallback
+    ascii_name = name.encode("ascii", "replace").decode("ascii")
+    ascii_name = ascii_name.replace("\\", "\\\\").replace('"', '\\"')
+    encoded = quote(name, safe="")
+    value = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{encoded}"
+    return value.encode("latin-1", "replace")
+
+
 async def parse_multipart_file(receive: Receive, content_type: str, max_bytes: int
                                ) -> tuple[str, str | None, str, str, int, str]:
     """Stream a ``multipart/form-data`` upload to a temporary file.
 
-    The whole body is never buffered. The size limit is enforced while reading, and a
-    crossed limit is reported as soon as it happens. Returns
+    The whole body is never buffered. Exactly one ``file`` part is accepted; a second
+    is refused. Non-file fields, header lines and the total body are bounded. The size
+    limit is enforced while reading and a crossed limit is reported as soon as it
+    happens. Cleanup runs in ``finally``, including on cancellation, so no temporary
+    file is left behind. Returns
     ``(temporary_path, filename, media_type, sha256, byte_size, purpose)``.
     """
+    from urllib.parse import unquote
+
     from python_multipart.multipart import MultipartParser, parse_options_header
 
     _, options = parse_options_header(content_type.encode("latin-1"))
@@ -1024,11 +1099,15 @@ async def parse_multipart_file(receive: Receive, content_type: str, max_bytes: i
     if not boundary:
         raise ResponsesError(400, "invalid_content_type",
                              "multipart/form-data with a boundary is required")
+    header_cap = 8 * 1024
+    field_cap = 256
+    total_cap = max_bytes + 64 * 1024
     state: dict[str, Any] = {
         "headers": {}, "field": bytearray(), "value": bytearray(),
         "name": None, "file": None, "temporary": None, "hasher": hashlib.sha256(),
-        "size": 0, "too_large": False, "filename": None, "media_type": None,
-        "purpose": bytearray(),
+        "size": 0, "filename": None, "media_type": None, "purpose": bytearray(),
+        "file_started": False, "multiple_files": False, "too_large": False,
+        "header_too_large": False, "field_too_large": False, "keep": False,
     }
 
     def part_begin() -> None:
@@ -1037,35 +1116,56 @@ async def parse_multipart_file(receive: Receive, content_type: str, max_bytes: i
 
     def header_field(data: bytes, start: int, end: int) -> None:
         state["field"] += data[start:end]
+        if len(state["field"]) > header_cap:
+            state["header_too_large"] = True
 
     def header_value(data: bytes, start: int, end: int) -> None:
         state["value"] += data[start:end]
+        if len(state["value"]) > header_cap:
+            state["header_too_large"] = True
 
     def header_end() -> None:
         name = bytes(state["field"]).decode("latin-1").lower()
         state["headers"][name] = bytes(state["value"]).decode("latin-1")
         state["field"], state["value"] = bytearray(), bytearray()
 
+    def decode_filename(raw: bytes) -> str:
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("latin-1")
+
     def headers_finished() -> None:
-        _, options = parse_options_header(
-            state["headers"].get("content-disposition", "").encode("latin-1"))
+        disposition = state["headers"].get("content-disposition", "")
+        _, options = parse_options_header(disposition.encode("latin-1"))
         name = options.get(b"name")
         state["name"] = name.decode("latin-1") if name else None
-        if state["name"] == "file":
-            filename = options.get(b"filename")
-            state["filename"] = (filename.decode("latin-1")
-                                 if filename else None)
-            state["media_type"] = state["headers"].get(
-                "content-type", "application/octet-stream").split(";", 1)[0].strip()
-            fd, temporary = tempfile.mkstemp()
-            state["temporary"] = temporary
-            state["file"] = os.fdopen(fd, "wb")
-            state["size"] = 0
-            state["hasher"] = hashlib.sha256()
+        if state["name"] != "file":
+            return
+        if state["file_started"]:
+            state["multiple_files"] = True
+            return
+        state["file_started"] = True
+        raw_filename = options.get(b"filename")
+        state["filename"] = decode_filename(raw_filename) if raw_filename else None
+        # RFC 5987: ``filename*=UTF-8''<percent-encoded>`` is authoritative.
+        extended = re.search(r"filename\*\s*=\s*[Uu][Tt][Ff]-8''([^;]+)", disposition)
+        if extended:
+            try:
+                state["filename"] = unquote(extended.group(1), encoding="utf-8")
+            except (UnicodeDecodeError, ValueError):
+                pass
+        state["media_type"] = state["headers"].get(
+            "content-type", "application/octet-stream").split(";", 1)[0].strip()
+        fd, temporary = tempfile.mkstemp()
+        state["temporary"] = temporary
+        state["file"] = os.fdopen(fd, "wb")
+        state["size"] = 0
+        state["hasher"] = hashlib.sha256()
 
     def part_data(data: bytes, start: int, end: int) -> None:
         if state["name"] == "file":
-            if state["too_large"]:
+            if state["too_large"] or state["multiple_files"] or state["file"] is None:
                 return
             chunk = data[start:end]
             state["size"] += len(chunk)
@@ -1076,6 +1176,8 @@ async def parse_multipart_file(receive: Receive, content_type: str, max_bytes: i
             state["file"].write(chunk)
         elif state["name"] == "purpose":
             state["purpose"] += data[start:end]
+            if len(state["purpose"]) > field_cap:
+                state["field_too_large"] = True
 
     def part_end() -> None:
         if state["name"] == "file" and state["file"] is not None:
@@ -1091,6 +1193,8 @@ async def parse_multipart_file(receive: Receive, content_type: str, max_bytes: i
     })
 
     def cleanup() -> None:
+        if state["keep"]:
+            return
         if state["file"] is not None:
             state["file"].close()
             state["file"] = None
@@ -1101,31 +1205,47 @@ async def parse_multipart_file(receive: Receive, content_type: str, max_bytes: i
                 pass
             state["temporary"] = None
 
+    total = 0
     try:
         while True:
             message = await receive()
             if message["type"] == "http.disconnect":
-                cleanup()
                 raise ResponsesError(400, "client_disconnected", "The client disconnected")
-            parser.write(message.get("body", b""))
+            chunk = message.get("body", b"")
+            total += len(chunk)
+            if total > total_cap:
+                raise ResponsesError(413, "request_too_large",
+                                     "The multipart body is too large")
+            # Writes and hashing happen off the event loop. Callbacks inspect shared
+            # state, but nothing else touches it while this thread runs.
+            await asyncio.to_thread(parser.write, chunk)
+            if state["multiple_files"]:
+                raise ResponsesError(400, "multiple_files",
+                                     "Exactly one 'file' part is accepted", param="file")
             if state["too_large"]:
-                cleanup()
                 raise ResponsesError(
                     413, "file_too_large",
                     f"The file exceeds the {max_bytes}-byte per-file limit", param="file")
+            if state["header_too_large"]:
+                raise ResponsesError(400, "invalid_multipart", "A multipart header is too large")
+            if state["field_too_large"]:
+                raise ResponsesError(400, "invalid_field", "A multipart field is too large")
             if not message.get("more_body"):
                 break
-        parser.finalize()
+        await asyncio.to_thread(parser.finalize)
+        state["keep"] = True
     except ResponsesError:
         raise
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
-        cleanup()
         raise ResponsesError(400, "invalid_multipart",
                              "The multipart body could not be parsed") from exc
-    if state["temporary"] is None:
+    finally:
         cleanup()
+    if state["temporary"] is None:
         raise ResponsesError(400, "missing_file", "A 'file' part is required")
-    purpose = bytes(state["purpose"]).decode("latin-1").strip() or "user_data"
+    purpose = bytes(state["purpose"]).decode("utf-8", "replace").strip() or "user_data"
     return (state["temporary"], state["filename"], state["media_type"],
             state["hasher"].hexdigest(), int(state["size"]), purpose)
 
@@ -1135,8 +1255,16 @@ def create_responses_app(service: ResponsesService, authenticator: Authenticator
     """Build the ASGI application. Authentication is mandatory: there is no open mode."""
     config = service.config
 
-    async def respond(send: Send, status: int, payload: JSON | bytes,
+    async def respond(send: Send, status: int, payload: Any,
                       headers: list[tuple[bytes, bytes]] | None = None) -> None:
+        if hasattr(payload, "__aiter__"):
+            await send({"type": "http.response.start", "status": status,
+                        "headers": [(b"cache-control", b"no-store"), *(headers or [])]})
+            async for chunk in payload:
+                await send({"type": "http.response.body", "body": bytes(chunk),
+                            "more_body": True})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return
         if isinstance(payload, (bytes, bytearray)):
             body = bytes(payload)
             base = [(b"content-length", str(len(body)).encode()),
@@ -1351,16 +1479,15 @@ def create_responses_app(service: ResponsesService, authenticator: Authenticator
                 return 405, ResponsesError(405, "method_not_allowed",
                                            "Use GET for this endpoint").body(), [
                     (b"allow", b"GET")]
-            data, row = await service.file_content(principal, parts[3])
-            from .attachments import clean_name
-            name = clean_name(row.get("filename")) or row["id"]
+            row, stream = await service.file_content(principal, parts[3])
             headers = [
                 (b"content-type", b"application/octet-stream"),
+                (b"content-length", str(int(row["byte_size"])).encode()),
                 (b"x-content-type-options", b"nosniff"),
-                (b"content-disposition",
-                 f'attachment; filename="{name}"'.encode("latin-1", "replace")),
+                (b"content-disposition", content_disposition(row.get("filename"),
+                                                             row["id"])),
             ]
-            return 200, data, headers
+            return 200, stream, headers
         raise ResponsesError(404, "not_found", "Unknown endpoint")
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:

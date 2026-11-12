@@ -792,6 +792,10 @@ and exclude unfinished runs; an invalid boundary reports the nearest valid one. 
 references the parent's newest summary at or before the branch point, copies only small
 context checkpoints, and starts its own `archived_until` at the branch point. Creation
 takes no parent run lease: a parent with a run in progress is still branchable from an
-earlier completed point. Depth is bounded by `AgentConfig.max_branch_depth` (default
-256). The owner scope requires ownership of the source and retains that owner. Trusted
-`SystemScope.fork_conversation(..., owner_id=...)` explicitly permits another owner.
+earlier completed point. Validation is bounded: it walks hot rows back to the start of
+the open tool round and never loads cold segments, so branching a long archived
+conversation does not read its history. The parent row is locked, and a branch cannot be
+attached to a conversation that is being deleted. Depth is bounded by
+`AgentConfig.max_branch_depth` (default 256). A branch always belongs to its parent's
+owner; `SystemScope.fork_conversation` accepts no owner override. Creating a branch from
+an inherited message attaches it to the ancestor that owns that message.

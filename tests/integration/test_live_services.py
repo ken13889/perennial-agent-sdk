@@ -217,12 +217,14 @@ async def test_delete_and_fork_real_qdrant_points(live):
         await memory.archive(other, await sdk.store.read_messages(other), 'test')
         assert await index.point_ids(source)
         await scope.fork_conversation(source, fork)
-        assert await index.point_ids(fork)
+        # A branch stores no history, so it owns no index points of its own; its
+        # inherited history is searched through the lineage.
+        assert not await index.point_ids(fork)
+        assert [m.content for m in await sdk.store.read_messages(fork)]
+        await scope.delete_conversation(fork)
         await scope.delete_conversation(source)
         assert not await index.point_ids(source)
-        assert await index.point_ids(fork) and await index.point_ids(other)
-        await scope.delete_conversation(fork)
-        assert not await index.point_ids(fork) and await index.point_ids(other)
+        assert await index.point_ids(other)
 
 async def test_operator_query_and_cli_on_postgres(live, monkeypatch):
     import continuum_agent.manage as manage
