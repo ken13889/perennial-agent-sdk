@@ -597,6 +597,18 @@ class Store:
     async def read_messages(self, conversation_id: str, start_id: int = 1, end_id: int | None = None) -> list[Message]:
         return [Message(**row) for row in await self._history_rows(conversation_id, "messages", max(1, start_id), end_id)]
 
+    async def attachment_key_referenced(self, key: str) -> bool:
+        """Whether any conversation still references this blob key.
+
+        Used to decide whether a prepared-but-unused blob may be deleted. The check is
+        deliberately global: a forked conversation points at the same key, so only a
+        key no row references anywhere is safe to remove.
+        """
+        def operation(conn: Connection) -> bool:
+            return bool(conn.scalar(select(func.count()).select_from(s.attachments).where(
+                s.attachments.c.key == key)))
+        return await self.call(operation, write=False)
+
     async def attachments_for(self, conversation_id: str,
                               identifiers: list[str]) -> list[JSON]:
         """Attachment rows for one conversation, in the requested order.

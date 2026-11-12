@@ -62,7 +62,10 @@ observer throttling, busy/unavailable deferral, 429 feedback/requeueing, and lea
 settlement on success, error and cancellation. Owner fairness is covered offline by
 `tests/test_admission_fair.py` (a new owner is admitted second, the switch restores
 FIFO, tenants are stable per owner, embedding requests carry none) and against real
-Redis by `tests/integration/test_admission_fair_redis.py`. The optional adapter has a
+Redis by `tests/integration/test_admission_fair_redis.py`. In the limiter repository,
+`tests/test_fair_queue.py` additionally proves refused jobs do not advance an owner's
+tag and a limits reset discards stale tags; those tests enqueue deterministically and
+were run ten times consecutively. The optional adapter has a
 real-Redis integration test for callbacks, token feedback, shared backoff and
 cumulative counts.
 
@@ -75,7 +78,19 @@ unknown callback rejection.
 Attachment tests (`tests/test_attachments.py`) cover validation, blob deduplication,
 rendering with and without vision, placeholders, token accounting that never sees
 base64, history placeholders, missing-blob pause, conversation isolation, fork/delete
-reference counting, and Responses data-URL parsing with URL/file_id refusal.
+reference counting, cache metadata isolation between owners, orphaned-blob cleanup
+when a start is refused, the Responses body-limit warning and 503 mapping, and
+Responses data-URL parsing with URL/file_id refusal. The parallel-round suite also
+proves a handler-raised `CancelledError` is that call's outcome and does not cancel
+its siblings.
+
+`scripts/live_model_check.py` exercises the real configured endpoint. On 2026-11-12 it
+completed text, image (`image_url` data URL), PDF (`file` part), placeholder and a
+two-call parallel tool round (both calls overlapped in one response) against an
+OpenAI-compatible `chat/completions` endpoint, with no base64 in any hook snapshot.
+That endpoint rejects function tools unless `extra_body={"reasoning_effort": "none"}`
+is set; the script configures that. Results depend on the provider, so this is evidence
+for that endpoint, not a guarantee for others.
 
 Failover tests cover connection refusal, exclusion of ambiguous/protocol/overflow
 failures, circuit opening and recovery, all-down deferral, summary failover,

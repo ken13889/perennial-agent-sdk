@@ -37,7 +37,6 @@ one while disabled raises `ConfigurationError`.
 | `image_tokens` | 1 600 | token estimate per image sent |
 | `document_tokens_max` | 50 000 | cap for a PDF's byte-based estimate |
 | `cache_max_bytes` | 64 MiB | loaded-blob cache |
-| `summary_max_images` | 8 | newest images kept as images in a summary request |
 
 Environment: `ATTACHMENTS_ENABLED`, `ATTACHMENTS_DIRECTORY`, `ATTACHMENTS_MAX_*`.
 
@@ -81,8 +80,13 @@ Failover re-renders per endpoint, so a fallback without vision degrades to place
 instead of failing the run. A message without attachments is sent exactly as before,
 with string content.
 
-PDF `file` parts follow the OpenAI-compatible shape. It is off by default per endpoint;
-verify it against your provider before enabling `"document"`.
+PDF `file` parts follow the OpenAI-compatible shape. They were verified on
+2026-11-12 against an OpenAI-compatible `chat/completions` endpoint: the provider
+accepted the part and billed its content as prompt tokens. Content extraction is the
+provider's job, so a structurally unusual PDF can still come back with "could not read
+the file". It remains off by default per endpoint; enable `"document"` only after a
+successful test with a real document from your provider. Image parts were verified the
+same day: the endpoint accepted the `image_url` data URL and described the image.
 
 ## Storage
 
@@ -150,3 +154,10 @@ A missing or corrupt blob raises `AttachmentUnavailable`; the run pauses with re
   resolves.
 - The Responses endpoint accepts only base64 `data:` URLs and refuses `http:`, `https:`,
   `file:` and `file_id` references with a 400 that says the server does not fetch URLs.
+  Its `ResponsesConfig.max_body_bytes` (default 1 000 000) applies before attachment
+  limits, and base64 is about 4/3 the file size, so raise it above
+  `AttachmentConfig.max_bytes_per_file * 4 / 3` when accepting large images. The service
+  logs `responses_body_limit_too_small` when the two are inconsistent.
+- A blob-store failure during an inbound Responses request discards the response row
+  and returns 503 `attachment_storage_unavailable`; it does not leave a half-created
+  response behind.

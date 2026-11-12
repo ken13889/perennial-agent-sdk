@@ -220,16 +220,20 @@ async def test_capacity_waits_calls_inside_the_round_when_jobs_are_running(confi
 
 
 async def test_two_conversations_run_full_rounds_without_a_global_cap(config):
+    release = asyncio.Event()
+    all_started = asyncio.Event()
     active = 0
     peak = 0
-    executed = 0
+    started = 0
 
     async def handler(arguments, _controller):
-        nonlocal active, peak, executed
+        nonlocal active, peak, started
         active += 1
         peak = max(peak, active)
-        executed += 1
-        await asyncio.sleep(0.5)
+        started += 1
+        if started == 32:
+            all_started.set()
+        await release.wait()
         active -= 1
         return f"done {arguments['label']}"
 
@@ -245,12 +249,17 @@ async def test_two_conversations_run_full_rounds_without_a_global_cap(config):
     cfg = async_config(config, heartbeat_seconds=2)
     async with sdk_for(cfg, RoundModel(), tools=[spec]) as sdk:
         owner = sdk.as_owner("test-owner")
-        results = await asyncio.gather(owner.run("a", "A"), owner.run("b", "B"))
+        tasks = [asyncio.create_task(owner.run("a", "A")),
+                 asyncio.create_task(owner.run("b", "B"))]
+        # A database-wide cap of 16 would refuse the seventeenth call and this barrier
+        # would never open. Waiting for all 32 proves the cap is gone, independent of
+        # how fast the database is.
+        assert await until(lambda: asyncio.sleep(0, result=all_started.is_set()), timeout=60)
+        release.set()
+        results = await asyncio.gather(*tasks)
         assert all(result.status == "completed" for result in results)
-        assert executed == 32
-        # More than one conversation's worth of calls ran at once: there is no
-        # database-wide cap.
-        assert peak > 16
+        assert started == 32
+        assert peak == 32
         for conversation in ("a", "b"):
             assert "Capacity" not in "\n".join(
                 replies(await sdk.store.read_messages(conversation)))
@@ -406,9 +415,12 @@ async def test_cancelling_the_run_cancels_in_flight_handlers(config):
 
 async def test_a_crash_between_journal_and_result_is_not_redispatched(config):
     release = asyncio.Event()
+    entered: list[str] = []
 
     async def handler(arguments, _controller):
-        release.set()
+        entered.append(arguments["label"])
+        if len(entered) == 2:
+            release.set()
         await asyncio.sleep(30)
         return "done"
 
@@ -479,6 +491,30 @@ async def test_history_tools_run_concurrently(config):
         assert await until(lambda: asyncio.sleep(0, result=both.is_set()))
         entered.set()
         assert (await task).status == "completed"
+
+
+async def test_a_handler_raising_cancelled_error_does_not_cancel_siblings(config):
+    async def fake_search(*_args, **_kwargs):
+        raise asyncio.CancelledError()
+
+    async def fake_read(*_args, **_kwargs):
+        return {"messages": [1, 2, 3]}
+
+    model = ScriptedModel([
+        Completion("", "", [
+            call("search_history", {"query": "x"}, "h1"),
+            call("read_history", {"start_id": 1}, "h2")], "tool_calls"),
+        Completion("finished")])
+    async with sdk_for(async_config(config), model) as sdk:
+        sdk.memory.search = fake_search
+        sdk.memory.read = fake_read
+        result = await sdk.as_owner("test-owner").run("c", "go")
+        assert result.status == "completed"
+        committed = replies(await sdk.store.read_messages("c"))
+        # The cancelled call keeps its ordered slot with an honest reply, and its
+        # sibling still commits its result.
+        assert "cancelled before it completed" in committed[0]
+        assert "messages" in committed[1]
 
 
 def test_unknown_parallel_safe_callback_is_rejected(config):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
+from dataclasses import replace
 from importlib.resources import files
 from typing import Any
 
@@ -181,10 +182,8 @@ def summary_source(message: Message, *, max_chars: int) -> str:
         # A summarizer must know a file existed without receiving its bytes. The
         # placeholder names the metadata only; the permanent blob is not copied into
         # the summary request.
-        message = message.__class__(**{
-            **{field: getattr(message, field) for field in message.__dataclass_fields__},
-            "content": message.content + "\n" + "\n".join(
-                f"[attachment {identifier}]" for identifier in message.attachments)})
+        message = replace(message, content=message.content + "\n" + "\n".join(
+            f"[attachment {identifier}]" for identifier in message.attachments))
     if message.raw.get("context_hidden"):
         digest = message.raw.get("digest")
         if not isinstance(digest, str) or not digest:

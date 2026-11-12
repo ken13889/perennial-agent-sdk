@@ -42,6 +42,7 @@ input and an ID; the server restored the history, context policy and memory itse
 | --- | --- |
 | `model` | **Supported.** Must be in `ResponsesConfig.models` (and the principal's list). Selects nothing: the SDK's configured model serves the request. Unknown/unauthorized → 404 `model_not_found`. |
 | `input` (string) | **Supported.** |
+| Request body size | `ResponsesConfig.max_body_bytes` (default 1 000 000) is applied before attachment validation. A base64 data URL is about 4/3 the file size, so the default rejects a file larger than roughly 750 KB. Raise `max_body_bytes` when you enable larger attachments; `ResponsesService` logs `responses_body_limit_too_small` at construction when the limit cannot carry one maximum-size file. |
 | `input` (item list) | **Supported for user content:** `{"role":"user","content": str \| [{"type":"input_text","text":...}]}`. When attachments are enabled, `input_image` (`image_url` must be a base64 `data:` URL) and `input_file` (`file_data` must be a base64 `data:` URL) are accepted. Remote URLs → 400 `url_not_allowed`; `file_id` → 400 `unsupported_file_reference`; invalid base64 → 400 `invalid_base64`. System / developer / assistant roles → 400 `unsupported_role`; other parts → 400 `unsupported_content_type`. |
 | `previous_response_id` | **Supported**, linear only. See lineage below. |
 | `background` | **Supported.** Returns `queued`; the run continues without the connection. |

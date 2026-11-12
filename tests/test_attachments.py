@@ -13,6 +13,7 @@ from continuum_agent import (
     AttachmentConfig,
     Completion,
     ConfigurationError,
+    ProtocolError,
 )
 from continuum_agent.attachments import counting_view, token_estimate
 from continuum_agent.responses import ResponsesConfig, ResponsesError, ResponsesService
@@ -214,6 +215,73 @@ async def test_fork_reuses_the_blob_and_deletion_is_reference_counted(config, tm
         await owner.delete_conversation("fork")
         assert not [path for path in (tmp_path / "attachments").rglob("*")
                     if path.is_file()]
+
+
+async def test_cache_never_serves_another_owners_file_name(config, tmp_path):
+    model = ScriptedModel([Completion("done"), Completion("done")])
+    cfg = attached_config(config, tmp_path, modalities=("text",))
+    async with sdk_for(cfg, model) as sdk:
+        await sdk.as_owner("alice").run(
+            "a", "look", attachments=[Attachment(PNG, "image/png", "a-secret.png")])
+        await sdk.as_owner("bob").run(
+            "b", "look", attachments=[Attachment(PNG, "image/png", "b.png")])
+    bob_prompt = json.dumps(model.calls[-1]["messages"])
+    assert "b.png" in bob_prompt
+    assert "a-secret.png" not in bob_prompt
+
+
+async def test_a_refused_start_leaves_no_unreferenced_blob(config, tmp_path):
+    model = ScriptedModel([Completion("done"), Completion("done")])
+    cfg = attached_config(config, tmp_path)
+    other = PNG + b"different"
+    async with sdk_for(cfg, model) as sdk:
+        owner = sdk.as_owner("owner")
+        await owner.run("c", "first", request_id="rid",
+                        attachments=[Attachment(PNG, "image/png", "a.png")])
+
+        def blobs():
+            return [path for path in (tmp_path / "attachments").rglob("*")
+                    if path.is_file()]
+
+        assert len(blobs()) == 1
+        # The request ID is reused with different text; preparation writes a new blob,
+        # then the start is refused. The fresh blob must be removed.
+        with pytest.raises(ProtocolError):
+            await owner.run("c", "second", request_id="rid",
+                            attachments=[Attachment(other, "image/png", "b.png")])
+        assert len(blobs()) == 1
+        # Identical bytes are already referenced by the first run; a failed start must
+        # not delete the blob another row still points at.
+        with pytest.raises(ProtocolError):
+            await owner.run("c", "third", request_id="rid",
+                            attachments=[Attachment(PNG, "image/png", "a.png")])
+        assert len(blobs()) == 1
+
+
+async def test_responses_body_limit_warning_and_storage_failure(config, tmp_path, caplog):
+    import logging
+
+    model = ScriptedModel([Completion("done")])
+    cfg = attached_config(config, tmp_path)
+    async with sdk_for(cfg, model) as sdk:
+        with caplog.at_level(logging.WARNING, logger="continuum_agent"):
+            service = ResponsesService(sdk, ResponsesConfig(max_body_bytes=1_024))
+        assert "responses_body_limit_too_small" in caplog.text
+
+        def broken(*_args, **_kwargs):
+            raise OSError("disk full")
+        sdk.attachment_store.blobs.put = broken
+        encoded = base64.b64encode(PNG).decode()
+        body = {"model": "continuum-local", "input": [{
+            "role": "user", "content": [
+                {"type": "input_text", "text": "see"},
+                {"type": "input_image", "image_url": f"data:image/png;base64,{encoded}"}]}]}
+        from continuum_agent.responses import Principal
+        with pytest.raises(ResponsesError) as error:
+            await service.create(Principal("alice"), body)
+        assert error.value.status == 503
+        assert error.value.code == "attachment_storage_unavailable"
+        assert await sdk.store.responses.unfinished() == []
 
 
 def test_responses_parse_accepts_data_urls_and_refuses_remote_urls():

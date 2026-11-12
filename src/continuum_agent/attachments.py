@@ -12,9 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import hashlib
-import math
 import re
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -73,8 +71,8 @@ def _clean_name(name: str | None) -> str | None:
     return cleaned[:200] or None
 
 
-def classify(media_type: str, data: bytes, config: AttachmentConfig) -> tuple[str, bytes]:
-    """Confirm the declared type from content, returning the kind and decoded text."""
+def classify(media_type: str, data: bytes, config: AttachmentConfig) -> str:
+    """Confirm the declared type from content and return the kind."""
     lowered = media_type.split(";", 1)[0].strip().lower()
     if lowered in _IMAGE_SIGNATURES:
         if lowered == "image/webp":
@@ -82,11 +80,11 @@ def classify(media_type: str, data: bytes, config: AttachmentConfig) -> tuple[st
                 raise ValueError(f"Attachment content does not match media type {media_type}")
         elif not any(data.startswith(signature) for signature in _IMAGE_SIGNATURES[lowered]):
             raise ValueError(f"Attachment content does not match media type {media_type}")
-        return "image", b""
+        return "image"
     if lowered == "application/pdf":
         if not data.startswith(b"%PDF-"):
             raise ValueError("Attachment content is not a PDF")
-        return "document", b""
+        return "document"
     if lowered.startswith("text/") or lowered in _TEXT_TYPES:
         try:
             text = data.decode("utf-8")
@@ -95,7 +93,7 @@ def classify(media_type: str, data: bytes, config: AttachmentConfig) -> tuple[st
         if len(text) > config.max_text_chars:
             raise ValueError(
                 f"Text attachment is longer than {config.max_text_chars} characters")
-        return "text", text.encode("utf-8")
+        return "text"
     raise ValueError(f"Unsupported attachment media type: {media_type}")
 
 
@@ -120,7 +118,7 @@ def validate(attachments: list[Attachment], config: AttachmentConfig) -> list[tu
             raise ValueError(
                 f"Attachment exceeds the {config.max_bytes_per_file}-byte per-file limit")
         total += len(attachment.data)
-        kind, _ = classify(attachment.media_type, attachment.data, config)
+        kind = classify(attachment.media_type, attachment.data, config)
         prepared.append((kind, attachment.media_type, _clean_name(attachment.name),
                          attachment.data, hashlib.sha256(attachment.data).hexdigest()))
     if total > config.max_bytes_per_message:
@@ -142,7 +140,10 @@ class AttachmentStore:
     def __init__(self, blobs: BlobStore, config: AttachmentConfig) -> None:
         self.blobs = blobs
         self.config = config
-        self._cache: OrderedDict[str, LoadedAttachment] = OrderedDict()
+        # Verified bytes only, keyed by blob key. Metadata (name, media type, kind) is
+        # never cached: two owners may store identical bytes under different names, and
+        # serving one owner's name to another would leak display metadata.
+        self._cache: OrderedDict[str, bytes] = OrderedDict()
         self._cache_bytes = 0
 
     async def prepare(self, conversation_id: str, archive_namespace: str,
@@ -170,47 +171,40 @@ class AttachmentStore:
         loaded: dict[str, LoadedAttachment] = {}
         for row in rows:
             identifier = row["id"]
-            cached = self._cache.get(identifier)
-            if cached is not None:
-                self._cache.move_to_end(identifier)
-                loaded[identifier] = cached
-                continue
             key = row.get("key") or blob_key(
                 conversation_id, archive_namespace, row["sha256"])
-            try:
-                data = await asyncio.to_thread(self.blobs.get, key)
-            except Exception as exc:
-                raise AttachmentUnavailable(
-                    f"Attachment {identifier} is unavailable") from exc
-            if hashlib.sha256(data).hexdigest() != row["sha256"]:
-                raise AttachmentUnavailable(
-                    f"Attachment {identifier} failed its integrity check")
-            item = LoadedAttachment(identifier, row["kind"], row["media_type"],
-                                    row.get("name"), data)
-            self._put_cache(item)
-            loaded[identifier] = item
+            data = self._cache.get(key)
+            if data is not None:
+                self._cache.move_to_end(key)
+            else:
+                try:
+                    data = await asyncio.to_thread(self.blobs.get, key)
+                except Exception as exc:
+                    raise AttachmentUnavailable(
+                        f"Attachment {identifier} is unavailable") from exc
+                if hashlib.sha256(data).hexdigest() != row["sha256"]:
+                    raise AttachmentUnavailable(
+                        f"Attachment {identifier} failed its integrity check")
+                self._put_cache(key, data)
+            # Built from this caller's own row on every load, never from cache metadata.
+            loaded[identifier] = LoadedAttachment(
+                identifier, row["kind"], row["media_type"], row.get("name"), data)
         return loaded
 
-    def _put_cache(self, item: LoadedAttachment) -> None:
-        size = len(item.data)
+    def _put_cache(self, key: str, data: bytes) -> None:
+        size = len(data)
         if size > self.config.cache_max_bytes:
             return
         while self._cache and self._cache_bytes + size > self.config.cache_max_bytes:
             _, evicted = self._cache.popitem(last=False)
-            self._cache_bytes -= len(evicted.data)
-        self._cache[item.id] = item
+            self._cache_bytes -= len(evicted)
+        self._cache[key] = data
         self._cache_bytes += size
 
 
 def placeholder(item: LoadedAttachment) -> str:
     label = f' "{item.name}"' if item.name else ""
-    if item.kind == "image":
-        detail = f"{item.byte_size} bytes"
-    elif item.kind == "document":
-        detail = f"{item.byte_size} bytes"
-    else:
-        detail = f"{item.byte_size} bytes"
-    return (f"[attachment {item.id}: {item.media_type}{label}, {detail} — "
+    return (f"[attachment {item.id}: {item.media_type}{label}, {item.byte_size} bytes — "
             "not viewable by this model]")
 
 
@@ -298,10 +292,10 @@ def token_estimate(prompt: list[JSON], config: AttachmentConfig) -> int:
                 total += config.image_tokens
             elif part.get("type") == "file":
                 data_url = str((part.get("file") or {}).get("file_data") or "")
-                encoded = data_url.split(",", 1)[-1]
-                try:
-                    raw_bytes = len(base64.b64decode(encoded, validate=True))
-                except (binascii.Error, ValueError):
-                    raw_bytes = 0
-                total += min(math.ceil(raw_bytes / 4), config.document_tokens_max)
+                encoded = "".join(data_url.split(",", 1)[-1].split())
+                # Decode length from the base64 text rather than decoding the whole
+                # document: the estimate must not allocate a second copy of the bytes.
+                padding = len(encoded) - len(encoded.rstrip("="))
+                raw_bytes = max(0, (len(encoded) * 3) // 4 - padding)
+                total += min((raw_bytes + 3) // 4, config.document_tokens_max)
     return total

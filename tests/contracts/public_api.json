@@ -212,8 +212,7 @@
     "max_bytes_per_file": "<class 'int'>",
     "max_bytes_per_message": "<class 'int'>",
     "max_files_per_message": "<class 'int'>",
-    "max_text_chars": "<class 'int'>",
-    "summary_max_images": "<class 'int'>"
+    "max_text_chars": "<class 'int'>"
    },
    "kind": "class"
   },

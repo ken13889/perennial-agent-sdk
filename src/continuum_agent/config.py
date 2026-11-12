@@ -342,7 +342,6 @@ class AttachmentConfig(FrozenConfig):
     image_tokens: int = Field(default=1600, ge=1)
     document_tokens_max: int = Field(default=50_000, ge=1)
     cache_max_bytes: int = Field(default=64 * 1024 * 1024, ge=0)
-    summary_max_images: int = Field(default=8, ge=0)
 
 
 class SDKConfig(FrozenConfig):

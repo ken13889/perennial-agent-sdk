@@ -372,6 +372,13 @@ handed off; a foreground-only capability returns a normal validation error with 
 side effects. `TOOL_SCHEMAS` and `tool-schemas.json` are the single current surface;
 `sdk.tool_schemas` is the registry actually used for inference and token counting.
 
+**Endpoints that require an explicit reasoning setting.** The SDK always sends the
+function-tool registry, and some reasoning models reject function tools unless reasoning
+is disabled (for example `"Function tools with reasoning_effort are not supported"`). Set
+it through `EndpointConfig(extra_body={"reasoning_effort": "none"})` for such an
+endpoint; `extra_body` is merged into every request and cannot override SDK-controlled
+fields.
+
 **Capacity.** `async_tools.max_running_jobs_per_conversation` (default 16) bounds live
 executions for one conversation, and `agent.max_tool_calls_per_response` (default 16)
 bounds one model response. The per-conversation bound is validated to be at least the

@@ -35,6 +35,7 @@ from typing import Any, Literal
 from urllib.parse import parse_qs
 from uuid import uuid4
 
+from .attachments import AttachmentUnavailable
 from .errors import AgentError, ConfigurationError, ConversationBusy, PendingRun
 from .responses_store import TERMINAL_RESPONSE_STATES
 from .sdk import AgentSDK
@@ -171,6 +172,15 @@ class ResponsesService:
         self.config = config or ResponsesConfig()
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._closed = False
+        attachments = sdk.config.attachments
+        if attachments.enabled:
+            # The body limit must leave room for one base64-encoded maximum-size file,
+            # or the largest legal attachment is rejected before its own limits apply.
+            required = (attachments.max_bytes_per_file * 4 + 2) // 3 + 1024
+            if self.config.max_body_bytes < required:
+                logger.warning("responses_body_limit_too_small", extra={
+                    "operation": "responses", "max_body_bytes": self.config.max_body_bytes,
+                    "required_bytes": required})
 
     # -- lifecycle ----------------------------------------------------------- #
     async def start(self) -> None:
@@ -414,6 +424,14 @@ class ResponsesService:
             await repo.discard(row["id"])
             raise ResponsesError(400, "invalid_attachment", str(exc),
                                  param="input") from None
+        except (AttachmentUnavailable, OSError):
+            # Attachment storage is unavailable or corrupt. Nothing ran, so release the
+            # response's place in the lineage and report the storage failure cleanly
+            # instead of leaking a traceback to the caller.
+            await repo.discard(row["id"])
+            raise ResponsesError(
+                503, "attachment_storage_unavailable",
+                "Attachment storage is unavailable; retry later.", param="input") from None
         await repo.update(row["id"], run_id=run.run_id)
         task = self._launch(row["id"])
         if parsed.background:

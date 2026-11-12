@@ -24,6 +24,7 @@ from .admission import (
 from .archive import ArchiveReader, ArchiveRepository, BlobStore, FilesystemArchiveStore
 from .async_utils import bounded
 from .attachments import (
+    AttachmentStore,
     AttachmentUnavailable,
     LoadedAttachment,
     PreparedAttachment,
@@ -288,7 +289,6 @@ class AgentSDK:
             archive_store if archive_store is not None else FilesystemArchiveStore(config.archive.directory),
             config.archive.cache_max_bytes), config.archive, config.agent.lease_ttl)
         self.store.archive_reader = self.archive.reader
-        from .attachments import AttachmentStore
         self.attachment_store = AttachmentStore(
             attachment_store if attachment_store is not None
             else FilesystemArchiveStore(config.attachments.directory),
@@ -688,6 +688,25 @@ class AgentSDK:
         return await self.attachment_store.prepare(
             conversation_id, str(conversation["archive_namespace"]), list(attachments))
 
+    async def _discard_prepared_attachments(
+            self, prepared: list[PreparedAttachment] | None) -> None:
+        """Delete prepared blobs that no attachment row references.
+
+        Blobs are written before ``start_run`` exists. When that start fails (a request-ID
+        conflict, a pending run, a lost lease) or finds an existing run, nothing will ever
+        reference the freshly written keys, and conversation deletion cannot collect a key
+        with no row. A key another conversation already references (a fork, or an identical
+        file sent earlier) is kept.
+        """
+        for item in prepared or []:
+            try:
+                if await self.store.attachment_key_referenced(item.key):
+                    continue
+                await asyncio.to_thread(self.attachment_store.blobs.delete, item.key)
+            except Exception as exc:
+                logger.warning("attachment_blob_cleanup_failed",
+                               extra={"error_type": type(exc).__name__})
+
     async def _ensure_conversation(self, conversation_id: str, history_search: bool | None,
                                    identity: ExecutionIdentity | None, owner_id: str) -> None:
         enabled = self.config.memory.history_search if history_search is None else bool(history_search)
@@ -765,10 +784,14 @@ class AgentSDK:
                                              request_id or str(uuid4()),
                                              correlation_id=correlation_id,
                                              attachments=prepared)
-        except Exception as exc:
-            await self._observe_lifecycle("on_run_error", conversation_id,
-                                          correlation_id=correlation_id,
-                                          error_type=type(exc).__name__)
+        except BaseException as exc:
+            # A lease or start failure means no run (and so no attachment row) was ever
+            # committed; only then does this delete anything.
+            await self._discard_prepared_attachments(prepared)
+            if isinstance(exc, Exception):
+                await self._observe_lifecycle("on_run_error", conversation_id,
+                                              correlation_id=correlation_id,
+                                              error_type=type(exc).__name__)
             raise
         await self._observe_lifecycle("after_run", conversation_id, result=result)
         return result
@@ -802,10 +825,18 @@ class AgentSDK:
                 lease, conversation_id, user_message, rid, status="queued",
                 correlation_id=correlation_id, attachments=attachment_rows,
                 events=[EventSpec("agent.run.queued", {"reason": "enqueued"})])
+            if not run.get("_created", True):
+                # A replayed request references its original rows; a fresh blob written
+                # above has no row and must not be left behind.
+                await self._discard_prepared_attachments(prepared)
             await self.events_bus.publish(run["_events"])
             return await self._result(run)
-        return await run_leased(self.store, "run:" + conversation_id,
-                                self.config.agent.lease_ttl, operation)
+        try:
+            return await run_leased(self.store, "run:" + conversation_id,
+                                    self.config.agent.lease_ttl, operation)
+        except BaseException:
+            await self._discard_prepared_attachments(prepared)
+            raise
 
     async def _reconfigure_history_search(self, conversation_id: str, enabled: bool) -> JSON:
         """Turn history search on or off for an existing conversation.
@@ -905,6 +936,10 @@ class AgentSDK:
                                                  request_id or str(uuid4()),
                                                  correlation_id=correlation_id,
                                                  attachments=attachment_rows)
+                if not run.get("_created", True):
+                    # The request replay found its original run; the blob written just
+                    # above is referenced by nothing and would never be collected.
+                    await self._discard_prepared_attachments(attachments)
             else:
                 conversation = await self._conversation(conversation_id)
                 if not conversation["active_run_id"]:
@@ -2244,6 +2279,8 @@ class AgentSDK:
                                 conversation_id, call.name, call.arguments or {})
                             call.result = ToolResult(json_text(value))
                         except asyncio.CancelledError:
+                            # Classified by the outer handler: a handler-raised
+                            # CancelledError is the call's outcome, not run cancellation.
                             raise
                         except Exception as exc:
                             call.result = ToolResult(json_text({
@@ -2262,9 +2299,16 @@ class AgentSDK:
                                 cast(ToolContext, call.context))
                 except RecoveryRequired as exc:
                     call.error = exc
-                except asyncio.CancelledError:
-                    raise
-                except BaseException as exc:  # noqa: BLE001 - re-raised in commit order
+                except asyncio.CancelledError as exc:
+                    task = asyncio.current_task()
+                    if task is not None and task.cancelling():
+                        # The run's task was cancelled: this call must stop, and the
+                        # outer handler cancels and settles the whole batch.
+                        raise
+                    # The handler itself raised CancelledError. That is this call's
+                    # outcome; treating it as run cancellation would kill its siblings.
+                    call.error = exc
+                except Exception as exc:
                     call.error = exc
 
             tasks = [asyncio.create_task(dispatch_call(call)) for call in dispatchable]
@@ -2311,6 +2355,18 @@ class AgentSDK:
                         or "outcome_uncertain",
                         error_type=(job or {}).get("error_type") or "RecoveryRequired")
                     raise call.error
+                if isinstance(call.error, asyncio.CancelledError):
+                    # A handler that reported cancellation is this call's outcome. The
+                    # run continues, and its siblings are not cancelled.
+                    cancelled_result = ToolResult(
+                        "Execution was cancelled before it completed.", True)
+                    message = await self._finish(
+                        lease, call.tool, cancelled_result, call.name)
+                    await self._report_tool(
+                        call.request, call.tool, cancelled_result, message.id,
+                        time.monotonic() - call.started, "immediate",
+                        category="cancelled")
+                    continue
                 raise call.error
             result = call.result
             if isinstance(result, PendingToolRecord):
