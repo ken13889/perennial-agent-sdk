@@ -68,6 +68,12 @@ class EndpointConfig(FrozenConfig):
     # Content kinds this endpoint accepts. "text" is always present in practice; a
     # vision endpoint adds "image" and a PDF-capable endpoint adds "document".
     input_modalities: frozenset[str] = frozenset({"text"})
+    # Which provider API the adapter speaks. ``chat`` is ``/chat/completions``.
+    # ``responses`` is ``/responses``, which some reasoning models require for function
+    # tools and which accepts ``extra_body={"reasoning": {"effort": "low"}}``
+    # (``low``, ``medium``, ``high``, ...). It is non-streaming: ``timeout_seconds``
+    # bounds the whole generation and ``stream`` is ignored.
+    api_style: Literal["chat", "responses"] = "chat"
 
     @model_validator(mode="after")
     def validate_endpoint(self) -> EndpointConfig:
@@ -77,6 +83,9 @@ class EndpointConfig(FrozenConfig):
         forbidden = {"messages", "tools", "tool_choice", "stream", "model", "max_completion_tokens", "max_tokens", "max_output_tokens", "input", "stream_options"}
         if forbidden.intersection(self.extra_body):
             raise ValueError("extra_body cannot override SDK-controlled request fields")
+        unknown = self.input_modalities - {"text", "image", "document"}
+        if unknown:
+            raise ValueError(f"input_modalities accepts text, image and document (got {sorted(unknown)})")
         return self
 
 
@@ -409,6 +418,7 @@ class SDKConfig(FrozenConfig):
                 base_url=os.getenv("MODEL_BASE_URL", "http://127.0.0.1:8000/v1"),
                 model=os.getenv("MODEL_NAME", "local-model"),
                 api_key=SecretStr(key) if key else None,
+                api_style=os.getenv("MODEL_API_STYLE", "chat"),  # type: ignore[arg-type]
                 input_modalities=frozenset(
                     value.strip() for value in
                     os.getenv("MODEL_INPUT_MODALITIES", "text").split(",")

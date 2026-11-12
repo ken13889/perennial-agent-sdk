@@ -372,12 +372,30 @@ handed off; a foreground-only capability returns a normal validation error with 
 side effects. `TOOL_SCHEMAS` and `tool-schemas.json` are the single current surface;
 `sdk.tool_schemas` is the registry actually used for inference and token counting.
 
-**Endpoints that require an explicit reasoning setting.** The SDK always sends the
-function-tool registry, and some reasoning models reject function tools unless reasoning
-is disabled (for example `"Function tools with reasoning_effort are not supported"`). Set
-it through `EndpointConfig(extra_body={"reasoning_effort": "none"})` for such an
-endpoint; `extra_body` is merged into every request and cannot override SDK-controlled
-fields.
+**Reasoning models that reject function tools on `/chat/completions`.** The SDK always
+sends the function-tool registry. Some reasoning models refuse it there (for example
+`"Function tools with reasoning_effort are not supported"`), while their `/responses`
+endpoint accepts tools together with a reasoning effort. Two configurations are
+supported:
+
+```python
+# Chat Completions, with reasoning disabled.
+EndpointConfig(extra_body={"reasoning_effort": "none"})
+
+# Responses API, keeping reasoning (low | medium | high | ...).
+EndpointConfig(api_style="responses", extra_body={"reasoning": {"effort": "low"}})
+```
+
+`api_style` selects the adapter: `"chat"` (default) is `POST /chat/completions`,
+`"responses"` is `POST /responses` via `OpenAIResponses`. `MODEL_API_STYLE` sets it from
+the environment. The Responses adapter translates the SDK's chat transcript into
+Responses input items (`function_call` / `function_call_output` for tool rounds, and
+`input_text` / `input_image` / `input_file` for attachments), parses output items back
+into the same `Completion`, and sends `store: false`. It is **non-streaming**: `stream`
+is ignored and `timeout_seconds` bounds the whole generation, so raise it for a slow
+high-effort model. Error classification, retries, admission feedback and context-overflow
+recovery are shared with the chat adapter. `OpenAIResponses` and `build_chat_model` are
+public, so a host can also use them directly or inject its own `ChatModel`.
 
 **Capacity.** `async_tools.max_running_jobs_per_conversation` (default 16) bounds live
 executions for one conversation, and `agent.max_tool_calls_per_response` (default 16)

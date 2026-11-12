@@ -93,7 +93,13 @@ from .lifecycle import (
     SuspendReceipt,
     ToolResultReceipt,
 )
-from .providers import ConservativeTokenCounter, HuggingFaceTokenCounter, OpenAICompatible
+from .providers import (
+    ConservativeTokenCounter,
+    HuggingFaceTokenCounter,
+    OpenAICompatible,
+    OpenAIResponses,
+    build_chat_model,
+)
 from .scopes import OwnerScope, SystemScope
 from .sdk import AgentSDK
 from .signals import ExternalSignal, SignalReceipt
@@ -140,7 +146,8 @@ __all__ = [
     "RunResult", "Event", "EVENT_SCHEMA_VERSION", "Message", "Completion", "TOOL_SCHEMAS",
     "JOB_TOOL_SCHEMAS", "ToolSpec", "SkillSpec",
     "AsyncJobController", "JobCancelled", "ExecutionAdapter", "RemoteOperation",
-    "AdapterStatus", "OpenAICompatible", "ConservativeTokenCounter",
+    "AdapterStatus", "OpenAICompatible", "OpenAIResponses", "build_chat_model",
+    "ConservativeTokenCounter",
     "HuggingFaceTokenCounter", "AgentError", "CompactionError", "ConfigurationError",
     "ContextBudgetExceeded", "ConversationBusy", "ExecutionIdentityError",
     "IndexUnavailable", "LeaseLost",

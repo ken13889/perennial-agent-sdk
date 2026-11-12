@@ -9,7 +9,7 @@ from contextvars import ContextVar
 
 from .config import SDKConfig
 from .errors import GenerationDeferred, ProviderConnectionError, ProviderError
-from .providers import OpenAICompatible
+from .providers import build_chat_model
 from .types import ChatModel
 
 TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -44,7 +44,7 @@ class EndpointRouter:
 
     def __init__(self, config: SDKConfig, primary: ChatModel, *, admission: bool) -> None:
         self.endpoints = (config.model, *config.model_fallbacks)
-        self._clients = [OpenAICompatible(endpoint, defer_rate_limits=admission)
+        self._clients = [build_chat_model(endpoint, defer_rate_limits=admission)
                          for endpoint in config.model_fallbacks]
         self.models: list[ChatModel] = [primary, *self._clients]
         self.failures = [0] * len(self.endpoints)

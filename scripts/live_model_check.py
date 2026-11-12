@@ -105,7 +105,8 @@ class HookCapture:
         return None
 
 
-def config_for(workdir: Path, modalities: frozenset[str]) -> SDKConfig:
+def config_for(workdir: Path, modalities: frozenset[str], *, api_style: str = "chat",
+               extra_body: dict | None = None) -> SDKConfig:
     base_url = env("MODEL_BASE_URL", "http://127.0.0.1:8000/v1")
     api_key = env("MODEL_API_KEY")
     model = env("MODEL_NAME", "local-model")
@@ -114,9 +115,12 @@ def config_for(workdir: Path, modalities: frozenset[str]) -> SDKConfig:
         model=EndpointConfig(
             base_url=str(base_url), model=str(model),
             api_key=SecretStr(api_key) if api_key else None,
-            input_modalities=modalities, timeout_seconds=120, retries=1,
-            # This endpoint refuses function tools unless reasoning is disabled.
-            extra_body={"reasoning_effort": "none"},
+            input_modalities=modalities, timeout_seconds=180, retries=1,
+            api_style=api_style,  # type: ignore[arg-type]
+            # The chat endpoint refuses function tools unless reasoning is disabled;
+            # the Responses endpoint accepts tools with a reasoning effort.
+            extra_body=extra_body if extra_body is not None
+            else {"reasoning_effort": "none"},
         ),
         embedding=EmbeddingConfig(dimensions=4),
         memory=MemoryConfig(embedding_workers=0),
@@ -147,11 +151,12 @@ class ToolProbe:
 
 async def run_case(name: str, modalities: frozenset[str], message: str,
                    attachments: list[Attachment], workdir: Path,
-                   tools: list[ToolSpec] | None = None) -> bool:
+                   tools: list[ToolSpec] | None = None, *, api_style: str = "chat",
+                   extra_body: dict | None = None) -> bool:
     from continuum_agent.generation import GenerationHooks
 
     hooks = HookCapture()
-    config = config_for(workdir, modalities)
+    config = config_for(workdir, modalities, api_style=api_style, extra_body=extra_body)
     sdk = AgentSDK(config, model=None, embedder=FakeEmbedder(), index=FakeIndex(),
                    generation_hooks=GenerationHooks(before_generation=hooks.before),
                    tools=tools)
@@ -205,6 +210,29 @@ async def main() -> None:
             "label 'a' and once with label 'b'. Then reply DONE.",
             [], workdir, tools=[tool]))
         print(f"[parallel-tools] calls={probe.calls} peak_concurrency={probe.peak}")
+
+        # The same model on the provider's Responses API, where a reasoning effort is
+        # accepted together with function tools.
+        responses = {"reasoning": {"effort": "low"}}
+        outcomes.append(await run_case(
+            "responses-text", frozenset({"text"}),
+            "Reply with exactly the word OK.", [], workdir,
+            api_style="responses", extra_body=responses))
+        outcomes.append(await run_case(
+            "responses-image", frozenset({"text", "image"}),
+            "Describe this image in one short sentence.",
+            [Attachment(png_1x1(), "image/png", "pixel.png")], workdir,
+            api_style="responses", extra_body=responses))
+        probe_api = ToolProbe()
+        tool_api = ToolSpec("wait_probe", "Wait briefly and report the label.", ProbeArgs,
+                            probe_api.handler, parallel_safe=True)
+        outcomes.append(await run_case(
+            "responses-tools", frozenset({"text"}),
+            "Call the wait_probe tool exactly twice in one response: once with "
+            "label 'a' and once with label 'b'. Then reply DONE.",
+            [], workdir, tools=[tool_api], api_style="responses", extra_body=responses))
+        print(f"[responses-tools] calls={probe_api.calls} "
+              f"peak_concurrency={probe_api.peak}")
     print(f"summary: {sum(outcomes)}/{len(outcomes)} cases completed")
     if not all(outcomes):
         raise SystemExit(1)

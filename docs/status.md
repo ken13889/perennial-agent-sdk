@@ -87,10 +87,18 @@ its siblings.
 `scripts/live_model_check.py` exercises the real configured endpoint. On 2026-11-12 it
 completed text, image (`image_url` data URL), PDF (`file` part), placeholder and a
 two-call parallel tool round (both calls overlapped in one response) against an
-OpenAI-compatible `chat/completions` endpoint, with no base64 in any hook snapshot.
-That endpoint rejects function tools unless `extra_body={"reasoning_effort": "none"}`
-is set; the script configures that. Results depend on the provider, so this is evidence
-for that endpoint, not a guarantee for others.
+OpenAI-compatible `chat/completions` endpoint, and text, image and a two-call parallel
+tool round against the same provider's `/responses` endpoint with
+`reasoning={"effort": "low"}`, with no base64 in any hook snapshot. The chat endpoint
+rejects function tools unless `extra_body={"reasoning_effort": "none"}` is set; the
+Responses endpoint accepts tools with reasoning enabled. Results depend on the
+provider, so this is evidence for that endpoint, not a guarantee for others.
+
+The Responses-API adapter itself is covered offline by `tests/test_responses_model.py`:
+chat-transcript to input-item translation (text, image, PDF, tool calls and tool
+outputs), tool-schema mapping, non-streaming/`store: false` request shape, output-item
+parsing into calls/text/reasoning/usage, incomplete to `length`, malformed output to
+`ProtocolError`, and overflow classification.
 
 Failover tests cover connection refusal, exclusion of ambiguous/protocol/overflow
 failures, circuit opening and recovery, all-down deferral, summary failover,

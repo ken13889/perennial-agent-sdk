@@ -434,6 +434,201 @@ class OpenAICompatible:
             raise ProtocolError("Invalid embedding batch, indices, dimensions, or numeric values") from exc
 
 
+def _responses_content(content: object) -> object:
+    """Translate one chat message's content into Responses-API input content.
+
+    A string stays a string. A list of SDK-rendered parts is mapped one-for-one: text
+    to ``input_text``, an image data URL to ``input_image``, and a PDF file part to
+    ``input_file``. The SDK only emits those three part types.
+    """
+    if not isinstance(content, list):
+        return content
+    parts: list[JSON] = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        kind = part.get("type")
+        if kind == "text":
+            parts.append({"type": "input_text", "text": part.get("text") or ""})
+        elif kind == "image_url":
+            url = _mapping(part.get("image_url")).get("url")
+            if isinstance(url, str):
+                parts.append({"type": "input_image", "image_url": url})
+        elif kind == "file":
+            file = _mapping(part.get("file"))
+            data = file.get("file_data")
+            if isinstance(data, str):
+                item: JSON = {"type": "input_file", "file_data": data}
+                if isinstance(file.get("filename"), str):
+                    item["filename"] = file["filename"]
+                parts.append(item)
+    return parts
+
+
+def _responses_input(messages: list[JSON]) -> list[JSON]:
+    """Translate the SDK's chat transcript into Responses-API input items.
+
+    Tool replies become ``function_call_output`` items and assistant tool calls become
+    ``function_call`` items, which is the same conversation expressed in the other
+    dialect. Replayed reasoning is not sent: raw reasoning cannot be reconstructed
+    statelessly, and the provider rejects invented reasoning items.
+    """
+    items: list[JSON] = []
+    for message in messages:
+        role = message.get("role")
+        if role == "tool":
+            call_id = message.get("tool_call_id")
+            if call_id:
+                items.append({"type": "function_call_output", "call_id": call_id,
+                              "output": str(message.get("content") or "")})
+            continue
+        content = _responses_content(message.get("content"))
+        calls = message.get("tool_calls") or []
+        if role == "assistant" and calls:
+            if content:
+                items.append({"role": "assistant", "content": content})
+            for call in calls:
+                function = _mapping(call.get("function"))
+                items.append({
+                    "type": "function_call",
+                    "call_id": call.get("id") or "",
+                    "name": function.get("name") or "",
+                    "arguments": function.get("arguments") or "{}",
+                })
+            continue
+        items.append({"role": role or "user", "content": content})
+    return items
+
+
+def _responses_tools(tools: list[JSON]) -> list[JSON]:
+    """Chat tool schemas share the function shape; only the envelope differs."""
+    converted: list[JSON] = []
+    for tool in tools:
+        function = _mapping(tool.get("function"))
+        if not function:
+            continue
+        definition: JSON = {"type": "function", "name": function.get("name") or "",
+                            "parameters": function.get("parameters") or {"type": "object"}}
+        if function.get("description"):
+            definition["description"] = function["description"]
+        converted.append(definition)
+    return converted
+
+
+def _completion_from_responses(data: JSON) -> Completion:
+    """Parse Responses output items into the SDK's ``Completion``.
+
+    ``finish_reason`` is derived from the item types and ``status``: a function call
+    maps to ``tool_calls`` (the agent loop's trigger), an incomplete response maps to
+    ``length`` (so the truncation policy applies), anything else is ``stop``.
+    """
+    texts: list[str] = []
+    reasoning: list[str] = []
+    calls: list[JSON] = []
+    for item in data.get("output") or []:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("type")
+        if kind == "message":
+            for part in item.get("content") or []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "output_text":
+                    texts.append(str(part.get("text") or ""))
+                elif part.get("type") == "refusal":
+                    texts.append(str(part.get("refusal") or ""))
+        elif kind == "function_call":
+            call_id = item.get("call_id") or item.get("id")
+            if not isinstance(call_id, str) or not call_id:
+                raise ValueError("function_call without an id")
+            calls.append({"id": call_id, "type": "function", "function": {
+                "name": str(item.get("name") or ""),
+                "arguments": str(item.get("arguments") or "{}")}})
+        elif kind == "reasoning":
+            for part in item.get("summary") or []:
+                if isinstance(part, dict) and part.get("type") == "summary_text":
+                    reasoning.append(str(part.get("text") or ""))
+            for part in item.get("content") or []:
+                if isinstance(part, dict) and part.get("type") in {"reasoning_text", "text"}:
+                    reasoning.append(str(part.get("text") or ""))
+    status = str(data.get("status") or "completed")
+    finish = "tool_calls" if calls else ("length" if status == "incomplete" else "stop")
+    usage = _mapping(data.get("usage"))
+    mapped: JSON = {}
+    for source, target in (("input_tokens", "prompt_tokens"),
+                           ("output_tokens", "completion_tokens"),
+                           ("total_tokens", "total_tokens")):
+        value = usage.get(source)
+        if isinstance(value, int) and not isinstance(value, bool):
+            mapped[target] = value
+    cached = _mapping(usage.get("input_tokens_details")).get("cached_tokens")
+    if isinstance(cached, int) and not isinstance(cached, bool):
+        mapped["prompt_tokens_details"] = {"cached_tokens": cached}
+    reasoning_tokens = _mapping(usage.get("output_tokens_details")).get("reasoning_tokens")
+    if isinstance(reasoning_tokens, int) and not isinstance(reasoning_tokens, bool):
+        mapped["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    return Completion(
+        content="".join(texts), reasoning="\n".join(text for text in reasoning if text),
+        tool_calls=calls, finish_reason=finish, usage=mapped, raw=data)
+
+
+class OpenAIResponses(OpenAICompatible):
+    """``ChatModel`` over the OpenAI Responses API (``POST /responses``).
+
+    Some reasoning models reject function tools on ``/chat/completions`` unless reasoning
+    is disabled. Their ``/responses`` endpoint accepts tools and a reasoning effort, so
+    this adapter lets a host use a capable model without turning reasoning off. Set it
+    per endpoint with ``EndpointConfig(api_style="responses")`` and pass
+    ``extra_body={"reasoning": {"effort": "low"}}`` (or ``medium``/``high``).
+
+    Requests are non-streaming: the provider's streaming events are a second protocol
+    with its own assembly rules, and a host that needs streaming can inject its own
+    ``ChatModel``. ``timeout_seconds`` is therefore the whole generation budget, so raise
+    it for a slow high-effort model. Error classification, retries, admission feedback
+    and context-overflow recovery are inherited unchanged.
+    """
+
+    async def complete(
+        self,
+        messages: list[JSON],
+        *,
+        tools: list[JSON] | None = None,
+        max_output_tokens: int,
+        summarizing: bool = False,
+    ) -> Completion:
+        payload: JSON = {
+            **self.config.extra_body,
+            "model": self.config.model,
+            "input": _responses_input(messages),
+            "max_output_tokens": max_output_tokens,
+            # The SDK keeps the transcript; the provider must not retain a second copy.
+            "store": False,
+            "stream": False,
+        }
+        if tools:
+            converted = _responses_tools(tools)
+            if converted:
+                payload["tools"] = converted
+                payload["tool_choice"] = "none" if summarizing else "auto"
+        data = await self._post("/responses", payload)
+        try:
+            if not isinstance(data, dict):
+                raise ValueError("response")
+            return _completion_from_responses(data)
+        except (KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise ProtocolError("Malformed Responses API response") from exc
+
+
+def build_chat_model(endpoint: EndpointConfig, *,
+                     error_normalizer: ErrorNormalizer | None = None,
+                     defer_rate_limits: bool = False) -> OpenAICompatible:
+    """The adapter an endpoint's ``api_style`` selects."""
+    factory = OpenAIResponses if getattr(endpoint, "api_style", "chat") == "responses" \
+        else OpenAICompatible
+    return factory(endpoint, error_normalizer=error_normalizer,
+                   defer_rate_limits=defer_rate_limits)
+
+
 class ConservativeTokenCounter:
     """Pessimistic UTF-8 byte budgeting; replace with your server's exact tokenizer/template.
 

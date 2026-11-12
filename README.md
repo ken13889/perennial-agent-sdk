@@ -62,9 +62,13 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
 
 **Model endpoints**
 
-- Streamed OpenAI-compatible chat completions with first-token and idle-stall
-  detection. Connect-phase failures retry; failures after the request was sent are
-  never retried silently.
+- OpenAI-compatible model adapters: streamed `chat/completions` (default) and
+  non-streaming `responses`. First-token and idle-stall detection apply to chat;
+  connect-phase failures retry; failures after the request was sent are never retried
+  silently. `EndpointConfig(api_style="responses")` lets a reasoning model keep its
+  reasoning effort (`extra_body={"reasoning": {"effort": "low"}}`) while still using
+  function tools, which some models refuse on `/chat/completions`. See
+  [the API notes](docs/api.md).
 - Ordered endpoint failover with per-endpoint circuit breakers, used only when the
   failed endpoint certainly did not generate.
 - Optional per-endpoint admission queues backed by Redis, with adaptive rate limits,
@@ -103,7 +107,9 @@ Python 3.12+ (CI tests 3.12 and 3.13), PostgreSQL (the supplied container uses 1
 or file-backed SQLite, Qdrant **1.20.0+**, a Chat Completions-compatible model
 capable of function tools, and an Embeddings-compatible endpoint. Model servers
 are not bundled with the SDK or its dependency Compose stack.
-The chat and embedding endpoints can be different servers.
+The chat and embedding endpoints can be different servers. The same server may expose
+both `/chat/completions` and `/responses`; choose per endpoint with
+`EndpointConfig(api_style=...)` or `MODEL_API_STYLE`.
 
 Optional features add their own requirements only when enabled:
 

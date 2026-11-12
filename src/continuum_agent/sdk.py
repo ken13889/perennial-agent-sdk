@@ -95,7 +95,7 @@ from .lifecycle import (
     ToolResultReceipt,
 )
 from .memory import Memory
-from .providers import ConservativeTokenCounter, OpenAICompatible
+from .providers import ConservativeTokenCounter, OpenAICompatible, build_chat_model
 from .qdrant import HistoryIndex, QdrantIndex
 from .routing import EndpointRouter, endpoint_broken, endpoint_saturated, endpoint_unavailable
 from .scopes import OwnerScope, SystemScope
@@ -302,8 +302,8 @@ class AgentSDK:
             self.admission_gate = RedisAdmissionGate(config.admission, (config.model, *config.model_fallbacks, config.embedding))
         self.queue_coordinator = (QueueCoordinator(self.admission_gate, self._queue_event,
             on_queue_update, config.agent.event_callback_timeout) if self.admission_gate is not None else None)
-        self.model = model or OpenAICompatible(config.model,
-            defer_rate_limits=self.admission_gate is not None)
+        self.model = model or build_chat_model(
+            config.model, defer_rate_limits=self.admission_gate is not None)
         if isinstance(self.model, OpenAICompatible) and self.admission_gate is not None:
             self.model.defer_rate_limits = True
         # A single endpoint is a router of one. Omitting the router here made an outage

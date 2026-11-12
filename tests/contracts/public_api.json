@@ -315,6 +315,7 @@
   "EmbeddingConfig": {
    "fields": {
     "api_key": "pydantic.types.SecretStr | None",
+    "api_style": "typing.Literal['chat', 'responses']",
     "base_url": "<class 'str'>",
     "context_window": "int | None",
     "dimensions": "<class 'int'>",
@@ -340,6 +341,7 @@
   "EndpointConfig": {
    "fields": {
     "api_key": "pydantic.types.SecretStr | None",
+    "api_style": "typing.Literal['chat', 'responses']",
     "base_url": "<class 'str'>",
     "context_window": "int | None",
     "extra_body": "dict[str, typing.Any]",
@@ -617,6 +619,12 @@
     "close": "async (self) -> 'None'",
     "complete": "async (self, messages: 'list[JSON]', *, tools: 'list[JSON] | None' = None, max_output_tokens: 'int', summarizing: 'bool' = False) -> 'Completion'",
     "embed": "async (self, texts: 'list[str]') -> 'list[list[float]]'"
+   }
+  },
+  "OpenAIResponses": {
+   "kind": "class",
+   "methods": {
+    "complete": "async (self, messages: 'list[JSON]', *, tools: 'list[JSON] | None' = None, max_output_tokens: 'int', summarizing: 'bool' = False) -> 'Completion'"
    }
   },
   "OwnerScope": {
@@ -1110,6 +1118,10 @@
    "methods": {
     "to_json": "(self) -> 'JSON'"
    }
+  },
+  "build_chat_model": {
+   "kind": "function",
+   "signature": "(endpoint: 'EndpointConfig', *, error_normalizer: 'ErrorNormalizer | None' = None, defer_rate_limits: 'bool' = False) -> 'OpenAICompatible'"
   }
  },
  "responses": {
