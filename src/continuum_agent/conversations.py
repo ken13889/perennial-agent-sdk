@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hmac
 import logging
 from typing import TYPE_CHECKING, Any
@@ -201,7 +200,7 @@ class ConversationOperations:
         for entry in entries:
             key, store = entry["key"], entry["store"]
 
-            def inspect(conn: Connection, key: str = key, store: str = store) -> bool:
+            def collect(conn: Connection, key: str = key, store: str = store) -> bool:
                 row = conn.execute(
                     select(s.archive_gc).where(
                         s.archive_gc.c.key == key, s.archive_gc.c.store == store
@@ -227,31 +226,22 @@ class ConversationOperations:
                     conn.execute(delete(s.archive_gc).where(
                         s.archive_gc.c.key == key, s.archive_gc.c.store == store))
                     return False
-                return True
-
-            async def collect_one(key: str = key, store: str = store) -> bool:
-                if not await self.store.call(inspect):
-                    return False
                 blobs = (self.sdk.attachment_store.blobs if store == "files"
                          else self.sdk.archive.reader.blobs)
                 try:
-                    await asyncio.to_thread(blobs.delete, key)
+                    blobs.delete(key)
                 except Exception:
                     raise ArchiveUnavailable("Archive cleanup is pending") from None
-
-                def forget(conn: Connection, key: str = key, store: str = store) -> None:
-                    conn.execute(delete(s.archive_gc).where(
-                        s.archive_gc.c.key == key, s.archive_gc.c.store == store))
-                await self.store.call(forget)
+                conn.execute(delete(s.archive_gc).where(
+                    s.archive_gc.c.key == key, s.archive_gc.c.store == store))
                 return True
 
-            # An uploaded blob is written before its row and deleted after observing no
-            # row. The per-key mutex keeps that check-and-delete atomic against a
-            # concurrent upload of the same bytes.
             if store == "files":
-                async with self.sdk.attachment_store.lock(key):
-                    removed += await collect_one()
-            elif await collect_one():
+                # The upload path writes a blob inside the same database-level key
+                # lock, so a concurrent upload of the same bytes in another process
+                # cannot insert a row between this check and the delete.
+                removed += int(await self.store.blob_guard(key, collect))
+            elif await self.store.call(collect):
                 removed += 1
         return removed
 

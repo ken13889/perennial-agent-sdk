@@ -122,10 +122,22 @@ valid for both a single PUT and a multipart upload; a precomputed whole-object
 `ChecksumSHA256` is rejected by `CreateMultipartUpload` above the threshold. The selected
 backend is logged once at startup (`attachment_backend`, no credentials).
 
-An upload is spooled, classified and hashed off the event loop. An upload and a blob
-deletion of the same key are serialized by a per-key mutex; the deletion re-checks for
-rows while holding it, so a concurrent upload of the same bytes cannot leave a row whose
-blob was just removed.
+An upload is spooled, classified and hashed off the event loop. The write-blob-then-
+insert-row sequence and the check-rows-then-delete-blob sequence each run inside one
+database transaction that first takes a PostgreSQL transaction-scoped advisory lock on
+the blob key (`Store.blob_guard`). The lock is held by the database, so it serializes
+those sequences **across server processes**, not only inside one. SQLite is
+single-process and serializes writes itself.
+
+That matters because blob deletion is not an operator-only path: a refused or replayed
+request deletes the rows and then the blob it created, and conversation deletion collects
+unreferenced blobs. All three take the same guard, so a concurrent upload of the same
+bytes cannot insert a row whose blob was just removed.
+
+The filesystem store additionally serializes writers of one key with a thread lock,
+because `os.replace` to one destination is not concurrent-safe on Windows. That lock
+table is refcounted and empty again once the work drains, so a long-lived process does
+not accumulate one entry per key ever written. The same holds for the archive writer.
 
 The owner quota is checked before the blob is written and enforced again under a
 per-owner database lock when the row is inserted, so concurrent uploads cannot both

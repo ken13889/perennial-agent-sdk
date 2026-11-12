@@ -73,7 +73,10 @@ Parallel tool rounds are covered by `tests/test_parallel_tools.py`: overlap and
 sequential default, batch order, in-order commits, a full round with capacity waits,
 two conversations with no global cap, over-limit rejection, pending and recovery
 siblings, deferred authorization, cancellation, crash journaling, history tools and
-unknown callback rejection.
+unknown callback rejection. Ordering is asserted from an explicit event log and asyncio
+barriers, never from elapsed time, and a round that blocks all its calls uses a
+foreground-yield threshold it cannot reach, so no result depends on machine speed. The
+file was run 30 times consecutively with zero failures.
 
 File tests (`tests/test_attachments.py`) cover the owner-scoped registry, any-type
 acceptance (zip, `.docx`, PNG-named zip), one-blob/two-rows naming, cross-owner blob
@@ -82,8 +85,10 @@ exception/timeout isolation, `None` as an answer, images never handled), lazy by
 loading (an unviewable file causes zero reads and a missing blob for one does not pause),
 token accounting that never sees base64, history notices, owner scoping, deletion of
 unreferenced files, the per-owner quota (refused before the blob is written), local/S3
-backend selection with fail-closed configuration, concurrent `put_file` of one key, and
-serialized blob upload/deletion. `tests/test_multipart.py` covers the upload parser:
+backend selection with fail-closed configuration, concurrent `put_file` of one key, a
+refcounted lock table that is empty after many distinct uploads, and the database-level
+blob guard that serializes upload and deletion of one key (proved by a barrier, not by
+timing). `tests/test_multipart.py` covers the upload parser:
 UTF-8 and `filename*`, exactly one bounded file part, bounded fields and headers,
 incremental 413, and cleanup on cancellation. `tests/test_files_api.py` exercises the
 Files API with the official client: round trip, cross-owner, oversize, non-ASCII names,

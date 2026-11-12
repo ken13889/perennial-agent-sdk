@@ -13,6 +13,9 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 from uuid import uuid4
 
+from sqlalchemy import delete
+
+from . import schema as schema
 from . import telemetry
 from .admission import (
     AdmissionGate,
@@ -714,25 +717,31 @@ class AgentSDK:
                     raise ValueError("The owner's total upload quota would be exceeded")
             kind = await asyncio.to_thread(classify, media_type, source, config)
             key = blob_key(owner_id, sha256)
-            async with self.attachment_store.lock(key):
-                key = await self.attachment_store.store(owner_id, sha256, source)
+            clean = clean_name(filename)
+            assert source is not None
+            origin = source
+
+            def write(conn: Any, key: str = key, source: str = origin,
+                      kind: str = kind, clean: str | None = clean) -> JSON:
+                # The blob write, the row insert and the failure cleanup run inside one
+                # transaction that holds a database-level lock on the key, so a
+                # concurrent upload or deletion of the same bytes in another process
+                # cannot interleave and leave a row without its blob.
+                self.attachment_store.blobs.put_file(key, source)
                 try:
-                    return await self.store.create_file(
-                        owner_id=owner_id, kind=kind, media_type=media_type,
-                        filename=clean_name(filename), purpose=purpose, sha256=sha256,
-                        key=key, byte_size=int(byte_size),
+                    return self.store.create_file_row(
+                        conn, owner_id=owner_id, kind=kind, media_type=media_type,
+                        filename=clean, purpose=purpose, sha256=sha256, key=key,
+                        byte_size=int(byte_size),
                         max_total_bytes=config.max_total_bytes_per_owner)
                 except BaseException:
-                    # The row was never created (for example the owner quota was
-                    # crossed), so this upload's blob is unreferenced. Keep it only if
-                    # another file row already shares the same key.
-                    try:
-                        if not await self.store.key_referenced(key):
-                            await asyncio.to_thread(self.attachment_store.blobs.delete, key)
-                    except Exception as exc:
-                        logger.warning("file_blob_cleanup_failed",
-                                       extra={"error_type": type(exc).__name__})
+                    # The row was not created (for example the owner quota was
+                    # crossed). Keep the blob only if another row already shares it.
+                    if not self.store.file_key_referenced(conn, key):
+                        self.attachment_store.blobs.delete(key)
                     raise
+
+            return await self.store.blob_guard(key, write)
         finally:
             if temporary is not None:
                 await asyncio.to_thread(Path(temporary).unlink, missing_ok=True)
@@ -764,17 +773,24 @@ class AgentSDK:
         return await self.attachment_store.read(row["key"], row["sha256"])
 
     async def _delete_uploaded_files(self, file_ids: list[str]) -> None:
-        """Remove file rows created by a refused request and any now-unreferenced blob."""
+        """Remove file rows created by a refused request and any now-unreferenced blob.
+
+        Every key is handled inside the same database-level blob guard an upload uses,
+        so a concurrent upload of the same bytes cannot end up with a row whose blob
+        was just deleted. This runs for ordinary refused and replayed requests, not
+        only for an operator action.
+        """
         if not file_ids:
             return
         keys = await self.store.file_blob_keys(file_ids)
-        await self.store.delete_file_rows(file_ids)
         for key in keys:
+            def remove(conn: Any, key: str = key) -> None:
+                conn.execute(delete(schema.files).where(
+                    schema.files.c.id.in_(file_ids), schema.files.c.key == key))
+                if not self.store.file_key_referenced(conn, key):
+                    self.attachment_store.blobs.delete(key)
             try:
-                async with self.attachment_store.lock(key):
-                    if await self.store.key_referenced(key):
-                        continue
-                    await asyncio.to_thread(self.attachment_store.blobs.delete, key)
+                await self.store.blob_guard(key, remove)
             except Exception as exc:
                 logger.warning("file_blob_cleanup_failed",
                                extra={"error_type": type(exc).__name__})

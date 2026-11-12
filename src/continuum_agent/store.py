@@ -702,6 +702,49 @@ class Store:
                 s.files.c.owner_id == owner_id)) or 0)
         return await self.call(operation, write=False)
 
+    async def blob_guard(self, key: str, operation: Callable[[Connection], T]) -> T:
+        """Run a blob write/delete and its row bookkeeping under one key lock.
+
+        An upload writes the blob before its row exists; a deletion removes a blob
+        after observing no rows. Interleaved across processes, those sequences can
+        leave a row whose blob was just removed. Both therefore run inside a single
+        database transaction that first takes a PostgreSQL transaction-scoped advisory
+        lock on the blob key, so the sequence is serialized across processes as well as
+        within one. SQLite is single-process (writes are serialized by BEGIN IMMEDIATE).
+
+        ``operation`` is synchronous and runs on a database worker thread, so it may
+        perform the small, bounded blob write or delete itself.
+        """
+        def run(conn: Connection) -> T:
+            if not self.sqlite:
+                conn.exec_driver_sql("SELECT pg_advisory_xact_lock(hashtext(%s))",
+                                     ("blob:" + key,))
+            return operation(conn)
+        return await self.call(run)
+
+    def create_file_row(self, conn: Connection, *, owner_id: str, kind: str,
+                        media_type: str, filename: str | None, purpose: str,
+                        sha256: str, key: str, byte_size: int,
+                        max_total_bytes: int | None = None) -> JSON:
+        """Insert one file row inside the caller's transaction (and blob guard)."""
+        if max_total_bytes is not None:
+            if not self.sqlite:
+                # A second lock keeps the quota check serialized per owner; it is
+                # taken after the blob lock, so the lock order is always the same.
+                conn.exec_driver_sql("SELECT pg_advisory_xact_lock(hashtext(%s))",
+                                     ("files-quota:" + owner_id,))
+            total = conn.scalar(select(func.coalesce(func.sum(s.files.c.byte_size), 0)).where(
+                s.files.c.owner_id == owner_id))
+            if int(total or 0) + int(byte_size) > max_total_bytes:
+                raise ValueError("The owner's total upload quota would be exceeded")
+        identifier = "file_" + secrets.token_hex(16)
+        row: JSON = dict(
+            id=identifier, owner_id=owner_id, sha256=sha256, key=key,
+            byte_size=int(byte_size), media_type=media_type, filename=filename,
+            kind=kind, purpose=purpose, created_at=self._now(conn))
+        conn.execute(insert(s.files).values(**row))
+        return row
+
     async def create_file(self, *, owner_id: str, kind: str, media_type: str,
                           filename: str | None, purpose: str, sha256: str, key: str,
                           byte_size: int, max_total_bytes: int | None = None) -> JSON:
@@ -710,24 +753,10 @@ class Store:
         A configured owner quota is checked and enforced under a per-owner advisory
         lock, so two concurrent uploads cannot both observe room for the last slot.
         """
-        def operation(conn: Connection) -> JSON:
-            if max_total_bytes is not None:
-                if not self.sqlite:
-                    conn.exec_driver_sql(
-                        "SELECT pg_advisory_xact_lock(hashtext(%s))",
-                        ("files-quota:" + owner_id,))
-                total = conn.scalar(select(func.coalesce(func.sum(s.files.c.byte_size), 0)).where(
-                    s.files.c.owner_id == owner_id))
-                if int(total or 0) + int(byte_size) > max_total_bytes:
-                    raise ValueError("The owner's total upload quota would be exceeded")
-            identifier = "file_" + secrets.token_hex(16)
-            row: JSON = dict(
-                id=identifier, owner_id=owner_id, sha256=sha256, key=key,
-                byte_size=int(byte_size), media_type=media_type, filename=filename,
-                kind=kind, purpose=purpose, created_at=self._now(conn))
-            conn.execute(insert(s.files).values(**row))
-            return row
-        return await self.call(operation)
+        return await self.call(lambda conn: self.create_file_row(
+            conn, owner_id=owner_id, kind=kind, media_type=media_type, filename=filename,
+            purpose=purpose, sha256=sha256, key=key, byte_size=byte_size,
+            max_total_bytes=max_total_bytes))
 
     async def get_file(self, file_id: str, owner_id: str) -> JSON | None:
         def operation(conn: Connection) -> JSON | None:
@@ -771,10 +800,12 @@ class Store:
 
     async def key_referenced(self, key: str) -> bool:
         """Whether any file row still references this blob key."""
-        def operation(conn: Connection) -> bool:
-            return bool(conn.scalar(select(func.count()).select_from(s.files).where(
-                s.files.c.key == key)))
-        return await self.call(operation, write=False)
+        return await self.call(lambda conn: self.file_key_referenced(conn, key), write=False)
+
+    def file_key_referenced(self, conn: Connection, key: str) -> bool:
+        """The same check inside the caller's transaction (and blob guard)."""
+        return bool(conn.scalar(select(func.count()).select_from(s.files).where(
+            s.files.c.key == key)))
 
     async def attachments_for(self, conversation_id: str,
                               identifiers: list[str],

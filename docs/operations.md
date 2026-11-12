@@ -446,6 +446,28 @@ slot with Retry-After feedback, requeues at the front up to the configured numbe
 of requeues, then defers durably. Other retryable HTTP statuses retain their local
 provider retry policy. See [admission](admission.md) for dashboard signals and setup.
 
+The Redis adapter is covered by its own gate, not the Compose image: the adapter
+requires `essential-rate-limiter`, which is not published on PyPI, so the image cannot
+install it. The Compose test command excludes
+`tests/integration/test_admission_redis.py` and `test_admission_fair_redis.py`
+explicitly (see the `CMD` in the `Dockerfile`) instead of letting them skip. Run that
+gate where the extra is installable:
+
+```bash
+# a real Redis, and the adapter package from your index or a local checkout
+docker run -d --rm --name continuum-redis -p 6379:6379 redis:7-alpine \
+  redis-server --save '' --appendonly no
+python -m pip install 'continuum-agent-sdk[admission]'   # or -e /path/to/rate_limiter
+
+TEST_REDIS_URL=redis://127.0.0.1:6379/0 REQUIRE_INTEGRATION=1 \
+  python -m pytest tests/integration/test_admission_redis.py \
+                   tests/integration/test_admission_fair_redis.py
+```
+
+`tests/integration/guards.py` makes a missing dependency or service a **failure** when
+`REQUIRE_INTEGRATION=1`, so a misconfigured gate cannot report success while running
+nothing.
+
 
 ### Endpoint outages
 

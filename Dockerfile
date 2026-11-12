@@ -31,4 +31,8 @@ COPY --chown=10001:10001 RELEASE_MANIFEST.json /app/RELEASE_MANIFEST.json
 # here let packaging defects pass because the import silently preferred the copy.
 RUN mkdir -p /app/reports && chown -R 10001:10001 /app
 USER 10001:10001
-CMD ["python", "-m", "pytest", "-q", "--cov=continuum_agent", "--cov-fail-under=85", "--cov-report=term-missing", "--junitxml=reports/junit.xml"]
+# The Redis admission adapter needs `essential-rate-limiter`, which is not published on
+# PyPI and therefore cannot be installed into this image. Those two files are excluded
+# here rather than left to skip silently; docs/operations.md has the separate gate that
+# runs them against a real Redis with the extra installed.
+CMD ["python", "-m", "pytest", "-q", "--cov=continuum_agent", "--cov-fail-under=85", "--cov-report=term-missing", "--junitxml=reports/junit.xml", "--ignore=tests/integration/test_admission_redis.py", "--ignore=tests/integration/test_admission_fair_redis.py"]

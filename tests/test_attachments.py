@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import inspect
 import json
 from pathlib import Path
@@ -533,43 +534,100 @@ async def test_concurrent_put_file_for_one_key_is_intact(tmp_path):
     assert store.get("owner/sha") == payload
 
 
-
-async def test_blob_deletion_waits_for_an_in_flight_upload_of_the_same_key(config, tmp_path):
-    """A deterministic barrier: deletion cannot check-and-delete under an uploader."""
+async def test_the_per_key_lock_table_does_not_grow(tmp_path):
     import asyncio
 
-    model = ScriptedModel([], )
+    from continuum_agent import FilesystemBlobStore
+
+    store = FilesystemBlobStore(tmp_path / "blobs")
+    for index in range(50):
+        path = tmp_path / f"payload-{index}"
+        path.write_bytes(f"payload {index}".encode())
+        await asyncio.to_thread(store.put_file, f"owner/{index}", path)
+    # Every entry is released when its writer finishes, so nothing accumulates.
+    assert store.lock_count == 0
+    concurrent = [asyncio.to_thread(store.put_file, "owner/shared",
+                                    tmp_path / "payload-0") for _ in range(8)]
+    await asyncio.gather(*concurrent)
+    assert store.lock_count == 0
+
+
+async def test_a_refused_upload_and_a_concurrent_upload_of_the_same_bytes_are_safe(
+        config, tmp_path):
+    """Deleting one uploader's row never removes a blob another row still uses."""
+    import asyncio
+
+    model = ScriptedModel([])
+    cfg = attached_config(config, tmp_path)
+    async with sdk_for(cfg, model) as sdk, sdk_for(cfg, ScriptedModel([])) as other:
+        # The second instance is a separate SDK over the same database, which models a
+        # second server process.
+        payload = b"truly identical bytes"
+
+        async def uploader():
+            return await other.as_owner("owner").upload_file(
+                payload, filename="b.bin", media_type="application/octet-stream")
+
+        task = asyncio.create_task(uploader())
+        uploaded = await sdk.as_owner("owner").upload_file(
+            payload, filename="a.bin", media_type="application/octet-stream")
+        await task
+        key = (await sdk.store.get_file(uploaded["id"], "owner"))["key"]
+        assert key.endswith(hashlib.sha256(payload).hexdigest())
+        await sdk._delete_uploaded_files([uploaded["id"]])
+        assert await sdk.store.key_referenced(key) is True
+        assert sdk.attachment_store.blobs.get(key) == payload
+
+
+async def test_the_blob_guard_serializes_operations_on_one_key(config, tmp_path):
+    """The guard is a database lock, so a second operation cannot enter early."""
+    import asyncio
+    import threading
+
+    model = ScriptedModel([])
+    cfg = attached_config(config, tmp_path)
+    async with sdk_for(cfg, model) as sdk:
+        order: list[tuple[str, str]] = []
+        first_entered = threading.Event()
+        second_entered = threading.Event()
+
+        def first(conn):
+            order.append(("start", "first"))
+            first_entered.set()
+            # True only if the guard failed and the second operation got in.
+            overlap = second_entered.wait(1.0)
+            order.append(("end", "first"))
+            assert overlap is False, "the blob guard did not serialize one key"
+            return 1
+
+        def second(conn):
+            order.append(("start", "second"))
+            second_entered.set()
+            order.append(("end", "second"))
+            return 2
+
+        held = asyncio.create_task(sdk.store.blob_guard("owner/key", first))
+        # The second operation is only started once the first definitely holds the
+        # guard; otherwise which one wins would be a scheduling race.
+        await asyncio.to_thread(first_entered.wait, 10)
+        second_task = asyncio.create_task(sdk.store.blob_guard("owner/key", second))
+        results = await asyncio.gather(held, second_task)
+        assert results == [1, 2]
+        assert order == [("start", "first"), ("end", "first"),
+                         ("start", "second"), ("end", "second")]
+
+
+async def test_a_refused_request_leaves_no_file_row_or_blob(config, tmp_path):
+    model = ScriptedModel([Completion("done")])
     cfg = attached_config(config, tmp_path)
     async with sdk_for(cfg, model) as sdk:
         owner = sdk.as_owner("owner")
-        uploaded = await owner.upload_file(b"payload", filename="a.bin",
-                                           media_type="application/octet-stream")
-        key = (await sdk.store.get_file(uploaded["id"], "owner"))["key"]
-        checking = asyncio.Event()
-        release = asyncio.Event()
-        original = sdk.store.key_referenced
+        await owner.run("c", "first", request_id="rid",
+                        attachments=[Attachment(PNG, "image/png", "a.png")])
+        with pytest.raises(ProtocolError):
+            await owner.run("c", "again", request_id="rid",
+                            attachments=[Attachment(PNG + b"x", "image/png", "b.png")])
+        assert len(await sdk.store.list_files("owner")) == 1
+        assert len(blob_files(tmp_path)) == 1
 
-        async def slow_check(value):
-            checking.set()
-            await release.wait()
-            return await original(value)
 
-        sdk.store.key_referenced = slow_check
-
-        async def uploader():
-            async with sdk.attachment_store.lock(key):
-                checking.set()
-                await release.wait()
-
-        held = asyncio.create_task(uploader())
-        deletion = asyncio.create_task(
-            sdk._delete_uploaded_files([uploaded["id"]]))
-        await checking.wait()
-        # Deletion has reached its reference check but holds the key lock, so the
-        # uploader is still waiting and cannot have inserted a row that the check
-        # misses. Releasing lets both proceed without a row pointing at a deleted blob.
-        await asyncio.sleep(0)
-        assert not held.done()
-        release.set()
-        await asyncio.gather(held, deletion)
-        assert await original(key) is False

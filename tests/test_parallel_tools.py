@@ -1,8 +1,10 @@
 """Parallel execution of the tool calls in one model response.
 
-The overlap assertions use handler intervals on the event-loop clock and explicit
-events, so a passing test proves the calls really were concurrent rather than merely
-that nothing raised.
+Every ordering assertion here is made from an explicit event log and asyncio events,
+never from elapsed time: a passing test then proves the calls really were concurrent
+rather than that the machine happened to be fast enough. A round that intentionally
+blocks all its calls uses a foreground yield threshold the test can never reach, so no
+run decides to hand off based on how long dispatch took.
 """
 from __future__ import annotations
 
@@ -23,6 +25,13 @@ from continuum_agent import (
 from continuum_agent.tools import Arguments
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, call
 from tests.test_async_jobs import async_config
+
+# A handler may never be reported as "too slow": a round that blocks its calls on an
+# event must stay foreground no matter how long dispatch takes on a loaded machine.
+BLOCKED_ROUND = dict(foreground_yield_after_seconds=3600, execution_timeout_seconds=7200)
+# A liveness cap for a barrier. It is not an ordering assertion; a deadlock fails with
+# an actionable message instead of hanging the suite.
+BARRIER_TIMEOUT = 60
 
 
 class LabelArgs(Arguments):
@@ -58,53 +67,75 @@ async def until(predicate, *, timeout: float = 10.0) -> bool:  # noqa: ASYNC109
     return await predicate()
 
 
-def overlap(intervals: list[tuple[float, float]]) -> bool:
-    return max(start for start, _ in intervals) < min(end for _, end in intervals)
-
-
 class Recorder:
-    """Handler factory that records when each call started and ended."""
+    """Handler factory that records an ordered start/end log.
 
-    def __init__(self, *, delay: float = 0.15) -> None:
-        self.delay = delay
-        self.intervals: dict[str, tuple[float, float]] = {}
-        self.order: list[str] = []
+    Ordering is read from the log, so a test never depends on how fast a call runs.
+    An optional barrier holds every call until the expected number have entered, which
+    proves real overlap: a sequential executor can never open it.
+    """
 
-    def handler(self, delay: float | None = None):
+    def __init__(self, *, expect: int = 0) -> None:
+        self.expect = expect
+        self.log: list[tuple[str, str]] = []
+        self.entered = 0
+        self.both = asyncio.Event()
+
+    def handler(self):
         async def run(arguments, _controller):
             label = arguments["label"]
-            started = asyncio.get_running_loop().time()
-            self.order.append(label)
-            await asyncio.sleep(self.delay if delay is None else delay)
-            self.intervals[label] = (started, asyncio.get_running_loop().time())
+            self.log.append(("start", label))
+            if self.expect:
+                self.entered += 1
+                if self.entered >= self.expect:
+                    self.both.set()
+                # A sequential executor would never reach `expect`, so this fails with
+                # a clear message rather than hanging.
+                try:
+                    await asyncio.wait_for(self.both.wait(), BARRIER_TIMEOUT)
+                except TimeoutError:  # pragma: no cover - only on a real deadlock
+                    raise AssertionError(
+                        "the calls did not overlap; the barrier never opened") from None
+            self.log.append(("end", label))
             return f"done {label}"
         return run
 
+    def starts(self, label: str) -> int:
+        return self.log.index(("start", label))
+
+    def ends(self, label: str) -> int:
+        return self.log.index(("end", label))
+
 
 async def test_parallel_safe_calls_overlap_and_default_calls_do_not(config):
-    recorder = Recorder(delay=0.15)
-    safe = LabelArgs
+    recorder = Recorder(expect=2)
     model = ScriptedModel([multi(("par", "a", "c1"), ("par", "b", "c2")),
                            Completion("finished")])
-    async with sdk_for(async_config(config), model, tools=[
-            __import__("continuum_agent").ToolSpec("par", "d", safe, recorder.handler(),
+    async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=[
+            __import__("continuum_agent").ToolSpec("par", "d", LabelArgs,
+                                                   recorder.handler(),
                                                    parallel_safe=True)]) as sdk:
         assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"
-        assert overlap([recorder.intervals["a"], recorder.intervals["b"]])
+        # Both entries precede both exits; the order within a concurrent batch is not
+        # the model order, so compare as a set.
+        assert set(recorder.log[:2]) == {("start", "a"), ("start", "b")}
+        assert set(recorder.log[2:4]) == {("end", "a"), ("end", "b")}
 
-    recorder = Recorder(delay=0.15)
+    sequential = Recorder()
     model = ScriptedModel([multi(("seq", "a", "c1"), ("seq", "b", "c2")),
                            Completion("finished")])
-    async with sdk_for(async_config(config), model, tools=[
-            __import__("continuum_agent").ToolSpec("seq", "d", safe,
-                                                   recorder.handler())]) as sdk:
+    async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=[
+            __import__("continuum_agent").ToolSpec("seq", "d", LabelArgs,
+                                                   sequential.handler())]) as sdk:
         assert (await sdk.as_owner("test-owner").run("c2", "go")).status == "completed"
-        assert not overlap([recorder.intervals["a"], recorder.intervals["b"]])
-        assert recorder.intervals["b"][0] >= recorder.intervals["a"][1]
+        # The second call is only invoked after the first returns; no timing is
+        # involved in this assertion.
+        assert sequential.log == [
+            ("start", "a"), ("end", "a"), ("start", "b"), ("end", "b")]
 
 
 async def test_batches_preserve_model_order(config):
-    recorder = Recorder(delay=0.1)
+    recorder = Recorder(expect=2)
     model = ScriptedModel([
         multi(("safe", "a", "c1"), ("safe", "b", "c2"), ("unsafe", "u", "c3"),
               ("safe", "d", "c4")),
@@ -115,37 +146,48 @@ async def test_batches_preserve_model_order(config):
         __import__("continuum_agent").ToolSpec("unsafe", "d", LabelArgs,
                                                recorder.handler()),
     ]
-    async with sdk_for(async_config(config), model, tools=tools) as sdk:
+    async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=tools) as sdk:
         assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"
-        a = recorder.intervals["a"]
-        b = recorder.intervals["b"]
-        u = recorder.intervals["u"]
-        d = recorder.intervals["d"]
-        # The two safe calls overlap; the unsafe call waits for both; the final safe
-        # call waits for the unsafe one.
-        assert overlap([a, b])
-        assert u[0] >= max(a[1], b[1])
-        assert d[0] >= u[1]
+        # The two safe calls entered before either left the barrier.
+        assert set(recorder.log[:2]) == {("start", "a"), ("start", "b")}
+        assert set(recorder.log[2:4]) == {("end", "a"), ("end", "b")}
+        # The unsafe call starts only after both safe calls finished, and the final
+        # safe call starts only after the unsafe one finished.
+        assert recorder.starts("u") > max(recorder.ends("a"), recorder.ends("b"))
+        assert recorder.starts("d") > recorder.ends("u")
         assert [m.content for m in await sdk.store.read_messages("c") if m.role == "tool"] == [
             "done a", "done b", "done u", "done d"]
 
 
 async def test_replies_are_committed_in_call_order_when_the_second_finishes_first(config):
+    fast_done = asyncio.Event()
+    finished: list[str] = []
+
     async def handler(arguments, _controller):
-        await asyncio.sleep(0.2 if arguments["label"] == "slow" else 0.01)
-        return f"done {arguments['label']}"
+        label = arguments["label"]
+        if label == "slow":
+            # The slow call cannot finish until the fast one already has, so the reply
+            # order below is a property of the product, not of dispatch timing.
+            await asyncio.wait_for(fast_done.wait(), BARRIER_TIMEOUT)
+        else:
+            fast_done.set()
+        finished.append(label)
+        return f"done {label}"
 
     model = ScriptedModel([multi(("par", "slow", "c1"), ("par", "fast", "c2")),
                            Completion("finished")])
     spec = __import__("continuum_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
-    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+    async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=[spec]) as sdk:
         assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"
+        assert finished == ["fast", "slow"]
+        # Replies are committed in call order even though the second finished first.
         assert replies(await sdk.store.read_messages("c")) == ["done slow", "done fast"]
 
 
 async def test_a_full_round_runs_and_capacity_bounds_overlap_without_refusal(config):
     release = asyncio.Event()
+    all_entered = asyncio.Event()
     active = 0
     peak = 0
     count = 0
@@ -155,7 +197,9 @@ async def test_a_full_round_runs_and_capacity_bounds_overlap_without_refusal(con
         active += 1
         peak = max(peak, active)
         count += 1
-        await release.wait()
+        if count == 16:
+            all_entered.set()
+        await asyncio.wait_for(release.wait(), BARRIER_TIMEOUT)
         active -= 1
         return f"done {arguments['label']}"
 
@@ -163,9 +207,10 @@ async def test_a_full_round_runs_and_capacity_bounds_overlap_without_refusal(con
     model = ScriptedModel([multi(*specs), Completion("finished")])
     spec = __import__("continuum_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
-    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+    async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=[spec]) as sdk:
         task = asyncio.create_task(sdk.as_owner("test-owner").run("c", "go"))
-        assert await until(lambda: asyncio.sleep(0, result=count >= 16))
+        assert await until(lambda: asyncio.sleep(0, result=all_entered.is_set()),
+                           timeout=BARRIER_TIMEOUT)
         release.set()
         result = await task
         assert result.status == "completed"
@@ -207,14 +252,16 @@ async def test_capacity_waits_calls_inside_the_round_when_jobs_are_running(confi
         __import__("continuum_agent").ToolSpec("par", "d", LabelArgs, safe,
                                                parallel_safe=True),
     ]
-    async with sdk_for(async_config(config), model, tools=tools) as sdk:
+    async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=tools) as sdk:
         task = asyncio.create_task(sdk.as_owner("test-owner").run("c", "go"))
-        assert await until(lambda: asyncio.sleep(0, result=safe_started.is_set()))
+        assert await until(lambda: asyncio.sleep(0, result=safe_started.is_set()),
+                           timeout=BARRIER_TIMEOUT)
         # 16 per-conversation minus the 3 long-lived background jobs leaves 13 slots.
         assert peak <= 13
         safe_release.set()
         await task
-        assert await until(lambda: asyncio.sleep(0, result=safe_count == 16))
+        assert await until(lambda: asyncio.sleep(0, result=safe_count == 16),
+                           timeout=BARRIER_TIMEOUT)
         assert peak <= 13
         bg_release.set()
 
@@ -246,7 +293,7 @@ async def test_two_conversations_run_full_rounds_without_a_global_cap(config):
 
     spec = __import__("continuum_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
-    cfg = async_config(config, heartbeat_seconds=2)
+    cfg = async_config(config, heartbeat_seconds=2, **BLOCKED_ROUND)
     async with sdk_for(cfg, RoundModel(), tools=[spec]) as sdk:
         owner = sdk.as_owner("test-owner")
         tasks = [asyncio.create_task(owner.run("a", "A")),
@@ -254,7 +301,8 @@ async def test_two_conversations_run_full_rounds_without_a_global_cap(config):
         # A database-wide cap of 16 would refuse the seventeenth call and this barrier
         # would never open. Waiting for all 32 proves the cap is gone, independent of
         # how fast the database is.
-        assert await until(lambda: asyncio.sleep(0, result=all_started.is_set()), timeout=60)
+        assert await until(lambda: asyncio.sleep(0, result=all_started.is_set()),
+                           timeout=BARRIER_TIMEOUT)
         release.set()
         results = await asyncio.gather(*tasks)
         assert all(result.status == "completed" for result in results)
@@ -314,14 +362,17 @@ async def test_pending_sibling_holds_the_round_but_its_peers_are_not_lost(config
 
 
 async def test_recovery_required_stops_the_round_and_resume_uses_job_rows(config):
+    # A generous timeout keeps the instant siblings from racing it; the blocking call
+    # never returns, so the timeout is the only way this round can end.
     slow_config = config.model_copy(update={
-        "agent": config.agent.model_copy(update={"tool_timeout_seconds": 0.2})})
+        "agent": config.agent.model_copy(update={"tool_timeout_seconds": 5})})
+    never = asyncio.Event()
     attempts: list[str] = []
 
     async def handler(arguments, _controller):
         attempts.append(arguments["label"])
         if arguments["label"] == "boom":
-            await asyncio.sleep(0.8)
+            await asyncio.wait_for(never.wait(), BARRIER_TIMEOUT)
         return f"done {arguments['label']}"
 
     model = ScriptedModel([multi(("par", "ok1", "c1"), ("par", "boom", "c2"),
@@ -330,21 +381,24 @@ async def test_recovery_required_stops_the_round_and_resume_uses_job_rows(config
         "par", "d", LabelArgs, handler, parallel_safe=True)
     async with sdk_for(slow_config, model, tools=[spec]) as sdk:
         owner = sdk.as_owner("test-owner")
-        with pytest.raises(RecoveryRequired):
-            await owner.run("c", "go")
-        conversation = await sdk.store.conversation("c")
-        assert (await sdk.store.get_run(conversation["active_run_id"]))["status"] == "needs_recovery"
-        run = await sdk.store.get_run(conversation["active_run_id"])
-        pending = await sdk.store.pending_tools(run["id"])
-        by_name = {tool["name"] + str(tool["ordinal"]): tool for tool in pending}
-        keys = {tool["ordinal"]: tool["key"] for tool in pending}
-        # The first sibling was committed; the calls from the stopping point onward
-        # keep their durable records and are not re-dispatched.
-        committed = replies(await sdk.store.read_messages("c"))
-        assert committed[:1] == ["done ok1"]
-        assert len(committed) == 1
-        await owner.resolve_tool("c", keys[1], ToolResult("resolved boom"))
-        assert (await owner.resume("c")).status == "completed"
+        try:
+            with pytest.raises(RecoveryRequired):
+                await owner.run("c", "go")
+            conversation = await sdk.store.conversation("c")
+            assert (await sdk.store.get_run(conversation["active_run_id"]))["status"] == "needs_recovery"
+            run = await sdk.store.get_run(conversation["active_run_id"])
+            pending = await sdk.store.pending_tools(run["id"])
+            by_name = {tool["name"] + str(tool["ordinal"]): tool for tool in pending}
+            keys = {tool["ordinal"]: tool["key"] for tool in pending}
+            # The first sibling was committed; the calls from the stopping point onward
+            # keep their durable records and are not re-dispatched.
+            committed = replies(await sdk.store.read_messages("c"))
+            assert committed[:1] == ["done ok1"]
+            assert len(committed) == 1
+            await owner.resolve_tool("c", keys[1], ToolResult("resolved boom"))
+            assert (await owner.resume("c")).status == "completed"
+        finally:
+            never.set()
         assert attempts.count("ok1") == 1
         assert attempts.count("ok2") == 1
         assert attempts.count("boom") == 1

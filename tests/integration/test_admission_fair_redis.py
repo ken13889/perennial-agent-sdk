@@ -14,15 +14,20 @@ from continuum_agent import (
     RedisAdmissionGate,
 )
 from continuum_agent.admission import queue_key_for
+from tests.integration.guards import require_env, require_module
 
 pytestmark = pytest.mark.integration
 
 
+def _require_redis_adapter() -> None:
+    require_module("essential_rate_limiter")
+    require_env("TEST_REDIS_URL")
+
+
 async def test_ten_queued_requests_do_not_push_a_new_owner_to_last_place():
-    pytest.importorskip("essential_rate_limiter")
+    _require_redis_adapter()
     url = os.getenv("TEST_REDIS_URL")
-    if not url:
-        pytest.skip("TEST_REDIS_URL is required")
+    assert url is not None
     endpoint = EndpointConfig(rpm=120)
     namespace = "continuum-fair-" + uuid4().hex
     gate = RedisAdmissionGate(

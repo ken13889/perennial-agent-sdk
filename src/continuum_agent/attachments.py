@@ -165,27 +165,14 @@ class FileStore:
     def __init__(self, blobs: BlobStore, config: AttachmentConfig) -> None:
         self.blobs = blobs
         self.config = config
-        # An upload writes the blob before its row exists, and deletion removes a blob
-        # after observing no rows. Without a per-key mutex, a concurrent upload and
-        # deletion of the same bytes can leave a row whose blob was just removed.
-        self._locks: dict[str, asyncio.Lock] = {}
-
-    def lock(self, key: str) -> asyncio.Lock:
-        """The process-wide mutex for one blob key.
-
-        Serializes the write-blob-then-insert-row and row-check-then-delete-blob
-        sequences. This is process-local; a multi-process deployment additionally
-        relies on the object store's atomic put and on deletion being an operator
-        action.
-        """
-        lock = self._locks.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._locks[key] = lock
-        return lock
 
     async def store(self, owner_id: str, sha256: str, temporary: str) -> str:
-        """Store spooled bytes. Returns the blob key. Integrity is verified on read."""
+        """Store spooled bytes. Returns the blob key. Integrity is verified on read.
+
+        Serialization against a concurrent upload or deletion of the same key is the
+        caller's responsibility (``Store.blob_guard``); it is a database lock, so it
+        holds across processes rather than only inside this one.
+        """
         key = blob_key(owner_id, sha256)
         await asyncio.to_thread(self.blobs.put_file, key, temporary)
         return key

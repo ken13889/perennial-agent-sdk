@@ -7,6 +7,7 @@ cold archive keeps its own store, unchanged.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import os
 import tempfile
@@ -64,22 +65,56 @@ def _private(path: Path) -> None:
         free(descriptor)
 
 
+class _KeyedLocks:
+    """Per-key thread locks that are released when no caller holds or awaits one.
+
+    A plain dictionary of locks keeps one entry per distinct key forever, which grows
+    without bound on a long-lived process. Each acquisition increments a refcount and
+    the entry is removed when the last holder releases it, so the table is empty again
+    after the work drains.
+    """
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._entries: dict[str, tuple[threading.Lock, int]] = {}
+
+    def __len__(self) -> int:
+        with self._guard:
+            return len(self._entries)
+
+    @contextlib.contextmanager
+    def hold(self, key: str) -> Iterator[None]:
+        with self._guard:
+            lock, count = self._entries.get(key, (threading.Lock(), 0))
+            self._entries[key] = (lock, count + 1)
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+            with self._guard:
+                current = self._entries.get(key)
+                if current is not None:
+                    held_lock, held_count = current
+                    if held_count <= 1:
+                        del self._entries[key]
+                    else:
+                        self._entries[key] = (held_lock, held_count - 1)
+
+
 class FilesystemBlobStore:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).resolve()
         # ``os.replace`` to one destination is not safe to run concurrently on
         # Windows (one writer can get ACCESS_DENIED while another replaces the file).
-        # Writes of the same key are therefore serialized inside the store.
-        self._locks: dict[str, threading.Lock] = {}
-        self._locks_guard = threading.Lock()
+        # Writes of the same key are therefore serialized inside the store. Entries are
+        # released when the last writer of a key finishes.
+        self._locks = _KeyedLocks()
 
-    def _lock_for(self, key: str) -> threading.Lock:
-        with self._locks_guard:
-            lock = self._locks.get(key)
-            if lock is None:
-                lock = threading.Lock()
-                self._locks[key] = lock
-            return lock
+    @property
+    def lock_count(self) -> int:
+        """Live per-key lock entries; zero when no write is in flight."""
+        return len(self._locks)
 
     def _path(self, key: str) -> Path:
         path = (self.root / key).resolve()
@@ -95,7 +130,7 @@ class FilesystemBlobStore:
         replaced into place. The temporary file is unique, created exclusively, and
         removed in every failure path; writers of one key are serialized.
         """
-        with self._lock_for(key):
+        with self._locks.hold(key):
             destination = self._path(key)
             destination.parent.mkdir(parents=True, exist_ok=True)
             _private(destination.parent)
