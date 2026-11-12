@@ -67,6 +67,7 @@ class ToolRequest:
     identity: ExecutionIdentity | None
     authorization_request_id: str
     metadata: JSON = field(default_factory=dict)
+    owner_id: str | None = None
 
     @property
     def agent_id(self) -> str | None:
@@ -157,6 +158,7 @@ class CompletionRequest:
     executor_ref: str | None
     completed_by: str | None
     is_error: bool
+    owner_id: str | None = None
 
 
 BeforeTool = Callable[[ToolRequest], Awaitable[ToolDecision]]
@@ -212,6 +214,7 @@ class LifecycleContext:
     result: RunResult | None = None
     error_type: str | None = None
     signal: JSON | None = None
+    owner_id: str | None = None
 
 
 LifecycleHook = Callable[[LifecycleContext], Awaitable[None]]

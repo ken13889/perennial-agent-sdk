@@ -35,7 +35,7 @@ from uuid import uuid4
 
 from .errors import AgentError, ConversationBusy, PendingRun
 from .responses_store import TERMINAL_RESPONSE_STATES
-from .sdk import RESUMABLE_WAIT_REASONS, AgentSDK
+from .sdk import AgentSDK
 from .types import JSON, ExecutionIdentity, json_text
 
 logger = logging.getLogger("continuum_agent")
@@ -309,7 +309,7 @@ class ResponsesService:
             conversation_id = previous["conversation_id"]
         else:
             conversation_id = "rc_" + uuid4().hex
-            await self.sdk.create_conversation(conversation_id, identity=principal.identity)
+            await self.sdk.as_owner(principal.id).create_conversation(conversation_id, identity=principal.identity)
         created = await repo.create(
             principal_id=principal.id, conversation_id=conversation_id, model=parsed.model,
             input_text=parsed.input_text, background=parsed.background,
@@ -339,7 +339,7 @@ class ResponsesService:
             raise ResponsesError(400, "invalid_request", "The request could not be created")
         row = created["row"]
         try:
-            run = await self.sdk.enqueue(conversation_id, parsed.input_text,
+            run = await self.sdk.as_owner(principal.id).enqueue(conversation_id, parsed.input_text,
                                          request_id=row["id"], correlation_id=row["id"])
         except PendingRun:
             # Nothing ran: release the response's place in the lineage so a retry works.
@@ -371,7 +371,7 @@ class ResponsesService:
             return await self._present(row)
         await self.sdk.store.responses.update(row["id"], cancel_requested=True)
         try:
-            await self.sdk.cancel(row["conversation_id"], reason="response cancelled")
+            await self.sdk.as_owner(principal.id).cancel(row["conversation_id"], reason="response cancelled")
         except AgentError:
             logger.warning("response_cancel_failed", extra={"operation": "response_cancel"})
         deadline = time.monotonic() + self.config.cancel_wait_seconds
@@ -403,7 +403,7 @@ class ResponsesService:
             if row["run_id"] is None:
                 # A crash between creating the response and creating its run. The request
                 # ID makes this idempotent: it finds the run if one was in fact created.
-                run = await self.sdk.enqueue(row["conversation_id"], row["input_text"],
+                run = await self.sdk.as_owner(row["principal_id"]).enqueue(row["conversation_id"], row["input_text"],
                                              request_id=row["id"], correlation_id=row["id"])
                 await repo.update(response_id, run_id=run.run_id)
             result = await self._resume_when_free(response_id, row["conversation_id"])
@@ -430,7 +430,8 @@ class ResponsesService:
         """
         while True:
             try:
-                return await self.sdk.resume(conversation_id)
+                row = await self._row(response_id)
+                return await self.sdk.as_owner(row["principal_id"]).resume(conversation_id)
             except ConversationBusy:
                 row = await self._refresh(await self._row(response_id))
                 if row["status"] in TERMINAL_RESPONSE_STATES:
@@ -475,7 +476,7 @@ class ResponsesService:
         # response must stay non-terminal and report the pause only while it lasts.
         if status in {"paused", "needs_recovery", "failed"}:
             reason = run.get("reason") or status
-            if not (status == "paused" and reason in RESUMABLE_WAIT_REASONS):
+            if not (status == "paused" and reason == "awaiting_background_jobs"):
                 return {**row, "_paused_reason": reason}
         return row
 

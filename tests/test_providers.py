@@ -25,7 +25,7 @@ async def test_chat_wire_protocol_and_reasoning():
         seen.append(req)
         return httpx.Response(200, json=raw)
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = OpenAICompatible(EndpointConfig(base_url="http://model.test/v1/", api_key=SecretStr("private")), client)
+        provider = OpenAICompatible(EndpointConfig(stream=False, base_url="http://model.test/v1/", api_key=SecretStr("private")), client)
         result = await provider.complete([{"role": "user", "content": "work"}], tools=TOOL_SCHEMAS, max_output_tokens=400)
         assert result.reasoning == "local reasoning" and result.raw == raw
         payload = json.loads(seen[0].content)
@@ -50,7 +50,7 @@ async def test_nonretryable_errors(status, code, error):
         requests.append(req)
         return httpx.Response(status, json={"error": {"code": code, "message": "DO NOT LOG SECRET"}})
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = OpenAICompatible(EndpointConfig(retry_base_seconds=0), client)
+        provider = OpenAICompatible(EndpointConfig(stream=False, retry_base_seconds=0), client)
         with pytest.raises(error) as exc:
             await provider.complete([], max_output_tokens=20)
         assert len(requests) == 1
@@ -65,15 +65,15 @@ async def test_transient_retries_and_exhaustion():
             return httpx.Response(429, headers={"Retry-After": "0"}, json={})
         return httpx.Response(200, json=response())
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = OpenAICompatible(EndpointConfig(retries=2, retry_base_seconds=0), client)
+        provider = OpenAICompatible(EndpointConfig(stream=False, retries=2, retry_base_seconds=0), client)
         assert (await provider.complete([], max_output_tokens=20)).content == "done"
         assert len(requests) == 3
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(503, text="unavailable"))) as client:
         with pytest.raises(ProviderError):
-            await OpenAICompatible(EndpointConfig(retries=1, retry_base_seconds=0), client).complete([], max_output_tokens=1)
+            await OpenAICompatible(EndpointConfig(stream=False, retries=1, retry_base_seconds=0), client).complete([], max_output_tokens=1)
 
 
-@pytest.mark.parametrize("failure", [httpx.ReadTimeout("slow"), httpx.ConnectError("down")])
+@pytest.mark.parametrize("failure", [httpx.ReadTimeout("slow")])
 async def test_chat_transport_failure_is_not_retried(failure):
     """The server may have finished the completion, so a retry could generate it twice."""
     count = 0
@@ -82,7 +82,7 @@ async def test_chat_transport_failure_is_not_retried(failure):
         count += 1
         raise failure
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = OpenAICompatible(EndpointConfig(retries=3, retry_base_seconds=0), client)
+        provider = OpenAICompatible(EndpointConfig(stream=False, retries=3, retry_base_seconds=0), client)
         with pytest.raises(ProviderError, match="may have been processed"):
             await provider.complete([], max_output_tokens=1)
         assert count == 1
@@ -95,7 +95,7 @@ async def test_chat_transport_retry_can_be_enabled():
         count += 1
         raise httpx.ReadTimeout("slow")
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        config = EndpointConfig(retries=2, retry_base_seconds=0, retry_ambiguous_transport=True)
+        config = EndpointConfig(stream=False, retries=2, retry_base_seconds=0, retry_ambiguous_transport=True)
         with pytest.raises(ProviderError, match="retries exhausted"):
             await OpenAICompatible(config, client).complete([], max_output_tokens=1)
         assert count == 3
@@ -116,15 +116,13 @@ async def test_embedding_transport_failure_is_retried_by_default():
 
 async def _retry_after_sleep(monkeypatch, header: str) -> float:
     """Return the delay slept after one 429 carrying ``Retry-After: header``."""
-    from types import SimpleNamespace
-
     from continuum_agent import providers
     slept: list[float] = []
 
     async def fake_sleep(delay):
         slept.append(delay)
 
-    monkeypatch.setattr(providers, "asyncio", SimpleNamespace(sleep=fake_sleep))
+    monkeypatch.setattr(providers.asyncio, "sleep", fake_sleep)
     count = 0
     def handle(req):
         nonlocal count
@@ -133,7 +131,7 @@ async def _retry_after_sleep(monkeypatch, header: str) -> float:
             return httpx.Response(429, headers={"Retry-After": header}, json={})
         return httpx.Response(200, json=response())
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
-        provider = OpenAICompatible(EndpointConfig(retries=1, retry_base_seconds=7), client)
+        provider = OpenAICompatible(EndpointConfig(stream=False, retries=1, retry_base_seconds=7), client)
         await provider.complete([], max_output_tokens=1)
     assert len(slept) == 1
     return slept[0]
@@ -170,13 +168,13 @@ async def test_unparseable_retry_after_uses_exponential_backoff(monkeypatch):
 async def test_rejects_malformed_responses(data):
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, json=data))) as client:
         with pytest.raises(ProtocolError):
-            await OpenAICompatible(EndpointConfig(), client).complete([], max_output_tokens=1)
+            await OpenAICompatible(EndpointConfig(stream=False, ), client).complete([], max_output_tokens=1)
 
 
 async def test_non_json_response():
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200, text="not json"))) as client:
         with pytest.raises(ProtocolError):
-            await OpenAICompatible(EndpointConfig(), client).complete([], max_output_tokens=1)
+            await OpenAICompatible(EndpointConfig(stream=False, ), client).complete([], max_output_tokens=1)
 
 
 async def test_embedding_order_and_request():
@@ -191,7 +189,7 @@ async def test_embedding_order_and_request():
         assert await provider.embed([]) == []
         assert len(seen) == 1
         with pytest.raises(TypeError):
-            await OpenAICompatible(EndpointConfig(), client).embed(["one"])
+            await OpenAICompatible(EndpointConfig(stream=False, ), client).embed(["one"])
 
 
 @pytest.mark.parametrize("data", [[], [{"index":1,"embedding":[1,0]}], [{"index":0,"embedding":[1]}], [{"index":0,"embedding":[0,0]}], [{"index":0,"embedding":[True,0]}], [{"index":0,"embedding":["bad",0]}]])

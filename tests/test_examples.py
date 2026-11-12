@@ -68,3 +68,15 @@ async def test_example_f_multiple_agents():
     assert facts["answers"] == {
         f"agent-{n}": f"[task {n}] finished with: agent-{n} output" for n in range(1, 5)}
     assert facts["pending_after"] == 0
+
+
+async def test_example_g_credit_gate():
+    facts = await load("g_credit_gate").main()
+    assert facts["paused_reason"] == "awaiting_generation_gate"
+    assert facts["final"] == "Credit approved; generation completed."
+
+
+async def test_example_h_admission_queue():
+    facts = await load("h_admission_queue").main()
+    assert facts["positions"] == [1] and facts["final"] == "done"
+    assert facts["queues"][0]["admitted_total"] == 1

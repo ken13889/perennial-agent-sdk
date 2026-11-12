@@ -223,7 +223,7 @@ async def test_close_returns_the_conversation_lease_of_a_cancelled_run(config):
                   run_command=handler)
     await sdk.__aenter__()
     try:
-        run = asyncio.ensure_future(sdk.run("c", "task"))
+        run = asyncio.ensure_future(sdk.as_owner("test-owner").run("c", "task"))
         await asyncio.wait_for(started.wait(), 5)
         run.cancel()
         with pytest.raises(asyncio.CancelledError):

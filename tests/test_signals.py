@@ -58,22 +58,22 @@ def test_envelope_validation():
 async def test_idle_signal_is_durable_visible_and_delivered_at_the_next_run(config):
     model = ScriptedModel([Completion("reviewed the commit")])
     async with make_sdk(config, model) as sdk:
-        await sdk.create_conversation("c")
-        receipt = await sdk.submit_signal("c", commit_signal())
+        await sdk.as_owner("test-owner").create_conversation("c")
+        receipt = await sdk.as_owner("test-owner").submit_signal("c", commit_signal())
         assert (receipt.status, receipt.disposition, receipt.run_state) == (
             "queued", "next_run", None)
-        pending = await sdk.pending_signals("c")
+        pending = await sdk.as_owner("test-owner").pending_signals("c")
         assert [p["event_id"] for p in pending] == ["evt-1"]
         assert pending[0]["payload"]["sha"] == "abc123" and pending[0]["status"] == "pending"
         # The SDK exposes the work; it does not start it.
         assert model.calls == []
-        runnable = await sdk.list_runnable()
+        runnable = await sdk.as_system().list_runnable()
         assert [(r.conversation_id, r.run_id, r.reason) for r in runnable] == [
             ("c", None, "signals_pending")]
-        work = await sdk.pending_work("c")
+        work = await sdk.as_owner("test-owner").pending_work("c")
         assert work.runnable and work.pending_signals == 1 and work.has_pending_work
         # The external scheduler decides to start a run.
-        result = await sdk.run("c", "Handle the new external events.")
+        result = await sdk.as_owner("test-owner").run("c", "Handle the new external events.")
         assert result.status == "completed"
         sent = model.calls[0]["messages"]
         carriers = [m for m in sent if m["role"] == "user" and "EXTERNAL SIGNALS" in m["content"]]
@@ -82,7 +82,7 @@ async def test_idle_signal_is_durable_visible_and_delivered_at_the_next_run(conf
         assert "git.commit.created" in carriers[0]["content"] and "abc123" in carriers[0]["content"]
         assert sent.index(carriers[0]) > max(i for i, m in enumerate(sent)
                                              if m["content"] == "Handle the new external events.")
-        assert await sdk.pending_signals("c") == [] and await sdk.list_runnable() == []
+        assert await sdk.as_owner("test-owner").pending_signals("c") == [] and await sdk.as_system().list_runnable() == []
         names = kinds(await events_of(sdk, "c"))
         for expected in ("signal.received", "signal.queued", "signal.consumed"):
             assert expected in names, expected
@@ -94,26 +94,26 @@ async def test_idle_signal_is_durable_visible_and_delivered_at_the_next_run(conf
 
 async def test_duplicate_delivery_is_recognised_and_a_conflict_is_audited(config):
     async with make_sdk(config, ScriptedModel([Completion("ok")])) as sdk:
-        await sdk.create_conversation("c")
-        first = await sdk.submit_signal("c", commit_signal())
-        again = await sdk.submit_signal("c", commit_signal(delivery={"attempt": 2}))
+        await sdk.as_owner("test-owner").create_conversation("c")
+        first = await sdk.as_owner("test-owner").submit_signal("c", commit_signal())
+        again = await sdk.as_owner("test-owner").submit_signal("c", commit_signal(delivery={"attempt": 2}))
         assert (again.status, again.seq) == ("deduplicated", first.seq)
-        assert len(await sdk.pending_signals("c")) == 1
+        assert len(await sdk.as_owner("test-owner").pending_signals("c")) == 1
         with pytest.raises(SignalConflict):
-            await sdk.submit_signal("c", commit_signal(payload={"sha": "different"}))
-        assert (await sdk.pending_signals("c"))[0]["payload"]["sha"] == "abc123", \
+            await sdk.as_owner("test-owner").submit_signal("c", commit_signal(payload={"sha": "different"}))
+        assert (await sdk.as_owner("test-owner").pending_signals("c"))[0]["payload"]["sha"] == "abc123", \
             "the original event is kept"
         names = kinds(await events_of(sdk, "c"))
         assert names.count("signal.received") == 1
         assert names.count("signal.deduplicated") == 1 and names.count("signal.conflict") == 1
         # The same event ID in a different conversation is a different event.
-        await sdk.create_conversation("d")
-        other = await sdk.submit_signal("d", commit_signal())
+        await sdk.as_owner("test-owner").create_conversation("d")
+        other = await sdk.as_owner("test-owner").submit_signal("d", commit_signal())
         assert other.status == "queued"
         # A consumed event is still a duplicate afterwards: it is never delivered twice.
-        await sdk.run("c", "go")
-        replay = await sdk.submit_signal("c", commit_signal())
-        assert replay.status == "deduplicated" and await sdk.pending_signals("c") == []
+        await sdk.as_owner("test-owner").run("c", "go")
+        replay = await sdk.as_owner("test-owner").submit_signal("c", commit_signal())
+        assert replay.status == "deduplicated" and await sdk.as_owner("test-owner").pending_signals("c") == []
 
 
 async def test_signal_during_generation_waits_for_the_next_model_request(config):
@@ -121,7 +121,7 @@ async def test_signal_during_generation_waits_for_the_next_model_request(config)
     receipts = []
 
     async def first_response(messages):
-        receipts.append(await holder["sdk"].submit_signal("c", commit_signal("mid-run")))
+        receipts.append(await holder["sdk"].as_owner("test-owner").submit_signal("c", commit_signal("mid-run")))
         return tool_completion("run_command", {"command": "ls"}, "l1")
 
     async def run_command(arguments, context):
@@ -130,7 +130,7 @@ async def test_signal_during_generation_waits_for_the_next_model_request(config)
     model = ScriptedModel([first_response, Completion("noted")])
     async with make_sdk(config, model, run_command=run_command) as sdk:
         holder["sdk"] = sdk
-        result = await sdk.run("c", "go")
+        result = await sdk.as_owner("test-owner").run("c", "go")
         assert result.status == "completed"
         assert receipts[0].disposition == "next_boundary" and receipts[0].run_state == "running"
         first_prompt, second_prompt = (c["messages"] for c in model.calls)
@@ -146,93 +146,93 @@ async def test_signal_that_arrives_with_the_final_answer_waits_for_the_next_run(
     holder = {}
 
     async def final(messages):
-        await holder["sdk"].submit_signal("c", commit_signal("late"))
+        await holder["sdk"].as_owner("test-owner").submit_signal("c", commit_signal("late"))
         return Completion("final answer")
     model = ScriptedModel([final])
     async with make_sdk(config, model) as sdk:
         holder["sdk"] = sdk
-        assert (await sdk.run("c", "go")).content == "final answer"
+        assert (await sdk.as_owner("test-owner").run("c", "go")).content == "final answer"
         assert len(model.calls) == 1, "a signal does not extend a run that is already done"
-        assert [s["event_id"] for s in await sdk.pending_signals("c")] == ["late"]
-        assert [r.reason for r in await sdk.list_runnable()] == ["signals_pending"]
+        assert [s["event_id"] for s in await sdk.as_owner("test-owner").pending_signals("c")] == ["late"]
+        assert [r.reason for r in await sdk.as_system().list_runnable()] == ["signals_pending"]
 
 
 async def test_signal_while_waiting_for_a_tool_is_not_a_tool_result(config):
     executor = PendingExecutor()
     model = build_then_answer("handled both")
     async with make_sdk(config, model, run_command=executor) as sdk:
-        waiting = await sdk.run("c", "go")
+        waiting = await sdk.as_owner("test-owner").run("c", "go")
         key = waiting.waiting_on[0]
-        receipt = await sdk.submit_signal("c", ExternalSignal(
+        receipt = await sdk.as_owner("test-owner").submit_signal("c", ExternalSignal(
             event_id="docker-1", event_type="docker.build.completed", source="ci",
             payload={"execution_key": key, "status": "ok"}))
         assert receipt.disposition == "after_resume" and receipt.run_state == "waiting_tool"
         # Even a payload that names the execution key completes nothing.
-        assert (await sdk.status("c"))["run_state"] == "waiting_tool"
-        assert (await sdk.resume("c")).status == "waiting_tool"
-        assert len(await sdk.pending_signals("c")) == 1
-        await sdk.submit_tool_result("c", execution_key=key, result=ToolResult("image built"),
+        assert (await sdk.as_owner("test-owner").status("c"))["run_state"] == "waiting_tool"
+        assert (await sdk.as_owner("test-owner").resume("c")).status == "waiting_tool"
+        assert len(await sdk.as_owner("test-owner").pending_signals("c")) == 1
+        await sdk.as_owner("test-owner").submit_tool_result("c", execution_key=key, result=ToolResult("image built"),
                                      executor_ref="docker-gw")
-        done = await sdk.resume("c")
+        done = await sdk.as_owner("test-owner").resume("c")
         assert done.status == "completed"
         prompt = model.calls[-1]["messages"]
         assert [m["role"] for m in prompt].index("tool") < next(
             i for i, m in enumerate(prompt) if "EXTERNAL SIGNALS" in m["content"])
-        assert await sdk.pending_signals("c") == []
+        assert await sdk.as_owner("test-owner").pending_signals("c") == []
 
 
 async def test_signals_for_suspended_and_recovering_runs_are_queued(config):
     holder = {}
 
     async def answer(messages):
-        await holder["sdk"].suspend("c")
+        await holder["sdk"].as_owner("test-owner").suspend("c")
         return Completion("finished")
     model = ScriptedModel([answer])
     async with make_sdk(config, model) as sdk:
         holder["sdk"] = sdk
         # The suspend request lands while the first model call is in flight: that answer is
         # committed, and the run is suspended only if more work remained. Here none did.
-        result = await sdk.run("c", "go")
+        result = await sdk.as_owner("test-owner").run("c", "go")
         assert result.status == "completed"
     async def run_command(arguments, context):
         return "r"
 
     async def first(messages):
-        await holder["sdk"].suspend("d")
+        await holder["sdk"].as_owner("test-owner").suspend("d")
         return tool_completion("run_command", {"command": "x"}, "x")
     model = ScriptedModel([first, Completion("end")])
     async with make_sdk(config, model, run_command=run_command) as sdk:
         holder["sdk"] = sdk
-        assert (await sdk.run("d", "go")).status == "suspended"
-        receipt = await sdk.submit_signal("d", commit_signal("while-suspended"))
+        assert (await sdk.as_owner("test-owner").run("d", "go")).status == "suspended"
+        receipt = await sdk.as_owner("test-owner").submit_signal("d", commit_signal("while-suspended"))
         assert receipt.disposition == "after_resume" and receipt.run_state == "suspended"
-        assert (await sdk.resume("d")).status == "completed"
-        assert await sdk.pending_signals("d") == []
+        assert (await sdk.as_owner("test-owner").resume("d")).status == "completed"
+        assert await sdk.as_owner("test-owner").pending_signals("d") == []
 
 
 async def test_repeated_scheduler_wakeups_start_exactly_one_run(config):
     model = ScriptedModel([Completion("done once")])
-    async with make_sdk(config, model) as a, make_sdk(config, ScriptedModel([])) as b:
-        await a.enqueue("c", "work", request_id="job-1")
-        outcomes = await asyncio.gather(a.resume("c"), b.resume("c"), return_exceptions=True)
+    async with make_sdk(config, model) as a, make_sdk(config, model) as b:
+        await a.as_owner("test-owner").enqueue("c", "work", request_id="job-1")
+        outcomes = await asyncio.gather(a.as_owner("test-owner").resume("c"), b.as_owner("test-owner").resume("c"), return_exceptions=True)
         finished = [o for o in outcomes if not isinstance(o, BaseException)]
         busy = [o for o in outcomes if isinstance(o, ConversationBusy)]
         # Exactly one worker ran it; the other either lost the lease race or found it done.
         assert len(finished) >= 1 and len(model.calls) == 1
         assert all(f.status == "completed" for f in finished) or busy
-        again = await a.run("c", "work", request_id="job-1")
+        again = await a.as_owner("test-owner").run("c", "work", request_id="job-1")
         assert again.status == "completed" and len(model.calls) == 1
 
 
 async def test_signal_survives_process_restart_and_is_delivered_by_a_new_worker(config):
     async with make_sdk(config, ScriptedModel([])) as producer_side:
-        await producer_side.create_conversation(
+        await producer_side.as_owner("test-owner").create_conversation(
             "c", identity=ExecutionIdentity(agent_id="reviewer-1"))
-        await producer_side.submit_signal("c", commit_signal())
+        await producer_side.as_owner("test-owner").submit_signal("c", commit_signal())
     model = ScriptedModel([Completion("review posted")])
     async with make_sdk(config, model) as worker:
-        assert (await worker.status("c"))["pending_signals"] == 1
-        result = await worker.run("c", "Review what changed.")
+        assert (await worker.as_owner("test-owner").status("c"))["pending_signals"] == 1
+        result = await worker.as_owner("test-owner").run("c", "Review what changed.")
         assert result.content == "review posted"
         assert "abc123" in str(model.calls[0]["messages"])
 
@@ -240,14 +240,14 @@ async def test_signal_survives_process_restart_and_is_delivered_by_a_new_worker(
 async def test_signal_targeting_and_unknown_conversation(config):
     async with make_sdk(config, ScriptedModel([])) as sdk:
         with pytest.raises(UnknownConversation):
-            await sdk.submit_signal("missing", commit_signal())
-        await sdk.create_conversation("c", identity=ExecutionIdentity(agent_id="reviewer-1"))
+            await sdk.as_owner("test-owner").submit_signal("missing", commit_signal())
+        await sdk.as_owner("test-owner").create_conversation("c", identity=ExecutionIdentity(agent_id="reviewer-1"))
         with pytest.raises(InvalidSignal, match="target_agent"):
-            await sdk.submit_signal("c", commit_signal(target_agent="someone-else"))
-        assert (await sdk.submit_signal("c", commit_signal(target_agent="reviewer-1"))
+            await sdk.as_owner("test-owner").submit_signal("c", commit_signal(target_agent="someone-else"))
+        assert (await sdk.as_owner("test-owner").submit_signal("c", commit_signal(target_agent="reviewer-1"))
                 ).status == "queued"
         with pytest.raises(InvalidSignal, match="exceeds"):
-            await sdk.submit_signal("c", commit_signal("big", payload={"x": "y" * 70000}))
+            await sdk.as_owner("test-owner").submit_signal("c", commit_signal("big", payload={"x": "y" * 70000}))
 
 
 async def test_large_payloads_are_bounded_in_the_prompt_but_kept_whole(config):
@@ -255,9 +255,9 @@ async def test_large_payloads_are_bounded_in_the_prompt_but_kept_whole(config):
         update={"signal_render_chars": 200})})
     model = ScriptedModel([Completion("ok")])
     async with make_sdk(cfg, model) as sdk:
-        await sdk.create_conversation("c")
-        await sdk.submit_signal("c", commit_signal(payload={"log": "z" * 5000}))
-        await sdk.run("c", "go")
+        await sdk.as_owner("test-owner").create_conversation("c")
+        await sdk.as_owner("test-owner").submit_signal("c", commit_signal(payload={"log": "z" * 5000}))
+        await sdk.as_owner("test-owner").run("c", "go")
         rendered = next(m["content"] for m in model.calls[0]["messages"]
                         if "EXTERNAL SIGNALS" in m["content"])
         assert "payload truncated" in rendered and len(rendered) < 1200
@@ -275,10 +275,10 @@ async def test_signal_hooks_observe_receipt_and_consumption(config):
         seen.append(("consumed", ctx.signal["event_id"]))
     async with make_sdk(config, ScriptedModel([Completion("ok")]), lifecycle_hooks=LifecycleHooks(
             on_signal_received=received, on_signal_consumed=consumed)) as sdk:
-        await sdk.create_conversation("c")
-        await sdk.submit_signal("c", commit_signal())
-        await sdk.submit_signal("c", commit_signal())  # duplicate: no second callback
-        await sdk.run("c", "go")
+        await sdk.as_owner("test-owner").create_conversation("c")
+        await sdk.as_owner("test-owner").submit_signal("c", commit_signal())
+        await sdk.as_owner("test-owner").submit_signal("c", commit_signal())  # duplicate: no second callback
+        await sdk.as_owner("test-owner").run("c", "go")
     assert seen == [("received", "evt-1"), ("consumed", "evt-1")]
 
 
@@ -287,13 +287,13 @@ async def test_a_flooded_inbox_refuses_new_signals_without_dropping_old_ones(con
     cfg = config.model_copy(update={"agent": config.agent.model_copy(
         update={"max_pending_signals": 3})})
     async with make_sdk(cfg, ScriptedModel([Completion("ok")])) as sdk:
-        await sdk.create_conversation("c")
+        await sdk.as_owner("test-owner").create_conversation("c")
         for index in range(3):
-            await sdk.submit_signal("c", commit_signal(f"e{index}"))
+            await sdk.as_owner("test-owner").submit_signal("c", commit_signal(f"e{index}"))
         with pytest.raises(SignalInboxFull):
-            await sdk.submit_signal("c", commit_signal("overflow"))
+            await sdk.as_owner("test-owner").submit_signal("c", commit_signal("overflow"))
         # An exact duplicate of a queued signal is still recognised, not refused.
-        assert (await sdk.submit_signal("c", commit_signal("e0"))).status == "deduplicated"
-        assert [s["event_id"] for s in await sdk.pending_signals("c")] == ["e0", "e1", "e2"]
-        await sdk.run("c", "go")
-        assert (await sdk.submit_signal("c", commit_signal("after"))).status == "queued"
+        assert (await sdk.as_owner("test-owner").submit_signal("c", commit_signal("e0"))).status == "deduplicated"
+        assert [s["event_id"] for s in await sdk.as_owner("test-owner").pending_signals("c")] == ["e0", "e1", "e2"]
+        await sdk.as_owner("test-owner").run("c", "go")
+        assert (await sdk.as_owner("test-owner").submit_signal("c", commit_signal("after"))).status == "queued"

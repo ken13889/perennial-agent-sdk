@@ -2,9 +2,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator, Iterable
+from pathlib import Path
 
+from . import telemetry
 from .async_utils import WaitBudgetExceeded, bounded
+from .event_signals import (
+    EventSignals,
+    PostgresEventListener,
+    acquire_listener,
+    release_listener,
+    shared_signals,
+)
 from .store import Store
 from .types import JSON, Event, EventCallback, Lease
 
@@ -16,6 +26,23 @@ class EventBus:
         self.store = store
         self.callback = callback
         self.callback_timeout = callback_timeout
+        self._identity = (os.path.normcase(str(Path(str(store.engine.url.database)).resolve()))
+                          if store.sqlite else store.engine.url.render_as_string(hide_password=False))
+        self._listener: PostgresEventListener | None = None
+
+    @property
+    def signals(self) -> EventSignals:
+        return shared_signals(self._identity)
+
+    async def start(self) -> None:
+        if not self.store.sqlite and self._listener is None:
+            dsn = self.store.engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
+            self._listener = acquire_listener(self._identity, dsn, self.signals)
+
+    async def close(self) -> None:
+        listener, self._listener = self._listener, None
+        if listener is not None:
+            await release_listener(self._identity, listener, self.signals)
 
     async def emit(self, conversation_id: str, kind: str, data: JSON | None = None, run_id: str | None = None,
                    *, lease: Lease | None = None, status: str | None = None) -> Event:
@@ -34,6 +61,8 @@ class EventBus:
 
     async def notify(self, event: Event) -> None:
         """Publish a committed event to observers; the SQL event is authoritative."""
+        telemetry.event(event.kind, event.data)
+        self.signals.wake(event.conversation_id)
         logger.info("agent_event", extra={"agent_event": {
             "conversation_id": event.conversation_id, "event_id": event.id,
             "kind": event.kind, "run_id": event.run_id, "data": event.data,
@@ -53,15 +82,24 @@ class EventBus:
                 logger.warning("agent_event_callback_failed", extra={"event_id": event.id})
 
     async def watch(self, conversation_id: str, after: int = 0, *, follow: bool = True,
-                    poll_seconds: float = 0.25) -> AsyncIterator[Event]:
-        if after < 0 or poll_seconds <= 0:
+                    poll_seconds: float | None = None) -> AsyncIterator[Event]:
+        if after < 0 or poll_seconds is not None and poll_seconds <= 0:
             raise ValueError("Invalid event cursor or poll interval")
+        signals = self.signals
         while True:
-            batch = await self.store.list_events(conversation_id, after)
-            for event in batch:
-                yield event
-                after = event.id
-            if not batch:
-                if not follow:
-                    return
-                await asyncio.sleep(poll_seconds)
+            # Subscribe before querying, so a commit between the query and the wait
+            # cannot disappear into a lost notification.
+            ticket = signals._subscribe(conversation_id)
+            try:
+                batch = await self.store.list_events(conversation_id, after)
+                for event in batch:
+                    yield event
+                    after = event.id
+                if not batch:
+                    if not follow:
+                        return
+                    interval = (poll_seconds if poll_seconds is not None else
+                                5.0 if self._listener is not None and self._listener.live else 0.25)
+                    await signals._wait(ticket, interval)
+            finally:
+                signals._unsubscribe(conversation_id, ticket)

@@ -1,0 +1,519 @@
+"""Explicit authorization boundaries for conversation operations."""
+
+from __future__ import annotations
+
+import hmac
+import unicodedata
+from collections.abc import AsyncIterator
+from typing import TYPE_CHECKING, Literal
+
+from sqlalchemy import select
+
+from . import schema as s
+from .errors import UnknownConversation
+from .lifecycle import (
+    AuthorizationReceipt,
+    CancelReceipt,
+    EventPage,
+    PendingAuthorization,
+    PendingWork,
+    RunnableConversation,
+    SuspendReceipt,
+    ToolResultReceipt,
+)
+from .signals import ExternalSignal, SignalReceipt
+from .types import JSON, Event, ExecutionIdentity, PendingToolRecord, RunResult, ToolResult
+
+if TYPE_CHECKING:
+    from .sdk import AgentSDK
+
+
+def validate_owner_id(owner_id: str) -> str:
+    if (
+        not isinstance(owner_id, str)
+        or not 1 <= len(owner_id) <= 128
+        or any(unicodedata.category(c).startswith("C") for c in owner_id)
+    ):
+        raise ValueError("owner_id must contain 1..128 characters without control characters")
+    return owner_id
+
+
+class _Scope:
+    def __init__(self, sdk: AgentSDK, owner_id: str | None) -> None:
+        self._sdk = sdk
+        self._owner_id = owner_id
+
+    async def _authorize(self, conversation_id: str, *, creating: bool = False) -> str | None:
+        self._sdk._require_started()
+        try:
+            row = await self._sdk.store.conversation(conversation_id)
+        except KeyError:
+            if creating:
+                return self._owner_id
+            raise UnknownConversation(conversation_id) from None
+        if self._owner_id is not None and not hmac.compare_digest(
+            row["owner_id"].encode(), self._owner_id.encode()
+        ):
+            raise UnknownConversation(conversation_id)
+        return str(row["owner_id"])
+
+    async def delete_conversation(self, conversation_id: str) -> JSON:
+        await self._authorize(conversation_id)
+        return await self._sdk.conversations.delete(conversation_id, self._owner_id)
+
+    async def fork_conversation(self, source_id: str, new_id: str, *, through_message_id: int | None = None) -> JSON:
+        owner_id = await self._authorize(source_id)
+        assert owner_id is not None
+        return await self._sdk.conversations.fork(source_id, new_id, through_message_id, owner_id, self._owner_id)
+
+    async def reconfigure_identity(
+        self, conversation_id: str, identity: ExecutionIdentity | None
+    ) -> JSON:
+        """Explicitly replace the identity of a conversation that has no unfinished run."""
+        await self._authorize(conversation_id)
+        return await self._sdk._reconfigure_identity(conversation_id, identity)
+
+    async def run(
+        self,
+        conversation_id: str,
+        user_message: str,
+        *,
+        request_id: str | None = None,
+        history_search: bool | None = None,
+        correlation_id: str | None = None,
+        identity: ExecutionIdentity | None = None,
+    ) -> RunResult:
+        """Start a run and drive it until it completes or must wait.
+
+        The result's ``status`` is ``completed`` or says what the run is waiting for
+        (``waiting_tool``, ``waiting_authorization``, ``suspended``, ``paused``...). A run
+        that waits is durable: any worker can continue it with :meth:`resume`.
+
+        ``history_search`` controls whether this conversation indexes its history and is
+        offered the history tools. ``None`` uses ``config.memory.history_search`` for a
+        new conversation and the persisted value for an existing one. Passing a value
+        that differs from a persisted setting on an existing conversation raises: a
+        silent change would leave the stored prompt describing tools the model no longer
+        has. Call :meth:`reconfigure_history_search` to change it deliberately.
+
+        ``identity`` is the trusted execution context (agent, project, sandbox). It is
+        stored with the conversation; pass it from authenticated application state.
+        """
+        owner_id = await self._authorize(conversation_id, creating=True)
+        if owner_id is None:
+            raise ValueError("Create the conversation with an explicit owner_id first")
+        return await self._sdk._run(
+            conversation_id,
+            user_message,
+            request_id=request_id,
+            history_search=history_search,
+            correlation_id=correlation_id,
+            identity=identity,
+            owner_id=owner_id,
+        )
+
+    async def enqueue(
+        self,
+        conversation_id: str,
+        user_message: str,
+        *,
+        request_id: str | None = None,
+        history_search: bool | None = None,
+        correlation_id: str | None = None,
+        identity: ExecutionIdentity | None = None,
+    ) -> RunResult:
+        """Durably accept a run without executing it (``status == "queued"``).
+
+        A scheduler uses this to separate *accepting* work from *running* it: the run is
+        visible in :meth:`list_runnable` and any worker starts it with :meth:`resume`.
+        Repeating the call with the same ``request_id`` returns the same run.
+        """
+        owner_id = await self._authorize(conversation_id, creating=True)
+        if owner_id is None:
+            raise ValueError("Create the conversation with an explicit owner_id first")
+        return await self._sdk._enqueue(
+            conversation_id,
+            user_message,
+            request_id=request_id,
+            history_search=history_search,
+            correlation_id=correlation_id,
+            identity=identity,
+            owner_id=owner_id,
+        )
+
+    async def reconfigure_history_search(self, conversation_id: str, enabled: bool) -> JSON:
+        """Turn history search on or off for an existing conversation.
+
+        The persisted system prompt is rewritten with the flag, because the prompt and
+        the exposed tool list must always agree. Existing indexed chunks are left alone;
+        they simply stop being written when the flag is off.
+        """
+        await self._authorize(conversation_id)
+        return await self._sdk._reconfigure_history_search(conversation_id, enabled)
+
+    async def resume(self, conversation_id: str) -> RunResult:
+        """Continue the conversation's unfinished run from its exact stored position.
+
+        Nothing already committed is repeated: a committed tool call is not regenerated,
+        a tool with an uncertain outcome is not redispatched, a recorded model response
+        is not requested again and an applied tool result is not applied twice. A run
+        that is still waiting (for a tool result or an authorization) returns its
+        waiting status without calling the model.
+        """
+        await self._authorize(conversation_id)
+        return await self._sdk._resume(conversation_id)
+
+    async def resolve_tool(
+        self, conversation_id: str, execution_key: str, result: ToolResult | str | JSON
+    ) -> int:
+        """Supply the known outcome of an uncertain action; never silently retries it."""
+        await self._authorize(conversation_id)
+        return await self._sdk._resolve_tool(conversation_id, execution_key, result)
+
+    async def suspend(self, conversation_id: str, *, reason: str | None = None) -> SuspendReceipt:
+        """Ask the active run to pause at its next safe boundary, durably.
+
+        The request is persisted first. A run that is not executing (queued, waiting,
+        recovering, or abandoned by a dead worker) suspends immediately; a live runner
+        finishes its current model response or tool call first and then releases the
+        lease. Nothing in flight is discarded. ``resume()`` continues from the stored
+        position.
+        """
+        await self._authorize(conversation_id)
+        return await self._sdk._suspend(conversation_id, reason=reason)
+
+    async def cancel(self, conversation_id: str, *, reason: str | None = None) -> CancelReceipt:
+        """Cooperatively cancel the active run.
+
+        Cancellation has three durable stages: *requested* (recorded), *acknowledged* (a
+        runner saw it and is winding down) and *cancelled* (terminal; the conversation can
+        start a new run). With no live runner the call finishes all three. It stops new
+        work and asks running executions to stop; it never claims that effects an executor
+        already produced were rolled back, and a result delivered afterwards is recorded as
+        late and never applied.
+        """
+        await self._authorize(conversation_id)
+        return await self._sdk._cancel(conversation_id, reason=reason)
+
+    async def submit_tool_result(
+        self,
+        conversation_id: str,
+        *,
+        execution_key: str,
+        result: ToolResult | str | JSON,
+        executor_ref: str | None = None,
+        external_job_id: str | None = None,
+        completed_by: str | None = None,
+    ) -> ToolResultReceipt:
+        """Deliver the final result of a tool the executor accepted as pending.
+
+        Idempotent and safe to call from any process, including while no worker is
+        running: the result is stored durably, the run becomes ``queued`` (resumable), and
+        a later ``resume()`` applies it to the transcript exactly once. An identical
+        resubmission is a no-op; a different one is rejected (``ToolResultConflict``) and
+        audited. A result for a cancelled run or an expired wait is kept for audit and
+        never applied (``late_ignored``). ``resolve_tool()`` stays the way to supply the
+        outcome of an *uncertain* execution; it is a different contract.
+
+        The caller is authorized by presenting the ``executor_ref`` the executor returned
+        when it accepted the work (checked in constant time), and optionally by
+        ``ToolHooks.authorize_completion``. Authenticate the caller in your own transport
+        as well: this is not a replacement for that.
+        """
+        await self._authorize(conversation_id)
+        return await self._sdk._submit_tool_result(
+            conversation_id,
+            execution_key=execution_key,
+            result=result,
+            executor_ref=executor_ref,
+            external_job_id=external_job_id,
+            completed_by=completed_by,
+        )
+
+    async def resolve_authorization(
+        self,
+        conversation_id: str,
+        authorization_request_id: str,
+        decision: Literal["allow", "deny"],
+        *,
+        decided_by: str | None = None,
+        reason: str | None = None,
+    ) -> AuthorizationReceipt:
+        """Settle a deferred ``before_tool`` decision, exactly once.
+
+        The SDK only manages the waiting lifecycle; the policy and the decision are the
+        application's. ``allow`` lets the next ``resume()`` dispatch the call; ``deny``
+        gives the model a structured denial and no dispatch ever happens. Repeating the
+        same decision is a no-op; the opposite decision is rejected and audited.
+        """
+        await self._authorize(conversation_id)
+        return await self._sdk._resolve_authorization(
+            conversation_id,
+            authorization_request_id,
+            decision,
+            decided_by=decided_by,
+            reason=reason,
+        )
+
+    async def submit_signal(self, conversation_id: str, signal: ExternalSignal) -> SignalReceipt:
+        """Persist an external event for the conversation. Never starts or interrupts a run.
+
+        Duplicates (same ``event_id`` and content) are recognised; a reused ``event_id``
+        with different content raises :class:`SignalConflict` after being audited. The
+        signal is shown to the model before the run's next model request, or at the start
+        of the next run; see ``docs/events.md`` for the rule per conversation state.
+        """
+        await self._authorize(conversation_id)
+        return await self._sdk._submit_signal(conversation_id, signal)
+
+    async def pending_signals(self, conversation_id: str, *, limit: int = 100) -> list[JSON]:
+        """Signals persisted for this conversation that the agent has not seen yet."""
+        await self._authorize(conversation_id)
+        return await self._sdk._pending_signals(conversation_id, limit=limit)
+
+    async def pending_work(self, conversation_id: str) -> PendingWork:
+        """What an external scheduler needs to know: runnable? waiting on what? signals?"""
+        await self._authorize(conversation_id)
+        return await self._sdk._pending_work(conversation_id)
+
+    async def list_pending_tools(
+        self, conversation_id: str | None = None, *, limit: int = 100
+    ) -> list[PendingToolRecord]:
+        """Executions an external executor accepted and has not completed."""
+        if conversation_id is not None:
+            await self._authorize(conversation_id)
+        return await self._sdk._list_pending_tools(
+            conversation_id, limit=limit, owner_id=self._owner_id
+        )
+
+    async def list_pending_authorizations(
+        self, conversation_id: str | None = None, *, limit: int = 100
+    ) -> list[PendingAuthorization]:
+        """Tool calls deliberately blocked until a decision is supplied."""
+        if conversation_id is not None:
+            await self._authorize(conversation_id)
+        return await self._sdk._list_pending_authorizations(
+            conversation_id, limit=limit, owner_id=self._owner_id
+        )
+
+    async def get_run_result(self, conversation_id: str, run_id: str) -> RunResult:
+        """The stored result of any run of this conversation (completed answer included)."""
+        await self._authorize(conversation_id)
+        return await self._sdk._get_run_result(conversation_id, run_id)
+
+    async def read_events(
+        self, conversation_id: str, after: int = 0, *, limit: int = 200
+    ) -> EventPage:
+        """One page of the durable event log; resume from ``next_cursor`` after a restart.
+
+        Events are ordered per conversation, immutable, and safe to re-read. Delivery to an
+        external system is at-least-once: deduplicate on ``event.uid``.
+        """
+        await self._authorize(conversation_id)
+        return await self._sdk._read_events(conversation_id, after, limit=limit)
+
+    async def status(self, conversation_id: str) -> JSON:
+        await self._authorize(conversation_id)
+        return await self._sdk._status(conversation_id)
+
+    async def jobs(
+        self,
+        conversation_id: str,
+        *,
+        view: str = "active",
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> JSON:
+        """Operational job list. A job ID alone is never an access capability."""
+        await self._authorize(conversation_id)
+        return await self._sdk._jobs(conversation_id, view=view, cursor=cursor, limit=limit)
+
+    async def get_job(
+        self,
+        conversation_id: str,
+        job_id: str,
+        *,
+        preview_chars: int | None = None,
+        cursor: str | None = None,
+        max_chars: int | None = None,
+    ) -> JSON | None:
+        """Operational job view, with bounded pages of the authoritative result.
+
+        A host must be able to read the complete result without private store access:
+        returning only a prefix made a large payload unreachable through the public API.
+        """
+        await self._authorize(conversation_id)
+        return await self._sdk._get_job(
+            conversation_id, job_id, preview_chars=preview_chars, cursor=cursor, max_chars=max_chars
+        )
+
+    async def wait_for_job(
+        self, conversation_id: str, job_id: str, timeout_seconds: float | None = None
+    ) -> JSON | None:
+        await self._authorize(conversation_id)
+        return await self._sdk._wait_for_job(conversation_id, job_id, timeout_seconds)
+
+    async def cancel_job(
+        self, conversation_id: str, job_id: str, reason: str | None = None
+    ) -> JSON | None:
+        await self._authorize(conversation_id)
+        return await self._sdk._cancel_job(conversation_id, job_id, reason)
+
+    async def cleanup_jobs(
+        self,
+        conversation_id: str,
+        job_ids: list[str] | None = None,
+        *,
+        older_than_seconds: float | None = None,
+    ) -> JSON:
+        await self._authorize(conversation_id)
+        return await self._sdk._cleanup_jobs(
+            conversation_id, job_ids, older_than_seconds=older_than_seconds
+        )
+
+    async def acknowledge_job_result(self, conversation_id: str, job_id: str) -> JSON | None:
+        """Explicit host-consumer acknowledgement; preserve permanent history first."""
+        await self._authorize(conversation_id)
+        return await self._sdk._acknowledge_job_result(conversation_id, job_id)
+
+    async def resolve_async_job(
+        self, conversation_id: str, job_id: str, result: ToolResult | str | JSON
+    ) -> JSON | None:
+        """Resolve an uncertain outcome from authoritative backend knowledge."""
+        await self._authorize(conversation_id)
+        return await self._sdk._resolve_async_job(conversation_id, job_id, result)
+
+    async def events(
+        self, conversation_id: str, after: int = 0, *, follow: bool = True
+    ) -> AsyncIterator[Event]:
+        await self._authorize(conversation_id)
+        async for event in self._sdk._events(conversation_id, after, follow=follow):
+            await self._authorize(conversation_id)
+            yield event
+
+
+class OwnerScope(_Scope):
+    """Operations authorized against an immutable authenticated owner."""
+
+    def __init__(self, sdk: AgentSDK, owner_id: str) -> None:
+        super().__init__(sdk, validate_owner_id(owner_id))
+
+    async def create_conversation(
+        self,
+        conversation_id: str,
+        *,
+        identity: ExecutionIdentity | None = None,
+        history_search: bool | None = None,
+    ) -> JSON:
+        """Create a conversation (idempotent) and persist its trusted execution identity.
+
+        Optional: ``run()`` creates the conversation implicitly. Use this when the
+        orchestrator creates conversations before any prompt exists, or to attach an
+        identity (agent, project, sandbox) that every later worker will inherit.
+        """
+        owner_id = await self._authorize(conversation_id, creating=True)
+        assert owner_id is not None
+        return await self._sdk._create_conversation(
+            conversation_id, identity=identity, history_search=history_search, owner_id=owner_id
+        )
+
+    async def list_conversations(self, limit: int = 100, after: str | None = None) -> list[JSON]:
+        self._sdk._require_started()
+
+        def query(conn):
+            statement = select(s.conversations).where(s.conversations.c.owner_id == self._owner_id)
+            if after is not None:
+                cursor = (
+                    conn.execute(
+                        select(s.conversations).where(
+                            s.conversations.c.id == after,
+                            s.conversations.c.owner_id == self._owner_id,
+                        )
+                    )
+                    .mappings()
+                    .first()
+                )
+                if cursor is None:
+                    raise UnknownConversation(after)
+                from sqlalchemy import tuple_
+
+                statement = statement.where(
+                    tuple_(s.conversations.c.created_at, s.conversations.c.id)
+                    < tuple_(cursor["created_at"], cursor["id"])
+                )
+            return [
+                dict(row)
+                for row in conn.execute(
+                    statement.order_by(
+                        s.conversations.c.created_at.desc(), s.conversations.c.id.desc()
+                    ).limit(max(1, min(limit, 500)))
+                ).mappings()
+            ]
+
+        return await self._sdk.store.call(query, write=False)
+
+
+class SystemScope(_Scope):
+    """Unchecked conversation access for trusted infrastructure."""
+
+    def __init__(self, sdk: AgentSDK) -> None:
+        super().__init__(sdk, None)
+
+    async def create_conversation(
+        self,
+        conversation_id: str,
+        *,
+        owner_id: str,
+        identity: ExecutionIdentity | None = None,
+        history_search: bool | None = None,
+    ) -> JSON:
+        validate_owner_id(owner_id)
+        await self._authorize(conversation_id, creating=True)
+        return await self._sdk._create_conversation(
+            conversation_id, owner_id=owner_id, identity=identity, history_search=history_search
+        )
+
+    async def fork_conversation(self, source_id: str, new_id: str, *, through_message_id: int | None = None,
+                                owner_id: str | None = None) -> JSON:
+        source_owner = await self._authorize(source_id)
+        assert source_owner is not None
+        return await self._sdk.conversations.fork(source_id, new_id, through_message_id,
+                                                owner_id if owner_id is not None else source_owner)
+
+    async def list_runs(self, *, state: str | None = None, reason: str | None = None,
+                        older_than_seconds: float | None = None, owner_id: str | None = None,
+                        limit: int = 100) -> list[JSON]:
+        self._sdk._require_started()
+        return await self._sdk.store.operations.runs(state=state, reason=reason,
+            older_than_seconds=older_than_seconds, owner_id=owner_id, limit=limit)
+
+    async def archive(self, conversation_id: str | None = None, *, dry_run: bool = False) -> list[JSON]:
+        self._sdk._require_started()
+        if conversation_id is not None:
+            await self._authorize(conversation_id)
+        return await self._sdk.archive.sweep(conversation_id, dry_run=dry_run)
+
+    async def list_runnable(self, limit: int = 50) -> list[RunnableConversation]:
+        """Conversations a worker can pick up right now, oldest first.
+
+        Includes queued runs, runs whose worker died, and idle conversations holding
+        undelivered signals. Excludes anything intentionally parked: suspended runs, runs
+        waiting for a tool result or an authorization, and runs needing recovery.
+        """
+        return await self._sdk._list_runnable(limit)
+
+    async def reconcile_pending_tools(self) -> int:
+        """Mark waits whose deadline passed as uncertain (never as failed or retried).
+
+        Runs automatically with the SDK's maintenance cycle; call it directly from a
+        worker that does not keep an SDK open for long.
+        """
+        return await self._sdk._reconcile_pending_tools()
+
+    async def prune_orchestration_records(
+        self, *, older_than_seconds: float, dry_run: bool = False
+    ) -> JSON:
+        """Remove closed bookkeeping older than the cutoff (see ``ControlRepository.prune``)."""
+        return await self._sdk._prune_orchestration_records(
+            older_than_seconds=older_than_seconds, dry_run=dry_run
+        )

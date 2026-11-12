@@ -54,7 +54,7 @@ async def test_without_hooks_nothing_changes(config):
         calls.append(context)
         return "ok"
     async with make_sdk(config, one_command(), run_command=run_command) as sdk:
-        assert (await sdk.run("c", "go")).status == "completed"
+        assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"
     assert len(calls) == 1
     assert calls[0].agent_id is None and calls[0].sandbox_id is None
 
@@ -71,7 +71,7 @@ async def test_allow_dispatches_and_both_observers_see_the_committed_result(conf
         return ToolResult("installed", usage={"cpu_seconds": 1.5})
     async with make_sdk(config, one_command(), run_command=run_command,
                         tool_hooks=recorder.hooks()) as sdk:
-        result = await sdk.run("c", "go", correlation_id="corr-1", identity=identity)
+        result = await sdk.as_owner("test-owner").run("c", "go", correlation_id="corr-1", identity=identity)
         assert result.status == "completed"
         request = recorder.requests[0]
         assert request.tool_name == "run_command" and request.tool_call_id == "c1"
@@ -92,7 +92,7 @@ async def test_allow_dispatches_and_both_observers_see_the_committed_result(conf
         assert outcome.usage == {"cpu_seconds": 1.5} and outcome.duration_seconds >= 0
         assert outcome.result_message_id == 3 and recorder.errors == []
         assert "tool.authorized" in kinds(await events_of(sdk, "c"))
-        assert (await sdk.status("c"))["identity"]["sandbox_id"] == "sbx-9"
+        assert (await sdk.as_owner("test-owner").status("c"))["identity"]["sandbox_id"] == "sbx-9"
 
 
 async def test_deny_returns_structured_failure_and_never_dispatches(config):
@@ -104,7 +104,7 @@ async def test_deny_returns_structured_failure_and_never_dispatches(config):
         return "must not run"
     async with make_sdk(config, one_command("understood, skipping"), run_command=run_command,
                         tool_hooks=recorder.hooks()) as sdk:
-        result = await sdk.run("c", "go")
+        result = await sdk.as_owner("test-owner").run("c", "go")
         assert result.status == "completed" and calls == []
         reply = next(m for m in await sdk.store.read_messages("c") if m.role == "tool")
         assert reply.raw["is_error"] is True
@@ -140,7 +140,7 @@ async def test_a_failing_authorization_hook_fails_closed(config, failure):
     hooks = ToolHooks(before_tool=before, on_tool_error=on_error, timeout_seconds=0.05)
     async with make_sdk(config, one_command("blocked"), run_command=run_command,
                         tool_hooks=hooks) as sdk:
-        assert (await sdk.run("c", "go")).status == "completed"
+        assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"
         assert calls == []
         reply = next(m for m in await sdk.store.read_messages("c") if m.role == "tool")
         assert "AuthorizationFailed" in reply.content and "No action was taken" in reply.content
@@ -159,32 +159,32 @@ async def test_defer_waits_then_allow_dispatches_on_a_later_worker(config):
         return "installed requests"
     async with make_sdk(config, one_command("installed"), run_command=run_command,
                         tool_hooks=recorder.hooks()) as worker_a:
-        first = await worker_a.run("c", "go")
+        first = await worker_a.as_owner("test-owner").run("c", "go")
         assert first.status == "waiting_authorization" and calls == []
         request_id = first.waiting_on[0]
         assert request_id == recorder.requests[0].authorization_request_id
-        pending = await worker_a.list_pending_authorizations("c")
+        pending = await worker_a.as_owner("test-owner").list_pending_authorizations("c")
         assert [p.authorization_request_id for p in pending] == [request_id]
         assert pending[0].reason == "needs network approval"
         assert pending[0].metadata == {"host": "pypi.org"}
-        work = await worker_a.pending_work("c")
+        work = await worker_a.as_owner("test-owner").pending_work("c")
         assert work.run_state == "waiting_authorization" and not work.runnable
         assert [p.authorization_request_id for p in work.pending_authorizations] == [request_id]
         # Resuming does not re-ask the hook and does not dispatch.
-        assert (await worker_a.resume("c")).status == "waiting_authorization"
+        assert (await worker_a.as_owner("test-owner").resume("c")).status == "waiting_authorization"
         assert len(recorder.requests) == 1
     recorder.decision = ToolDecision.deny("hook must not be consulted again")
     async with make_sdk(config, ScriptedModel([Completion("installed")]),
                         run_command=run_command, tool_hooks=recorder.hooks()) as worker_b:
-        receipt = await worker_b.resolve_authorization("c", request_id, "allow",
+        receipt = await worker_b.as_owner("test-owner").resolve_authorization("c", request_id, "allow",
                                                        decided_by="alice", reason="approved")
         assert receipt.status == "applied" and receipt.run_state == "queued"
-        again = await worker_b.resolve_authorization("c", request_id, "allow",
+        again = await worker_b.as_owner("test-owner").resolve_authorization("c", request_id, "allow",
                                                      decided_by="alice")
         assert again.status == "duplicate"
         with pytest.raises(AuthorizationConflict):
-            await worker_b.resolve_authorization("c", request_id, "deny", decided_by="mallory")
-        done = await worker_b.resume("c")
+            await worker_b.as_owner("test-owner").resolve_authorization("c", request_id, "deny", decided_by="mallory")
+        done = await worker_b.as_owner("test-owner").resume("c")
         assert done.status == "completed" and len(calls) == 1
         assert len(recorder.requests) == 1, "an existing decision is never asked again"
         names = kinds(await events_of(worker_b, "c"))
@@ -193,7 +193,7 @@ async def test_defer_waits_then_allow_dispatches_on_a_later_worker(config):
                          "tool.dispatched", "agent.run.completed"):
             assert expected in names, expected
         with pytest.raises(UnknownAuthorization):
-            await worker_b.resolve_authorization("c", "authz_nope", "allow")
+            await worker_b.as_owner("test-owner").resolve_authorization("c", "authz_nope", "allow")
 
 
 async def test_defer_then_deny_gives_the_model_a_denial_without_dispatch(config):
@@ -205,11 +205,11 @@ async def test_defer_then_deny_gives_the_model_a_denial_without_dispatch(config)
         return "never"
     async with make_sdk(config, one_command("ok, I will not install it"),
                         run_command=run_command, tool_hooks=recorder.hooks()) as sdk:
-        first = await sdk.run("c", "go")
-        receipt = await sdk.resolve_authorization("c", first.waiting_on[0], "deny",
+        first = await sdk.as_owner("test-owner").run("c", "go")
+        receipt = await sdk.as_owner("test-owner").resolve_authorization("c", first.waiting_on[0], "deny",
                                                   decided_by="bob", reason="policy says no")
         assert receipt.run_state == "queued"
-        done = await sdk.resume("c")
+        done = await sdk.as_owner("test-owner").resume("c")
         assert done.status == "completed" and calls == []
         reply = next(m for m in await sdk.store.read_messages("c") if m.role == "tool")
         assert "AuthorizationDenied" in reply.content and "policy says no" in reply.content
@@ -226,7 +226,7 @@ async def test_decision_survives_a_crash_between_the_hook_and_the_dispatch(confi
         await asyncio.Event().wait()
     async with make_sdk(config, one_command(), run_command=hanging,
                         tool_hooks=recorder.hooks()) as sdk:
-        task = asyncio.create_task(sdk.run("c", "go"))
+        task = asyncio.create_task(sdk.as_owner("test-owner").run("c", "go"))
         await started.wait()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -236,7 +236,7 @@ async def test_decision_survives_a_crash_between_the_hook_and_the_dispatch(confi
                         tool_hooks=recorder.hooks()) as sdk:
         # The earlier "allow" stands; the in-flight call is uncertain, not re-authorized.
         with pytest.raises(RecoveryRequired):
-            await sdk.resume("c")
+            await sdk.as_owner("test-owner").resume("c")
     assert len(recorder.requests) == 1
 
 
@@ -252,7 +252,7 @@ async def test_after_tool_failure_does_not_touch_the_committed_result(config, fa
 
     async with make_sdk(config, one_command("done"), run_command=run_command,
                         tool_hooks=ToolHooks(after_tool=after, timeout_seconds=0.05)) as sdk:
-        result = await sdk.run("c", "go")
+        result = await sdk.as_owner("test-owner").run("c", "go")
         assert result.status == "completed"
         reply = next(m for m in await sdk.store.read_messages("c") if m.role == "tool")
         assert reply.content == "committed output"
@@ -277,12 +277,12 @@ async def test_error_taxonomy_is_not_collapsed(config):
     # An ordinary tool error: the tool ran and said no.
     async with make_sdk(config, one_command("saw the error"), run_command=returns_error,
                         tool_hooks=hooks) as sdk:
-        assert (await sdk.run("e", "go")).status == "completed"
+        assert (await sdk.as_owner("test-owner").run("e", "go")).status == "completed"
     # An exception after dispatch: the effect may have happened.
     async with make_sdk(config, one_command("never"), run_command=boom,
                         tool_hooks=hooks) as sdk:
         with pytest.raises(RecoveryRequired):
-            await sdk.run("u", "go")
+            await sdk.as_owner("test-owner").run("u", "go")
     assert categories == ["tool_error", "outcome_uncertain"]
 
 
@@ -307,7 +307,7 @@ async def test_a_hook_cannot_alter_what_the_executor_receives(config):
         return ToolDecision.allow()
     async with make_sdk(config, one_command("done"), run_command=run_command,
                         tool_hooks=ToolHooks(before_tool=before)) as sdk:
-        assert (await sdk.run("c", "go")).status == "completed"
+        assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"
     assert received == ["pip install requests"]
 
 
@@ -321,5 +321,5 @@ async def test_run_error_hook_observes_failures(config):
     async with make_sdk(config, model, lifecycle_hooks=LifecycleHooks(
             on_run_error=on_error)) as sdk:
         with pytest.raises(ProviderError):
-            await sdk.run("c", "go")
+            await sdk.as_owner("test-owner").run("c", "go")
     assert seen == [("on_run_error", "ProviderError", "c")]

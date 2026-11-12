@@ -65,7 +65,7 @@ Model 408/425/429/5xx responses retry with bounded exponential backoff; `Retry-A
 is honoured in either delta-seconds or HTTP-date form, capped at 30 s. Authentication
 and invalid protocol responses do not retry.
 
-Transport-level failures (timeout, dropped connection) are **not** retried for chat
+After-send transport failures (read timeout, dropped connection) are **not** retried for chat
 generation by default. The server may have finished the completion before the connection
 failed, so a retry can bill a second full generation for work already done, and only the
 surviving attempt appears in usage records. The call fails with a `ProviderError` whose
@@ -73,7 +73,8 @@ message says the request may have been processed; `resume()` after checking the 
 An HTTP-status rejection is different — the server answered without a completion — so it
 stays retryable. To opt a generation endpoint back in, set
 `EndpointConfig(retry_ambiguous_transport=True)`. Embeddings are idempotent and cheap, so
-`EmbeddingConfig` retries transport failures by default.
+`EmbeddingConfig` retries transport failures by default. Connect errors and connect
+timeouts always retry because the request has not been sent.
  Model context-overflow
 errors can trigger a foreground compaction when a safe boundary is available.
 There is no infinite silent discard/retry loop. Inspect the stored run and resume
@@ -106,10 +107,16 @@ external action already sent to another service.
 
 ## Event followers
 
-`AgentSDK.events(..., follow=True)` polls SQL every 250 ms per follower
-(`EventBus.watch`), so many concurrent followers translate directly into database read
-load. External consumers at scale should poll `read_events` pages on their own cadence
-and keep a cursor, instead of holding many live watchers.
+`scope.events(..., follow=True)` wakes immediately on same-process commits on every
+backend. PostgreSQL also publishes `pg_notify` in the event transaction. One
+synchronous listener thread per database/process broadcasts hints to all event loops
+and SDK instances; notifications become visible only with the committed row.
+
+The cursor query remains authoritative. Watchers use a 5-second safety poll with a
+live PostgreSQL listener and 250 ms while it is down or on SQLite. Disconnects switch
+waiters to the shorter poll; reconnect uses capped backoff and wakes all followers
+to cover notifications lost during the outage. Listener startup and bounded shutdown
+follow the SDK lifecycle. Cursor replay remains ordered and independent of hints.
 
 ## Supervised job operations
 
@@ -285,12 +292,11 @@ the restored database does not know about. `submit_tool_result` is idempotent, s
 results; consumers must deduplicate events by `event_id` because sequences after the restore
 point are re-issued.
 
-Upgrades: **this build has no migration path (schema v10) and that is a release blocker for
-persistent production data.** Before the first deployment that must keep its data, add a
-migration step to `migrate` for every later schema change, test it against a database created by
-the previous release, and bump `SCHEMA_VERSION`. Until then, treat each schema change as a reset
-and drain or re-create state through your orchestrator. Pin the public contract with
-`tests/test_contracts.py`; a deliberate change to it is a breaking change to integrators.
+This development build requires a fresh database when `SCHEMA_VERSION` changes.
+Older schemas are rejected with a reset instruction; no upgrade code is maintained.
+Drain or recreate state through the orchestrator when resetting. Pin the public
+contract with `tests/test_contracts.py`; deliberate API changes are breaking changes
+for integrators.
 
 ## Data retention and confidentiality
 
@@ -324,7 +330,7 @@ disable retrieval over its own history, which removes the chunking, BM25 and
 embedding work from its compaction path:
 
 ```python
-await sdk.run(conversation_id, task, history_search=False)
+await sdk.as_owner(owner_id).run(conversation_id, task, history_search=False)
 ```
 
 `MEMORY_HISTORY_SEARCH=false` makes that the default for new conversations. The
@@ -400,3 +406,116 @@ the database clock; queue, commit, and dispatch latency do not grant a fresh bud
 A late remote handle from the same unresolved claim may be retained for host
 reconciliation, but cannot replace an existing handle, cross claim generations, or
 restart polling after supervision ends.
+
+
+### Chat stream failure behavior
+
+Chat SSE assembly retains no partial response after a stall or premature EOF. The
+first event deadline defaults to 60 seconds and the inter-event deadline to 30;
+`timeout_seconds` also bounds total time per attempt. A server must emit a finish
+reason and `[DONE]`. Set `EndpointConfig(stream=False)` for a server without streaming
+tool-call support. Embeddings continue to use JSON.
+
+Connect-phase failures are safe to retry and always use the configured backoff.
+A failure after sending is ambiguous and obeys `retry_ambiguous_transport`; enabling
+it can invoke a generation twice. HTTP status retries and Retry-After handling are
+unchanged.
+
+
+### Admission operations
+
+Redis becomes a required service when admission is enabled. Coordination failures
+pause generation with `admission_unavailable`; a long queue pauses with
+`provider_busy`. Both retry durably without holding a worker. A 429 releases its
+slot with Retry-After feedback, requeues at the front up to the configured number
+of requeues, then defers durably. Other retryable HTTP statuses retain their local
+provider retry policy. See [admission](admission.md) for dashboard signals and setup.
+
+
+### Endpoint outages
+
+Configure `SDKConfig.model_fallbacks` in priority order. Each endpoint has its own
+client, admission queue and learned context profile. Set `context_window` on a
+smaller fallback so prompt rendering and output reservation fit its capacity.
+Only failures known not to have generated output trigger failover. Check
+`model.endpoint.failover` and usage endpoint fields to identify the serving provider.
+Circuits skip repeatedly unavailable endpoints for the configured cooldown and
+probe them afterward. When all are unavailable the run waits durably. With no
+fallbacks configured, provider errors keep the single-endpoint behavior.
+
+
+## Archive storage
+
+Set `SDKConfig(archive=ArchiveConfig(enabled=True, directory="/private/agent-archive"))`
+or `ARCHIVE_ENABLED=true` and `ARCHIVE_DIRECTORY`. Defaults: 30 days cold age,
+500 messages and 8 MiB compressed per segment, 32 cached segments, 20 conversations
+per sweep and a 3600-second interval. Each summarized stretch ages independently.
+Never-summarized history stays hot. Events belonging to unfinished runs and unpublished
+outbox records stay hot. `status()["archive"]` reports watermarks and segment counts.
+
+Back up the SQL database and archive directory together. Segments are unencrypted:
+the directory needs the same access controls and at-rest encryption as the database.
+The filesystem backend writes service-account-only files atomically and rejects paths
+outside its root. Hosts may inject a synchronous `ArchiveStore` implementing
+`put(key, bytes)`, `get(key)` and idempotent `delete(key)`; all calls run off the event
+loop and outside SQL transactions. Retain access to existing segments even after
+turning off new archiving. PostgreSQL autovacuum makes freed pages reusable; it does
+not normally shrink database files.
+
+
+## Conversation deletion
+
+Cancel unfinished runs and jobs, then call the owner's `delete_conversation` or use
+trusted `SystemScope`. Deletion is durable and idempotent across interrupted steps.
+A deleting row remains until Qdrant, SQL children and unshared blobs are removed;
+maintenance retries failures. Inspect service error-type logs if storage is unavailable.
+Shared fork blobs stay until the final manifest is removed. Durable garbage-collection
+intents close the crash window between removing SQL references and deleting files.
+Deleting an already removed ID raises the ordinary not-found error.
+
+
+## Find and resolve stuck runs
+
+Run operator commands with the same database, Qdrant collection, chunk profile,
+admission namespace and archive directory as the service:
+
+```sh
+python -m continuum_agent.manage runs --older-than 60
+python -m continuum_agent.manage runs --state paused --reason awaiting_generation_gate --owner authenticated-owner --json
+python -m continuum_agent.manage queues --json
+python -m continuum_agent.manage archive --conversation conv-1 --dry-run
+python -m continuum_agent.manage archive --conversation conv-1
+python -m continuum_agent.manage delete-conversation conv-1 --yes --json
+```
+
+`runs` defaults to `needs_recovery`, `failed`, `interrupted`, `waiting_tool`,
+`waiting_authorization` and `paused`. It shows conversation/run/owner IDs, state,
+reason, seconds since the last state update, tool count and uncertain execution keys.
+Filter with `--state`, `--reason`, `--older-than`, `--owner` and `--limit` (1?1000).
+The query uses the run state/update index and never selects transcript content or tool
+arguments. Each command returns a plain table by default or stable JSON with `--json`.
+These commands use trusted `SystemScope`; reserve them for authenticated operators.
+
+For `needs_recovery` or an uncertain execution, first verify the external effect using
+the execution key, then call `scope.resolve_tool(...)` with the verified result. Never
+redispatch an uncertain side effect. For `waiting_tool`, submit the executor's result
+with `scope.submit_tool_result(...)`; for `waiting_authorization`, apply the host's
+decision using `scope.resolve_authorization(...)`. Resume an interrupted/failed run
+only after resolving the cause. A generation-gate pause retries automatically; a host
+may call `resume` after credit or provider capacity changes. Inspect `queues` to
+distinguish provider saturation from endpoint failure. See [observability](observability.md).
+
+`archive` runs one bounded sweep using the configured age and segment limits, even
+when automatic archiving is disabled. `--dry-run` reports eligible ranges without
+writing blobs or deleting rows. Without `--conversation`, it examines at most
+`sweep_batch` conversations. Delete refuses without `--yes`, a live runner or any
+unfinished run/job; cancel work first. Retry a partially completed deletion with the
+same command after restoring storage connectivity.
+
+Environment configuration for the operator matches the service: `ADMISSION_REDIS_URL`
+(secret), `ADMISSION_NAMESPACE`, `ADMISSION_BUSY_THRESHOLD_SECONDS`,
+`ADMISSION_RATE_LIMIT_REQUEUES`; optional `MODEL_RPM`, `MODEL_TPM`, `MODEL_RPD`,
+`MODEL_QUEUE_KEY` and corresponding `EMBEDDING_*` values. `MODEL_FALLBACKS_JSON` is an
+array of `EndpointConfig` objects for all configured fallback queues. Keep secrets in
+the environment rather than command arguments. Archive settings include
+`ARCHIVE_ENABLED`, `ARCHIVE_DIRECTORY` and `ARCHIVE_COLD_AFTER_DAYS`.

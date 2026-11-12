@@ -19,19 +19,19 @@ from tests.helpers import call
 
 
 async def test_monotonic_ids_concurrent_writes(store):
-    await store.create_conversation("a", "system")
+    await store.create_conversation("a", "system", owner_id="test-owner")
     lease = await store.acquire("run:a", 30)
     messages = await asyncio.gather(*(store.append_message(lease, "a", role="user", content=str(i)) for i in range(40)))
     assert sorted(m.id for m in messages) == list(range(1, 41))
     assert [m.id for m in await store.read_messages("a")] == list(range(1, 41))
-    await store.create_conversation("b", "system")
+    await store.create_conversation("b", "system", owner_id="test-owner")
     other = await store.acquire("run:b", 30)
     assert (await store.append_message(other, "b", role="user", content="other")).id == 1
     assert all(m.conversation_id == "a" for m in await store.read_messages("a"))
 
 
 async def test_lease_exclusion_fencing_and_release(store):
-    await store.create_conversation("a", "system")
+    await store.create_conversation("a", "system", owner_id="test-owner")
     first = await store.acquire("run:a", 30)
     assert first is not None
     assert await store.acquire("run:a", 30) is None
@@ -46,7 +46,7 @@ async def test_lease_exclusion_fencing_and_release(store):
 
 
 async def test_expired_owner_cannot_write_or_renew(store):
-    await store.create_conversation("a", "system")
+    await store.create_conversation("a", "system", owner_id="test-owner")
     lease = await store.acquire("run:a", 30)
     await store.call(lambda c: c.execute(update(s.leases).where(s.leases.c.resource == "run:a").values(expires_at=0)))
     assert not await store.renew(lease)
@@ -58,21 +58,21 @@ async def test_expired_owner_cannot_write_or_renew(store):
 
 async def test_wrong_conversation_lease_rejected(store):
     for cid in ("a", "b"):
-        await store.create_conversation(cid, "system")
+        await store.create_conversation(cid, "system", owner_id="test-owner")
     lease = await store.acquire("run:a", 30)
     with pytest.raises(LeaseLost):
         await store.append_message(lease, "b", role="user", content="wrong")
 
 
 async def test_system_prompt_is_persisted_and_immutable(store):
-    await store.create_conversation("a", "system")
-    await store.create_conversation("a", "system")
+    await store.create_conversation("a", "system", owner_id="test-owner")
+    await store.create_conversation("a", "system", owner_id="test-owner")
     with pytest.raises(ConfigurationError):
-        await store.create_conversation("a", "changed")
+        await store.create_conversation("a", "changed", owner_id="test-owner")
 
 
 async def test_request_id_deduplicates_and_rejects_conflicting_input(store):
-    await store.create_conversation("a", "system")
+    await store.create_conversation("a", "system", owner_id="test-owner")
     lease = await store.acquire("run:a", 30)
     first = await store.start_run(lease, "a", "task", "request")
     second = await store.start_run(lease, "a", "task", "request")
@@ -85,7 +85,7 @@ async def test_request_id_deduplicates_and_rejects_conflicting_input(store):
 
 
 async def test_tool_results_are_atomic_idempotent_and_ordered(store):
-    await store.create_conversation("a", "system")
+    await store.create_conversation("a", "system", owner_id="test-owner")
     lease = await store.acquire("run:a", 30)
     run = await store.start_run(lease, "a", "task", "r")
     assistant = await store.record_completion(lease, "a", run["id"], Completion("", "reasoning", [call("run_command", {"command": "a"}, "a"), call("run_command", {"command": "b"}, "b")], "tool_calls"))
@@ -103,7 +103,7 @@ async def test_tool_results_are_atomic_idempotent_and_ordered(store):
 
 
 async def test_failed_transaction_does_not_consume_message_id(store):
-    await store.create_conversation("a", "system")
+    await store.create_conversation("a", "system", owner_id="test-owner")
     def fail(conn):
         store._append(conn, "a", role="user", content="rollback")
         raise RuntimeError("injected")
@@ -114,7 +114,7 @@ async def test_failed_transaction_does_not_consume_message_id(store):
 
 
 async def test_events_are_sequential_across_concurrent_producers(store):
-    await store.create_conversation("a", "system")
+    await store.create_conversation("a", "system", owner_id="test-owner")
     results = await asyncio.gather(*(store.emit("a", "test", {"n": i}) for i in range(30)))
     assert sorted(e.id for e in results) == list(range(1, 31))
     assert [e.id for e in await store.list_events("a", after=27)] == [28, 29, 30]
@@ -123,7 +123,7 @@ async def test_events_are_sequential_across_concurrent_producers(store):
 async def test_unknown_conversation_and_wrong_status_owner(store):
     with pytest.raises(KeyError):
         await store.conversation("missing")
-    await store.create_conversation("a", "system")
+    await store.create_conversation("a", "system", owner_id="test-owner")
     with pytest.raises(LeaseLost):
         await store.emit("a", "bad", status="running")
 
@@ -136,4 +136,4 @@ def test_postgres_claim_lock_sql():
 @pytest.mark.parametrize("value", ["", "x" * 129])
 async def test_conversation_identifier_validation(store, value):
     with pytest.raises(ValueError):
-        await store.create_conversation(value, "system")
+        await store.create_conversation(value, "system", owner_id="test-owner")

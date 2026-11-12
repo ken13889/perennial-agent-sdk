@@ -67,7 +67,7 @@ async def test_default_callback_cannot_outlive_its_timeout(tmp_path):
         # own rather than waiting for the callback. The bound must exceed the bounded
         # settlement grace, not the 50 ms execution budget.
         with pytest.raises(RecoveryRequired):
-            await asyncio.wait_for(sdk.run("c", "task"), 20.0)
+            await asyncio.wait_for(sdk.as_owner("test-owner").run("c", "task"), 20.0)
         jobs, _ = await sdk.store.list_jobs("c", view="all")
         assert jobs[0]["state"] == "uncertain"
         assert jobs[0]["result"] != "late success"
@@ -181,7 +181,7 @@ async def test_foreground_run_cannot_finish_before_settlement(tmp_path):
         sdk.store.settle_job = unresolved  # type: ignore[method-assign]
         try:
             with pytest.raises(RecoveryRequired):
-                await asyncio.wait_for(sdk.run("c", "task"), 3.0)
+                await asyncio.wait_for(sdk.as_owner("test-owner").run("c", "task"), 3.0)
         finally:
             sdk.store.settle_job = original  # type: ignore[method-assign]
         # The pending journal survives, which is what recovery needs.
@@ -189,7 +189,7 @@ async def test_foreground_run_cannot_finish_before_settlement(tmp_path):
         pending = await sdk.store.pending_tools(run["id"])
         assert len(pending) == 1
         assert pending[0]["status"] == "running"
-        assert (await sdk.status("c"))["status"] == "needs_recovery"
+        assert (await sdk.as_owner("test-owner").status("c"))["status"] == "needs_recovery"
 
 
 async def test_recovery_never_returns_a_background_handle_without_background_mode(tmp_path):
@@ -224,10 +224,10 @@ async def test_host_resolution_updates_job_and_journal_together(tmp_path):
                            Completion("resolved")])
     async with sdk_for(config, model, run_command=unknown) as sdk:
         with pytest.raises(RecoveryRequired) as error:
-            await sdk.run("c", "task")
+            await sdk.as_owner("test-owner").run("c", "task")
         jobs, _ = await sdk.store.list_jobs("c", view="all")
         assert jobs[0]["state"] == "uncertain"
-        await sdk.resolve_tool("c", error.value.execution_key, "host-confirmed result")
+        await sdk.as_owner("test-owner").resolve_tool("c", error.value.execution_key, "host-confirmed result")
         job = await sdk.store.get_job("c", jobs[0]["id"])
         assert job["state"] == "completed"
         assert job["result"] == "host-confirmed result"
@@ -235,7 +235,7 @@ async def test_host_resolution_updates_job_and_journal_together(tmp_path):
         assert job["transcript_message_id"] is not None
         tool = await sdk.store.tool_execution(error.value.execution_key)
         assert tool["status"] == "completed"
-        assert (await sdk.resume("c")).content == "resolved"
+        assert (await sdk.as_owner("test-owner").resume("c")).content == "resolved"
 
 
 async def test_foreground_execution_does_not_exhaust_retained_capacity(tmp_path):
@@ -255,7 +255,7 @@ async def test_foreground_execution_does_not_exhaust_retained_capacity(tmp_path)
         tool_completion("run_command", {"command": "two"}, "c2"), Completion("second done"),
     ])
     async with sdk_for(config, model, run_command=handler) as sdk:
-        first = await sdk.run("c", "task one")
+        first = await sdk.as_owner("test-owner").run("c", "task one")
         assert first.status == "completed"
 
         # Hold the maintenance lock across the second call. The scheduler publishes on its
@@ -272,7 +272,7 @@ async def test_foreground_execution_does_not_exhaust_retained_capacity(tmp_path)
 
         holder = asyncio.create_task(occupy())
         await asyncio.wait_for(holding.wait(), 5)
-        second_call = asyncio.create_task(sdk.run("c", "task two"))
+        second_call = asyncio.create_task(sdk.as_owner("test-owner").run("c", "task two"))
         await asyncio.sleep(0.05)
         assert not second_call.done(), (
             "the admission retry must wait for the in-flight cycle, not skip it")
@@ -306,7 +306,7 @@ async def test_resolution_of_an_already_answered_tool_anchors_the_new_outcome(tm
     async with sdk_for(config, model, run_command=failing) as sdk:
         sdk._scheduler.cancel()
         await asyncio.gather(sdk._scheduler, return_exceptions=True)
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         assert result.status == "paused" and result.reason == "awaiting_reconciliation"
         jobs, _ = await sdk.store.list_jobs("c", view="all")
         job = jobs[0]
@@ -317,7 +317,7 @@ async def test_resolution_of_an_already_answered_tool_anchors_the_new_outcome(tm
         assert tool["status"] == "completed"
         old_reply_id = tool["result_message_id"]
 
-        await sdk.resolve_tool("c", execution_key, "HOST_CONFIRMED_RESULT")
+        await sdk.as_owner("test-owner").resolve_tool("c", execution_key, "HOST_CONFIRMED_RESULT")
 
         resolved = await sdk.store.get_job("c", job["id"])
         assert resolved["state"] == "completed"
@@ -341,7 +341,7 @@ async def test_resolution_of_an_already_answered_tool_anchors_the_new_outcome(tm
         original = [m for m in messages if m.id == old_reply_id][0]
         assert "HOST_CONFIRMED_RESULT" not in original.content
         # Repeating the same authoritative outcome is idempotent, not a second record.
-        await sdk.resolve_tool("c", execution_key, "HOST_CONFIRMED_RESULT")
+        await sdk.as_owner("test-owner").resolve_tool("c", execution_key, "HOST_CONFIRMED_RESULT")
         assert len([m for m in await sdk.store.read_messages("c")
                     if "HOST_CONFIRMED_RESULT" in m.content]) == 1
 
@@ -365,7 +365,7 @@ async def test_resolution_cannot_overtake_a_live_owner_or_late_settlement(tmp_pa
         sdk.store.settle_job = unresolved  # type: ignore[method-assign]
         try:
             with pytest.raises(RecoveryRequired) as error:
-                await sdk.run("c", "task")
+                await sdk.as_owner("test-owner").run("c", "task")
         finally:
             sdk.store.settle_job = original  # type: ignore[method-assign]
 
@@ -378,14 +378,14 @@ async def test_resolution_cannot_overtake_a_live_owner_or_late_settlement(tmp_pa
 
         # The claim is still live: resolution would race with the owner's own write.
         with pytest.raises(ProtocolError, match="ownership is still active"):
-            await sdk.resolve_tool("c", error.value.execution_key, "HOST_RESULT")
+            await sdk.as_owner("test-owner").resolve_tool("c", error.value.execution_key, "HOST_RESULT")
         assert (await sdk.store.get_job("c", job_id))["state"] == "running"
 
         # The owner's claim has expired. Resolution fences it and lands the answer.
         await sdk.store.call(lambda conn: conn.execute(
             s_store.async_jobs.update().where(s_store.async_jobs.c.id == job_id)
             .values(lease_until=0)))
-        await sdk.resolve_tool("c", error.value.execution_key, "HOST_RESULT")
+        await sdk.as_owner("test-owner").resolve_tool("c", error.value.execution_key, "HOST_RESULT")
         resolved = await sdk.store.get_job("c", job_id)
         assert resolved["state"] == "completed"
         assert resolved["result"] == "HOST_RESULT"
@@ -441,13 +441,13 @@ async def test_resolved_result_reaches_the_model_and_is_then_purged(tmp_path):
         sdk._scheduler.cancel()
         await asyncio.gather(sdk._scheduler, return_exceptions=True)
         sdk._scheduler = None
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         assert result.reason == "awaiting_reconciliation"
         jobs, _ = await sdk.store.list_jobs("c", view="all")
         job_id = jobs[0]["id"]
-        await sdk.resolve_tool("c", jobs[0]["execution_key"], "CONFIRMED_PAYLOAD")
+        await sdk.as_owner("test-owner").resolve_tool("c", jobs[0]["execution_key"], "CONFIRMED_PAYLOAD")
 
-        resumed = await sdk.resume("c")
+        resumed = await sdk.as_owner("test-owner").resume("c")
         assert resumed.status == "completed", (
             "the confirmed result must be readable, not a repeated unread pause")
         # The model was actually shown the confirmed outcome.
@@ -489,7 +489,7 @@ async def test_pending_resolution_reply_is_acknowledged_and_purged(tmp_path):
         sdk.store.settle_job = unresolved  # type: ignore[method-assign]
         try:
             with pytest.raises(RecoveryRequired) as error:
-                await sdk.run("c", "task")
+                await sdk.as_owner("test-owner").run("c", "task")
         finally:
             sdk.store.settle_job = original  # type: ignore[method-assign]
 
@@ -498,9 +498,9 @@ async def test_pending_resolution_reply_is_acknowledged_and_purged(tmp_path):
         await sdk.store.call(lambda conn: conn.execute(
             s_store.async_jobs.update().where(s_store.async_jobs.c.id == job_id)
             .values(lease_until=0)))
-        await sdk.resolve_tool("c", error.value.execution_key, "PENDING_CONFIRMED")
+        await sdk.as_owner("test-owner").resolve_tool("c", error.value.execution_key, "PENDING_CONFIRMED")
 
-        resumed = await sdk.resume("c")
+        resumed = await sdk.as_owner("test-owner").resume("c")
         assert resumed.status == "completed"
         rendered = json.dumps(model.calls[-1]["messages"], ensure_ascii=False)
         assert "PENDING_CONFIRMED" in rendered
@@ -531,7 +531,7 @@ async def test_retention_cannot_release_a_row_whose_event_is_still_owed(tmp_path
         sdk._scheduler.cancel()
         await asyncio.gather(sdk._scheduler, return_exceptions=True)
         sdk._scheduler = None
-        assert (await sdk.run("c", "task")).status == "completed"
+        assert (await sdk.as_owner("test-owner").run("c", "task")).status == "completed"
         jobs, _ = await sdk.store.list_jobs("c", view="all")
         job_id = jobs[0]["id"]
         assert (await sdk.store.get_job("c", job_id))["retrieved_at"] is not None

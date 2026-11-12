@@ -1,5 +1,11 @@
 # Public integration API
 
+Conversation operations live on `sdk.as_owner(owner_id)`. The host obtains the owner
+from its authenticated session; ownership is immutable and checked on every call.
+`SystemScope` is for trusted schedulers and operators and bypasses owner checks.
+System creation requires `owner_id=`. Host callbacks receive the stored `owner_id`.
+
+
 ## Generation hooks
 
 Pass `generation_hooks=GenerationHooks(...)` to `AgentSDK` to intercept each SDK
@@ -94,8 +100,14 @@ data. Only opt-in callbacks receive these; the SDK does not log these payloads.
 ### Failure and billing semantics
 
 A pre-hook exception, invalid return value, or timeout prevents model invocation
-and raises `GenerationHookError`; the failure hook receives that error and
-`model_invoked=False`. Cancellation remains `CancelledError`, including while
+and produces `GenerationHookError`; the failure hook receives that error and
+`model_invoked=False`. The run pauses durably with `awaiting_generation_gate` and
+retries automatically. Raise `GenerationDeferred("credit", retry_after_seconds=30)`
+for an intentional refusal. Reasons are machine labels (`[a-z0-9_.-]`, 1?64 characters).
+Other hook errors and timeouts also defer safely. Default backoff starts at
+`gate_retry_base_seconds=5`, doubles with ?10% jitter, and caps at
+`gate_retry_max_seconds=300`. Attempts survive restarts and reset once the model
+is invoked. `scope.resume(conversation_id)` retries immediately after a refill. Cancellation remains `CancelledError`, including while
 waiting on hooks. A denied summary request does not fall back to another summary
 mode. Hook waits are bounded even if the callback suppresses cancellation.
 
@@ -117,7 +129,8 @@ continue externally; cancellation does not prove its side effects stopped.
 These hooks are **not a durable, exactly-once billing outbox**. Process loss can
 interrupt delivery, and provider adapters may internally retry multiple HTTP
 requests within one invocation (HTTP-status retries for chat; transport-failure
-retries only if `EndpointConfig(retry_ambiguous_transport=True)`). Those internal attempts are not separate
+retries after sending only if `EndpointConfig(retry_ambiguous_transport=True)`;
+connect failures always retry). Those internal attempts are not separate
 hook events. Use `generation_id` to deduplicate your durable reservation/event sink,
 retain provider response IDs and actual usage, and reconcile unknown outcomes with
 your provider. Token estimates and output limits are reservation inputs, never
@@ -241,7 +254,7 @@ Retrieval over a conversation's own history — chunking, BM25 indexing and embe
 jobs — is the most expensive part of compaction. A conversation can opt out:
 
 ```python
-await sdk.run("batch-job-42", task, history_search=False)
+await sdk.as_owner(owner_id).run("batch-job-42", task, history_search=False)
 ```
 
 When disabled for a conversation, three things follow from one decision:
@@ -260,7 +273,7 @@ value for an existing conversation raises `ConfigurationError` instead of drifti
 change it deliberately with:
 
 ```python
-await sdk.reconfigure_history_search("batch-job-42", True)
+await sdk.as_owner(owner_id).reconfigure_history_search("batch-job-42", True)
 ```
 
 A runtime allowlist enforces the same surface: if history is off and a model still
@@ -473,7 +486,7 @@ an optional `reconnect`.
 
 A cancellation is honest only when it is observed:
 
-* `sdk.cancel_job()` / `cancel_background_job` write a durable request **and** call
+* `sdk.as_owner(owner_id).cancel_job()` / `cancel_background_job` write a durable request **and** call
   `adapter.cancel(operation)`.
 * The job becomes `cancelled` only after the backend reports termination.
 * An adapter with no `cancel` capability, or one that cannot confirm termination,
@@ -493,13 +506,13 @@ reaps the process tree, `taskkill /T` on Windows / `killpg` elsewhere). It lives
 ### Host APIs and states
 
 ```python
-await sdk.jobs(conversation_id, view="active")     # keyset paginated
-await sdk.get_job(conversation_id, job_id)
-await sdk.wait_for_job(conversation_id, job_id, timeout_seconds=30)
-await sdk.cancel_job(conversation_id, job_id, reason="done")
-await sdk.cleanup_jobs(conversation_id, [job_id])
-await sdk.resolve_async_job(conversation_id, job_id, "verified by backend")
-await sdk.acknowledge_job_result(conversation_id, job_id)
+await sdk.as_owner(owner_id).jobs(conversation_id, view="active")     # keyset paginated
+await sdk.as_owner(owner_id).get_job(conversation_id, job_id)
+await sdk.as_owner(owner_id).wait_for_job(conversation_id, job_id, timeout_seconds=30)
+await sdk.as_owner(owner_id).cancel_job(conversation_id, job_id, reason="done")
+await sdk.as_owner(owner_id).cleanup_jobs(conversation_id, [job_id])
+await sdk.as_owner(owner_id).resolve_async_job(conversation_id, job_id, "verified by backend")
+await sdk.as_owner(owner_id).acknowledge_job_result(conversation_id, job_id)
 ```
 
 Every job operation is conversation-scoped; a job ID is not an access capability.
@@ -590,7 +603,7 @@ returns `Completion(content, reasoning, tool_calls, finish_reason, usage, raw)`.
 `Embedder.embed(list[str])` returns an ordered `list[list[float]]`.
 `TokenCounter.count(messages, tools=None)` returns a conservative integer budget.
 
-The included adapter uses nonstreaming `/chat/completions` and `/embeddings`,
+The included adapter streams `/chat/completions` by default and uses JSON `/embeddings`,
 `max_completion_tokens`, and native function-call message shapes. Summary requests
 use temperature 0 and `tool_choice="none"` when schemas are present. The current
 SDK streams **status events**, not partial model tokens. Provider extensions can
@@ -640,3 +653,78 @@ controller parameter; `ToolContext` remains plain serializable data.
 Shutdown uses a total wait budget. Uncooperative external work may remain uncertain;
 a local timeout does not prove it stopped. A closed store rejects new calls, and
 already-running database transactions are drained before connection disposal.
+
+
+### Provider streaming and retries
+
+`EndpointConfig.stream=True` requests SSE with usage reporting. The SDK accumulates
+content, reasoning, and indexed tool-call fragments into one validated `Completion`.
+It exposes no partial tokens. Endpoints without tool-call streaming can use
+`stream=False`; embedding requests ignore these streaming settings.
+
+`first_token_timeout_seconds=60` bounds the first data event;
+`stream_idle_timeout_seconds=30` bounds gaps between events. `timeout_seconds`
+bounds each whole HTTP attempt, including body consumption. A stream without DONE
+or a finish reason is an ambiguous transport failure and its partial output is discarded.
+Connect errors and connect timeouts always retry. Read failures, stalls, and dropped
+streams retry only with `retry_ambiguous_transport=True`; connect exhaustion raises
+`ProviderConnectionError`, while ambiguous failures raise `ProviderError`.
+
+
+### Admission
+
+`SDKConfig.admission: AdmissionConfig` defaults to disabled (`redis_url=None`).
+Configure the Redis URL as a `SecretStr`, `namespace`, `busy_threshold_seconds=120`,
+and `rate_limit_requeues=3`, or inject `AgentSDK(admission_gate=...)` for a custom gate.
+`EndpointConfig` accepts `rpm`, `tpm`, `rpd`, and `queue_key`; unset limits select
+adaptive mode. Endpoint queues cover chat, summaries, and embeddings.
+
+`AgentSDK.queue_stats()` returns one snapshot per configured queue key, including
+lane depths, running count, new-arrival ETA, cumulative admissions, target/effective
+rpm, cooldown and backoff. `scope.status(conversation_id)["queue"]` contains live
+position while a generation waits. `on_queue_update(snapshot)` is an optional async
+observer, throttled to changed positions at most once per second per waiter.
+
+`AdmissionGate.acquire(request, on_wait)` returns an `AdmissionLease`; each lease
+is completed with `AdmissionOutcome` for success, rate limiting, error, or release.
+Injected gates remain host-owned; SDK-created Redis gates close with the SDK.
+See [admission](admission.md) for operation and sizing.
+
+
+### Endpoint failover
+
+`SDKConfig.model_fallbacks: tuple[EndpointConfig, ...]` defaults to empty. When
+configured, endpoints are tried in order after connect-phase failure, exhausted
+retryable HTTP statuses, long admission waits, or exhausted 429 requeues. Ambiguous
+transport failures, protocol errors, context overflow and non-retryable rejections
+do not move to a different endpoint.
+
+`AgentConfig.failover_trip_failures=3` and `failover_cooldown_seconds=30` control
+in-process circuits. An open endpoint is skipped until one request probes it after
+the cooldown. All endpoints unavailable produces a durable
+`GenerationDeferred("no_endpoint_available")` wait. Circuit state is process-local.
+
+`EndpointConfig.context_window` optionally overrides the agent's configured window.
+The SDK renders again for the endpoint it uses, caps output reservations to fit its
+window, and loads context checkpoints only for that endpoint/model profile. Summary
+requests follow the same routing rules. Usage records and committed generation
+events contain the normalized serving endpoint; `model.endpoint.failover` records
+normalized `from`, `to`, and machine `cause` fields.
+
+
+## Delete and fork
+
+`await scope.delete_conversation(conversation_id)` requires all runs and jobs to be
+terminal and no live runner. Cancel unfinished work first. It records durable intent,
+deletes Qdrant points, removes SQL children in dependency order, and deletes unshared
+archive blobs. Returns SQL row, point and blob counts. Interrupted deletion retries on
+the next call or maintenance cycle; a deleting conversation cannot start or resume work.
+
+`await scope.fork_conversation(source_id, new_id, through_message_id=None)` copies a
+clean transcript prefix, its valid summary chain, identity, history-search setting and
+context checkpoints. Copied messages have no run IDs. The boundary must include every
+reply to a copied tool call and exclude unfinished runs; an invalid boundary reports
+the nearest valid one. Events, operational jobs, signals and Responses mappings start
+fresh. Cold segments are shared immutably; copied search chunks are indexed normally.
+The owner scope requires ownership of the source and retains that owner. Trusted
+`SystemScope.fork_conversation(..., owner_id=...)` explicitly permits another owner.

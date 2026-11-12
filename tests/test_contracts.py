@@ -40,7 +40,8 @@ def describe_class(cls: type) -> dict:
     if issubclass(cls, enum.Enum):
         entry["members"] = [member.name for member in cls]
     methods = {}
-    for name, member in sorted(vars(cls).items()):
+    members = inspect.getmembers(cls) if cls in {continuum_agent.OwnerScope, continuum_agent.SystemScope} else vars(cls).items()
+    for name, member in sorted(members):
         if name.startswith("_") and name != "__call__":
             continue
         target = member.__func__ if isinstance(member, (staticmethod, classmethod)) else member
@@ -92,8 +93,7 @@ def test_the_public_api_matches_the_frozen_contract():
 
 
 def test_the_snapshot_covers_the_orchestration_surface():
-    api = current_contract()["package"]
-    sdk_methods = set(api["AgentSDK"]["methods"])
+    sdk_methods = set(dir(continuum_agent.OwnerScope)) | set(dir(continuum_agent.SystemScope))
     assert {"create_conversation", "enqueue", "run", "resume", "suspend", "cancel", "status",
             "read_events", "events", "get_run_result", "submit_tool_result",
             "resolve_authorization", "resolve_tool", "submit_signal", "pending_signals",
@@ -123,10 +123,10 @@ def documented_event_kinds() -> set[str]:
 
 
 def emitted_event_kinds() -> set[str]:
-    pattern = re.compile(r"""["']((?:agent\.run|tool|model\.generation|model\.usage|signal|"""
+    pattern = re.compile(r"""["']((?:agent\.run|tool|model\.generation|model\.usage|model\.queue|model\.endpoint|history|signal|"""
                          r"""conversation)\.[a-z_]+)["']""")
     found: set[str] = set()
-    for path in (ROOT / "src" / "continuum_agent").glob("*.py"):
+    for path in Path(continuum_agent.__file__).parent.glob("*.py"):
         found |= set(pattern.findall(path.read_text(encoding="utf-8")))
     return found
 

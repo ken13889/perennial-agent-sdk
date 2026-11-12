@@ -12,7 +12,6 @@ from continuum_agent import (
     AgentConfig,
     Completion,
     ExecutionIdentity,
-    GenerationHookError,
     GenerationHooks,
     ProviderError,
     UsageRecord,
@@ -27,11 +26,11 @@ from tests.orch import PendingExecutor, build_then_answer, events_of, kinds, mak
 async def test_envelope_is_versioned_ordered_and_replayable(config):
     identity = ExecutionIdentity(agent_id="coder-1")
     async with make_sdk(config, build_then_answer("x"), run_command=PendingExecutor()) as sdk:
-        waiting = await sdk.run("c", "go", correlation_id="corr-7", identity=identity)
-        await sdk.submit_tool_result("c", execution_key=waiting.waiting_on[0], result="r",
+        waiting = await sdk.as_owner("test-owner").run("c", "go", correlation_id="corr-7", identity=identity)
+        await sdk.as_owner("test-owner").submit_tool_result("c", execution_key=waiting.waiting_on[0], result="r",
                                      executor_ref="docker-gw")
-        await sdk.resume("c")
-        page = await sdk.read_events("c", 0, limit=1000)
+        await sdk.as_owner("test-owner").resume("c")
+        page = await sdk.as_owner("test-owner").read_events("c", 0, limit=1000)
         envelopes = page.envelopes()
         assert [e["sequence"] for e in envelopes] == list(range(1, len(envelopes) + 1))
         assert len({e["event_id"] for e in envelopes}) == len(envelopes), "IDs are unique"
@@ -52,23 +51,23 @@ async def test_envelope_is_versioned_ordered_and_replayable(config):
         assert queued["causation_id"] == submitted["event_id"], "the cause is recorded"
         # Replay from any cursor yields the identical suffix, with the same IDs.
         middle = envelopes[len(envelopes) // 2]["sequence"]
-        replay = (await sdk.read_events("c", middle, limit=1000)).envelopes()
+        replay = (await sdk.as_owner("test-owner").read_events("c", middle, limit=1000)).envelopes()
         assert replay == envelopes[middle:]
-        again = (await sdk.read_events("c", 0, limit=1000)).envelopes()
+        again = (await sdk.as_owner("test-owner").read_events("c", 0, limit=1000)).envelopes()
         assert again == envelopes, "reading is repeatable and side-effect free"
-        empty = await sdk.read_events("c", page.next_cursor)
+        empty = await sdk.as_owner("test-owner").read_events("c", page.next_cursor)
         assert empty.events == [] and empty.next_cursor == page.next_cursor
-        small = await sdk.read_events("c", 0, limit=3)
+        small = await sdk.as_owner("test-owner").read_events("c", 0, limit=3)
         assert [e.id for e in small.events] == [1, 2, 3] and small.next_cursor == 3
         with pytest.raises(ValueError):
-            await sdk.read_events("c", -1)
+            await sdk.as_owner("test-owner").read_events("c", -1)
 
 
 async def test_required_event_families_are_present_for_a_normal_run(config):
     async def run_command(arguments, context):
         return "ok"
     async with make_sdk(config, build_then_answer("fin"), run_command=run_command) as sdk:
-        await sdk.run("c", "go")
+        await sdk.as_owner("test-owner").run("c", "go")
         names = set(kinds(await events_of(sdk, "c")))
         expected = {"agent.run.started", "agent.run.completed", "tool.requested",
                     "tool.dispatched", "tool.completed", "model.generation.started",
@@ -78,16 +77,16 @@ async def test_required_event_families_are_present_for_a_normal_run(config):
 
 async def test_event_ids_are_unique_across_conversations(config):
     async with make_sdk(config, ScriptedModel([Completion("a"), Completion("b")])) as sdk:
-        await sdk.run("one", "go")
-        await sdk.run("two", "go")
+        await sdk.as_owner("test-owner").run("one", "go")
+        await sdk.as_owner("test-owner").run("two", "go")
         ids = [e.uid for conv in ("one", "two") for e in await events_of(sdk, conv)]
         assert len(ids) == len(set(ids)) and all(ids)
 
 
 async def test_a_state_change_and_its_event_commit_or_fail_together(config):
     async with make_sdk(config, ScriptedModel([Completion("done")])) as sdk:
-        await sdk.create_conversation("c")
-        await sdk.run("c", "go")
+        await sdk.as_owner("test-owner").create_conversation("c")
+        await sdk.as_owner("test-owner").run("c", "go")
         before = len(await events_of(sdk, "c"))
         lease = await sdk.store.acquire("run:c", 30)
         assert lease is not None
@@ -104,7 +103,7 @@ async def test_a_state_change_and_its_event_commit_or_fail_together(config):
         # ...and an event that cannot be written must roll back the state change.
         await sdk.store.release(lease)
     async with make_sdk(config, ScriptedModel([Completion("again")])) as sdk2:
-        await sdk2.create_conversation("d")
+        await sdk2.as_owner("test-owner").create_conversation("d")
         lease = await sdk2.store.acquire("run:d", 30)
         assert lease is not None
         started = await sdk2.store.start_run(lease, "d", "task", "r1")
@@ -135,7 +134,7 @@ async def test_a_stuck_observer_cannot_block_the_agent(config):
         calls.append(event.kind)
         await asyncio.Event().wait()
     async with make_sdk(cfg, ScriptedModel([Completion("done")]), on_event=stuck) as sdk:
-        result = await asyncio.wait_for(sdk.run("c", "go"), 20)
+        result = await asyncio.wait_for(sdk.as_owner("test-owner").run("c", "go"), 20)
         assert result.status == "completed" and calls
         assert "agent.run.completed" in kinds(await events_of(sdk, "c")), \
             "the durable event exists even though its observer never returned"
@@ -154,7 +153,7 @@ async def test_usage_record_reports_only_what_the_provider_said(config):
         raw={"id": "chatcmpl-9", "model": "served-model"})
     async with make_sdk(config, ScriptedModel([reply]),
                         generation_hooks=GenerationHooks(after_generation_success=success)) as sdk:
-        result = await sdk.run("c", "go", correlation_id="corr-u")
+        result = await sdk.as_owner("test-owner").run("c", "go", correlation_id="corr-u")
         usage = seen[0].usage
         assert isinstance(usage, UsageRecord)
         assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (120, 30, 150)
@@ -173,7 +172,7 @@ async def test_usage_record_reports_only_what_the_provider_said(config):
 
 async def test_missing_usage_is_unknown_not_zero_and_the_estimate_is_labelled(config):
     async with make_sdk(config, ScriptedModel([Completion("no usage reported")])) as sdk:
-        await sdk.run("c", "go")
+        await sdk.as_owner("test-owner").run("c", "go")
         data = next(e.data for e in await events_of(sdk, "c")
                     if e.kind == "model.usage.recorded")
         assert data["usage_source"] == "unavailable"
@@ -195,8 +194,8 @@ async def test_a_retry_is_a_new_attempt_of_the_same_logical_generation(config):
     hooks = GenerationHooks(after_generation_success=success, after_generation_failure=failure)
     async with make_sdk(config, model, generation_hooks=hooks) as sdk:
         with pytest.raises(ProviderError):
-            await sdk.run("c", "go", request_id="r")
-        await sdk.resume("c")
+            await sdk.as_owner("test-owner").run("c", "go", request_id="r")
+        await sdk.as_owner("test-owner").resume("c")
     failed, ok = records
     assert (failed.status, failed.model_invoked, failed.error_type) == (
         "failure", True, "ProviderError")
@@ -217,8 +216,8 @@ async def test_rejected_pre_hook_is_recorded_as_not_invoked(config):
     async with make_sdk(config, ScriptedModel([Completion("never")]),
                         generation_hooks=GenerationHooks(
                             before_generation=before, after_generation_failure=failure)) as sdk:
-        with pytest.raises(GenerationHookError):
-            await sdk.run("c", "go")
+        result = await sdk.as_owner("test-owner").run("c", "go")
+        assert result.reason == "awaiting_generation_gate"
     assert seen[0].model_invoked is False and seen[0].status == "failure"
     assert seen[0].total_tokens is None
 
@@ -248,7 +247,7 @@ async def test_usage_sink_failure_never_changes_the_generation(config):
         async def broken(record):
             raise RuntimeError("event log unavailable")
         sdk.generation.usage_sink = broken
-        assert (await sdk.run("c", "go")).content == "fine"
+        assert (await sdk.as_owner("test-owner").run("c", "go")).content == "fine"
 
 
 async def test_tool_events_carry_no_arguments_or_output(config):
@@ -257,6 +256,6 @@ async def test_tool_events_carry_no_arguments_or_output(config):
     model = ScriptedModel([tool_completion("run_command", {"command": "echo SECRET-ARG"}, "x"),
                            Completion("end")])
     async with make_sdk(config, model, run_command=run_command) as sdk:
-        await sdk.run("c", "go")
+        await sdk.as_owner("test-owner").run("c", "go")
         dump = str([e.data for e in await events_of(sdk, "c")])
         assert "SECRET-ARG" not in dump and "SECRET-OUTPUT" not in dump

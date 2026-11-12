@@ -29,6 +29,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
+from . import telemetry
 from .async_utils import WaitBudgetExceeded, bounded
 from .config import AgentConfig, AsyncToolConfig
 from .control import continuation_record
@@ -692,8 +693,10 @@ class ExecutionSupervisor:
                 running.cancel_outcome = outcome
             return outcome
 
+    @telemetry.traced("agent.tool.execute")
     async def _invoke(self, target: ExecutionTarget, arguments: JSON,
                       running: _Running, job: JSON) -> ExecutionOutcome:
+        telemetry.annotate(conversation_id=job["conversation_id"], run_id=job["run_id"])
         controller = running.controller
         assert controller is not None
         if target.adapter is not None:

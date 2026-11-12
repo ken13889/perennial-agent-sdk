@@ -79,7 +79,7 @@ async def test_system_prompt_does_not_promise_retrieval_when_disabled(config):
 async def test_conversation_records_the_flag_and_rejects_implicit_change(config):
     model = ScriptedModel([Completion("one"), Completion("two")])
     async with sdk_for(config, model) as sdk:
-        await sdk.run("plain", "task", history_search=False)
+        await sdk.as_owner("test-owner").run("plain", "task", history_search=False)
         stored = await sdk.store.conversation("plain")
         assert bool(stored["history_search"]) is False
         assert "search_history then read_history" not in stored["system_prompt"]
@@ -87,23 +87,23 @@ async def test_conversation_records_the_flag_and_rejects_implicit_change(config)
         # Reopening with a different setting would leave a prompt describing tools the
         # model no longer has, so it must fail loudly instead of drifting.
         with pytest.raises(ConfigurationError):
-            await sdk.run("plain", "again", history_search=True)
+            await sdk.as_owner("test-owner").run("plain", "again", history_search=True)
 
         # The same setting is idempotent.
-        await sdk.run("plain", "again", history_search=False)
+        await sdk.as_owner("test-owner").run("plain", "again", history_search=False)
 
 
 async def test_reconfigure_updates_prompt_and_flag_together(config):
     model = ScriptedModel([Completion("done"), Completion("done")])
     async with sdk_for(config, model) as sdk:
-        await sdk.run("c", "task")
+        await sdk.as_owner("test-owner").run("c", "task")
         assert bool((await sdk.store.conversation("c"))["history_search"]) is True
-        updated = await sdk.reconfigure_history_search("c", False)
+        updated = await sdk.as_owner("test-owner").reconfigure_history_search("c", False)
         assert bool(updated["history_search"]) is False
         assert "search_history then read_history" not in updated["system_prompt"]
         assert "disabled for this conversation" in updated["system_prompt"]
         # A fresh run now agrees with the stored configuration.
-        await sdk.run("c", "continue", history_search=False)
+        await sdk.as_owner("test-owner").run("c", "continue", history_search=False)
 
 
 async def test_global_default_applies_to_new_conversations(config):
@@ -111,7 +111,7 @@ async def test_global_default_applies_to_new_conversations(config):
         "memory": config.memory.model_copy(update={"history_search": False})})
     model = ScriptedModel([Completion("done")])
     async with sdk_for(tuned, model) as sdk:
-        await sdk.run("c", "task")
+        await sdk.as_owner("test-owner").run("c", "task")
         stored = await sdk.store.conversation("c")
         assert bool(stored["history_search"]) is False
         assert "search_history then read_history" not in stored["system_prompt"]
@@ -126,7 +126,7 @@ async def test_unavailable_history_tool_cannot_run(config):
         Completion("done"),
     ])
     async with sdk_for(config, model) as sdk:
-        await sdk.run("c", "task", history_search=False)
+        await sdk.as_owner("test-owner").run("c", "task", history_search=False)
         replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
         assert replies, "the call must be answered so the round can complete"
         assert "not available" in replies[-1].content
@@ -223,7 +223,7 @@ async def test_new_conversations_default_to_the_configured_history_search(tmp_pa
     store = Store(database)
     try:
         await store.migrate()
-        await store.create_conversation("new", "p", history_search=True)
+        await store.create_conversation("new", "p", history_search=True, owner_id="test-owner")
         row = await store.call(lambda c: c.execute(select(s.conversations).where(
             s.conversations.c.id == "new")).mappings().one(), write=False)
         assert bool(row["history_search"]) is True

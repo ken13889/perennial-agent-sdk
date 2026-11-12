@@ -7,11 +7,13 @@ import hashlib
 import time
 from importlib.resources import files
 
+from . import telemetry
 from .config import AgentConfig
 from .context import Projection
 from .errors import (
     CompactionError,
     ContextBudgetExceeded,
+    GenerationDeferred,
     GenerationHookError,
     ProtocolError,
     ProviderContextOverflow,
@@ -377,6 +379,7 @@ class Compactor:
         raise ContextBudgetExceeded(
             "No complete-round prefix of this history fits the summary budget")
 
+    @telemetry.traced('agent.compaction', fields=('run_id',))
     async def compact(self, lease: Lease, conversation: JSON, messages: list[Message], previous: JSON | None,
                       run_id: str, *, history_search: bool = True,
                       tool_schemas: list[JSON] | None = None,
@@ -483,7 +486,7 @@ class Compactor:
                         run = await self.store.get_run(run_id)
                         response = await self.generation.complete(
                             prompt, tools=tools, max_output_tokens=budget.max_output_tokens,
-                            conversation_id=conversation["id"], run_id=run_id,
+                            conversation_id=conversation["id"], owner_id=conversation["owner_id"], run_id=run_id,
                             request_id=run.get("request_id"), kind="summary",
                             correlation_id=run.get("correlation_id"),
                             step=int(run["steps"]) + 1, attempt=budget.attempt + 1,
@@ -521,7 +524,7 @@ class Compactor:
                             "projection": budget.as_event()}
                 except asyncio.CancelledError:
                     raise
-                except GenerationHookError:
+                except (GenerationDeferred, GenerationHookError):
                     # Authorization/reservation failures must not try a cheaper prompt
                     # or another model call behind the application's back.
                     raise
@@ -536,6 +539,10 @@ class Compactor:
                         raise
                     last_error = exc
                 except Exception as exc:
+                    if self.generation is not None and self.generation.router is not None:
+                        from .routing import endpoint_unavailable
+                        if endpoint_unavailable(exc):
+                            raise
                     # Persistence/lease errors must not trigger another summary after a
                     # successful commit. The next run reconstructs its state from SQL.
                     if attempt_id is not None:
@@ -549,7 +556,7 @@ class Compactor:
             if overflow_error is not None:
                 raise overflow_error
             raise CompactionError("Full and simple summarization both failed; active transcript is unchanged") from last_error
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, GenerationDeferred, GenerationHookError):
             raise
         except Exception as exc:
             await self.events.emit(conversation["id"], "compaction_failed", {"error_type": type(exc).__name__}, run_id, lease=lease)

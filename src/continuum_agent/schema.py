@@ -25,16 +25,20 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 15
 metadata = MetaData()
 versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
 conversations = Table(
     "conversations", metadata,
     Column("id", String(128), primary_key=True),
+    Column("owner_id", String(128), nullable=False),
     Column("system_prompt", Text, nullable=False),
     Column("next_message_id", BigInteger, nullable=False, default=1),
     Column("next_event_id", BigInteger, nullable=False, default=1),
     Column("summary_until", BigInteger, nullable=False, default=0),
+    Column("archived_until", BigInteger, nullable=False, default=0),
+    Column("events_archived_until", BigInteger, nullable=False, default=0),
+    Column("archive_namespace", String(36), nullable=False, default=lambda: __import__("uuid").uuid4().hex),
     Column("summary_id", String(36)),
     Column("active_run_id", String(36)),
     Column("status", String(40), nullable=False, default="idle"),
@@ -52,6 +56,7 @@ conversations = Table(
     Column("next_signal_id", BigInteger, nullable=False, default=1),
     Column("created_at", Float, nullable=False),
 )
+Index("ix_conversations_owner_created", conversations.c.owner_id, conversations.c.created_at)
 leases = Table(
     "leases", metadata,
     Column("resource", String(180), primary_key=True),
@@ -84,6 +89,7 @@ runs = Table(
     Column("created_at", Float, nullable=False),
     UniqueConstraint("conversation_id", "request_id", name="uq_run_request"),
 )
+Index("ix_runs_attention", runs.c.status, runs.c.updated_at, runs.c.id)
 messages = Table(
     "messages", metadata,
     Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
@@ -151,7 +157,6 @@ tool_executions = Table(
     Column("job_anchor", JSON),
     Column("error_type", String(100)),
     Column("attempts", Integer, nullable=False, default=0),
-    ForeignKeyConstraint(["conversation_id", "assistant_message_id"], ["messages.conversation_id", "messages.id"]),
     UniqueConstraint("conversation_id", "assistant_message_id", "call_id", name="uq_tool_call"),
 )
 chunks = Table(
@@ -167,7 +172,6 @@ chunks = Table(
     Column("active", Boolean, nullable=False, default=True),
     Column("lexical_ready", Boolean, nullable=False, default=False),
     Column("dense_ready", Boolean, nullable=False, default=False),
-    ForeignKeyConstraint(["conversation_id", "message_id"], ["messages.conversation_id", "messages.id"]),
 )
 embedding_jobs = Table(
     "embedding_jobs", metadata,
@@ -254,8 +258,6 @@ async_jobs = Table(
     Column("purge_after", Float),
     Column("archive_revision", Integer, nullable=False, default=0),
     UniqueConstraint("conversation_id", "execution_key", name="uq_async_job_execution"),
-    ForeignKeyConstraint(["conversation_id", "transcript_message_id"],
-                         ["messages.conversation_id", "messages.id"]),
 )
 Index("ix_async_job_scope", async_jobs.c.conversation_id, async_jobs.c.archived_at,
       async_jobs.c.created_at, async_jobs.c.id)
@@ -284,8 +286,6 @@ async_job_deliveries = Table(
     Column("content_start", Integer),
     Column("encoding", String(16), nullable=False, default="plain"),
     UniqueConstraint("job_id", "delivery_key", name="uq_job_delivery_key"),
-    ForeignKeyConstraint(["conversation_id", "message_id"],
-                         ["messages.conversation_id", "messages.id"]),
 )
 
 # Durable completion/state events. Written in the same transaction as the outcome so
@@ -324,11 +324,11 @@ conversation_work = Table(
 Index("ix_conversation_work_pending", conversation_work.c.pending_revision,
       conversation_work.c.handled_revision, conversation_work.c.retry_at)
 
-# Run-scoped async state. A separate table instead of adding columns to `runs` keeps
-# the v1 -> v2 migration purely additive (CREATE TABLE only) on both engines.
+# Run-scoped async state keeps durable waiting and delivery state together.
 run_async_state = Table(
     "run_async_state", metadata,
     Column("run_id", ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True),
+    Column("gate_attempts", Integer, nullable=False, default=0),
     Column("waiting_reason", String(64)),
     Column("draft_message_id", BigInteger),
     Column("required_jobs", JSON, nullable=False),
@@ -479,3 +479,25 @@ responses = Table(
     UniqueConstraint("principal_id", "idempotency_key", name="uq_response_idempotency"),
 )
 Index("ix_response_status", responses.c.status, responses.c.background)
+
+archive_segments = Table(
+    "archive_segments", metadata,
+    Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
+    Column("stream", String(16), primary_key=True),
+    Column("clear_run_ids", Boolean, nullable=False, default=False),
+    Column("first_id", BigInteger, primary_key=True),
+    Column("last_id", BigInteger, nullable=False),
+    Column("key", String(256), nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("byte_size", BigInteger, nullable=False),
+    Column("row_count", Integer, nullable=False),
+    Column("created_at", Float, nullable=False),
+)
+Index("ix_archive_key", archive_segments.c.key)
+
+archive_gc = Table(
+    "archive_gc", metadata,
+    Column("key", String(256), primary_key=True),
+    Column("conversation_id", ForeignKey("conversations.id"), nullable=False),
+    Column("created_at", Float, nullable=False),
+)

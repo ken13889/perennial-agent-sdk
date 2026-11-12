@@ -44,7 +44,7 @@ async def memory(store, config):
 
 
 async def append_messages(store, conversation_id, texts):
-    await store.create_conversation(conversation_id, "system")
+    await store.create_conversation(conversation_id, "system", owner_id="test-owner")
     lease = await store.acquire("run:" + conversation_id, 30)
     assert lease is not None
     try:

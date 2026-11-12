@@ -16,7 +16,7 @@ async def main() -> int:
     store = Store(DatabaseConfig(url=url, workers=4))
     await store.migrate()
     conv = "conv-1"
-    await store.create_conversation(conv, "system")
+    await store.create_conversation(conv, "system", owner_id="local-lab")
 
     cases: list[tuple[str, bool]] = []
     lease = await store.acquire("run:" + conv, 60)

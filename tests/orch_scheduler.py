@@ -49,9 +49,9 @@ async def main(directory: Path, name: str, seconds: float) -> None:
     async with sdk:
         deadline = time.monotonic() + seconds
         while time.monotonic() < deadline:
-            for item in await sdk.list_runnable(limit=20):
+            for item in await sdk.as_system().list_runnable(limit=20):
                 try:
-                    result = await sdk.resume(item.conversation_id)
+                    result = await sdk.as_system().resume(item.conversation_id)
                     outcomes.append({"conversation": item.conversation_id,
                                      "reason": item.reason, "status": result.status})
                 except AgentError as error:

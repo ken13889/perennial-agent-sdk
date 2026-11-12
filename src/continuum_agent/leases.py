@@ -21,6 +21,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from . import telemetry
 from .async_utils import bounded
 from .errors import ConversationBusy, LeaseLost
 from .json_logging import safe_error_metadata
@@ -267,6 +268,9 @@ async def run_leased[T](
             await heartbeat  # raises LeaseLost
             raise LeaseLost("Heartbeat ended unexpectedly")
         return await work
+    except LeaseLost:
+        telemetry.count("lease_losses")
+        raise
     finally:
         work.cancel()
         heartbeat.cancel()

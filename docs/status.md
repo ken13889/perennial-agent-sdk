@@ -1,5 +1,8 @@
 # Current status
 
+Owner scopes have structural authorization tests, owner-filtered listings, and tests
+for stored owner propagation to hooks and tools on system-driven runs.
+
 This page is the pointer for what has actually been verified in the current checkout.
 Historical review and audit documents remain scoped to their own revisions; they are
 not refreshed by changing dates.
@@ -47,3 +50,51 @@ races). Streaming for the Responses endpoint is deferred; see [responses-api](re
 The historical `STRUCTURE_AUDIT.md` and `FINAL_REVIEW.md` describe earlier revisions.
 Their findings were addressed or superseded by the current code and tests, and they
 must not be read as an open-defect list.
+
+Generation-gate tests verify restart-persistent backoff, manual and automatic retry,
+summary deferral, hook-error retry, and Responses pause visibility.
+
+Provider streaming tests verify fragment assembly, provider usage, incomplete-stream
+rejection, connection closure on first-token/idle deadlines, and phase-aware retries.
+
+Admission tests verify FIFO handoff, transition-only queue events, live status,
+observer throttling, busy/unavailable deferral, 429 feedback/requeueing, and lease
+settlement on success, error and cancellation. The optional adapter has a real-Redis
+integration test for callbacks, token feedback, shared backoff and cumulative counts.
+
+Failover tests cover connection refusal, exclusion of ambiguous/protocol/overflow
+failures, circuit opening and recovery, all-down deferral, summary failover,
+endpoint-specific output windows and profiles, admission fallback, and concurrent
+request-local routing.
+
+Event delivery tests verify immediate same-process wakeup with a long safety poll,
+the query/wait race, concurrent ordered delivery without duplicates, SQLite safety
+polling, shared listener lifetime, and redacted thread reconnect behavior. PostgreSQL
+integration tests cover external-process notification and recovery after terminating
+the listener connection.
+
+
+Archive tests cover cold/hot/straddling reads, event cursors, corrupt and missing
+segments, crash-before-commit retry, independently aged stretches, bounded caching,
+owner isolation, operational reference blocking, filesystem traversal and permissions,
+and PostgreSQL watermarks. Runs with summarized archived prefixes continue without
+loading cold segments.
+
+
+Conversation-operation tests verify independent fork continuation, valid tool-round
+boundaries, summary/checkpoint copying, owner enforcement, search chunk rebuilding,
+metadata-derived SQL cleanup, retry after index/blob failures, clipped cold segments,
+shared-blob concurrent deletion and safe conversation-ID reuse. Live tests verify
+Qdrant deletion by conversation filter preserves fork and unrelated points.
+
+
+Telemetry tests with an in-memory OpenTelemetry SDK verify the run/generation/tool
+span tree, provider-only token metrics, observable queue snapshots, bounded labels and
+prompt/tool/error sentinel redaction. The optional API-absent path and failing
+instrumentation are tested as no-ops; Docker runs the SDK without the `otel` extra.
+
+
+Operator tests verify state/reason/age/owner/limit filters, indexed single-query
+inventory, uncertain execution keys, content-free JSON/table output, archive dry runs,
+and required deletion confirmation. Live PostgreSQL tests exercise the JSON aggregate
+query and the CLI through the configured SDK lifecycle.

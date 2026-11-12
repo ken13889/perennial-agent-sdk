@@ -46,19 +46,19 @@ def reasons(items) -> dict[str, str]:
 async def test_a_result_that_arrived_before_a_scheduler_crash_is_still_discoverable(shared):
     executor = PendingExecutor()
     async with make_sdk(shared, build_then_answer("deployed"), run_command=executor) as first:
-        key = (await first.run("c", "deploy")).waiting_on[0]
-        assert await first.list_runnable() == [], "a waiting run is not runnable"
-        await first.submit_tool_result("c", execution_key=key, result="ok",
+        key = (await first.as_owner("test-owner").run("c", "deploy")).waiting_on[0]
+        assert await first.as_system().list_runnable() == [], "a waiting run is not runnable"
+        await first.as_owner("test-owner").submit_tool_result("c", execution_key=key, result="ok",
                                        executor_ref="docker-gw")
         # ...the platform crashes here, before anyone schedules the agent...
 
     async with make_sdk(shared, ScriptedModel([Completion("deployed")])) as restarted:
-        found = await restarted.list_runnable()           # periodic reconciliation
+        found = await restarted.as_system().list_runnable()           # periodic reconciliation
         assert reasons(found) == {"c": "queued"}
-        assert (await restarted.list_runnable()) == found, "listing is read-only and repeatable"
-        result = await restarted.resume("c")
+        assert (await restarted.as_system().list_runnable()) == found, "listing is read-only and repeatable"
+        result = await restarted.as_owner("test-owner").resume("c")
         assert result.status == "completed" and len(executor.calls) == 1
-        assert await restarted.list_runnable() == [], "nothing left to continue"
+        assert await restarted.as_system().list_runnable() == [], "nothing left to continue"
 
 
 async def test_a_decision_made_before_a_scheduler_crash_is_still_discoverable(shared):
@@ -75,12 +75,12 @@ async def test_a_decision_made_before_a_scheduler_crash_is_still_discoverable(sh
     model = ScriptedModel([tool_completion("run_command", {"command": "pip install x"}, "c1"),
                            Completion("done")])
     async with make_sdk(shared, model, run_command=run_command, tool_hooks=hooks) as first:
-        waiting = await first.run("c", "go")
-        assert waiting.status == "waiting_authorization" and await first.list_runnable() == []
-        await first.resolve_authorization("c", waiting.waiting_on[0], "allow", decided_by="alice")
+        waiting = await first.as_owner("test-owner").run("c", "go")
+        assert waiting.status == "waiting_authorization" and await first.as_system().list_runnable() == []
+        await first.as_owner("test-owner").resolve_authorization("c", waiting.waiting_on[0], "allow", decided_by="alice")
     async with make_sdk(shared, model, run_command=run_command) as restarted:
-        assert reasons(await restarted.list_runnable()) == {"c": "queued"}
-        assert (await restarted.resume("c")).status == "completed" and ran == [1]
+        assert reasons(await restarted.as_system().list_runnable()) == {"c": "queued"}
+        assert (await restarted.as_owner("test-owner").resume("c")).status == "completed" and ran == [1]
 
 
 async def _defer():
@@ -89,13 +89,13 @@ async def _defer():
 
 async def test_a_signal_that_arrived_while_nobody_was_scheduling_is_still_discoverable(shared):
     async with make_sdk(shared, ScriptedModel([])) as first:
-        await first.create_conversation("c")
-        await first.submit_signal("c", ExternalSignal(
+        await first.as_owner("test-owner").create_conversation("c")
+        await first.as_owner("test-owner").submit_signal("c", ExternalSignal(
             event_id="e1", event_type="git.commit.created", source="forgejo"))
     async with make_sdk(shared, ScriptedModel([Completion("saw it")])) as restarted:
-        assert reasons(await restarted.list_runnable()) == {"c": "signals_pending"}
-        assert (await restarted.run("c", "Handle the new events.")).status == "completed"
-        assert await restarted.list_runnable() == []
+        assert reasons(await restarted.as_system().list_runnable()) == {"c": "signals_pending"}
+        assert (await restarted.as_owner("test-owner").run("c", "Handle the new events.")).status == "completed"
+        assert await restarted.as_system().list_runnable() == []
 
 
 # ---- independent scheduler processes --------------------------------------------------- #
@@ -103,8 +103,8 @@ async def test_a_signal_that_arrived_while_nobody_was_scheduling_is_still_discov
 async def test_two_independent_scheduler_processes_continue_a_run_exactly_once(tmp_path, shared):
     executor = PendingExecutor()
     async with make_sdk(shared, build_then_answer(), run_command=executor) as platform:
-        key = (await platform.run("c", "deploy")).waiting_on[0]
-        await platform.submit_tool_result("c", execution_key=key, result="deployed v2",
+        key = (await platform.as_owner("test-owner").run("c", "deploy")).waiting_on[0]
+        await platform.as_owner("test-owner").submit_tool_result("c", execution_key=key, result="deployed v2",
                                           executor_ref="docker-gw")
     assert len(executor.calls) == 1
 
@@ -125,13 +125,13 @@ async def test_two_independent_scheduler_processes_continue_a_run_exactly_once(t
     assert not (tmp_path / "executor-calls").exists(), "the tool was never dispatched again"
 
     async with make_sdk(shared, ScriptedModel([])) as check:
-        status = await check.status("c")
+        status = await check.as_owner("test-owner").status("c")
         assert status["active_run_id"] is None and status["run_state"] is None
         names = [e.kind for e in await events_of(check, "c")]
         assert names.count("agent.run.completed") == 1
         replies = [m.content for m in await check.store.read_messages("c") if m.role == "tool"]
         assert replies == ["deployed v2"], "the tool result was applied exactly once"
-        assert await check.list_runnable() == []
+        assert await check.as_system().list_runnable() == []
 
 
 # ---- trust boundaries ------------------------------------------------------------------ #
@@ -144,14 +144,14 @@ async def test_an_authorization_decision_cannot_be_made_through_another_conversa
 
     model = ScriptedModel([tool_completion("run_command", {"command": "x"}, "c1")])
     async with make_sdk(shared, model, run_command=run_command, tool_hooks=hooks) as sdk:
-        request_id = (await sdk.run("victim", "go")).waiting_on[0]
-        await sdk.create_conversation("attacker")
+        request_id = (await sdk.as_owner("test-owner").run("victim", "go")).waiting_on[0]
+        await sdk.as_owner("test-owner").create_conversation("attacker")
         with pytest.raises(UnknownAuthorization):
-            await sdk.resolve_authorization("attacker", request_id, "allow", decided_by="mallory")
-        assert (await sdk.status("victim"))["run_state"] == "waiting_authorization"
-        assert [p.authorization_request_id for p in await sdk.list_pending_authorizations(
+            await sdk.as_owner("test-owner").resolve_authorization("attacker", request_id, "allow", decided_by="mallory")
+        assert (await sdk.as_owner("test-owner").status("victim"))["run_state"] == "waiting_authorization"
+        assert [p.authorization_request_id for p in await sdk.as_owner("test-owner").list_pending_authorizations(
             "victim")] == [request_id]
-        assert await sdk.list_pending_authorizations("attacker") == []
+        assert await sdk.as_owner("test-owner").list_pending_authorizations("attacker") == []
 
 
 async def test_identity_is_fixed_by_the_application_not_by_the_model_or_a_later_caller(shared):
@@ -169,38 +169,38 @@ async def test_identity_is_fixed_by_the_application_not_by_the_model_or_a_later_
                            tool_completion("run_command", {"command": "ls"}, "c2"),
                            Completion("done")])
     async with make_sdk(shared, model, run_command=run_command) as sdk:
-        await sdk.create_conversation("c", identity=trusted)
-        assert (await sdk.run("c", "go")).status == "completed"
+        await sdk.as_owner("test-owner").create_conversation("c", identity=trusted)
+        assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"
         # The forged call carries identity fields the tool does not define: refused, never run.
         assert len(seen) == 1, "only the well-formed call was dispatched"
         # The executor sees the stored identity, never anything the model claimed.
         assert seen == [trusted]
         with pytest.raises(Exception, match="cannot change implicitly"):
-            await sdk.run("c", "again", identity=ExecutionIdentity(agent_id="root"))
-        assert (await sdk.status("c"))["identity"]["agent_id"] == "coder-1"
+            await sdk.as_owner("test-owner").run("c", "again", identity=ExecutionIdentity(agent_id="root"))
+        assert (await sdk.as_owner("test-owner").status("c"))["identity"]["agent_id"] == "coder-1"
 
 
 async def test_identity_cannot_be_replaced_while_a_run_is_waiting(shared):
     executor = PendingExecutor()
     async with make_sdk(shared, build_then_answer(), run_command=executor) as sdk:
-        await sdk.create_conversation("c", identity=ExecutionIdentity(agent_id="coder-1"))
-        assert (await sdk.run("c", "go")).status == "waiting_tool"
+        await sdk.as_owner("test-owner").create_conversation("c", identity=ExecutionIdentity(agent_id="coder-1"))
+        assert (await sdk.as_owner("test-owner").run("c", "go")).status == "waiting_tool"
         with pytest.raises(PendingRun):
-            await sdk.reconfigure_identity("c", ExecutionIdentity(agent_id="root"))
-        assert (await sdk.status("c"))["identity"]["agent_id"] == "coder-1"
+            await sdk.as_owner("test-owner").reconfigure_identity("c", ExecutionIdentity(agent_id="root"))
+        assert (await sdk.as_owner("test-owner").status("c"))["identity"]["agent_id"] == "coder-1"
 
 
 async def test_signal_ids_are_scoped_to_their_conversation_and_cannot_cross_agents(shared):
     async with make_sdk(shared, ScriptedModel([])) as sdk:
-        await sdk.create_conversation("a", identity=ExecutionIdentity(agent_id="agent-a"))
-        await sdk.create_conversation("b", identity=ExecutionIdentity(agent_id="agent-b"))
+        await sdk.as_owner("test-owner").create_conversation("a", identity=ExecutionIdentity(agent_id="agent-a"))
+        await sdk.as_owner("test-owner").create_conversation("b", identity=ExecutionIdentity(agent_id="agent-b"))
         signal = ExternalSignal(event_id="same-id", event_type="t", source="s",
                                 payload={"for": "a"}, target_agent="agent-a")
-        assert (await sdk.submit_signal("a", signal)).status == "queued"
+        assert (await sdk.as_owner("test-owner").submit_signal("a", signal)).status == "queued"
         with pytest.raises(Exception, match="target_agent"):
-            await sdk.submit_signal("b", signal)           # addressed to a different agent
-        assert await sdk.pending_signals("b") == []
+            await sdk.as_owner("test-owner").submit_signal("b", signal)           # addressed to a different agent
+        assert await sdk.as_owner("test-owner").pending_signals("b") == []
         other = ExternalSignal(event_id="same-id", event_type="t", source="s",
                                payload={"for": "b"})
-        assert (await sdk.submit_signal("b", other)).status == "queued", \
+        assert (await sdk.as_owner("test-owner").submit_signal("b", other)).status == "queued", \
             "the same ID in another conversation is a different event"

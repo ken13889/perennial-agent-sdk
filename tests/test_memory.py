@@ -62,7 +62,7 @@ async def test_strict_conversation_scope(memory, store):
 
 
 async def test_reasoning_is_separate_searchable_and_excludable(memory, store):
-    await store.create_conversation("a", "system")
+    await store.create_conversation("a", "system", owner_id="test-owner")
     lease = await store.acquire("run:a", 30)
     message = await store.append_message(lease, "a", role="assistant", content="Observed green.", reasoning="Hypothesis vermilion may be wrong.")
     await store.release(lease)

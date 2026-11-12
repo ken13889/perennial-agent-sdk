@@ -110,7 +110,7 @@ async def test_postgres_multi_store_fencing_atomic_ids_and_job_claims(live):
     conversation = config.memory.collection + "-concurrency"
     try:
         await asyncio.gather(store.migrate(), other.migrate())
-        await store.create_conversation(conversation,"system")
+        await store.create_conversation(conversation,"system", owner_id="test-owner")
         leases = await asyncio.gather(store.acquire("run:"+conversation,30), other.acquire("run:"+conversation,30))
         assert sum(lease is not None for lease in leases)==1
         lease=next(item for item in leases if item)
@@ -139,12 +139,12 @@ async def test_postgres_end_to_end_sdk_compaction_and_restart(live):
         return "unique diagnosis " + "x"*14000
     async with AgentSDK(config,model=model,embedder=FakeEmbedder(),index=index,
                         token_counter=TestCounter(),run_command=execute) as sdk:
-        result=await sdk.run(conversation,"Run both checks",request_id="stable-request")
+        result=await sdk.as_owner("test-owner").run(conversation,"Run both checks",request_id="stable-request")
         assert result.content=="verified"
-        assert (await sdk.status(conversation))["summary_until"]>0
+        assert (await sdk.as_owner("test-owner").status(conversation))["summary_until"]>0
     async with AgentSDK(config,model=ScriptedModel([]),embedder=FakeEmbedder(),index=index,
                         token_counter=TestCounter(),run_command=execute) as sdk:
-        result=await sdk.run(conversation,"Run both checks",request_id="stable-request")
+        result=await sdk.as_owner("test-owner").run(conversation,"Run both checks",request_id="stable-request")
         assert result.content=="verified" and result.status=="completed"
         assert len(await sdk.store.read_messages(conversation))==6
 
@@ -159,7 +159,7 @@ async def test_postgres_supervised_execution_persistence(live):
     """
     config, store, memory, index = live
     conversation = config.memory.collection + "-jobs"
-    await store.create_conversation(conversation, "system")
+    await store.create_conversation(conversation, "system", owner_id="test-owner")
     lease = await store.acquire("run:" + conversation, 60)
     assert lease is not None
     try:
@@ -199,3 +199,46 @@ async def test_postgres_supervised_execution_persistence(live):
         assert archived["archived"] == [job["id"]]
     finally:
         await store.release(lease)
+
+async def test_delete_and_fork_real_qdrant_points(live):
+    config, store, memory, index = live
+    source = config.memory.collection + '-delete-source'
+    fork = config.memory.collection + '-fork'
+    other = config.memory.collection + '-other'
+    async with AgentSDK(config, model=ScriptedModel([Completion('answer')]), embedder=FakeEmbedder(),
+                        index=index, token_counter=TestCounter()) as sdk:
+        scope = sdk.as_owner('alice')
+        await scope.run(source, 'source content')
+        await memory.archive(source, await sdk.store.read_messages(source), 'test')
+        await scope.create_conversation(other)
+        lease = await sdk.store.acquire('run:' + other, 30)
+        await sdk.store.append_message(lease, other, role='user', content='keep other')
+        await sdk.store.release(lease)
+        await memory.archive(other, await sdk.store.read_messages(other), 'test')
+        assert await index.point_ids(source)
+        await scope.fork_conversation(source, fork)
+        assert await index.point_ids(fork)
+        await scope.delete_conversation(source)
+        assert not await index.point_ids(source)
+        assert await index.point_ids(fork) and await index.point_ids(other)
+        await scope.delete_conversation(fork)
+        assert not await index.point_ids(fork) and await index.point_ids(other)
+
+async def test_operator_query_and_cli_on_postgres(live, monkeypatch):
+    import continuum_agent.manage as manage
+    from tests.test_operators import quiet_scheduler, seed_run
+    config, store, memory, index = live
+    owner = 'operator-' + uuid4().hex
+    cid = config.memory.collection + '-operator'
+    def factory(cfg):
+        return AgentSDK(cfg, model=ScriptedModel([]), embedder=FakeEmbedder(), index=index,
+                        token_counter=TestCounter())
+    monkeypatch.setattr(manage, 'AgentSDK', factory)
+    async with factory(config) as sdk:
+        await quiet_scheduler(sdk)
+        await seed_run(sdk, cid, owner, 'paused', 'awaiting_generation_gate')
+        rows = await sdk.as_system().list_runs(owner_id=owner, older_than_seconds=60)
+        assert len(rows) == 1 and rows[0]['execution_keys'] == ['key-' + cid]
+    result, output_json = await manage.operator_command(config, ['runs', '--owner', owner, '--json'])
+    assert output_json and result[0]['conversation_id'] == cid
+    assert 'PRIVATE_' not in manage.format_operator_result(result, json_output=True)

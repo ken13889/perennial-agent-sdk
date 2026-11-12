@@ -84,23 +84,23 @@ async def test_sdk_cancellation_calls_the_backend_and_confirms_it(config):
         Completion("note"), Completion("final"),
     ])
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
-        task = asyncio.create_task(sdk.run("c", "task"))
+        task = asyncio.create_task(sdk.as_owner("test-owner").run("c", "task"))
         await asyncio.wait_for(adapter.started.wait(), timeout=2)
         run_result = await asyncio.wait_for(task, timeout=3)
         job_id = (await required_jobs(sdk, run_result.run_id))[0]
-        cancelled = await sdk.cancel_job("c", job_id)
+        cancelled = await sdk.as_owner("test-owner").cancel_job("c", job_id)
         assert cancelled["cancellation"] in {"requested", "confirmed"}
         # The confirmation is what makes the state honest; it must come from the backend.
         final = await until(state_is(sdk, job_id, "cancelled"))
         assert final, "a confirmable backend must reach the cancelled state"
         assert adapter.cancel_calls >= 1, "sdk.cancel_job must invoke adapter.cancel"
-        job = await sdk.get_job("c", job_id)
+        job = await sdk.as_owner("test-owner").get_job("c", job_id)
         assert job["cancel_confirmed"] is True
         assert job["side_effects_certain"] is True
 
 
 async def _job_state(sdk, job_id, expected):
-    job = await sdk.get_job("c", job_id)
+    job = await sdk.as_owner("test-owner").get_job("c", job_id)
     return job if job and job["state"] == expected else None
 
 
@@ -143,14 +143,14 @@ async def test_backend_that_cannot_confirm_is_uncertain_not_cancelled(config):
     ])
     async with sdk_for(async_config(config, heartbeat_seconds=0.05), model,
                        tools=[spec]) as sdk:
-        task = asyncio.create_task(sdk.run("c", "task"))
+        task = asyncio.create_task(sdk.as_owner("test-owner").run("c", "task"))
         await asyncio.wait_for(adapter.started.wait(), timeout=2)
         run_result = await asyncio.wait_for(task, timeout=3)
         job_id = (await required_jobs(sdk, run_result.run_id))[0]
-        await sdk.cancel_job("c", job_id)
+        await sdk.as_owner("test-owner").cancel_job("c", job_id)
         settled = await until(state_is(sdk, job_id, "uncertain"))
         assert settled, "an unconfirmable cancellation must be recorded as uncertain"
-        job = await sdk.get_job("c", job_id)
+        job = await sdk.as_owner("test-owner").get_job("c", job_id)
         assert job["cancel_confirmed"] is False
         assert job["side_effects_certain"] is False
 
@@ -177,10 +177,10 @@ async def test_adapter_uncertain_state_is_preserved(config):
         Completion("note"), Completion("final"),
     ])
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         assert await until(lambda: _job_state(sdk, job_id, "uncertain"))
-        job = await sdk.get_job("c", job_id)
+        job = await sdk.as_owner("test-owner").get_job("c", job_id)
         # The audit found this collapsed into `failed` with certainty asserted.
         assert job["state"] == "uncertain"
         assert job["side_effects_certain"] is False
@@ -199,11 +199,11 @@ async def test_short_deadline_times_out_instead_of_running_to_completion(config)
         Completion("note"), Completion("final"),
     ])
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         assert await until(state_is(sdk, job_id, "uncertain"), timeout=3), (
             "a 0.15s deadline must stop a 0.5s handler")
-        job = await sdk.get_job("c", job_id)
+        job = await sdk.as_owner("test-owner").get_job("c", job_id)
         assert job["error_type"] == "ExecutionTimeout"
 
 
@@ -219,7 +219,7 @@ async def test_hidden_job_tools_cannot_be_called(config):
     ])
     tuned = async_config(config, allow_model_cleanup=False)
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
-        await sdk.run("c", "task")
+        await sdk.as_owner("test-owner").run("c", "task")
         replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
         payload = json.loads(replies[-1].content) if replies[-1].content.strip().startswith("{") else {
             "content": replies[-1].content}
@@ -242,7 +242,7 @@ async def test_unknown_tool_name_is_rejected_without_side_effects(config):
         Completion("done"),
     ])
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
-        await sdk.run("c", "task")
+        await sdk.as_owner("test-owner").run("c", "task")
         assert calls == [], "an unregistered name must never reach a handler"
         replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
         assert "not available" in replies[-1].content
@@ -263,7 +263,7 @@ async def test_foreground_only_tool_is_never_handed_off(config):
     # A yield threshold far below the handler duration would have promoted it.
     tuned = async_config(config, foreground_yield_after_seconds=0.01)
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
-        await sdk.run("c", "task")
+        await sdk.as_owner("test-owner").run("c", "task")
         replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
         assert replies[-1].content == "inline result", "the caller must get the result"
         jobs, _ = await sdk.store.list_jobs("c", view="archived", limit=10)
@@ -286,16 +286,16 @@ async def test_oversized_result_reports_explicit_contract_failure(config):
     ])
     tuned = async_config(config, max_result_bytes=1024, default_delivery="manual")
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
-        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+        await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
         raw = await sdk.store.get_job("c", job_id)
         assert raw["state"] == "failed"
         assert raw["error_type"] == "ResultTooLarge"
         assert "ResultTooLarge" in raw["result"]
         assert raw["result_truncated"] is False
         # The host can read the complete payload through the public API.
-        page = await sdk.get_job("c", job_id, max_chars=100000)
+        page = await sdk.as_owner("test-owner").get_job("c", job_id, max_chars=100000)
         assert "ResultTooLarge" in page["result"]
 
 
@@ -311,19 +311,19 @@ async def test_sparse_ranges_do_not_count_as_full_retrieval(config):
     ])
     tuned = async_config(config, default_delivery="manual")
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
-        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+        await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
         # Two ends, eight unread characters in the middle.
         await sdk.store.acknowledge_retrieval("c", job_id, start_char=0, end_char=1,
                                               model_message_id=None)
         await sdk.store.acknowledge_retrieval("c", job_id, start_char=9, end_char=10,
                                               model_message_id=None)
-        assert (await sdk.get_job("c", job_id))["retrieved"] is False, (
+        assert (await sdk.as_owner("test-owner").get_job("c", job_id))["retrieved"] is False, (
             "min-start/max-end is not contiguous coverage")
         await sdk.store.acknowledge_retrieval("c", job_id, start_char=1, end_char=9,
                                               model_message_id=None)
-        assert (await sdk.get_job("c", job_id))["retrieved"] is True
+        assert (await sdk.as_owner("test-owner").get_job("c", job_id))["retrieved"] is True
 
 
 async def test_preview_delivery_does_not_acknowledge_the_tail(config):
@@ -338,15 +338,15 @@ async def test_preview_delivery_does_not_acknowledge_the_tail(config):
     ])
     tuned = async_config(config, result_preview_chars=256)
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
-        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+        await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
         assert await until(has_automatic_delivery(sdk, job_id), timeout=3)
-        job = await sdk.get_job("c", job_id)
+        job = await sdk.as_owner("test-owner").get_job("c", job_id)
         assert job["retrieved"] is False, (
             "a rendered preview must not mark the unread tail retrieved")
         # Cleanup must therefore refuse it.
-        assert (await sdk.cleanup_jobs("c", [job_id]))["archived"] == []
+        assert (await sdk.as_owner("test-owner").cleanup_jobs("c", [job_id]))["archived"] == []
 
 
 async def _has_automatic_delivery(sdk, job_id):
@@ -372,12 +372,12 @@ async def test_cleanup_refuses_a_job_with_no_authoritative_copy(config):
     ])
     tuned = async_config(config, default_delivery="manual")
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
-        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
-        assert (await sdk.cleanup_jobs("c", [job_id]))["archived"] == []
-        await sdk.acknowledge_job_result("c", job_id)
-        assert job_id in (await sdk.cleanup_jobs("c", [job_id],
+        await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
+        assert (await sdk.as_owner("test-owner").cleanup_jobs("c", [job_id]))["archived"] == []
+        await sdk.as_owner("test-owner").acknowledge_job_result("c", job_id)
+        assert job_id in (await sdk.as_owner("test-owner").cleanup_jobs("c", [job_id],
                                                  older_than_seconds=0))["archived"]
 
 
@@ -457,7 +457,7 @@ async def test_uncertain_outcome_is_notified_once_and_pauses_for_the_host(config
     ])
     async with sdk_for(async_config(config, scheduler_poll_seconds=0.01), model,
                        tools=[spec]) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         assert await until(state_is(sdk, job_id, "uncertain"))
 
@@ -512,7 +512,7 @@ async def test_consecutive_unusable_responses_pause_instead_of_looping(
     async with sdk_for(tuned, model) as sdk:
         # A distinct conversation: the system prompt is a function of the enabled tool
         # surface, so reusing another test's id would be rejected by design.
-        result = await sdk.run(f"stalled-{finish_reason}-{expected}", "task")
+        result = await sdk.as_owner("test-owner").run(f"stalled-{finish_reason}-{expected}", "task")
     assert result.status == "paused"
     assert result.reason == expected, (
         f"a looping model must pause with the cause, got {result.reason!r}")
@@ -530,7 +530,7 @@ async def test_truncation_streak_is_bounded_tighter_than_empty_responses(config)
     model = ScriptedModel([Completion("", finish_reason="length", usage=spent)
                            for _ in range(10)])
     async with sdk_for(config, model) as sdk:
-        result = await sdk.run("truncated-bound", "task")
+        result = await sdk.as_owner("test-owner").run("truncated-bound", "task")
         assert result.reason == "output_budget_exhausted"
         assert len(model.calls) == config.agent.max_truncated_responses, (
             f"expected {config.agent.max_truncated_responses} attempts, got {len(model.calls)}")
@@ -552,7 +552,7 @@ async def test_unreported_output_usage_is_not_called_a_truncation(config):
     """
     model = ScriptedModel([Completion("", finish_reason="length") for _ in range(10)])
     async with sdk_for(config, model) as sdk:
-        result = await sdk.run("unknown-usage", "task")
+        result = await sdk.as_owner("test-owner").run("unknown-usage", "task")
         assert result.reason == "model_stalled"
         assert len(model.calls) == config.agent.max_stalled_responses
         messages = await sdk.store.read_messages("unknown-usage")
@@ -572,7 +572,7 @@ async def test_automatic_resume_refuses_a_run_paused_for_another_reason(config, 
     """
     model = ScriptedModel([])
     async with sdk_for(async_config(config), model) as sdk:
-        await sdk.store.create_conversation("c", sdk._system_prompt())
+        await sdk.store.create_conversation("c", sdk._system_prompt(), owner_id="test-owner")
         lease = await sdk.store.acquire("run:c", 30)
         run = await sdk.store.start_run(lease, "c", "task", "req-1")
         await sdk.store.set_run_waiting(lease, run["id"], reason=pause_reason,
@@ -606,7 +606,7 @@ async def test_tool_context_stays_json_serializable_for_callbacks(config, tmp_pa
                            Completion("done")])
     async with sdk_for(async_config(config), model) as sdk:
         sdk.callbacks["run_command"] = executor
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         assert result.status == "completed"
         replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
         assert replies[-1].content == "ok", (
@@ -626,7 +626,7 @@ async def test_callback_that_declares_three_parameters_receives_the_controller(c
                            Completion("done")])
     async with sdk_for(async_config(config), model) as sdk:
         sdk.callbacks["run_command"] = executor
-        await sdk.run("c", "task")
+        await sdk.as_owner("test-owner").run("c", "task")
         assert observed["job_id"], "the declared third parameter must be the controller"
         assert observed["context_json"]
 
@@ -661,10 +661,10 @@ async def test_notice_links_only_the_jobs_it_names(config):
     tuned = async_config(config, default_delivery="notifications",
                          max_running_jobs=12, max_running_jobs_per_conversation=12)
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         jobs = (await required_jobs(sdk, result.run_id))
         for job_id in jobs:
-            await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+            await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
         notices = await until(notices_now(sdk))
         named: set[str] = set()
         linked: set[str] = set()
@@ -720,7 +720,7 @@ async def test_shutdown_is_bounded_even_when_a_handler_ignores_cancellation(conf
     tuned = async_config(config, shutdown_grace_seconds=0.05)
     sdk = sdk_for(tuned, model, tools=[spec])
     await sdk.__aenter__()
-    result = await sdk.run("c", "task")
+    result = await sdk.as_owner("test-owner").run("c", "task")
     job_id = (await required_jobs(sdk, result.run_id))[0]
     loop = asyncio.get_running_loop()
     started = loop.time()
@@ -755,7 +755,7 @@ async def test_new_user_message_is_not_replaced_by_a_scheduler_resume(config):
     """
     model = ScriptedModel([])
     async with sdk_for(async_config(config), model) as sdk:
-        await sdk.store.create_conversation("c", sdk._system_prompt())
+        await sdk.store.create_conversation("c", sdk._system_prompt(), owner_id="test-owner")
         held = await sdk.store.acquire("run:c", 30)
         assert held is not None, "the lease must be held to simulate a concurrent run"
 
@@ -766,7 +766,7 @@ async def test_new_user_message_is_not_replaced_by_a_scheduler_resume(config):
         # A new message is a different request: rejected explicitly, never answered by
         # the scheduler's result.
         with pytest.raises(ConversationBusy):
-            await sdk.run("c", "second task")
+            await sdk.as_owner("test-owner").run("c", "second task")
         messages = await sdk.store.read_messages("c")
         assert not any(m.content == "second task" for m in messages), (
             "a rejected request must not be persisted as if it had run")
@@ -802,9 +802,9 @@ async def test_never_dispatched_work_is_recovered(config):
         sdk._scheduler.cancel()
         await asyncio.gather(sdk._scheduler, return_exceptions=True)
         sdk._scheduler = None
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
-        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+        await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
         # Simulate a crash that left a registered-but-never-started row behind.
         raw = await sdk.store.get_job("c", job_id)
         await sdk.store.settle_job(job_id, raw["owner"] or "x", None,
@@ -840,7 +840,7 @@ async def test_purge_refuses_a_job_with_an_unpublished_event(pytestconfig):
     store = Store(config.database)
     try:
         await store.migrate()
-        await store.create_conversation("c", "system")
+        await store.create_conversation("c", "system", owner_id="test-owner")
         lease = await store.acquire("run:c", 30)
         run = await store.start_run(lease, "c", "task", "req")
         await store.record_completion(lease, "c", run["id"], tool_completion("t", {}, "call1"))
@@ -888,12 +888,12 @@ async def test_zero_age_cleanup_actually_runs(config):
     tuned = async_config(config, retrieved_retention_seconds=3600,
                          default_delivery="manual")
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
-        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
-        await sdk.acknowledge_job_result("c", job_id)
+        await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
+        await sdk.as_owner("test-owner").acknowledge_job_result("c", job_id)
         # The 1h default would refuse this; an explicit zero must mean "now".
-        assert job_id in (await sdk.cleanup_jobs("c", older_than_seconds=0))["archived"]
+        assert job_id in (await sdk.as_owner("test-owner").cleanup_jobs("c", older_than_seconds=0))["archived"]
 
 
 # -- F06: a stale claim cannot settle ----------------------------------------- #
@@ -910,9 +910,9 @@ async def test_stale_claim_generation_cannot_overwrite_the_outcome(config):
     ])
     tuned = async_config(config, default_delivery="manual")
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
-        await sdk.wait_for_job("c", job_id, timeout_seconds=2)
+        await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
         owner = (await sdk.store.get_job("c", job_id))["owner"]
         # A successor claimed the job, so an old attempt must be rejected.
         await sdk.store.call(lambda conn: conn.execute(

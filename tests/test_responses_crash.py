@@ -125,7 +125,7 @@ async def test_killed_server_mid_model_call_recovers_after_restart(servers, tmp_
 
     async with make_sdk(build_config(tmp_path), None) as sdk:       # inspect durable state
         row = await sdk.store.responses.get(response_id)
-        events = [e.kind async for e in sdk.events(row["conversation_id"], follow=False)]
+        events = [e.kind async for e in sdk.as_owner(row["principal_id"]).events(row["conversation_id"], follow=False)]
         assert events.count("agent.run.completed") == 1
         transcript = await sdk.store.call(lambda conn: conn.exec_driver_sql(
             "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id",
@@ -144,10 +144,10 @@ async def test_killed_server_waiting_on_a_tool_result_resumes_once(servers, tmp_
     async with make_sdk(build_config(tmp_path), None) as sdk:
         row = await eventually_async(lambda: sdk.store.responses.get(response_id))
         conversation_id = row["conversation_id"]
-        pending = await eventually_async(lambda: sdk.list_pending_tools(conversation_id))
+        pending = await eventually_async(lambda: sdk.as_owner(row["principal_id"]).list_pending_tools(conversation_id))
         first.kill()                                    # server dies while the tool is pending
         # The platform finishes the work while the server is down.
-        await sdk.submit_tool_result(conversation_id, execution_key=pending[0].execution_key,
+        await sdk.as_owner(row["principal_id"]).submit_tool_result(conversation_id, execution_key=pending[0].execution_key,
                                      result="deployed v2", executor_ref="gateway")
 
     second = servers("deploy")                           # restart: start() re-drives the response

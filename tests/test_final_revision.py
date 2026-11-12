@@ -160,7 +160,7 @@ async def test_restoring_original_registry_resumes_the_original_foreground_job(c
     v2 = ToolSpec("job", "d", Args, replacement, True, version="2")
     async with sdk_for(config, ScriptedModel([]), tools=[v1]) as sdk:
         await stop_scheduler(sdk)
-        await sdk.store.create_conversation("c", sdk._system_prompt())
+        await sdk.store.create_conversation("c", sdk._system_prompt(), owner_id="test-owner")
         lease = await sdk.store.acquire("run:c", 30)
         run = await sdk.store.start_run(lease, "c", "task", "req")
         await sdk.store.record_completion(lease, "c", run["id"], tool_completion("job", {}))
@@ -175,14 +175,14 @@ async def test_restoring_original_registry_resumes_the_original_foreground_job(c
     async with sdk_for(config, ScriptedModel([]), tools=[v2]) as sdk:
         await stop_scheduler(sdk)
         with pytest.raises(ExecutionIdentityError):
-            await sdk.resume("c")
+            await sdk.as_owner("test-owner").resume("c")
         assert calls == []
         assert (await sdk.store.get_run(run["id"]))["status"] == "needs_recovery"
         assert len(await sdk.store.pending_tools(run["id"])) == 1
         assert (await sdk.store.get_job("c", job["id"]))["state"] == "queued"
     async with sdk_for(config, ScriptedModel([Completion("done")]), tools=[v1]) as sdk:
         await stop_scheduler(sdk)
-        assert (await sdk.resume("c")).status == "completed"
+        assert (await sdk.as_owner("test-owner").resume("c")).status == "completed"
         assert calls == ["v1"]
 
 
@@ -241,7 +241,7 @@ async def test_late_remote_start_keeps_handle_and_stops_backend_without_polling(
     async with sdk_for(async_config(config), model, tools=[tool]) as sdk:
         await stop_scheduler(sdk)
         try:
-            await sdk.run("c", "task")
+            await sdk.as_owner("test-owner").run("c", "task")
 
             async def uncertain():
                 row = (await sdk.store.list_jobs("c", view="all"))[0][0]
@@ -283,10 +283,10 @@ async def test_cancel_budget_includes_wait_for_busy_adapter_lock(config):
     async with sdk_for(tuned, model, tools=[ToolSpec("job", "d", Args, None, True, adapter=Adapter())]) as sdk:
         await stop_scheduler(sdk)
         try:
-            await sdk.run("c", "task")
+            await sdk.as_owner("test-owner").run("c", "task")
             await asyncio.wait_for(entered.wait(), 1)
             job = (await sdk.store.list_jobs("c", view="all"))[0][0]
-            await asyncio.wait_for(sdk.cancel_job("c", job["id"]), 0.3)
+            await asyncio.wait_for(sdk.as_owner("test-owner").cancel_job("c", job["id"]), 0.3)
         finally:
             release.set()
 
@@ -343,7 +343,7 @@ async def test_handler_timeout_is_not_misreported_as_execution_deadline(config):
     async with sdk_for(async_config(config), model,
         tools=[ToolSpec("job", "d", Args, handler, True)]) as sdk:
         await stop_scheduler(sdk)
-        await sdk.run("c", "task")
+        await sdk.as_owner("test-owner").run("c", "task")
 
         async def failed():
             row = (await sdk.store.list_jobs("c", view="all"))[0][0]
@@ -370,13 +370,14 @@ async def test_timeout_reply_matches_authoritative_settled_outcome(config, monke
             return await original(job_id, owner, generation, **kwargs)
 
         monkeypatch.setattr(sdk.store, "settle_job", completion_wins)
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         assert result.status == "completed"
         replies = [m.content for m in await sdk.store.read_messages("c") if m.role == "tool"]
         assert replies == ["backend already completed"]
 
 
-async def test_real_http_provider_recovers_from_context_overflow(config):
+@pytest.mark.parametrize("stream", [False, True])
+async def test_real_http_provider_recovers_from_context_overflow(config, stream):
     """Exercise real loopback HTTP, JSON error normalization, and SDK recovery together."""
     counter = TestCounter()
     requests, errors, clients = [], [], set()
@@ -398,8 +399,14 @@ async def test_real_http_provider_recovers_from_context_overflow(config):
                 body = {"choices": [{"message": {"role": "assistant", "content": "verified"},
                                      "finish_reason": "stop"}],
                         "usage": {"completion_tokens": 1}}
-            encoded = json.dumps(body).encode()
-            writer.write((f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\n"
+            content_type = "application/json"
+            if status == "200 OK" and payload["stream"]:
+                body["choices"][0]["delta"] = body["choices"][0].pop("message")
+                encoded = ("data: " + json.dumps(body) + "\n\ndata: [DONE]\n\n").encode()
+                content_type = "text/event-stream"
+            else:
+                encoded = json.dumps(body).encode()
+            writer.write((f"HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n"
                           f"Content-Length: {len(encoded)}\r\nConnection: close\r\n\r\n").encode() + encoded)
             await writer.drain()
         except Exception as error:
@@ -417,13 +424,13 @@ async def test_real_http_provider_recovers_from_context_overflow(config):
     async with server:
         port = server.sockets[0].getsockname()[1]
         tuned = config.model_copy(update={
-            "model": EndpointConfig(base_url=f"http://127.0.0.1:{port}/v1", retries=0),
+            "model": EndpointConfig(base_url=f"http://127.0.0.1:{port}/v1", retries=0, stream=stream),
             "agent": config.agent.model_copy(update={"context_window": 50000, "max_output_tokens": 6000}),
         })
         try:
             async with AgentSDK(tuned, embedder=FakeEmbedder(), index=FakeIndex(),
                                 token_counter=counter) as sdk:
-                result = await sdk.run("c", "task")
+                result = await sdk.as_owner("test-owner").run("c", "task")
                 assert result.status == "completed" and result.content == "verified"
         finally:
             if clients:

@@ -1,5 +1,11 @@
 # Asynchronous tools, hooks and usage accounting
 
+Conversation operations live on `sdk.as_owner(owner_id)`. The host obtains the owner
+from its authenticated session; ownership is immutable and checked on every call.
+`SystemScope` is for trusted schedulers and operators and bypasses owner checks.
+System creation requires `owner_id=`. Host callbacks receive the stored `owner_id`.
+
+
 ## The three execution behaviours
 
 The model-facing tools do not change. What an executor callback **returns** decides how the
@@ -32,7 +38,7 @@ request timed out: that outcome is `uncertain` and goes through `resolve_tool()`
 ### Completing a pending tool
 
 ```python
-receipt = await agent.submit_tool_result(
+receipt = await agent.as_owner(owner_id).submit_tool_result(
     conversation_id, execution_key=key, result=ToolResult("..."),
     executor_ref=ref, external_job_id=job, completed_by="build-service")
 ```
@@ -129,7 +135,7 @@ authorization, network policy and filesystem permissions.
 ## Trusted execution identity
 
 ```python
-await agent.run(conversation_id, prompt, identity=ExecutionIdentity(
+await agent.as_owner(owner_id).run(conversation_id, prompt, identity=ExecutionIdentity(
     agent_id="coder-1", agent_profile_revision="7", project_id="shop",
     module_id="api", sandbox_id="sbx-9", execution_identity="agent-coder-1"))
 ```

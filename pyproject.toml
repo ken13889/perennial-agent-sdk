@@ -18,6 +18,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+otel = ["opentelemetry-api>=1.27,<2"]
+admission = ["essential-rate-limiter>=0.2,<0.3"]
 postgres = ["psycopg[binary]>=3.2,<4"]
 tokenizer = ["transformers>=4.51,<6"]
 test = ["pytest>=8.3,<10", "pytest-asyncio>=1.0,<2", "pytest-cov>=6,<8", "PyYAML>=6,<7",
@@ -63,5 +65,5 @@ check_untyped_defs = true
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-module = ["transformers", "jsonschema", "jsonschema.*"]
+module = ["transformers", "jsonschema", "jsonschema.*", "essential_rate_limiter", "essential_rate_limiter.*"]
 ignore_missing_imports = true

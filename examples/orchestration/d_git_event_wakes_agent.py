@@ -27,9 +27,9 @@ def webhook_to_signal(delivery_id: str, attempt: int) -> ExternalSignal:
 
 async def scheduler_tick(sdk, handled: list[str]) -> None:
     """The orchestrator's policy lives here, not in the SDK."""
-    for item in await sdk.list_runnable():
+    for item in await sdk.as_system().list_runnable():
         if item.reason == "signals_pending":
-            result = await sdk.run(item.conversation_id, "New external events arrived. "
+            result = await sdk.as_owner("example-user").run(item.conversation_id, "New external events arrived. "
                                    "Handle them.", history_search=False)
             handled.append(result.content)
 
@@ -38,9 +38,9 @@ async def main() -> dict:
     model = ScriptedModel([Completion("Reviewed commit 9f2c1ab: the rounding fix looks correct.")])
     handled: list[str] = []
     async with make_worker(make_config(scratch_directory()), model) as sdk:
-        await sdk.create_conversation("reviewer-shop", history_search=False)
-        first = await sdk.submit_signal("reviewer-shop", webhook_to_signal("delivery-1", 1))
-        retry = await sdk.submit_signal("reviewer-shop", webhook_to_signal("delivery-1", 2))
+        await sdk.as_owner("example-user").create_conversation("reviewer-shop", history_search=False)
+        first = await sdk.as_owner("example-user").submit_signal("reviewer-shop", webhook_to_signal("delivery-1", 1))
+        retry = await sdk.as_owner("example-user").submit_signal("reviewer-shop", webhook_to_signal("delivery-1", 2))
         print("first delivery ->", first.status, "| retry ->", retry.status)
         await scheduler_tick(sdk, handled)
         await scheduler_tick(sdk, handled)  # a repeated wake-up starts nothing new

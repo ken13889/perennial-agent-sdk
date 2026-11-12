@@ -417,7 +417,7 @@ class EventRecorder:
 
 async def watch_events(sdk: AgentSDK, settings: LabSettings, recorder: EventRecorder) -> None:
     try:
-        async for event in sdk.events(settings.conversation_id, after=0, follow=True):
+        async for event in sdk.as_owner("local-lab").events(settings.conversation_id, after=0, follow=True):
             await recorder.record(event)
     except asyncio.CancelledError:
         raise
@@ -669,7 +669,7 @@ async def amain() -> int:
             await writer.write({"type": "phase", "phase": "agent_starting"})
             task_text = settings.task_file.read_text(encoding="utf-8")
             agent_task = asyncio.create_task(
-                sdk.run(settings.conversation_id, task_text, request_id=settings.run_id,
+                sdk.as_owner("local-lab").run(settings.conversation_id, task_text, request_id=settings.run_id,
                         history_search=settings.history_search),
                 name="agent-run",
             )
@@ -704,7 +704,7 @@ async def amain() -> int:
                     }
                 )
                 agent_task = asyncio.create_task(
-                    sdk.resume(settings.conversation_id), name=f"agent-resume-{resumes}"
+                    sdk.as_owner("local-lab").resume(settings.conversation_id), name=f"agent-resume-{resumes}"
                 )
                 finished, _ = await asyncio.wait(
                     {agent_task, stop_wait}, return_when=asyncio.FIRST_COMPLETED
@@ -755,7 +755,7 @@ async def amain() -> int:
             # Give the event watcher time to persist the final cancellation/summary events.
             await asyncio.sleep(1.5)
             try:
-                status = await sdk.status(settings.conversation_id)
+                status = await sdk.as_owner("local-lab").status(settings.conversation_id)
             except Exception as exc:
                 log.warning("status_unavailable error=%s", type(exc).__name__)
             try:

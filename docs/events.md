@@ -64,9 +64,14 @@ Families that are part of the contract (names are stable within schema `1.0`):
 | --- | --- |
 | Run lifecycle | `agent.run.queued`, `.started`, `.resumed`, `.suspend_requested`, `.suspended`, `.waiting_tool`, `.waiting_authorization`, `.paused`, `.cancel_requested`, `.cancel_acknowledged`, `.cancelled`, `.completed`, `.failed`, `.needs_recovery`, `.interrupted` |
 | Tools | `tool.requested`, `.authorized`, `.denied`, `.deferred`, `.authorization_failed`, `.authorization_resolved`, `.authorization_conflict`, `.authorization_late`, `.dispatched`, `.awaiting_completion`, `.result_submitted`, `.result_conflict`, `.result_rejected`, `.result_late`, `.completed`, `.failed`, `.cancelled`, `.requires_recovery`, `.resolved_by_host`, `.hook_failed` |
-| Models | `model.generation.started`, `.completed`, `.failed`, `model.usage.recorded` |
+| Endpoint routing | `model.endpoint.failover` |
+| Admission queues | `model.queue.entered`, `.admitted` |
+| Models | `model.generation.deferred`, `model.generation.started`, `.completed`, `.failed`, `model.usage.recorded` |
 | Signals | `signal.received`, `.deduplicated`, `.queued`, `.consumed`, `.conflict` |
 | Conversation | `conversation.identity_changed` |
+
+| Fork | `conversation.forked` | Source ID and copied message boundary. |
+| History | `history.archived` | Verified immutable history segment committed. |
 
 Operational events (`job_*`, `compaction_*`, `history_*`, `embedding_*`, `context_*`,
 `background_*`, `model_stalled`) keep their existing names; they use the same envelope but
@@ -146,3 +151,5 @@ transcript), authorizations whose tool already has its reply, and consumed signa
 touches open waits, deferrals, uncertain executions, unseen signals, events or messages.
 Removing a consumed signal ends its deduplication window, so keep the age longer than your
 producers' retry horizon.
+
+`history.archived` records `{stream, first_id, last_id, bytes}` after a verified cold segment commits.

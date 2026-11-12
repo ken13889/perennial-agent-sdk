@@ -67,6 +67,9 @@ class NullIndex:
     async def update_dense(self, conversation_id: str, point_id: str, vector: list[float]) -> None: ...
     async def search(self, conversation_id: str, query: str, **kwargs: Any) -> list[JSON]:
         return []
+    async def delete_conversation(self, conversation_id: str) -> None:
+        pass
+
     async def point_ids(self, conversation_id: str) -> set[str]:
         return set()
 

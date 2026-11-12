@@ -134,6 +134,9 @@ class FakeIndex:
                 del self.points[point_id]
         self.operations.append(("delete", conversation_id, ids))
 
+    async def delete_conversation(self, conversation_id: str) -> None:
+        await self.delete(conversation_id, list(await self.point_ids(conversation_id)))
+
     async def update_dense(self, conversation_id: str, point_id: str, vector: list[float]) -> None:
         if point_id not in self.points or self.points[point_id]["payload"]["conversation_id"] != conversation_id:
             raise ProtocolError("missing/foreign point")

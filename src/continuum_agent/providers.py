@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import math
 import random
 import re
-from collections.abc import Callable
+import time
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -13,8 +15,16 @@ from typing import Any
 
 import httpx
 
+from . import telemetry
+from .admission import normalized_endpoint
 from .config import EmbeddingConfig, EndpointConfig
-from .errors import ProtocolError, ProviderContextOverflow, ProviderError
+from .errors import (
+    ProtocolError,
+    ProviderConnectionError,
+    ProviderContextOverflow,
+    ProviderError,
+    ProviderRateLimited,
+)
 from .types import JSON, Completion, json_text
 
 # A host-supplied classifier for provider error shapes this adapter does not know.
@@ -113,8 +123,10 @@ class OpenAICompatible:
     """Small asynchronous Chat Completions / Embeddings adapter; no hosted service dependency."""
 
     def __init__(self, config: EndpointConfig, client: httpx.AsyncClient | None = None,
-                 error_normalizer: ErrorNormalizer | None = None) -> None:
+                 error_normalizer: ErrorNormalizer | None = None, *,
+                 defer_rate_limits: bool = False) -> None:
         self.config = config
+        self.defer_rate_limits = defer_rate_limits
         self._owned = client is None
         # Host extension point: a deployment whose server reports overflow in a shape
         # this adapter does not recognise can supply its own classifier. Returning None
@@ -136,39 +148,53 @@ class OpenAICompatible:
             headers["Authorization"] = "Bearer " + self.config.api_key.get_secret_value()
         for attempt in range(self.config.retries + 1):
             retry_after = None
+            attempt_started = time.monotonic()
             try:
-                response = await self.client.post(
-                    self.config.base_url.rstrip("/") + path,
-                    json=payload,
-                    headers=headers,
-                    timeout=self.config.timeout_seconds,
-                )
-                if response.status_code >= 400:
-                    try:
-                        body: object = response.json()
-                    except ValueError:
-                        # A non-JSON error page is a generic rejection, not a crash.
-                        body = {}
-                    normalised = provider_error_from_body(response.status_code, body)
-                    if normalised is None and self.error_normalizer is not None:
-                        normalised = self.error_normalizer(response.status_code, body)
-                    if normalised is not None:
-                        raise normalised
-                    if response.status_code not in {408, 425, 429, 500, 502, 503, 504}:
-                        raise ProviderError("Model endpoint rejected request", status_code=response.status_code)
-                    retry_after = _retry_after_seconds(response.headers.get("Retry-After", ""))
-                    if attempt == self.config.retries:
-                        raise ProviderError("Model endpoint transient failures exhausted retries", status_code=response.status_code)
-                else:
-                    try:
-                        result = response.json()
-                    except ValueError as exc:
-                        raise ProtocolError("Model endpoint returned invalid JSON") from exc
-                    if not isinstance(result, dict):
-                        raise ProtocolError("Model response must be a JSON object")
-                    return result
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                async with asyncio.timeout(self.config.timeout_seconds):
+                    async with self.client.stream("POST",
+                            self.config.base_url.rstrip("/") + path,
+                            json=payload, headers=headers,
+                            timeout=self.config.timeout_seconds) as response:
+                        if response.status_code >= 400:
+                            await response.aread()
+                            try:
+                                body: object = response.json()
+                            except ValueError:
+                                # A non-JSON error page is a generic rejection, not a crash.
+                                body = {}
+                            normalised = provider_error_from_body(response.status_code, body)
+                            if normalised is None and self.error_normalizer is not None:
+                                normalised = self.error_normalizer(response.status_code, body)
+                            if normalised is not None:
+                                raise normalised
+                            if response.status_code not in {408, 425, 429, 500, 502, 503, 504}:
+                                raise ProviderError("Model endpoint rejected request", status_code=response.status_code)
+                            retry_after = _retry_after_seconds(response.headers.get("Retry-After", ""))
+                            if response.status_code == 429 and self.defer_rate_limits:
+                                raise ProviderRateLimited(retry_after)
+                            if attempt == self.config.retries:
+                                raise ProviderError("Model endpoint transient failures exhausted retries", status_code=response.status_code)
+                        else:
+                            if payload.get("stream"):
+                                return await self._accumulate_stream(response, started=attempt_started)
+                            await response.aread()
+                            try:
+                                result = response.json()
+                            except ValueError as exc:
+                                raise ProtocolError("Model endpoint returned invalid JSON") from exc
+                            if not isinstance(result, dict):
+                                raise ProtocolError("Model response must be a JSON object")
+                            return result
+            except TimeoutError as exc:
                 if not self.config.retry_ambiguous_transport:
+                    raise ProviderError("Model endpoint transport failure; the request may have been processed") from exc
+                if attempt == self.config.retries:
+                    raise ProviderError("Model endpoint transport retries exhausted") from exc
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                connecting = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
+                if connecting and attempt == self.config.retries:
+                    raise ProviderConnectionError("Model endpoint connection retries exhausted") from exc
+                if not connecting and not self.config.retry_ambiguous_transport:
                     # The server may have finished generating before the connection
                     # failed; a retry could bill and record a second full completion.
                     raise ProviderError(
@@ -179,6 +205,114 @@ class OpenAICompatible:
             delay = retry_after if retry_after is not None else self.config.retry_base_seconds * 2**attempt
             await asyncio.sleep(delay * (1 + random.random() * 0.1))
         raise AssertionError("unreachable")
+
+    async def _stream_deltas(self, response: httpx.Response) -> AsyncIterator[JSON]:
+        """Only a DONE marker completes a stream; EOF must never commit partial output."""
+        lines = response.aiter_lines().__aiter__()
+        pending: list[str] = []
+        deadline = time.monotonic() + self.config.first_token_timeout_seconds
+        while True:
+            ended = False
+            try:
+                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                    line = await anext(lines)
+            except StopAsyncIteration:
+                line, ended = "", True
+            except TimeoutError as exc:
+                raise httpx.ReadTimeout("Model stream stalled") from exc
+            if line.startswith("data:"):
+                pending.append(line[5:].lstrip(" "))
+            elif not line and pending:
+                data = "\n".join(pending)
+                pending.clear()
+                if data.strip() == "[DONE]":
+                    return
+                try:
+                    chunk = json.loads(data)
+                except ValueError as exc:
+                    raise ProtocolError("Malformed streaming response") from exc
+                if not isinstance(chunk, dict):
+                    raise ProtocolError("Streaming chunk must be an object")
+                yield chunk
+                deadline = time.monotonic() + self.config.stream_idle_timeout_seconds
+            if ended:
+                raise httpx.ReadError("Model stream ended without DONE")
+
+    async def _accumulate_stream(self, response: httpx.Response, *, started: float | None = None) -> JSON:
+        content: list[str] = []
+        reasoning: list[str] = []
+        calls: dict[int, JSON] = {}
+        result: JSON = {"id": None, "model": self.config.model}
+        usage: JSON = {}
+        finish_reason: str | None = None
+        started = time.monotonic() if started is None else started
+        first_token = True
+        async for chunk in self._stream_deltas(response):
+            if chunk.get("id") is not None:
+                result["id"] = chunk["id"]
+            if chunk.get("model") is not None:
+                result["model"] = chunk["model"]
+            if chunk.get("usage") is not None:
+                if not isinstance(chunk["usage"], dict):
+                    raise ProtocolError("Malformed streaming usage")
+                usage = chunk["usage"]
+            choices = chunk.get("choices", [])
+            if not isinstance(choices, list):
+                raise ProtocolError("Malformed streaming choices")
+            for choice in choices:
+                if not isinstance(choice, dict) or choice.get("index", 0) != 0:
+                    raise ProtocolError("Only one streaming choice is supported")
+                if choice.get("finish_reason") is not None:
+                    finish_reason = choice["finish_reason"]
+                    if not isinstance(finish_reason, str) or not finish_reason:
+                        raise ProtocolError("Malformed streaming finish reason")
+                delta = choice.get("delta", {})
+                if not isinstance(delta, dict) or delta.get("role", "assistant") != "assistant":
+                    raise ProtocolError("Malformed streaming delta")
+                if first_token and any(delta.get(key) for key in ("content", "reasoning_content", "reasoning", "tool_calls")):
+                    telemetry.observe("generation.first_token", time.monotonic() - started,
+                                      endpoint=normalized_endpoint(self.config.base_url))
+                    first_token = False
+                for value, target in ((delta.get("content"), content),
+                                      (delta.get("reasoning_content") or delta.get("reasoning"), reasoning)):
+                    if value is not None:
+                        if not isinstance(value, str):
+                            raise ProtocolError("Streaming response must contain text")
+                        target.append(value)
+                fragments = delta.get("tool_calls")
+                if fragments is None:
+                    fragments = []
+                if not isinstance(fragments, list):
+                    raise ProtocolError("Malformed streaming tool calls")
+                for fragment in fragments:
+                    if not isinstance(fragment, dict):
+                        raise ProtocolError("Malformed streaming tool fragment")
+                    index = fragment.get("index")
+                    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+                        raise ProtocolError("Malformed streaming tool index")
+                    call = calls.setdefault(index, {"function": {"name": "", "arguments": ""}})
+                    for field in ("id", "type"):
+                        value = fragment.get(field)
+                        if value is not None:
+                            if not isinstance(value, str) or (field in call and call[field] != value):
+                                raise ProtocolError("Conflicting streaming tool identity")
+                            call[field] = value
+                    function = fragment.get("function", {})
+                    if not isinstance(function, dict):
+                        raise ProtocolError("Malformed streaming function")
+                    for field in ("name", "arguments"):
+                        value = function.get(field)
+                        if value is not None:
+                            if not isinstance(value, str):
+                                raise ProtocolError("Malformed streaming function fragment")
+                            call["function"][field] += value
+        if finish_reason is None:
+            raise httpx.ReadError("Model stream ended without a finish reason")
+        result.update(usage=usage, choices=[{"index": 0, "finish_reason": finish_reason,
+            "message": {"role": "assistant", "content": "".join(content),
+                        "reasoning_content": "".join(reasoning),
+                        "tool_calls": [calls[index] for index in sorted(calls)]}}])
+        return result
 
     async def complete(
         self,
@@ -192,9 +326,11 @@ class OpenAICompatible:
             **self.config.extra_body,
             "model": self.config.model,
             "messages": messages,
-            "stream": False,
+            "stream": self.config.stream,
             "max_completion_tokens": max_output_tokens,
         }
+        if self.config.stream:
+            payload["stream_options"] = {"include_usage": True}
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "none" if summarizing else "auto"
@@ -220,7 +356,7 @@ class OpenAICompatible:
                 if call["id"] in ids:
                     raise ValueError("duplicate tool call identifier")
                 ids.add(call["id"])
-                if not isinstance(call["function"]["name"], str) or not isinstance(call["function"]["arguments"], str):
+                if not isinstance(call["function"]["name"], str) or not call["function"]["name"] or not isinstance(call["function"]["arguments"], str):
                     raise ValueError("tool call fields")
             finish_reason = choice.get("finish_reason") or "stop"
             if not isinstance(finish_reason, str):

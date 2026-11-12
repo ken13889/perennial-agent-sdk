@@ -59,9 +59,9 @@ async def main() -> None:
         executor = ExternalExecutor(http, base_url)
         async with AgentSDK(config, run_command=executor.run_command,
                             execute_skill=executor.execute_skill) as agent:
-            result = await agent.run(conversation_id, task, request_id=request_id)
+            result = await agent.as_owner("example-user").run(conversation_id, task, request_id=request_id)
             print(result.content)
-            print(await agent.status(conversation_id))
+            print(await agent.as_owner("example-user").status(conversation_id))
 
 
 if __name__ == "__main__":

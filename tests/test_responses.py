@@ -95,7 +95,8 @@ async def test_create_and_continue_with_only_the_last_response_id(config):
         assert rows[0]["conversation_id"] == rows[1]["conversation_id"]
         assert [r["sequence"] for r in rows] == [1, 2]
         assert rows[1]["previous_response_id"] == first.id
-        assert (await sdk.status(rows[0]["conversation_id"]))["identity"]["agent_id"] == "coder-1"
+        assert (await sdk.as_owner("alice").status(rows[0]["conversation_id"]))["identity"]["agent_id"] == "coder-1"
+        assert (await sdk.store.conversation(rows[0]["conversation_id"]))["owner_id"] == "alice"
         # Private reasoning and tool traffic are never part of the public object.
         raw = (await httpx.AsyncClient(transport=httpx.ASGITransport(app=app)).get(
             f"http://testserver/v1/responses/{first.id}",
@@ -389,13 +390,13 @@ async def test_a_waiting_run_is_in_progress_and_completes_when_resumed_elsewhere
         made = await client.responses.create(model="continuum-local", input="build it")
         assert made.status == "in_progress" and made.output == []
         row = await sdk.store.responses.get(made.id)
-        pending = await sdk.list_pending_tools(row["conversation_id"])
+        pending = await sdk.as_owner("alice").list_pending_tools(row["conversation_id"])
         assert len(pending) == 1
         # An external scheduler, not the adapter, finishes the work.
-        await sdk.submit_tool_result(row["conversation_id"],
+        await sdk.as_owner("alice").submit_tool_result(row["conversation_id"],
                                      execution_key=pending[0].execution_key,
                                      result=ToolResult("built"), executor_ref="docker-gw")
-        await sdk.resume(row["conversation_id"])
+        await sdk.as_owner("alice").resume(row["conversation_id"])
         done = await client.responses.retrieve(made.id)
         assert done.status == "completed" and done.output_text == "build is finished"
 
@@ -462,7 +463,7 @@ async def test_a_failed_run_is_a_terminal_failed_response(config):
 async def test_unfinished_responses_are_redriven_after_a_crash(config):
     async with make_sdk(config, ScriptedModel([])) as crashed:
         conversation = "rc_crashed"
-        await crashed.create_conversation(conversation)
+        await crashed.as_owner("alice").create_conversation(conversation)
         created = await crashed.store.responses.create(
             principal_id="alice", conversation_id=conversation, model="continuum-local",
             input_text="finish me", background=True, metadata={}, request_hash="h",
@@ -512,11 +513,11 @@ async def test_a_refused_continuation_does_not_burn_the_lineage(config):
         first = await client.responses.create(model="continuum-local", input="start")
         conversation = (await sdk.store.responses.get(first.id))["conversation_id"]
         # An operator leaves an unfinished run on the conversation behind the API's back.
-        await sdk.enqueue(conversation, "operator task", request_id="operator")
+        await sdk.as_owner("alice").enqueue(conversation, "operator task", request_id="operator")
         with pytest.raises(openai.ConflictError):
             await client.responses.create(model="continuum-local",
                                           previous_response_id=first.id, input="blocked")
-        await sdk.cancel(conversation)
+        await sdk.as_owner("alice").cancel(conversation)
         # The refused attempt left no response behind, so the same point can be continued.
         second = await client.responses.create(model="continuum-local",
                                                previous_response_id=first.id, input="retry")
@@ -553,3 +554,14 @@ async def test_a_restarted_server_waits_out_the_dead_servers_lease_instead_of_gi
             await holder.store.release(dead_lease)        # the lease finally expires
             done = await poll(client_for(), started.id, "completed")
             assert done.output_text == "recovered"
+
+
+async def test_generation_gate_is_visible_as_an_incomplete_reason(config):
+    from continuum_agent import GenerationDeferred, GenerationHooks
+    async def before(request):
+        raise GenerationDeferred("credit", 3600)
+    async with serving(config, ScriptedModel([]),
+                       generation_hooks=GenerationHooks(before_generation=before)) as (sdk, service, client_for, _):
+        response = await client_for().responses.create(model="continuum-local", input="start")
+        assert response.status == "in_progress"
+        assert response.incomplete_details.reason == "awaiting_generation_gate"

@@ -4,6 +4,7 @@ import asyncio
 import copy
 import hashlib
 import logging
+import random
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator
@@ -12,11 +13,21 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 from uuid import uuid4
 
+from . import telemetry
+from .admission import (
+    AdmissionGate,
+    QueueCoordinator,
+    QueueObserver,
+    normalized_endpoint,
+    queue_key_for,
+)
+from .archive import ArchiveReader, ArchiveRepository, ArchiveStore, FilesystemArchiveStore
 from .async_utils import bounded
 from .compaction import Compactor, render_context, select_boundary
 from .config import SDKConfig
 from .context import ContextBudgetPolicy, Projection, RequestProfile
 from .control import authorization_request_id
+from .conversations import ConversationOperations
 from .delivery import rendered_coverage, result_span
 from .errors import (
     AuthorizationConflict,
@@ -25,6 +36,8 @@ from .errors import (
     ContextBudgetExceeded,
     ConversationBusy,
     ExecutionIdentityError,
+    GenerationDeferred,
+    GenerationHookError,
     PendingRun,
     ProtocolError,
     ProviderContextOverflow,
@@ -76,6 +89,8 @@ from .lifecycle import (
 from .memory import Memory
 from .providers import ConservativeTokenCounter, OpenAICompatible
 from .qdrant import HistoryIndex, QdrantIndex
+from .routing import EndpointRouter, endpoint_unavailable
+from .scopes import OwnerScope, SystemScope
 from .signals import ExternalSignal, SignalReceipt, signal_view
 from .store import Store
 from .tools import (
@@ -122,7 +137,7 @@ JOB_TOOL_NAMES = frozenset({
 HISTORY_TOOL_NAMES = frozenset({"search_history", "read_history"})
 # Runs that may be resumed automatically. Anything else (user input, recovery,
 # exhausted budgets) waits for the host.
-RESUMABLE_WAIT_REASONS = frozenset({"awaiting_background_jobs"})
+RESUMABLE_WAIT_REASONS = frozenset({"awaiting_background_jobs", "awaiting_generation_gate"})
 # Pause reasons produced by context recovery. They are deliberately *not* resumable: the
 # limit is a deployment property, so an automatic retry would repeat the same rejection.
 CONTEXT_PAUSE_REASONS = frozenset({"context_configuration_required"})
@@ -214,6 +229,9 @@ class AgentSDK:
         idempotent_executors: frozenset[str] = frozenset(),
         on_event: EventCallback | None = None,
         generation_hooks: GenerationHooks | None = None,
+        admission_gate: AdmissionGate | None = None,
+        archive_store: ArchiveStore | None = None,
+        on_queue_update: QueueObserver | None = None,
         tool_hooks: ToolHooks | None = None,
         lifecycle_hooks: LifecycleHooks | None = None,
         token_counter: TokenCounter | None = None,
@@ -227,9 +245,29 @@ class AgentSDK:
             raise ValueError("Only external executors can be declared idempotent")
         self.config = config
         self.store = Store(config.database)
+        self.archive = ArchiveRepository(self.store, ArchiveReader(
+            archive_store if archive_store is not None else FilesystemArchiveStore(config.archive.directory),
+            config.archive.cache_segments), config.archive, config.agent.lease_ttl)
+        self.store.archive_reader = self.archive.reader
+        self.conversations = ConversationOperations(self)
         self.events_bus = EventBus(self.store, on_event, config.agent.event_callback_timeout)
-        self.model = model or OpenAICompatible(config.model)
-        self.embedder = embedder or OpenAICompatible(config.embedding)
+        self.admission_gate = admission_gate
+        self._owned_admission = admission_gate is None
+        if self.admission_gate is None and config.admission.redis_url is not None:
+            from .admission_redis import RedisAdmissionGate
+            self.admission_gate = RedisAdmissionGate(config.admission, (config.model, *config.model_fallbacks, config.embedding))
+        self.queue_coordinator = (QueueCoordinator(self.admission_gate, self._queue_event,
+            on_queue_update, config.agent.event_callback_timeout) if self.admission_gate is not None else None)
+        self.model = model or OpenAICompatible(config.model,
+            defer_rate_limits=self.admission_gate is not None)
+        if isinstance(self.model, OpenAICompatible) and self.admission_gate is not None:
+            self.model.defer_rate_limits = True
+        self.router = (EndpointRouter(config, self.model, admission=self.admission_gate is not None)
+                       if config.model_fallbacks else None)
+        self.embedder = embedder or OpenAICompatible(config.embedding,
+            defer_rate_limits=self.admission_gate is not None)
+        if isinstance(self.embedder, OpenAICompatible) and self.admission_gate is not None:
+            self.embedder.defer_rate_limits = True
         self.index = index or QdrantIndex(config.memory, config.embedding)
         self._owned_model = model is None
         self._owned_embedder = embedder is None
@@ -238,9 +276,11 @@ class AgentSDK:
         self.hooks = HookDispatcher(tool_hooks, lifecycle_hooks)
         self.generation = GenerationLifecycle(self.model, self.counter, config.model,
             generation_hooks, model_is_injected=model is not None,
-            usage_sink=self._record_usage)
+            usage_sink=self._record_usage, admission=self.queue_coordinator,
+            rate_limit_requeues=config.admission.rate_limit_requeues,
+            gate_retry_max_seconds=config.agent.gate_retry_max_seconds, router=self.router)
         self.memory = Memory(self.store, self.index, self.embedder, config.memory, config.embedding,
-                             self.events_bus, config.agent.lease_ttl)
+                             self.events_bus, config.agent.lease_ttl, admission_gate=self.admission_gate)
         self.callbacks = {"run_command": run_command, "execute_skill": execute_skill}
         self.idempotent_executors = idempotent_executors
         self.tool_specs = list(tools or [])
@@ -296,6 +336,25 @@ class AgentSDK:
         # conversation cannot block every other conversation's progress.
         self._resume_tasks: dict[str, asyncio.Task[None]] = {}
 
+    async def _queue_event(self, kind: str, data: JSON, conversation_id: str, run_id: str) -> None:
+        await self.events_bus.emit(conversation_id, kind, data, run_id)
+
+    async def queue_stats(self) -> list[JSON]:
+        self._require_started()
+        if self.admission_gate is None:
+            return []
+        keys = dict.fromkeys(queue_key_for(endpoint) for endpoint in (
+            self.config.model, *self.config.model_fallbacks, self.config.embedding))
+        rows = [(await self.admission_gate.stats(key)).to_json() for key in keys]
+        telemetry.queue_snapshots(self, rows)
+        return rows
+
+    def as_owner(self, owner_id: str) -> OwnerScope:
+        return OwnerScope(self, owner_id)
+
+    def as_system(self) -> SystemScope:
+        return SystemScope(self)
+
     def _build_schemas(self) -> list[JSON]:
         # One schema surface for every execution path. Whether background execution is
         # currently permitted is an execution policy checked at dispatch, not a second
@@ -322,11 +381,12 @@ class AgentSDK:
             if self.config.database.auto_migrate:
                 await self.store.migrate()
             await self.store.check_schema()
+            await self.events_bus.start()
             await self.memory.initialize()
             self.memory.start_workers()
             # The scheduler is not background-only work. Foreground execution also writes
             # durable job rows and outbox events, so archival, publication, and purge must
-            # run in every mode; only wakeup handling is gated on background execution.
+            # run in every mode. Gate wakeups also run in foreground-only configurations.
             self._scheduler = asyncio.create_task(self._run_scheduler(), name="async-work-scheduler")
             self._started = True
             return self
@@ -341,6 +401,7 @@ class AgentSDK:
         if self._closed:
             return
         self._closed = True
+        telemetry.queue_snapshots(self, None)
         deadline = time.monotonic() + max(0.0, self.config.async_tools.shutdown_grace_seconds) + 0.25
         async def stage(awaitable, name: str):
             try:
@@ -390,6 +451,13 @@ class AgentSDK:
                 if callable(closer):
                     await stage(closer(), f"adapter:{getattr(adapter, 'name', 'unknown')}")
         await stage(self.memory.close(), "memory")
+        await stage(self.events_bus.close(), "event_listener")
+        if self.queue_coordinator is not None:
+            await stage(self.queue_coordinator.aclose(), "queue_observers")
+        if self._owned_admission and self.admission_gate is not None:
+            await stage(self.admission_gate.aclose(), "admission")
+        if self.router is not None:
+            await stage(self.router.aclose(), "fallback_models")
         if self._owned_model:
             await stage(cast(OpenAICompatible, self.model).close(), "model")
         if self._owned_embedder:
@@ -424,16 +492,18 @@ class AgentSDK:
         estimate and the chat template that framed the request. Keying observations by all
         four is what stops one model's rejection from shrinking another model's requests.
         """
+        endpoint = self.router.endpoints[self.router.index] if self.router else self.config.model
+        model = self.router.models[self.router.index] if self.router else self.model
         return RequestProfile(
-            endpoint=self.config.model.base_url,
-            model=self.config.model.model,
+            endpoint=normalized_endpoint(endpoint.base_url),
+            model=endpoint.model,
             tokenizer=(f"{type(self.counter).__module__}.{type(self.counter).__qualname__}:"
                        f"{getattr(self.counter, 'context_profile', '')}"),
             template=hashlib.sha256(json_text({
-                "extra_body": self.config.model.extra_body,
+                "extra_body": endpoint.extra_body,
                 "reasoning": self.config.agent.replay_reasoning_field,
-                "model_adapter": (f"{type(self.model).__module__}.{type(self.model).__qualname__}:"
-                                  f"{getattr(self.model, 'context_profile', '')}"),
+                "model_adapter": (f"{type(model).__module__}.{type(model).__qualname__}:"
+                                  f"{getattr(model, 'context_profile', '')}"),
             }).encode()).hexdigest(),
         )
 
@@ -444,13 +514,22 @@ class AgentSDK:
         is deployment state that can be corrected on the server, and a permanently
         remembered ceiling would punish a conversation for a fault that no longer exists.
         """
+        profile = self._request_profile()
         policy = self._budgets.get(conversation_id)
-        if policy is not None:
+        if policy is not None and policy.profile.key == profile.key:
             # LRU, not FIFO: a long-lived conversation that is still active must not be
             # evicted (and lose its learned capacity) just because it was created first.
             self._budgets.move_to_end(conversation_id)
             return policy
-        policy = ContextBudgetPolicy(self.config.agent, self._request_profile())
+        endpoint = self.router.endpoints[self.router.index] if self.router else self.config.model
+        agent_config = self.config.agent
+        if endpoint.context_window is not None:
+            output_ceiling = max(1, (endpoint.context_window - agent_config.safety_tokens) // 2)
+            agent_config = agent_config.model_copy(update={
+                "context_window": endpoint.context_window,
+                "max_output_tokens": min(agent_config.max_output_tokens, output_ceiling),
+                "summary_output_tokens": min(agent_config.summary_output_tokens, output_ceiling)})
+        policy = ContextBudgetPolicy(agent_config, profile)
         try:
             rows = await self.store.load_context_checkpoints(
                 conversation_id,
@@ -537,13 +616,13 @@ class AgentSDK:
         )
 
     async def _ensure_conversation(self, conversation_id: str, history_search: bool | None,
-                                   identity: ExecutionIdentity | None) -> None:
+                                   identity: ExecutionIdentity | None, owner_id: str) -> None:
         enabled = self.config.memory.history_search if history_search is None else bool(history_search)
         context = {"identity": identity.to_json()} if identity is not None else None
         try:
             await self.store.create_conversation(
                 conversation_id, self._system_prompt(enabled), history_search=enabled,
-                context=context)
+                context=context, owner_id=owner_id)
         except ConfigurationError as exc:
             # Either the conversation exists with a different prompt (the same tool
             # surface changed), a different history setting, or a different identity.
@@ -557,9 +636,9 @@ class AgentSDK:
                     conversation_id, bool(existing["history_search"]))
             ) from None
 
-    async def create_conversation(self, conversation_id: str, *,
+    async def _create_conversation(self, conversation_id: str, *,
                                   identity: ExecutionIdentity | None = None,
-                                  history_search: bool | None = None) -> JSON:
+                                  history_search: bool | None = None, owner_id: str) -> JSON:
         """Create a conversation (idempotent) and persist its trusted execution identity.
 
         Optional: ``run()`` creates the conversation implicitly. Use this when the
@@ -567,10 +646,10 @@ class AgentSDK:
         identity (agent, project, sandbox) that every later worker will inherit.
         """
         self._require_started()
-        await self._ensure_conversation(conversation_id, history_search, identity)
+        await self._ensure_conversation(conversation_id, history_search, identity, owner_id)
         return await self.store.conversation(conversation_id)
 
-    async def reconfigure_identity(self, conversation_id: str,
+    async def _reconfigure_identity(self, conversation_id: str,
                                    identity: ExecutionIdentity | None) -> JSON:
         """Explicitly replace the identity of a conversation that has no unfinished run."""
         self._require_started()
@@ -580,9 +659,9 @@ class AgentSDK:
             "identity": identity.to_json() if identity else None})
         return row
 
-    async def run(self, conversation_id: str, user_message: str, *, request_id: str | None = None,
+    async def _run(self, conversation_id: str, user_message: str, *, request_id: str | None = None,
                   history_search: bool | None = None, correlation_id: str | None = None,
-                  identity: ExecutionIdentity | None = None) -> RunResult:
+                  identity: ExecutionIdentity | None = None, owner_id: str) -> RunResult:
         """Start a run and drive it until it completes or must wait.
 
         The result's ``status`` is ``completed`` or says what the run is waiting for
@@ -604,8 +683,8 @@ class AgentSDK:
             raise ValueError("user_message must be nonempty text")
         # A refusing gate must leave no trace, so it runs before the conversation exists.
         await self.hooks.gate("before_run", await self._lifecycle_context(
-            "before_run", conversation_id, correlation_id=correlation_id, identity=identity))
-        await self._ensure_conversation(conversation_id, history_search, identity)
+            "before_run", conversation_id, correlation_id=correlation_id, identity=identity, owner_id=owner_id))
+        await self._ensure_conversation(conversation_id, history_search, identity, owner_id)
         try:
             result = await self._with_runner(conversation_id, user_message,
                                              request_id or str(uuid4()),
@@ -618,10 +697,10 @@ class AgentSDK:
         await self._observe_lifecycle("after_run", conversation_id, result=result)
         return result
 
-    async def enqueue(self, conversation_id: str, user_message: str, *,
+    async def _enqueue(self, conversation_id: str, user_message: str, *,
                       request_id: str | None = None, history_search: bool | None = None,
                       correlation_id: str | None = None,
-                      identity: ExecutionIdentity | None = None) -> RunResult:
+                      identity: ExecutionIdentity | None = None, owner_id: str) -> RunResult:
         """Durably accept a run without executing it (``status == "queued"``).
 
         A scheduler uses this to separate *accepting* work from *running* it: the run is
@@ -632,8 +711,8 @@ class AgentSDK:
         if not isinstance(user_message, str) or not user_message.strip():
             raise ValueError("user_message must be nonempty text")
         await self.hooks.gate("before_run", await self._lifecycle_context(
-            "before_run", conversation_id, correlation_id=correlation_id, identity=identity))
-        await self._ensure_conversation(conversation_id, history_search, identity)
+            "before_run", conversation_id, correlation_id=correlation_id, identity=identity, owner_id=owner_id))
+        await self._ensure_conversation(conversation_id, history_search, identity, owner_id)
         rid = request_id or str(uuid4())
 
         async def operation(lease: Lease) -> RunResult:
@@ -646,7 +725,7 @@ class AgentSDK:
         return await run_leased(self.store, "run:" + conversation_id,
                                 self.config.agent.lease_ttl, operation)
 
-    async def reconfigure_history_search(self, conversation_id: str, enabled: bool) -> JSON:
+    async def _reconfigure_history_search(self, conversation_id: str, enabled: bool) -> JSON:
         """Turn history search on or off for an existing conversation.
 
         The persisted system prompt is rewritten with the flag, because the prompt and
@@ -658,7 +737,7 @@ class AgentSDK:
             conversation_id, history_search=bool(enabled),
             system_prompt=self._system_prompt(bool(enabled)))
 
-    async def resume(self, conversation_id: str) -> RunResult:
+    async def _resume(self, conversation_id: str) -> RunResult:
         """Continue the conversation's unfinished run from its exact stored position.
 
         Nothing already committed is repeated: a committed tool call is not regenerated,
@@ -725,6 +804,7 @@ class AgentSDK:
             if current:
                 self._run_tasks.discard(current)
 
+    @telemetry.traced('agent.run', fields=('conversation_id', 'request_id'))
     async def _owned_run(self, lease: Lease, conversation_id: str, user_message: str | None,
                          request_id: str | None, *, automatic: bool = False,
                          expected_run_id: str | None = None,
@@ -736,10 +816,11 @@ class AgentSDK:
                                                  request_id or str(uuid4()),
                                                  correlation_id=correlation_id)
             else:
-                conversation = await self.store.conversation(conversation_id)
+                conversation = await self._conversation(conversation_id)
                 if not conversation["active_run_id"]:
                     raise PendingRun("No unfinished run exists to resume")
                 run = await self.store.get_run(conversation["active_run_id"])
+            telemetry.annotate(run_id=run["id"], correlation_id=run.get("correlation_id"))
             if run["status"] in {"completed", "cancelled"}:
                 return await self._result(run)
             if run.get("cancel_requested_at") is not None:
@@ -775,7 +856,13 @@ class AgentSDK:
                                   {"steps_so_far": run["steps"], "from_state": run["status"],
                                    "automatic": automatic})])
             await self.events_bus.publish(events)
+            if self.router is not None:
+                return await self._drive_with_endpoints(lease, conversation_id, run, automatic=automatic)
             return await self._drive(lease, conversation_id, run, automatic=automatic)
+        except (GenerationDeferred, GenerationHookError) as exc:
+            if run is None:
+                raise
+            return await self._defer_generation(lease, conversation_id, run["id"], exc)
         except asyncio.CancelledError:
             if run:
                 # Local cancellation of the run is not confirmation that external work
@@ -794,6 +881,63 @@ class AgentSDK:
                                              type(exc).__name__,
                                              execution_key=getattr(exc, "execution_key", None))
             raise
+
+    async def _drive_with_endpoints(self, lease: Lease, conversation_id: str, run: JSON,
+                                    *, automatic: bool) -> RunResult:
+        router = self.router
+        assert router is not None
+        attempted: set[int] = set()
+        previous: int | None = None
+        cause = "circuit_open"
+        generation_id: str | None = None
+        while True:
+            selected = router.choose(attempted)
+            if selected is None:
+                deferred = GenerationDeferred("no_endpoint_available")
+                deferred.generation_id = generation_id or str(uuid4())
+                raise deferred
+            with router.bind(selected):
+                try:
+                    if previous is not None or selected != 0:
+                        await self.events_bus.emit(conversation_id, "model.endpoint.failover", {
+                            "from": normalized_endpoint(router.endpoints[previous or 0].base_url),
+                            "to": normalized_endpoint(router.endpoints[selected].base_url),
+                            "cause": cause}, run["id"], lease=lease)
+                    return await self._drive(lease, conversation_id, run, automatic=automatic)
+                except Exception as exc:
+                    if not endpoint_unavailable(exc):
+                        router.probing[selected] = False
+                        raise
+                    router.failed(selected)
+                    generation_id = getattr(exc, "generation_id", None)
+                    if generation_id:
+                        await self.store.discard_model_request(generation_id)
+                    attempted.add(selected)
+                    previous, cause = selected, (exc.reason if isinstance(exc, GenerationDeferred)
+                                                  else type(exc).__name__)
+                    run = await self.store.get_run(run["id"])
+                    automatic = True
+                finally:
+                    router.probing[selected] = False
+
+    async def _defer_generation(self, lease: Lease, conversation_id: str, run_id: str,
+                                error: GenerationDeferred | GenerationHookError) -> RunResult:
+        state = await self.store.run_async_state(run_id)
+        attempt = int((state or {}).get("gate_attempts", 0)) + 1
+        supplied = error.retry_after_seconds if isinstance(error, GenerationDeferred) else None
+        maximum = self.config.agent.gate_retry_max_seconds
+        retry_in = supplied if supplied is not None else min(maximum,
+            min(maximum, self.config.agent.gate_retry_base_seconds * 2 ** min(attempt - 1, 60))
+            * random.uniform(0.9, 1.1))
+        events = await self.store.defer_generation(lease, conversation_id, run_id,
+            attempt=attempt, retry_in=retry_in, event_data={
+                "generation_id": error.generation_id,
+                "cause": "deferred" if isinstance(error, GenerationDeferred) else "hook_error",
+                "reason": error.reason if isinstance(error, GenerationDeferred)
+                          else type(error.__cause__ or error).__name__,
+                "attempt": attempt, "retry_in_seconds": retry_in})
+        await self.events_bus.publish(events)
+        return await self._result(await self.store.get_run(run_id))
 
     async def _mark_interrupted(self, lease: Lease, conversation_id: str, run_id: str,
                                 status: str, error_type: str, *,
@@ -849,7 +993,8 @@ class AgentSDK:
                                  result: RunResult | None = None,
                                  error_type: str | None = None, reason: str | None = None,
                                  signal: JSON | None = None,
-                                 identity: ExecutionIdentity | None = None) -> LifecycleContext:
+                                 identity: ExecutionIdentity | None = None,
+                                 owner_id: str | None = None) -> LifecycleContext:
         """Typed context for a lifecycle hook (cheap no-op shape when none is configured)."""
         if self.hooks.lifecycle is None:
             return LifecycleContext(hook, conversation_id)
@@ -857,6 +1002,7 @@ class AgentSDK:
         state = result.status if result is not None else None
         try:
             conversation = await self.store.conversation(conversation_id)
+            owner_id = conversation["owner_id"]
             identity = identity or self._identity_of(conversation)
             run_id = run_id or conversation.get("active_run_id")
             if run_id:
@@ -866,7 +1012,7 @@ class AgentSDK:
         except KeyError:
             pass  # a hook before the conversation exists simply sees no run
         return LifecycleContext(hook, conversation_id, run_id, correlation_id, identity, state,
-                                reason, result, error_type, signal)
+                                reason, result, error_type, signal, owner_id=owner_id)
 
     async def _observe_lifecycle(self, hook: str, conversation_id: str, *,
                                  correlation_id: str | None = None,
@@ -885,6 +1031,10 @@ class AgentSDK:
 
     async def _record_usage(self, usage: UsageRecord) -> None:
         """Durable usage record for one physical model attempt (``model.usage.recorded``)."""
+        if self.router is not None and usage.status == "success" and usage.model_invoked:
+            self.router.succeeded(self.router.index)
+        if usage.model_invoked:
+            await self.store.reset_gate_attempts(usage.run_id)
         await self.events_bus.emit(usage.conversation_id, "model.usage.recorded",
                                    usage.to_json(), usage.run_id)
 
@@ -1206,7 +1356,7 @@ class AgentSDK:
                 try:
                     completion = await self.generation.complete(
                         prompt, tools=schemas, max_output_tokens=projection.max_output_tokens,
-                        conversation_id=conversation_id, run_id=run["id"],
+                        conversation_id=conversation_id, owner_id=conversation["owner_id"], run_id=run["id"],
                         request_id=run.get("request_id"), generation_id=model_request_id,
                         kind="agent", step=base_steps + generated + 1,
                         attempt=projection.attempt + 1,
@@ -1277,6 +1427,8 @@ class AgentSDK:
             generated += 1
 
             await self.events_bus.emit(conversation_id, "model.generation.completed", {
+                "endpoint": normalized_endpoint((self.router.endpoints[self.router.index]
+                    if self.router else self.config.model).base_url),
                 "generation_id": model_request_id,
                 "message_id": message.id, "finish_reason": shown_finish,
                 "tool_calls": len(completion.tool_calls), "usage": {
@@ -1544,9 +1696,9 @@ class AgentSDK:
         return message
 
     def _tool_request(self, tool: JSON, arguments: JSON, mode: str, identity: ExecutionIdentity | None,
-                      correlation_id: str | None) -> ToolRequest:
+                      correlation_id: str | None, owner_id: str) -> ToolRequest:
         return ToolRequest(
-            conversation_id=tool["conversation_id"], run_id=tool["run_id"],
+            owner_id=owner_id, conversation_id=tool["conversation_id"], run_id=tool["run_id"],
             tool_call_id=tool["call_id"], tool_name=tool["name"],
             arguments=copy.deepcopy(arguments), execution_key=tool["key"],
             execution_mode=mode, message_id=tool["assistant_message_id"],
@@ -1565,7 +1717,7 @@ class AgentSDK:
         except (ValueError, TypeError, KeyError):
             return None
         return self._tool_request(tool, arguments, mode, self._identity_of(conversation),
-                                  run.get("correlation_id"))
+                                  run.get("correlation_id"), conversation["owner_id"])
 
     @staticmethod
     def _category_for_job(job: JSON) -> str | None:
@@ -1788,12 +1940,12 @@ class AgentSDK:
                 await self._finish(lease, tool, ToolResult(str(exc), True), name)
                 continue
             context = ToolContext(conversation_id, run_id, tool["assistant_message_id"],
-                                  tool["call_id"], tool["key"], identity=identity,
+                                  tool["call_id"], tool["key"], identity=identity, owner_id=conversation["owner_id"],
                                   correlation_id=correlation_id)
             external = not internal and not job_tool
             request: ToolRequest | None = None
             if external:
-                request = self._tool_request(tool, arguments, mode, identity, correlation_id)
+                request = self._tool_request(tool, arguments, mode, identity, correlation_id, conversation["owner_id"])
                 gate = await self._authorize(lease, conversation_id, run, tool, request)
                 if isinstance(gate, RunResult):
                     return gate
@@ -1868,6 +2020,7 @@ class AgentSDK:
         business, mode = extract_execution_mode(name, decoded)
         return validate_arguments(name, business, extra_models=self._extra_models()), mode
 
+    @telemetry.traced('agent.tool.dispatch', fields=('conversation_id', 'run_id'))
     async def _dispatch_external(self, lease: Lease, conversation_id: str, run_id: str,
                                  name: str, arguments: JSON, mode: str, tool: JSON,
                                  context: ToolContext) -> ToolResult | PendingToolRecord:
@@ -2057,6 +2210,7 @@ class AgentSDK:
                 draft_message_id=(state or {}).get("draft_message_id"),
             )
 
+    @telemetry.traced("agent.tool.execute", fields=("conversation_id",))
     async def _history_result(self, conversation_id: str, name: str, arguments: JSON) -> JSON:
         # Preserve valid JSON and read pagination when a caller requests a page larger
         # than the model-facing preview. Original messages are never shortened.
@@ -2081,6 +2235,7 @@ class AgentSDK:
         return value
 
     # ---- job tools, delivery and automatic continuation -------------------
+    @telemetry.traced("agent.tool.execute", fields=("conversation_id", "run_id"))
     async def _job_tool(self, lease: Lease, conversation_id: str, run_id: str, name: str,
                         arguments: JSON, tool: JSON) -> ToolResult:
         config = self.config.async_tools
@@ -2401,29 +2556,35 @@ class AgentSDK:
         background = self.config.async_tools.enabled
         next_sweep = 0.0
         next_publish = 0.0
+        next_archive = 0.0
         while not self._closed:
             try:
-                if background:
-                    rows = await self.store.pending_work_conversations()
-                    for row in rows:
-                        conversation_id = row["conversation_id"]
-                        if conversation_id in self._resume_tasks:
-                            continue
-                        if len(self._resume_tasks) >= self.config.async_tools.max_concurrent_resumes:
-                            break
-                        task = asyncio.create_task(
-                            self._guarded_work(row), name=f"wakeup-{conversation_id[:12]}")
-                        self._resume_tasks[conversation_id] = task
+                rows = await self.store.pending_work_conversations(gate_only=not background)
+                for row in rows:
+                    conversation_id = row["conversation_id"]
+                    if conversation_id in self._resume_tasks:
+                        continue
+                    if len(self._resume_tasks) >= self.config.async_tools.max_concurrent_resumes:
+                        break
+                    task = asyncio.create_task(
+                        self._guarded_work(row), name=f"wakeup-{conversation_id[:12]}")
+                    self._resume_tasks[conversation_id] = task
                 now = asyncio.get_running_loop().time()
                 # At most one maintenance cycle per tick. A full sweep already publishes
                 # before it archives/purges (purge refuses a job whose completion event
                 # is still owed), so running a separate publish-only cycle first would
                 # duplicate the work and halve the useful tick rate.
+                if self.config.archive.enabled and now >= next_archive:
+                    next_archive = now + self.config.archive.sweep_interval_seconds
+                    await self.archive.sweep()
                 if now >= next_sweep:
                     next_sweep = now + interval
                     next_publish = now + self.config.async_tools.outbox_publish_seconds
                     # Waits whose deadline passed become uncertain; nothing is redispatched.
-                    await self.reconcile_pending_tools()
+                    if self.admission_gate is not None and telemetry.enabled():
+                        await self.queue_stats()
+                    await self.conversations.retry_deletions()
+                    await self._reconcile_pending_tools()
                     if background:
                         await self.supervisor.reconcile_expired()
                     # Storage hygiene applies to foreground-only deployments too.
@@ -2563,13 +2724,13 @@ class AgentSDK:
         await self.store.rearm_work(conversation_id)
         return await self._result(await self.store.get_run(run_id), reason=reason)
 
-    async def resolve_tool(self, conversation_id: str, execution_key: str, result: ToolResult | str | JSON) -> int:
+    async def _resolve_tool(self, conversation_id: str, execution_key: str, result: ToolResult | str | JSON) -> int:
         """Supply the known outcome of an uncertain action; never silently retries it."""
         self._require_started()
         async def operation(lease: Lease) -> int:
-            tool = await self.store.tool_execution(execution_key)
-            if tool["conversation_id"] != conversation_id:
-                raise ProtocolError("Tool execution belongs to another conversation")
+            tool = await self.store.find_execution(conversation_id, execution_key)
+            if tool is None:
+                raise UnknownExecution("No tool execution matches this conversation and key")
             # The job and the tool journal describe one execution, so they are resolved
             # in the same transaction. Finishing only the journal left a completed run
             # beside a job that still claimed `uncertain` with the old failure payload.
@@ -2586,11 +2747,14 @@ class AgentSDK:
     # ---- orchestration API: control, completion, authorization, signals ----
     async def _conversation(self, conversation_id: str) -> JSON:
         try:
-            return await self.store.conversation(conversation_id)
+            row = await self.store.conversation(conversation_id)
+            if row["status"] == "deleting":
+                raise PendingRun("Conversation deletion is in progress")
+            return row
         except KeyError:
             raise UnknownConversation(conversation_id) from None
 
-    async def suspend(self, conversation_id: str, *, reason: str | None = None) -> SuspendReceipt:
+    async def _suspend(self, conversation_id: str, *, reason: str | None = None) -> SuspendReceipt:
         """Ask the active run to pause at its next safe boundary, durably.
 
         The request is persisted first. A run that is not executing (queued, waiting,
@@ -2636,7 +2800,7 @@ class AgentSDK:
             return SuspendReceipt(conversation_id, run_id, "suspended")
         return SuspendReceipt(conversation_id, run_id, cast(Any, final["status"]))
 
-    async def cancel(self, conversation_id: str, *, reason: str | None = None) -> CancelReceipt:
+    async def _cancel(self, conversation_id: str, *, reason: str | None = None) -> CancelReceipt:
         """Cooperatively cancel the active run.
 
         Cancellation has three durable stages: *requested* (recorded), *acknowledged* (a
@@ -2675,7 +2839,7 @@ class AgentSDK:
             return CancelReceipt(conversation_id, run_id, cast(Any, state))
         return CancelReceipt(conversation_id, run_id, cast(Any, final["status"]))
 
-    async def submit_tool_result(self, conversation_id: str, *, execution_key: str,
+    async def _submit_tool_result(self, conversation_id: str, *, execution_key: str,
                                  result: ToolResult | str | JSON,
                                  executor_ref: str | None = None,
                                  external_job_id: str | None = None,
@@ -2699,12 +2863,13 @@ class AgentSDK:
         value = ToolResult.from_value(result)
         if len(value.content.encode("utf-8")) > self.config.async_tools.max_result_bytes:
             raise ValueError("ResultTooLarge: submit a bounded result or an artifact manifest")
-        cont = await self.store.control.get_continuation(execution_key)
+        cont = await self.store.control.get_continuation(execution_key, conversation_id=conversation_id)
         if cont is None or cont["conversation_id"] != conversation_id:
             raise UnknownExecution("No pending tool execution matches this conversation and key")
         permitted = await self.hooks.authorize_completion(CompletionRequest(
             conversation_id, cont["run_id"], execution_key, cont["external_job_id"],
-            executor_ref, completed_by, value.is_error))
+            executor_ref, completed_by, value.is_error,
+            owner_id=(await self.store.conversation(conversation_id))["owner_id"]))
         if not permitted:
             await self.events_bus.publish([await self.store.control.audit_rejection(
                 conversation_id, execution_key, "completion_not_authorized", completed_by)])
@@ -2734,7 +2899,7 @@ class AgentSDK:
         return ToolResultReceipt(conversation_id, execution_key, cont["run_id"],
                                  cast(Any, status), outcome.get("run_state"), detail)
 
-    async def resolve_authorization(self, conversation_id: str, authorization_request_id: str,
+    async def _resolve_authorization(self, conversation_id: str, authorization_request_id: str,
                                     decision: Literal["allow", "deny"], *,
                                     decided_by: str | None = None,
                                     reason: str | None = None) -> AuthorizationReceipt:
@@ -2761,7 +2926,7 @@ class AgentSDK:
         return AuthorizationReceipt(conversation_id, authorization_request_id, cast(Any, status),
                                     outcome.get("state"), outcome.get("run_state"))
 
-    async def submit_signal(self, conversation_id: str, signal: ExternalSignal) -> SignalReceipt:
+    async def _submit_signal(self, conversation_id: str, signal: ExternalSignal) -> SignalReceipt:
         """Persist an external event for the conversation. Never starts or interrupts a run.
 
         Duplicates (same ``event_id`` and content) are recognised; a reused ``event_id``
@@ -2784,14 +2949,14 @@ class AgentSDK:
                 "seq": receipt.seq, "disposition": receipt.disposition})
         return receipt
 
-    async def pending_signals(self, conversation_id: str, *, limit: int = 100) -> list[JSON]:
+    async def _pending_signals(self, conversation_id: str, *, limit: int = 100) -> list[JSON]:
         """Signals persisted for this conversation that the agent has not seen yet."""
         self._require_started()
         await self._conversation(conversation_id)
         return [signal_view(row) for row in await self.store.signals.list(
             conversation_id, status="pending", limit=max(1, min(int(limit), 500)))]
 
-    async def pending_work(self, conversation_id: str) -> PendingWork:
+    async def _pending_work(self, conversation_id: str) -> PendingWork:
         """What an external scheduler needs to know: runnable? waiting on what? signals?"""
         self._require_started()
         try:
@@ -2829,7 +2994,7 @@ class AgentSDK:
             suspend_requested=bool(run and run["suspend_requested_at"] is not None),
             cancel_requested=bool(run and run["cancel_requested_at"] is not None))
 
-    async def list_runnable(self, limit: int = 50) -> list[RunnableConversation]:
+    async def _list_runnable(self, limit: int = 50) -> list[RunnableConversation]:
         """Conversations a worker can pick up right now, oldest first.
 
         Includes queued runs, runs whose worker died, and idle conversations holding
@@ -2840,15 +3005,17 @@ class AgentSDK:
         return [RunnableConversation(row["conversation_id"], row["run_id"], row["reason"])
                 for row in await self.store.control.list_runnable(max(1, min(int(limit), 500)))]
 
-    async def list_pending_tools(self, conversation_id: str | None = None, *,
+    async def _list_pending_tools(self, conversation_id: str | None = None, *,
+                                 owner_id: str | None = None,
                                  limit: int = 100) -> list[PendingToolRecord]:
         """Executions an external executor accepted and has not completed."""
         self._require_started()
         return await self.store.control.list_continuations(
-            conversation_id=conversation_id, states=("waiting",),
+            conversation_id=conversation_id, owner_id=owner_id, states=("waiting",),
             limit=max(1, min(int(limit), 500)))
 
-    async def list_pending_authorizations(self, conversation_id: str | None = None, *,
+    async def _list_pending_authorizations(self, conversation_id: str | None = None, *,
+                                 owner_id: str | None = None,
                                           limit: int = 100) -> list[PendingAuthorization]:
         """Tool calls deliberately blocked until a decision is supplied."""
         self._require_started()
@@ -2857,10 +3024,10 @@ class AgentSDK:
             row["tool_name"], row["reason"], dict(row["metadata"] or {}),
             float(row["requested_at"]))
             for row in await self.store.control.list_authorizations(
-                conversation_id=conversation_id, states=("deferred",),
+                conversation_id=conversation_id, owner_id=owner_id, states=("deferred",),
                 limit=max(1, min(int(limit), 500)))]
 
-    async def reconcile_pending_tools(self) -> int:
+    async def _reconcile_pending_tools(self) -> int:
         """Mark waits whose deadline passed as uncertain (never as failed or retried).
 
         Runs automatically with the SDK's maintenance cycle; call it directly from a
@@ -2871,22 +3038,22 @@ class AgentSDK:
         await self.events_bus.publish(events)
         return len([e for e in events if e.kind == "tool.requires_recovery"])
 
-    async def get_run_result(self, conversation_id: str, run_id: str) -> RunResult:
+    async def _get_run_result(self, conversation_id: str, run_id: str) -> RunResult:
         """The stored result of any run of this conversation (completed answer included)."""
         self._require_started()
-        run = await self.store.get_run(run_id) if run_id else None
+        run = await self.store.find_run(conversation_id, run_id) if run_id else None
         if run is None or run["conversation_id"] != conversation_id:
             raise UnknownConversation(conversation_id)
         return await self._result(run)
 
-    async def prune_orchestration_records(self, *, older_than_seconds: float,
+    async def _prune_orchestration_records(self, *, older_than_seconds: float,
                                           dry_run: bool = False) -> JSON:
         """Remove closed bookkeeping older than the cutoff (see ``ControlRepository.prune``)."""
         self._require_started()
         return await self.store.control.prune(older_than_seconds=older_than_seconds,
                                               dry_run=dry_run)
 
-    async def read_events(self, conversation_id: str, after: int = 0, *,
+    async def _read_events(self, conversation_id: str, after: int = 0, *,
                           limit: int = 200) -> EventPage:
         """One page of the durable event log; resume from ``next_cursor`` after a restart.
 
@@ -2899,7 +3066,7 @@ class AgentSDK:
         events = await self.store.list_events(conversation_id, after, max(1, min(int(limit), 1000)))
         return EventPage(conversation_id, events, events[-1].id if events else after)
 
-    async def status(self, conversation_id: str) -> JSON:
+    async def _status(self, conversation_id: str) -> JSON:
         self._require_started()
         conversation = await self._conversation(conversation_id)
         runner = await self.store.lease_status("run:" + conversation_id)
@@ -2917,6 +3084,13 @@ class AgentSDK:
                         "pending_signals": await self.store.signals.count_pending(conversation_id),
                         "identity": identity.to_json() if identity else None,
                         "memory": await self.store.memory_stats(conversation_id)}
+        if self.config.archive.enabled or conversation["archived_until"] or conversation["events_archived_until"]:
+            result["archive"] = {**await self.archive.stats(conversation_id),
+                "archived_until": conversation["archived_until"],
+                "events_archived_until": conversation["events_archived_until"]}
+        if self.queue_coordinator is not None:
+            queue = self.queue_coordinator.waiters.get(conversation_id)
+            result["queue"] = copy.deepcopy(queue) if queue else None
         if self.config.async_tools.enabled:
             result["jobs"] = await self.store.job_stats(conversation_id)
             run_id = conversation.get("active_run_id")
@@ -2928,7 +3102,7 @@ class AgentSDK:
         return result
 
     # ---- scoped host APIs ------------------------------------------------
-    async def jobs(self, conversation_id: str, *, view: str = "active",
+    async def _jobs(self, conversation_id: str, *, view: str = "active",
                    cursor: str | None = None, limit: int = 50) -> JSON:
         """Operational job list. A job ID alone is never an access capability."""
         self._require_started()
@@ -2940,7 +3114,7 @@ class AgentSDK:
                 "next_cursor": encode_cursor({"created_at": next_cursor[0], "id": next_cursor[1]})
                 if next_cursor else None}
 
-    async def get_job(self, conversation_id: str, job_id: str, *,
+    async def _get_job(self, conversation_id: str, job_id: str, *,
                       preview_chars: int | None = None,
                       cursor: str | None = None,
                       max_chars: int | None = None) -> JSON | None:
@@ -2970,7 +3144,7 @@ class AgentSDK:
                                       if next_offset is not None else None)
         return summary
 
-    async def wait_for_job(self, conversation_id: str, job_id: str,
+    async def _wait_for_job(self, conversation_id: str, job_id: str,
                            timeout_seconds: float | None = None) -> JSON | None:
         self._require_started()
         timeout = min(float(timeout_seconds or self.config.async_tools.wait_default_seconds),
@@ -2978,7 +3152,7 @@ class AgentSDK:
         job = await self.supervisor.wait_for_job(conversation_id, job_id, timeout)
         return job_summary(job) if job else None
 
-    async def cancel_job(self, conversation_id: str, job_id: str,
+    async def _cancel_job(self, conversation_id: str, job_id: str,
                          reason: str | None = None) -> JSON | None:
         self._require_started()
         job = await self.supervisor.cancel_job(conversation_id, job_id, reason)
@@ -2991,7 +3165,7 @@ class AgentSDK:
         )
         return summary
 
-    async def cleanup_jobs(self, conversation_id: str, job_ids: list[str] | None = None, *,
+    async def _cleanup_jobs(self, conversation_id: str, job_ids: list[str] | None = None, *,
                            older_than_seconds: float | None = None) -> JSON:
         self._require_started()
         config = self.config.async_tools
@@ -3007,7 +3181,7 @@ class AgentSDK:
             batch_size=config.cleanup_batch_size,
         )
 
-    async def acknowledge_job_result(self, conversation_id: str, job_id: str) -> JSON | None:
+    async def _acknowledge_job_result(self, conversation_id: str, job_id: str) -> JSON | None:
         """Explicit host-consumer acknowledgement; preserve permanent history first."""
         self._require_started()
         async def operation(lease: Lease) -> JSON | None:
@@ -3024,7 +3198,7 @@ class AgentSDK:
                                 wait_seconds=min(self.config.async_tools.wait_max_seconds,
                                                  self.config.agent.lease_ttl))
 
-    async def resolve_async_job(self, conversation_id: str, job_id: str,
+    async def _resolve_async_job(self, conversation_id: str, job_id: str,
                                 result: ToolResult | str | JSON) -> JSON | None:
         """Resolve an uncertain outcome from authoritative backend knowledge."""
         self._require_started()
@@ -3048,7 +3222,7 @@ class AgentSDK:
                                        {"job_id": job_id, "state": resolved["state"]}, job["run_id"])
         return job_summary(resolved) if resolved else None
 
-    def events(self, conversation_id: str, after: int = 0, *, follow: bool = True) -> AsyncIterator[Event]:
+    def _events(self, conversation_id: str, after: int = 0, *, follow: bool = True) -> AsyncIterator[Event]:
         self._require_started()
         return self.events_bus.watch(conversation_id, after, follow=follow)
 
@@ -3069,7 +3243,7 @@ class AgentSDK:
         run = await self.store.get_run(job["run_id"])
         context = ToolContext(job["conversation_id"], job["run_id"],
             tool["assistant_message_id"], tool["call_id"], job["execution_key"],
-            identity=self._identity_of(conversation),
+            identity=self._identity_of(conversation), owner_id=conversation["owner_id"],
             correlation_id=run.get("correlation_id"))
         target = self._execution_target(job["tool_name"], job["arguments"],
                                          job["requested_mode"], context)

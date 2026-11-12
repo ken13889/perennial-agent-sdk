@@ -1,5 +1,11 @@
 # Distributed orchestration
 
+Conversation operations live on `sdk.as_owner(owner_id)`. The host obtains the owner
+from its authenticated session; ownership is immutable and checked on every call.
+`SystemScope` is for trusted schedulers and operators and bypasses owner checks.
+System creation requires `owner_id=`. Host callbacks receive the stored `owner_id`.
+
+
 How an external scheduler uses Continuum without Continuum knowing anything about the
 scheduler. The SDK stays an importable library; nothing here adds a server, a broker, a
 scheduler or a dependency on Docker, Kubernetes, Forgejo, OpenSandbox or any MCP stack.
@@ -44,12 +50,12 @@ A minimal worker loop (the policy is yours):
 
 ```python
 async def tick(agent):
-    for item in await agent.list_runnable(limit=20):
+    for item in await agent.as_system().list_runnable(limit=20):
         try:
             if item.reason == "signals_pending":
-                result = await agent.run(item.conversation_id, "Handle the new events.")
+                result = await agent.as_owner(owner_id).run(item.conversation_id, "Handle the new events.")
             else:                                   # queued / runner_lost / interrupted / cancel_pending
-                result = await agent.resume(item.conversation_id)
+                result = await agent.as_system().resume(item.conversation_id)
         except ConversationBusy:
             continue                                # another worker has it
         publish_status(item.conversation_id, result.status, result.waiting_on)
@@ -167,9 +173,9 @@ correlation ID), `status()`, the manage CLI.
 hooks, the signal inbox (`signals`), the Responses adapter (`responses`), the
 `list_runnable` / `pending_work` discovery API.
 
-*Public APIs preserved:* `AgentSDK.run/resume/status/events/resolve_tool` and the job APIs keep
-their signatures and meaning. `run_command` / `execute_skill` callbacks are unchanged; returning a
-plain result is still all that is required. `GenerationHooks` is unchanged.
+*Owner scopes:* Conversation operations use `sdk.as_owner(owner_id)`. Infrastructure
+uses `sdk.as_system()`. `AgentSDK` owns lifecycle and process configuration; no unscoped
+conversation methods remain. Tool and generation callbacks receive the stored owner.
 
 ### Decisions and deviations
 
@@ -188,7 +194,7 @@ plain result is still all that is required. `GenerationHooks` is unchanged.
 * **A waiting call holds back later calls of its round** (replies are appended in order).
 * **Signals are delivered at the next model request**, not mid-round, and a final answer is not
   extended by a late signal.
-* **No schema migration:** the schema is version 10 and an older database is rejected with a reset
+* **No schema migration:** the current development schema is required and an older database is rejected with a reset
   instruction, as `AGENTS.md` prescribes for this development build.
 * **Streaming for the Responses adapter is deferred** (`docs/responses-api.md`).
 

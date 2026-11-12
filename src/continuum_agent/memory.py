@@ -8,9 +8,10 @@ from collections import OrderedDict, defaultdict, deque
 from collections.abc import Iterator
 from uuid import NAMESPACE_URL, uuid5
 
+from .admission import AdmissionGate, AdmissionOutcome, AdmissionRequest, queue_key_for
 from .async_utils import WaitBudgetExceeded, bounded
 from .config import EmbeddingConfig, MemoryConfig
-from .errors import ProtocolError
+from .errors import ProtocolError, ProviderRateLimited
 from .events import EventBus
 from .leases import run_leased
 from .qdrant import HistoryIndex
@@ -60,7 +61,8 @@ def transcript_text(messages: list[Message], include_reasoning: bool) -> str:
 
 class Memory:
     def __init__(self, store: Store, index: HistoryIndex, embedder: Embedder, config: MemoryConfig,
-                 embedding: EmbeddingConfig, events: EventBus, lease_ttl: float = 90) -> None:
+                 embedding: EmbeddingConfig, events: EventBus, lease_ttl: float = 90, *,
+                 admission_gate: AdmissionGate | None = None) -> None:
         self.store = store
         self.index = index
         self.embedder = embedder
@@ -68,10 +70,32 @@ class Memory:
         self.embedding = embedding
         self.events = events
         self.lease_ttl = lease_ttl
+        self.admission_gate = admission_gate
         self._workers: list[asyncio.Task[None]] = []
         self._stop = asyncio.Event()
         self._wake = asyncio.Event()
         self._query_cache: OrderedDict[str, list[float]] = OrderedDict()
+
+    async def _embed(self, texts: list[str]) -> list[list[float]]:
+        if self.admission_gate is None:
+            return await self.embedder.embed(texts)
+        from uuid import uuid4
+        lease = await self.admission_gate.acquire(AdmissionRequest(queue_key_for(self.embedding),
+            max(1, sum(len(text.encode()) for text in texts)), False, str(uuid4())), lambda estimate: None)
+        try:
+            vectors = await self.embedder.embed(texts)
+        except ProviderRateLimited as exc:
+            await lease.complete(AdmissionOutcome("rate_limited", retry_after_seconds=exc.retry_after_seconds))
+            raise
+        except asyncio.CancelledError:
+            await lease.complete(AdmissionOutcome("released"))
+            raise
+        except BaseException:
+            await lease.complete(AdmissionOutcome("error"))
+            raise
+        else:
+            await lease.complete(AdmissionOutcome("success"))
+            return vectors
 
     async def initialize(self) -> None:
         profile = json_text({
@@ -189,7 +213,7 @@ class Memory:
             # cancellation delivered at the timeout: the slow task is cancelled and
             # retained, and its late result is never applied to a claim we no longer own.
             vectors = await bounded(
-                self.embedder.embed([job["text"] for job in jobs]),
+                self._embed([job["text"] for job in jobs]),
                 self.config.embedding_job_ttl * 0.8,
             )
             self._validate_vectors(vectors, len(jobs), self.embedding.dimensions)
@@ -224,7 +248,7 @@ class Memory:
         if query in self._query_cache:
             self._query_cache.move_to_end(query)
             return self._query_cache[query]
-        vectors = await bounded(self.embedder.embed([query]),
+        vectors = await bounded(self._embed([query]),
                                 self.config.query_embedding_timeout)
         self._validate_vectors(vectors, 1, self.embedding.dimensions)
         vector = vectors[0]

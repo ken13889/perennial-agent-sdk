@@ -16,7 +16,7 @@ from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, t
 
 
 async def test_event_observer_failure_does_not_break_persistence(store, caplog):
-    await store.create_conversation("c", "system")
+    await store.create_conversation("c", "system", owner_id="test-owner")
     async def broken(event):
         raise RuntimeError("observer-only failure")
     bus=EventBus(store, broken)
@@ -27,7 +27,7 @@ async def test_event_observer_failure_does_not_break_persistence(store, caplog):
 
 
 async def test_event_observer_timeout(store):
-    await store.create_conversation("c", "system")
+    await store.create_conversation("c", "system", owner_id="test-owner")
     async def blocked(event):
         await asyncio.Event().wait()
     bus=EventBus(store, blocked, callback_timeout=0.01)
@@ -36,7 +36,7 @@ async def test_event_observer_timeout(store):
 
 
 async def test_event_watch_cursor_and_follow(store):
-    await store.create_conversation("c", "system")
+    await store.create_conversation("c", "system", owner_id="test-owner")
     bus=EventBus(store)
     for n in range(3):
         await bus.emit("c","progress",{"n":n})
@@ -107,7 +107,7 @@ async def test_lease_contention_wait_and_cancellation(store):
 
 async def test_wrong_conversation_lease_cannot_mutate_run_or_tool(store):
     for name in ("a","b"):
-        await store.create_conversation(name,"system")
+        await store.create_conversation(name,"system", owner_id="test-owner")
     a=await store.acquire("run:a",30)
     b=await store.acquire("run:b",30)
     with pytest.raises(LeaseLost):
@@ -174,10 +174,10 @@ async def test_invalid_model_finish_reason_and_usage_not_logged(config):
     # A `tool_calls` finish with no calls is an empty response, not a failed run.
     model=ScriptedModel([Completion("text",finish_reason="tool_calls"),Completion("recovered")])
     async with AgentSDK(config,model=model,embedder=FakeEmbedder(),index=FakeIndex(),token_counter=TestCounter()) as sdk:
-        assert (await sdk.run("bad","request")).status=="completed"
+        assert (await sdk.as_owner("test-owner").run("bad","request")).status=="completed"
     model=ScriptedModel([Completion("ok",usage={"total_tokens":10,"private":"NEVER LOG ME"})])
     async with AgentSDK(config,model=model,embedder=FakeEmbedder(),index=FakeIndex(),token_counter=TestCounter()) as sdk:
-        await sdk.run("good","request")
+        await sdk.as_owner("test-owner").run("good","request")
         events=await sdk.store.list_events("good")
         event=next(e for e in events if e.kind=="model.generation.completed")
         assert event.data["usage"]=={"total_tokens":10}

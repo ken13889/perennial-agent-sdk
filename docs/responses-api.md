@@ -1,5 +1,11 @@
 # OpenAI-compatible Responses endpoint
 
+Conversation operations live on `sdk.as_owner(owner_id)`. The host obtains the owner
+from its authenticated session; ownership is immutable and checked on every call.
+`SystemScope` is for trusted schedulers and operators and bypasses owner checks.
+System creation requires `owner_id=`. Host callbacks receive the stored `owner_id`.
+
+
 An **optional inbound adapter** around Continuum: `continuum_agent.responses`. It is a plain
 ASGI application — no new dependency, no bundled server — and importing `AgentSDK` never loads
 it. It does not replace the Chat Completions client the SDK uses to reach the model.
@@ -128,3 +134,10 @@ semantics in the transcript, and SSE framing; background + polling is the suppor
   the principal); the same key with a different body is 409 `idempotency_key_reused`. Without a key a
   retry is a new request, as with OpenAI.
 * Put TLS and rate limiting in front (reverse proxy); neither is the adapter's job.
+
+
+Generation gates pause runs with `awaiting_generation_gate`. The pause and retry
+wakeup commit atomically, including for summary requests and foreground-only
+configurations. No model invocation or step is charged to a refusing hook. Manual
+`scope.resume(conversation_id)` retries immediately. The Responses adapter keeps the
+response non-terminal and exposes `incomplete_details.reason` while the gate is closed.

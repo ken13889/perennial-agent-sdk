@@ -217,20 +217,25 @@ class ControlRepository:
             return {"job": parked, "record": continuation_record(row), "events": [event]}
         return await self.store.call(operation)
 
-    async def get_continuation(self, execution_key: str) -> JSON | None:
+    async def get_continuation(self, execution_key: str, *, conversation_id: str | None = None) -> JSON | None:
         def operation(conn: Connection) -> JSON | None:
             row = conn.execute(select(s.tool_continuations).where(
-                s.tool_continuations.c.execution_key == execution_key)).mappings().first()
+                s.tool_continuations.c.execution_key == execution_key,
+                *([s.tool_continuations.c.conversation_id == conversation_id]
+                  if conversation_id is not None else []))).mappings().first()
             return dict(row) if row else None
         return await self.store.call(operation, write=False)
 
-    async def list_continuations(self, *, conversation_id: str | None = None,
+    async def list_continuations(self, *, owner_id: str | None = None, conversation_id: str | None = None,
                                  run_id: str | None = None,
                                  states: tuple[str, ...] = ("waiting",),
                                  limit: int = 100) -> list[PendingToolRecord]:
         def operation(conn: Connection) -> list[PendingToolRecord]:
             query = select(s.tool_continuations).where(
                 s.tool_continuations.c.state.in_(states))
+            if owner_id is not None:
+                query = query.where(s.tool_continuations.c.conversation_id.in_(
+                    select(s.conversations.c.id).where(s.conversations.c.owner_id == owner_id)))
             if conversation_id:
                 query = query.where(s.tool_continuations.c.conversation_id == conversation_id)
             if run_id:
@@ -517,13 +522,16 @@ class ControlRepository:
             return dict(row) if row else None
         return await self.store.call(operation, write=False)
 
-    async def list_authorizations(self, *, conversation_id: str | None = None,
+    async def list_authorizations(self, *, owner_id: str | None = None, conversation_id: str | None = None,
                                   run_id: str | None = None,
                                   states: tuple[str, ...] = ("deferred",),
                                   limit: int = 100) -> list[JSON]:
         def operation(conn: Connection) -> list[JSON]:
             query = select(s.tool_authorizations).where(
                 s.tool_authorizations.c.state.in_(states))
+            if owner_id is not None:
+                query = query.where(s.tool_authorizations.c.conversation_id.in_(
+                    select(s.conversations.c.id).where(s.conversations.c.owner_id == owner_id)))
             if conversation_id:
                 query = query.where(s.tool_authorizations.c.conversation_id == conversation_id)
             if run_id:
@@ -748,6 +756,7 @@ class ControlRepository:
                 s.runs.c.cancel_requested_at,
             ).select_from(s.conversations.join(
                 s.runs, s.runs.c.id == s.conversations.c.active_run_id)).where(
+                s.conversations.c.status != "deleting",
                 or_(s.runs.c.status == "queued",
                     and_(s.runs.c.status.in_(["running", "interrupted"]), no_runner),
                     and_(s.runs.c.cancel_requested_at.is_not(None), no_runner)),
@@ -770,6 +779,7 @@ class ControlRepository:
                     s.signals.join(s.conversations,
                                    s.conversations.c.id == s.signals.c.conversation_id)).where(
                     s.signals.c.status == "pending",
+                    s.conversations.c.status != "deleting",
                     s.conversations.c.active_run_id.is_(None),
                 ).group_by(s.signals.c.conversation_id).order_by(
                     func.min(s.signals.c.received_at)).limit(room)).all()

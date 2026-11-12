@@ -66,7 +66,7 @@ async def register_job(store, *, backend: str = "tool", version: str = "1",
                        identity_hash: str | None = None, timeout: float = 5.0,  # noqa: ASYNC109 -- test fixture value, not a wait
                        limits=None, execution_key: str | None = None):
     """A queued job plus the journal entry that authorizes it."""
-    await store.create_conversation("c", "system")
+    await store.create_conversation("c", "system", owner_id="test-owner")
     lease = await store.acquire("run:c", 30)
     run = await store.start_run(lease, "c", "task", "req")
     await store.record_completion(lease, "c", run["id"], tool_completion("job", {}, "t"))
@@ -192,7 +192,7 @@ async def test_host_wall_clock_jump_does_not_extend_the_budget(config, monkeypat
             monotonic = staticmethod(real_time.monotonic)
             time = staticmethod(lambda: real_time.time() + 3600)
         monkeypatch.setattr("continuum_agent.execution.time", SkewedClock)
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         job = await until(_state_is(sdk, job_id, "uncertain"))
         assert job, "a host clock jump must not extend the execution budget"
@@ -205,7 +205,7 @@ async def required_jobs(sdk, run_id):
 
 def _state_is(sdk, job_id, expected):
     async def check():
-        job = await sdk.get_job("c", job_id)
+        job = await sdk.as_owner("test-owner").get_job("c", job_id)
         return job if job and job["state"] == expected else None
     return check
 
@@ -236,7 +236,7 @@ async def test_cancellation_resistant_handler_cannot_hold_the_job_running(config
     ])
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
         await stop_scheduler(sdk)
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         settled = await until(_state_is(sdk, job_id, "uncertain"), timeout=5)
         assert settled, "supervision must bound its own wait, not the handler's"
@@ -269,7 +269,7 @@ async def test_lease_loss_is_reported_even_if_work_resists_cancellation():
 
 
 async def test_observer_cannot_hold_a_committed_event_indefinitely(store):
-    await store.create_conversation("c", "system")
+    await store.create_conversation("c", "system", owner_id="test-owner")
 
     async def callback(event):
         try:
@@ -307,7 +307,7 @@ async def test_repeated_heartbeat_failure_stops_local_work(config):
             raise RuntimeError("synthetic heartbeat write failure")
 
         sdk.store.job_heartbeat = failing_heartbeat
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         assert await until(lambda: _true(handler.cancelled.is_set()), timeout=5), \
             "local work must observe revocation when renewal cannot be confirmed"
@@ -384,7 +384,7 @@ class LeakyError(Exception):
 
 
 async def test_exception_text_never_reaches_logs_or_events(store):
-    await store.create_conversation("c", "system")
+    await store.create_conversation("c", "system", owner_id="test-owner")
     bus = EventBus(store)
     supervisor = ExecutionSupervisor(store, bus, AsyncToolConfig(
         enabled=True, heartbeat_seconds=0.05, execution_timeout_seconds=5,

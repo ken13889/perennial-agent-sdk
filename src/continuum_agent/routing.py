@@ -1,0 +1,80 @@
+"""Per-process endpoint circuits with request-local endpoint selection."""
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+from .config import SDKConfig
+from .errors import GenerationDeferred, ProviderConnectionError, ProviderError
+from .providers import OpenAICompatible
+from .types import ChatModel
+
+TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
+
+
+def endpoint_unavailable(error: BaseException) -> bool:
+    return (isinstance(error, ProviderConnectionError)
+            or isinstance(error, ProviderError) and error.status_code in TRANSIENT_STATUSES
+            or isinstance(error, GenerationDeferred)
+            and error.reason in {"provider_busy", "provider_rate_limited"})
+
+
+class EndpointRouter:
+    """Only failures known not to generate may advance to another endpoint."""
+
+    def __init__(self, config: SDKConfig, primary: ChatModel, *, admission: bool) -> None:
+        self.endpoints = (config.model, *config.model_fallbacks)
+        self._clients = [OpenAICompatible(endpoint, defer_rate_limits=admission)
+                         for endpoint in config.model_fallbacks]
+        self.models: list[ChatModel] = [primary, *self._clients]
+        self.failures = [0] * len(self.endpoints)
+        self.open_until = [0.0] * len(self.endpoints)
+        self.probing = [False] * len(self.endpoints)
+        self._index: ContextVar[int] = ContextVar("continuum_endpoint", default=0)
+        self.trip = config.agent.failover_trip_failures
+        self.cooldown = config.agent.failover_cooldown_seconds
+
+    @staticmethod
+    def _now() -> float:
+        return time.monotonic()
+
+    @property
+    def index(self) -> int:
+        return self._index.get()
+
+    @contextmanager
+    def bind(self, index: int) -> Iterator[None]:
+        token = self._index.set(index)
+        try:
+            yield
+        finally:
+            self._index.reset(token)
+
+    def choose(self, attempted: set[int]) -> int | None:
+        now = self._now()
+        for index in range(len(self.endpoints)):
+            if index in attempted or self.probing[index] or self.open_until[index] > now:
+                continue
+            if self.open_until[index]:
+                self.probing[index] = True
+            return index
+        return None
+
+    def failed(self, index: int) -> None:
+        self.failures[index] += 1
+        self.probing[index] = False
+        if self.failures[index] >= self.trip:
+            self.open_until[index] = self._now() + self.cooldown
+
+    def succeeded(self, index: int) -> None:
+        self.failures[index], self.open_until[index], self.probing[index] = 0, 0.0, False
+
+    async def aclose(self) -> None:
+        results = await asyncio.gather(*(client.close() for client in self._clients),
+                                       return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result

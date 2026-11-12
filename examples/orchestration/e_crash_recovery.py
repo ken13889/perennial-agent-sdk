@@ -54,7 +54,7 @@ async def worker_process(directory: Path, scenario: str) -> None:
     model = ScriptedModel([tool_call("run_command", {"command": "deploy"})])
     sdk = make_worker(make_config(directory), model, run_command=run_command)
     await sdk.__aenter__()
-    result = await sdk.run(scenario, "Deploy it.", history_search=False)
+    result = await sdk.as_owner("example-user").run(scenario, "Deploy it.", history_search=False)
     print(f"[child] {scenario}: {result.status}", flush=True)
     os._exit(0 if result.status == "waiting_tool" else 1)  # simulate sudden death
 
@@ -92,10 +92,10 @@ async def main() -> dict:
     facts["exit_1"] = await spawn(directory, "crash-after-accept")
     async with make_worker(make_config(directory),
                            ScriptedModel([Completion("Deployed successfully.")])) as sdk:
-        pending = (await sdk.list_pending_tools("crash-after-accept"))[0]
-        await sdk.submit_tool_result("crash-after-accept", execution_key=pending.execution_key,
+        pending = (await sdk.as_owner("example-user").list_pending_tools("crash-after-accept"))[0]
+        await sdk.as_owner("example-user").submit_tool_result("crash-after-accept", execution_key=pending.execution_key,
                                      result="deployed v2", executor_ref="gateway")
-        result = await sdk.resume("crash-after-accept")
+        result = await sdk.as_owner("example-user").resume("crash-after-accept")
         facts["recovered_1"] = result.content
     print("scenario 1 ->", facts["recovered_1"])
 
@@ -105,13 +105,13 @@ async def main() -> dict:
     async with make_worker(make_config(directory), model) as sdk:
         await let_dead_leases_expire(sdk)
         try:
-            await sdk.resume("crash-in-flight")
+            await sdk.as_owner("example-user").resume("crash-in-flight")
         except RecoveryRequired as error:
             facts["refused_to_rerun"] = True
             # The application checks its own system of record and supplies the truth.
-            await sdk.resolve_tool("crash-in-flight", error.execution_key,
+            await sdk.as_owner("example-user").resolve_tool("crash-in-flight", error.execution_key,
                                    ToolResult("deploy v2 confirmed by the release log"))
-        result = await sdk.resume("crash-in-flight")
+        result = await sdk.as_owner("example-user").resume("crash-in-flight")
         facts["recovered_2"] = result.content
     print("scenario 2 ->", facts["recovered_2"])
 

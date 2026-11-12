@@ -46,7 +46,7 @@ async def test_a_content_filtered_response_is_recorded_and_the_run_recovers(conf
     model = ScriptedModel([
         Completion("partial", finish_reason=FILTERED), Completion("the real answer")])
     async with sdk_for(bounded(config), model) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         assert result.status == "completed"
         messages = await sdk.store.read_messages("c")
         run = await sdk.store.get_run(result.run_id)
@@ -66,7 +66,7 @@ async def test_a_filtered_response_is_never_taken_for_a_final_answer(config):
     model = ScriptedModel([Completion("filtered text", finish_reason=FILTERED),
                            Completion("final")])
     async with sdk_for(bounded(config), model) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         run = await sdk.store.get_run(result.run_id)
         final = await sdk.store.read_messages("c", run["final_message_id"], run["final_message_id"])
     assert final[0].content == "final"
@@ -77,7 +77,7 @@ async def test_a_persistent_unsupported_finish_pauses_with_its_cause(config):
     model = ScriptedModel([Completion("", finish_reason=FILTERED) for _ in range(10)])
     tuned = bounded(config, stalled=3)
     async with sdk_for(tuned, model) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         run = await sdk.store.get_run(result.run_id)
         events = await sdk.store.list_events("c", limit=1000)
     assert result.status == "paused" and result.reason == "model_stalled"
@@ -97,7 +97,7 @@ async def test_an_unsupported_finish_with_tool_calls_executes_nothing(config):
                           finish_reason=FILTERED)
     model = ScriptedModel([filtered, Completion("done")])
     async with sdk_for(bounded(config), model, run_command=executor) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         messages = await sdk.store.read_messages("c")
     assert result.status == "completed"
     assert executor.calls == [], "a response that did not finish normally is never dispatched"
@@ -113,7 +113,7 @@ async def test_a_tool_calls_finish_without_calls_is_an_empty_response(config):
     """The adapter never produces this shape, so a fake model injects it directly."""
     model = ScriptedModel([Completion("", finish_reason="tool_calls"), Completion("recovered")])
     async with sdk_for(bounded(config), model) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         messages = await sdk.store.read_messages("c")
         run = await sdk.store.get_run(result.run_id)
     assert result.status == "completed" and run["status"] == "completed"
@@ -123,7 +123,7 @@ async def test_a_tool_calls_finish_without_calls_is_an_empty_response(config):
 async def test_a_tool_calls_finish_without_calls_forever_pauses_as_empty(config):
     model = ScriptedModel([Completion("", finish_reason="tool_calls") for _ in range(10)])
     async with sdk_for(bounded(config, stalled=2), model) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         events = await sdk.store.list_events("c", limit=1000)
     assert result.status == "paused" and result.reason == "model_stalled"
     assert len(model.calls) == 2
@@ -139,7 +139,7 @@ async def test_an_oversized_tool_round_is_refused_whole_and_the_run_continues(co
     model = ScriptedModel([oversized, tool_completion("run_command", {"command": "ok"}, "good"),
                            Completion("finished")])
     async with sdk_for(bounded(config, max_calls=limit), model, run_command=executor) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         messages = await sdk.store.read_messages("c")
         run = await sdk.store.get_run(result.run_id)
     assert result.status == "completed" and run["status"] == "completed"
@@ -166,7 +166,7 @@ async def test_an_endless_over_caller_still_hits_the_stall_bound(config):
     model = ScriptedModel([too_many for _ in range(10)])
     tuned = bounded(config, stalled=3, max_calls=limit)
     async with sdk_for(tuned, model, run_command=executor) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         run = await sdk.store.get_run(result.run_id)
         events = await sdk.store.list_events("c", limit=1000)
         leftover = await sdk.store.pending_tools(result.run_id)

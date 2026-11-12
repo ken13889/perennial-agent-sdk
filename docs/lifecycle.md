@@ -152,3 +152,10 @@ sequenceDiagram
     S->>S: decision stored once, run -> queued
     R->>S: resume(): allow -> dispatch once; deny -> structured error reply, never dispatched
 ```
+
+
+Generation gates pause runs with `awaiting_generation_gate`. The pause and retry
+wakeup commit atomically, including for summary requests and foreground-only
+configurations. No model invocation or step is charged to a refusing hook. Manual
+`scope.resume(conversation_id)` retries immediately. The Responses adapter keeps the
+response non-terminal and exposes `incomplete_details.reason` while the gate is closed.

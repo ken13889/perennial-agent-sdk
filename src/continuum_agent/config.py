@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -37,6 +38,14 @@ class EndpointConfig(FrozenConfig):
     base_url: str = "http://127.0.0.1:8000/v1"
     model: str = "local-model"
     api_key: SecretStr | None = None
+    context_window: int | None = Field(default=None, ge=1024)
+    rpm: float | None = Field(default=None, gt=0)
+    tpm: float | None = Field(default=None, gt=0)
+    rpd: int | None = Field(default=None, gt=0)
+    queue_key: str | None = None
+    stream: bool = True
+    first_token_timeout_seconds: float = Field(default=60, gt=0)
+    stream_idle_timeout_seconds: float = Field(default=30, gt=0)
     timeout_seconds: float = Field(default=120, gt=0)
     retries: int = Field(default=3, ge=0, le=10)
     retry_base_seconds: float = Field(default=0.25, ge=0)
@@ -52,7 +61,7 @@ class EndpointConfig(FrozenConfig):
         parsed = urlparse(self.base_url)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc or parsed.username:
             raise ValueError("base_url must be an HTTP(S) URL without embedded credentials")
-        forbidden = {"messages", "tools", "tool_choice", "stream", "model", "max_completion_tokens", "max_tokens", "max_output_tokens", "input"}
+        forbidden = {"messages", "tools", "tool_choice", "stream", "model", "max_completion_tokens", "max_tokens", "max_output_tokens", "input", "stream_options"}
         if forbidden.intersection(self.extra_body):
             raise ValueError("extra_body cannot override SDK-controlled request fields")
         return self
@@ -184,6 +193,10 @@ class AsyncToolConfig(FrozenConfig):
 
 
 class AgentConfig(FrozenConfig):
+    failover_trip_failures: int = Field(default=3, ge=1)
+    failover_cooldown_seconds: float = Field(default=30, gt=0)
+    gate_retry_base_seconds: float = Field(default=5, gt=0)
+    gate_retry_max_seconds: float = Field(default=300, gt=0)
     context_window: int = Field(default=32768, ge=1024)
     max_output_tokens: int = Field(default=4096, ge=1)
     summary_output_tokens: int = Field(default=4096, ge=1)
@@ -246,6 +259,8 @@ class AgentConfig(FrozenConfig):
 
     @model_validator(mode="after")
     def validate_budget(self) -> AgentConfig:
+        if self.gate_retry_base_seconds > self.gate_retry_max_seconds:
+            raise ValueError("gate_retry_base_seconds cannot exceed gate_retry_max_seconds")
         if max(self.max_output_tokens, self.summary_output_tokens) + self.safety_tokens >= self.context_window:
             raise ValueError("Output reservation plus safety margin must be smaller than context_window")
         # Recovery has to have somewhere to go. A configuration whose floor already
@@ -267,7 +282,33 @@ class AgentConfig(FrozenConfig):
         return self.context_window - self.summary_output_tokens - self.safety_tokens
 
 
+class AdmissionConfig(FrozenConfig):
+    redis_url: SecretStr | None = None
+    namespace: str = "continuum:admission"
+    busy_threshold_seconds: float = Field(default=120, gt=0)
+    rate_limit_requeues: int = Field(default=3, ge=0, le=100)
+
+
+def _optional_env_int(name: str) -> int | None:
+    value = os.getenv(name)
+    return int(value) if value and value.strip() else None
+
+
+class ArchiveConfig(FrozenConfig):
+    enabled: bool = False
+    directory: str = "./archive"
+    cold_after_days: float = Field(default=30, ge=0)
+    segment_max_messages: int = Field(default=500, ge=1)
+    segment_max_bytes: int = Field(default=8 * 1024 * 1024, ge=256)
+    cache_segments: int = Field(default=32, ge=0)
+    sweep_interval_seconds: float = Field(default=3600, gt=0)
+    sweep_batch: int = Field(default=20, ge=1)
+
+
 class SDKConfig(FrozenConfig):
+    archive: ArchiveConfig = Field(default_factory=ArchiveConfig)
+    model_fallbacks: tuple[EndpointConfig, ...] = ()
+    admission: AdmissionConfig = Field(default_factory=AdmissionConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
     model: EndpointConfig = Field(default_factory=EndpointConfig)
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
@@ -281,6 +322,16 @@ class SDKConfig(FrozenConfig):
         key = os.getenv("MODEL_API_KEY")
         embed_key = os.getenv("EMBEDDING_API_KEY")
         return cls(
+            model_fallbacks=tuple(EndpointConfig.model_validate(value) for value in
+                json.loads(os.getenv("MODEL_FALLBACKS_JSON", "[]"))),
+            admission=AdmissionConfig(
+                redis_url=SecretStr(os.environ["ADMISSION_REDIS_URL"]) if os.getenv("ADMISSION_REDIS_URL") else None,
+                namespace=os.getenv("ADMISSION_NAMESPACE", "continuum:admission"),
+                busy_threshold_seconds=float(os.getenv("ADMISSION_BUSY_THRESHOLD_SECONDS", "120")),
+                rate_limit_requeues=int(os.getenv("ADMISSION_RATE_LIMIT_REQUEUES", "3"))),
+            archive=ArchiveConfig(enabled=os.getenv("ARCHIVE_ENABLED", "false").lower() == "true",
+                                  directory=os.getenv("ARCHIVE_DIRECTORY", "./archive"),
+                                  cold_after_days=float(os.getenv("ARCHIVE_COLD_AFTER_DAYS", "30"))),
             database=DatabaseConfig(
                 url=os.getenv("DATABASE_URL", DatabaseConfig().url),
                 workers=int(os.getenv("DATABASE_WORKERS", "8")),
@@ -291,11 +342,15 @@ class SDKConfig(FrozenConfig):
                     os.getenv("DATABASE_STATEMENT_TIMEOUT_SECONDS", "30")),
             ),
             model=EndpointConfig(
+                queue_key=os.getenv("MODEL_QUEUE_KEY") or None,
+                rpm=_optional_env_int("MODEL_RPM"), tpm=_optional_env_int("MODEL_TPM"), rpd=_optional_env_int("MODEL_RPD"),
                 base_url=os.getenv("MODEL_BASE_URL", "http://127.0.0.1:8000/v1"),
                 model=os.getenv("MODEL_NAME", "local-model"),
                 api_key=SecretStr(key) if key else None,
             ),
             embedding=EmbeddingConfig(
+                queue_key=os.getenv("EMBEDDING_QUEUE_KEY") or None,
+                rpm=_optional_env_int("EMBEDDING_RPM"), tpm=_optional_env_int("EMBEDDING_TPM"), rpd=_optional_env_int("EMBEDDING_RPD"),
                 base_url=os.getenv("EMBEDDING_BASE_URL", os.getenv("MODEL_BASE_URL", "http://127.0.0.1:8000/v1")),
                 model=os.getenv("EMBEDDING_MODEL", "local-embedding-model"),
                 dimensions=int(os.getenv("EMBEDDING_DIMENSIONS", "768")),

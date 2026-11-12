@@ -82,15 +82,15 @@ async def test_worker_failure_does_not_kill_background_loop(memory,store,monkeyp
 
 async def test_status_detects_stale_runner_and_resume(config):
     async with AgentSDK(config,model=ScriptedModel([Completion("recovered")]),embedder=FakeEmbedder(),index=FakeIndex(),token_counter=TestCounter()) as sdk:
-        await sdk.store.create_conversation("c",sdk._system_prompt())
+        await sdk.store.create_conversation("c",sdk._system_prompt(), owner_id="test-owner")
         lease=await sdk.store.acquire("run:c",30)
         await sdk.store.start_run(lease,"c","task","r")
-        assert (await sdk.status("c"))["runner_live"]
+        assert (await sdk.as_owner("test-owner").status("c"))["runner_live"]
         await sdk.store.call(lambda conn: conn.execute(update(s.leases).values(expires_at=0)))
-        status=await sdk.status("c")
+        status=await sdk.as_owner("test-owner").status("c")
         assert status["requires_resume"] and not status["runner_live"]
-        await sdk.resume("c")
-        status=await sdk.status("c")
+        await sdk.as_owner("test-owner").resume("c")
+        status=await sdk.as_owner("test-owner").status("c")
         assert not status["requires_resume"] and not status["runner_live"]
 
 

@@ -21,6 +21,7 @@ COPY --from=wheels /wheels /wheels
 RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels 'continuum-agent-sdk[test]' && rm -rf /wheels
 COPY --chown=10001:10001 tests /app/tests
 COPY --chown=10001:10001 examples /app/examples
+COPY --chown=10001:10001 docs /app/docs
 COPY --chown=10001:10001 pyproject.toml /app/pyproject.toml
 COPY --chown=10001:10001 vendor /app/vendor
 # Release validation runs inside this stage too, and it must not depend on the host

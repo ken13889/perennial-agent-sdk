@@ -6,6 +6,7 @@ import json
 import logging
 import signal
 import sys
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy.exc import OperationalError
@@ -21,7 +22,9 @@ from .store import Store
 
 HELP = (
     "Usage: python -m continuum_agent.manage "
-    "{migrate|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
+    "{runs [--state S] [--reason R] [--older-than SECONDS] [--owner ID] [--limit N] [--json] "
+    "|queues [--json]|archive [--conversation ID] [--dry-run] [--json]|delete-conversation ID --yes [--json] "
+    "|migrate|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
     "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]}"
 )
 
@@ -196,12 +199,99 @@ async def probe_model(config: SDKConfig) -> dict[str, object]:
         await embedder.close()
 
 
+async def operator_command(config: SDKConfig, arguments: list[str]) -> tuple[Any, bool]:
+    if not arguments or arguments[0] not in {"runs", "queues", "archive", "delete-conversation"}:
+        raise SystemExit(2)
+    command, *remaining = arguments
+    options = SimpleNamespace(command=command, json=False, yes=False, state=None, reason=None,
+        older_than=None, owner=None, limit=100, conversation=None, dry_run=False, conversation_id=None)
+    def invalid(message: str) -> None:
+        print(message + "\n" + HELP, file=sys.stderr)
+        raise SystemExit(2)
+    if command == "delete-conversation":
+        if not remaining or remaining[0].startswith("--"):
+            invalid("delete-conversation requires a conversation ID and --yes")
+        options.conversation_id = remaining.pop(0)
+    all_value_options: dict[str, dict[str, tuple[str, Any]]] = {
+        "runs": {"--state": ("state", str), "--reason": ("reason", str),
+                 "--older-than": ("older_than", float), "--owner": ("owner", str),
+                 "--limit": ("limit", int)},
+        "archive": {"--conversation": ("conversation", str)},
+    }
+    value_options = all_value_options.get(command, {})
+    flag_options = {"--json": "json"}
+    if command == "archive":
+        flag_options["--dry-run"] = "dry_run"
+    if command == "delete-conversation":
+        flag_options["--yes"] = "yes"
+    index = 0
+    while index < len(remaining):
+        option = remaining[index]
+        if option in flag_options:
+            setattr(options, flag_options[option], True)
+        elif option in value_options:
+            index += 1
+            if index >= len(remaining) or remaining[index].startswith("--"):
+                invalid("An operator option is missing its value")
+            attribute, convert = value_options[option]
+            try:
+                setattr(options, attribute, convert(remaining[index]))
+            except ValueError:
+                invalid("An operator option has an invalid value")
+        else:
+            invalid("Unknown operator option")
+        index += 1
+    if command == "delete-conversation" and not options.yes:
+        invalid("delete-conversation requires --yes")
+    async with AgentSDK(config) as sdk:
+        system = sdk.as_system()
+        result: Any
+        if options.command == "runs":
+            result = await system.list_runs(state=options.state, reason=options.reason,
+                older_than_seconds=options.older_than, owner_id=options.owner, limit=options.limit)
+        elif options.command == "queues":
+            result = await sdk.queue_stats()
+        elif options.command == "archive":
+            result = await system.archive(options.conversation, dry_run=options.dry_run)
+        else:
+            result = await system.delete_conversation(options.conversation_id)
+    return result, options.json
+
+
+def format_operator_result(result: Any, *, json_output: bool) -> str:
+    if json_output:
+        return json.dumps(result, sort_keys=True)
+    if isinstance(result, dict):
+        rows = [{"kind": key, "count": value} for key, value in result.items() if key != "rows"]
+        rows.extend({"kind": "sql." + key, "count": value} for key, value in result.get("rows", {}).items())
+    else:
+        rows = result
+    if not rows:
+        return "No matching records."
+    columns = list(dict.fromkeys(key for row in rows for key in row))
+    def cell(value: Any) -> str:
+        if value is None:
+            return "-"
+        if isinstance(value, list):
+            return ",".join(str(item) for item in value) or "-"
+        # IDs and host labels are untrusted terminal text; suppress control sequences.
+        return "".join(character if character.isprintable() else " " for character in str(value))
+    cells = [[cell(row.get(key)) for key in columns] for row in rows]
+    widths = [max(len(column), *(len(row[index]) for row in cells)) for index, column in enumerate(columns)]
+    return "\n".join("  ".join(value.ljust(width) for value, width in zip(row, widths, strict=True)).rstrip()
+                     for row in [columns, *cells])
+
+
 async def main(arguments: list[str] | None = None) -> int:
     arguments = sys.argv[1:] if arguments is None else arguments
     if not arguments or arguments in (["help"], ["--help"], ["-h"]):
         print(HELP)
         return 0
     command = arguments[0]
+    if command in {"runs", "queues", "archive", "delete-conversation"}:
+        result, json_output = await operator_command(SDKConfig.from_env(), arguments)
+        print(format_operator_result(result, json_output=json_output))
+        return 0
     if command == "jobs":
         config = SDKConfig.from_env()
         # Job records exist for foreground executions too, so diagnostics and cleanup are

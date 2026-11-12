@@ -110,7 +110,7 @@ def test_context_preview_does_not_mutate_original(config):
 
 
 async def seed_rounds(store):
-    await store.create_conversation("c", "system")
+    await store.create_conversation("c", "system", owner_id="test-owner")
     lease = await store.acquire("run:c", 30)
     run = await store.start_run(lease, "c", "Implement the zircon task exactly.", "r")
     await store.record_completion(lease, "c", run["id"], tool_completion("run_command", {"command": "inspect"}, "a", reasoning="tentative amber " * 100))

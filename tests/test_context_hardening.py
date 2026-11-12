@@ -52,7 +52,7 @@ async def test_output_only_reduction_recovers_and_consumes_one_retry(config):
     tuned = sized(config, window=50000, output=6000)
     model = MeteredModel([Completion("done")], limit_agent=5000)
     async with sdk_for(tuned, model) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         assert result.status == "completed"
         assert len(model.rejected) == 1
         assert len(model.accepted) == 1
@@ -65,7 +65,7 @@ async def test_rejected_calls_obey_max_steps(config):
     tuned = sized(config, window=50000, output=6000, max_steps=1)
     model = MeteredModel([Completion("never")], limit_agent=5000)
     async with sdk_for(tuned, model) as sdk:
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         assert result.reason == "step_limit"
         assert len(model.rejected) == 1
         assert not model.accepted
@@ -74,7 +74,7 @@ async def test_rejected_calls_obey_max_steps(config):
 async def test_paused_recovery_is_persisted_before_any_success(config):
     tuned = sized(config, window=50000, output=6000, max_steps=1)
     async with sdk_for(tuned, MeteredModel([], limit_agent=5000)) as sdk:
-        await sdk.run("c", "task")
+        await sdk.as_owner("test-owner").run("c", "task")
         learned = (await sdk._context_policy("c")).window("agent")
     async with sdk_for(tuned, MeteredModel([], limit_agent=5000)) as sdk:
         assert (await sdk._context_policy("c")).window("agent") == learned
@@ -167,7 +167,7 @@ async def test_refinement_rejects_a_growing_handoff(store, memory, config):
 
 
 async def test_current_schema_allows_refinement_at_the_same_boundary(store):
-    await store.create_conversation("c", "system")
+    await store.create_conversation("c", "system", owner_id="test-owner")
     lease = await store.acquire("run:c", 30)
     run = await store.start_run(lease, "c", "task", "request")
     await store.append_message(lease, "c", role="user", content="tail")

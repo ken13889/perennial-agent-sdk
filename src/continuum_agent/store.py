@@ -3,12 +3,13 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import hmac
 import logging
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 from uuid import uuid4
 
 from sqlalchemy import (
@@ -32,8 +33,16 @@ from . import schema as s
 from .async_utils import bounded
 from .config import AsyncToolConfig, DatabaseConfig
 from .delivery import result_span
-from .errors import ConfigurationError, ExecutionIdentityError, LeaseLost, PendingRun, ProtocolError
+from .errors import (
+    ConfigurationError,
+    ExecutionIdentityError,
+    LeaseLost,
+    PendingRun,
+    ProtocolError,
+    UnknownConversation,
+)
 from .lifecycle import check_transition
+from .scopes import validate_owner_id
 from .types import (
     JSON,
     TERMINAL_JOB_STATES,
@@ -46,6 +55,9 @@ from .types import (
     ToolResult,
     json_text,
 )
+
+if TYPE_CHECKING:
+    from .archive import ArchiveReader
 
 logger = logging.getLogger("continuum_agent")
 T = TypeVar("T")
@@ -111,6 +123,7 @@ class Store:
     """
 
     def __init__(self, config: DatabaseConfig) -> None:
+        self.archive_reader: ArchiveReader | None = None
         self.config = config
         self.sqlite = config.url.startswith("sqlite:")
         if not self.sqlite and not config.url.startswith("postgresql+psycopg:"):
@@ -150,8 +163,10 @@ class Store:
         # Domain repositories share this store's transactions, clock, fencing and event
         # counters. They are separate modules so this file does not absorb every feature.
         from .control import ControlRepository
+        from .operations import OperatorRepository
         from .responses_store import ResponseRepository
         from .signals import SignalRepository
+        self.operations = OperatorRepository(self)
         self.control = ControlRepository(self)
         self.signals = SignalRepository(self)
         self.responses = ResponseRepository(self)
@@ -352,7 +367,7 @@ class Store:
                     "fence": row["fence"] if row else None}
         return await self.call(operation, write=False)
 
-    async def create_conversation(self, conversation_id: str, system_prompt: str, *,
+    async def create_conversation(self, conversation_id: str, system_prompt: str, *, owner_id: str,
                                   history_search: bool = True,
                                   context: JSON | None = None) -> None:
         """Create the conversation, or verify it matches the requested configuration.
@@ -361,23 +376,28 @@ class Store:
         and the exposed tool list must agree, so silently changing either on an existing
         conversation would leave the model with instructions for tools it cannot call.
         """
+        validate_owner_id(owner_id)
         if not conversation_id or len(conversation_id) > 128:
             raise ValueError("conversation_id must contain 1..128 characters")
         if not isinstance(history_search, bool):
             raise TypeError("history_search must be a boolean")
         def operation(conn: Connection) -> None:
             conn.execute(self._insert_ignore(s.conversations, {
-                "id": conversation_id, "system_prompt": system_prompt, "next_message_id": 1,
+                "id": conversation_id, "owner_id": owner_id, "system_prompt": system_prompt, "next_message_id": 1,
                 "next_event_id": 1, "summary_until": 0, "status": "idle",
                 "history_search": history_search, "context": context or None,
                 "next_signal_id": 1, "created_at": self._now(conn),
             }))
             existing = conn.execute(select(
-                s.conversations.c.system_prompt, s.conversations.c.history_search,
+                s.conversations.c.owner_id, s.conversations.c.system_prompt, s.conversations.c.history_search,
                 s.conversations.c.context,
             ).where(s.conversations.c.id == conversation_id)).mappings().first()
             if existing is None:
                 raise KeyError("Unknown conversation")
+            if not hmac.compare_digest(existing["owner_id"].encode(), owner_id.encode()):
+                raise UnknownConversation(conversation_id)
+            if conn.scalar(select(s.conversations.c.status).where(s.conversations.c.id == conversation_id)) == "deleting":
+                raise PendingRun("Conversation deletion is in progress")
             if existing["system_prompt"] != system_prompt:
                 raise ConfigurationError("A conversation's persisted system prompt cannot change implicitly")
             if bool(existing["history_search"]) != history_search:
@@ -451,13 +471,34 @@ class Store:
             return self._append(conn, conversation_id, **fields)
         return await self.call(operation)
 
+    async def _history_rows(self, cid: str, stream: str, start: int,
+                            end: int | None = None, limit: int | None = None) -> list[JSON]:
+        def operation(conn: Connection) -> tuple[list[JSON], list[JSON], int, int]:
+            conversation = conn.execute(select(s.conversations).where(s.conversations.c.id == cid).with_for_update()).mappings().first()
+            if not conversation:
+                return [], [], 0, -1
+            watermark = conversation["archived_until" if stream == "messages" else "events_archived_until"]
+            stop = min(end if end is not None else conversation["next_message_id" if stream == "messages" else "next_event_id"] - 1,
+                       start + limit - 1 if limit is not None else 2**63 - 1)
+            manifests = [dict(r) for r in conn.execute(select(s.archive_segments).where(
+                s.archive_segments.c.conversation_id == cid, s.archive_segments.c.stream == stream,
+                s.archive_segments.c.last_id >= start, s.archive_segments.c.first_id <= stop,
+            ).order_by(s.archive_segments.c.first_id)).mappings()] if start <= watermark else []
+            table = s.messages if stream == "messages" else s.events
+            hot = [dict(r) for r in conn.execute(select(table).where(table.c.conversation_id == cid,
+                table.c.id >= start, table.c.id <= stop).order_by(table.c.id)).mappings()]
+            return manifests, hot, watermark, stop
+        manifests, hot, watermark, stop = await self.call(operation)
+        cold: list[JSON] = []
+        if start <= min(watermark, stop):
+            if self.archive_reader is None:
+                from .errors import ArchiveUnavailable
+                raise ArchiveUnavailable("History archive is not configured")
+            cold = await self.archive_reader.rows(manifests, cid, stream, start, min(watermark, stop))
+        return cold + hot
+
     async def read_messages(self, conversation_id: str, start_id: int = 1, end_id: int | None = None) -> list[Message]:
-        def operation(conn: Connection) -> list[Message]:
-            query = select(s.messages).where(s.messages.c.conversation_id == conversation_id, s.messages.c.id >= start_id)
-            if end_id is not None:
-                query = query.where(s.messages.c.id <= end_id)
-            return [Message(**dict(row)) for row in conn.execute(query.order_by(s.messages.c.id)).mappings()]
-        return await self.call(operation, write=False)
+        return [Message(**row) for row in await self._history_rows(conversation_id, "messages", max(1, start_id), end_id)]
 
     async def get_summary(self, summary_id: str | None) -> JSON | None:
         if summary_id is None:
@@ -495,6 +536,8 @@ class Store:
                       uid="evt_" + uuid4().hex, correlation_id=correlation_id,
                       causation_id=causation_id, actor_id=actor_id)
         conn.execute(insert(s.events).values(**values))
+        if not self.sqlite:
+            conn.execute(select(func.pg_notify("continuum_events", conversation_id)))
         return Event(**values)
 
     def _emit_specs(self, conn: Connection, conversation_id: str, run_id: str | None,
@@ -513,9 +556,7 @@ class Store:
         return await self.call(operation)
 
     async def list_events(self, conversation_id: str, after: int = 0, limit: int = 200) -> list[Event]:
-        return await self.call(lambda c: [Event(**dict(r)) for r in c.execute(select(s.events).where(
-            s.events.c.conversation_id == conversation_id, s.events.c.id > after,
-        ).order_by(s.events.c.id).limit(limit)).mappings()], write=False)
+        return [Event(**row) for row in await self._history_rows(conversation_id, "events", max(1, after + 1), limit=limit)]
 
     async def start_run(self, lease: Lease, conversation_id: str, text: str, request_id: str, *,
                         status: str = "running", correlation_id: str | None = None,
@@ -538,6 +579,8 @@ class Store:
                     raise ProtocolError("request_id was already used for different input")
                 return {**dict(previous), "_created": False, "_events": []}
             conversation = conn.execute(select(s.conversations).where(s.conversations.c.id == conversation_id)).mappings().one()
+            if conversation["status"] == "deleting":
+                raise PendingRun("Conversation deletion is in progress")
             if conversation["active_run_id"]:
                 raise PendingRun("An unfinished run exists; call resume() before submitting another request")
             run_id = str(uuid4())
@@ -556,6 +599,21 @@ class Store:
                     "cancel_acknowledged_at": None, "cancel_reason": None,
                     "_created": True, "_events": emitted}
         return await self.call(operation)
+
+    async def find_run(self, conversation_id: str, run_id: str) -> JSON | None:
+        def operation(conn: Connection) -> JSON | None:
+            row = conn.execute(select(s.runs).where(
+                s.runs.c.id == run_id, s.runs.c.conversation_id == conversation_id)).mappings().first()
+            return dict(row) if row else None
+        return await self.call(operation, write=False)
+
+    async def find_execution(self, conversation_id: str, execution_key: str) -> JSON | None:
+        def operation(conn: Connection) -> JSON | None:
+            row = conn.execute(select(s.tool_executions).where(
+                s.tool_executions.c.key == execution_key,
+                s.tool_executions.c.conversation_id == conversation_id)).mappings().first()
+            return dict(row) if row else None
+        return await self.call(operation, write=False)
 
     async def get_run(self, run_id: str) -> JSON:
         return await self.call(lambda c: dict(c.execute(select(s.runs).where(s.runs.c.id == run_id)).mappings().one()), write=False)
@@ -1001,25 +1059,28 @@ class Store:
             return [dict(r) for r in conn.execute(query).mappings()]
         return await self.call(operation, write=False)
 
+    def _stage_chunks(self, conn: Connection, conversation_id: str, items: list[Chunk], retain: int) -> None:
+        for chunk in items:
+            if chunk.conversation_id != conversation_id:
+                raise ProtocolError("Cross-conversation chunk rejected")
+            conn.execute(self._insert_ignore(s.chunks, {"id": chunk.id, **{k: v for k, v in chunk.payload().items() if k != "schema_version"}, "active": True, "lexical_ready": False, "dense_ready": False}))
+            conn.execute(self._insert_ignore(s.embedding_jobs, {"chunk_id": chunk.id, "state": "pending", "generation": 0, "attempts": 0, "lease_until": 0, "retry_at": 0}))
+        evicted = list(conn.scalars(select(s.chunks.c.id).where(s.chunks.c.conversation_id == conversation_id, s.chunks.c.active.is_(True)).order_by(
+            s.chunks.c.message_id.desc(), s.chunks.c.ordinal.desc(), s.chunks.c.id.desc(),
+        ).offset(retain)))
+        if evicted:
+            # Batch updates avoid SQLite parameter limits for exceptionally large messages.
+            for offset in range(0, len(evicted), 400):
+                ids = evicted[offset:offset + 400]
+                conn.execute(update(s.chunks).where(s.chunks.c.id.in_(ids)).values(active=False))
+                conn.execute(update(s.embedding_jobs).where(s.embedding_jobs.c.chunk_id.in_(ids)).values(state="obsolete"))
+
     async def stage_chunks(self, lease: Lease, conversation_id: str, items: list[Chunk], retain: int) -> None:
         def operation(conn: Connection) -> None:
             self._assert_lease(conn, lease)
             if lease.resource != "memory:" + conversation_id:
                 raise LeaseLost("Wrong memory lease")
-            for chunk in items:
-                if chunk.conversation_id != conversation_id:
-                    raise ProtocolError("Cross-conversation chunk rejected")
-                conn.execute(self._insert_ignore(s.chunks, {"id": chunk.id, **{k: v for k, v in chunk.payload().items() if k != "schema_version"}, "active": True, "lexical_ready": False, "dense_ready": False}))
-                conn.execute(self._insert_ignore(s.embedding_jobs, {"chunk_id": chunk.id, "state": "pending", "generation": 0, "attempts": 0, "lease_until": 0, "retry_at": 0}))
-            evicted = list(conn.scalars(select(s.chunks.c.id).where(s.chunks.c.conversation_id == conversation_id, s.chunks.c.active.is_(True)).order_by(
-                s.chunks.c.message_id.desc(), s.chunks.c.ordinal.desc(), s.chunks.c.id.desc(),
-            ).offset(retain)))
-            if evicted:
-                # Batch updates avoid SQLite parameter limits for exceptionally large messages.
-                for offset in range(0, len(evicted), 400):
-                    ids = evicted[offset:offset + 400]
-                    conn.execute(update(s.chunks).where(s.chunks.c.id.in_(ids)).values(active=False))
-                    conn.execute(update(s.embedding_jobs).where(s.embedding_jobs.c.chunk_id.in_(ids)).values(state="obsolete"))
+            self._stage_chunks(conn, conversation_id, items, retain)
         await self.call(operation)
 
     async def chunks_to_sync(self, conversation_id: str) -> tuple[list[JSON], list[str]]:
@@ -2071,21 +2132,19 @@ class Store:
             s.conversation_work.c.conversation_id == conversation_id)).mappings().first(), write=False)
         return dict(row) if row else None
 
-    async def pending_work_conversations(self, limit: int = 50) -> list[JSON]:
-        # The clock expression must be built first and then compared: writing
-        # `retry_at <= X if sqlite else Y` makes Python choose between a comparison
-        # and a bare numeric expression, which Postgres rejects as a non-boolean AND
-        # argument. That bug only appeared against real PostgreSQL.
-        now_expr = (
-            (func.julianday("now") - 2440587.5) * 86400
-            if self.sqlite else func.extract("epoch", func.clock_timestamp())
-        )
-        return await self.call(lambda c: [dict(r) for r in c.execute(
-            select(s.conversation_work).where(
-                s.conversation_work.c.pending_revision > s.conversation_work.c.handled_revision,
-                s.conversation_work.c.retry_at <= now_expr,
-            ).order_by(s.conversation_work.c.updated_at).limit(limit)
-        ).mappings()], write=False)
+    async def pending_work_conversations(self, limit: int = 50, *, gate_only: bool = False) -> list[JSON]:
+        now_expr = ((func.julianday("now") - 2440587.5) * 86400
+                    if self.sqlite else func.extract("epoch", func.clock_timestamp()))
+        query = select(s.conversation_work).where(
+            s.conversation_work.c.pending_revision > s.conversation_work.c.handled_revision,
+            s.conversation_work.c.retry_at <= now_expr)
+        if gate_only:
+            query = query.join(s.conversations,
+                s.conversations.c.id == s.conversation_work.c.conversation_id).join(
+                s.run_async_state, s.run_async_state.c.run_id == s.conversations.c.active_run_id
+            ).where(s.run_async_state.c.waiting_reason == "awaiting_generation_gate")
+        return await self.call(lambda conn: [dict(row) for row in conn.execute(
+            query.order_by(s.conversation_work.c.updated_at).limit(limit)).mappings()], write=False)
 
     async def claim_work(self, conversation_id: str, *, generation_window: float,
                          revision: int) -> JSON | None:
@@ -2105,6 +2164,7 @@ class Store:
             result = conn.execute(update(s.conversation_work).where(
                 s.conversation_work.c.conversation_id == conversation_id,
                 s.conversation_work.c.claim_until <= now,
+                s.conversation_work.c.retry_at <= now,
                 s.conversation_work.c.pending_revision > s.conversation_work.c.handled_revision,
                 s.conversation_work.c.pending_revision >= revision,
             ).values(claim_generation=s.conversation_work.c.claim_generation + 1,
@@ -2183,6 +2243,39 @@ class Store:
                      pending_revision=max(int(row["pending_revision"]), int(row["handled_revision"]) + 1)))
             return max(int(row["pending_revision"]), int(row["handled_revision"]) + 1)
         return await self.call(operation)
+
+    async def defer_generation(self, lease: Lease, conversation_id: str, run_id: str,
+                               *, attempt: int, retry_in: float, event_data: JSON) -> list[Event]:
+        """Commit gate state and its wakeup together, so a crash cannot strand a pause."""
+        def operation(conn: Connection) -> list[Event]:
+            self._assert_scope(conn, lease, conversation_id)
+            run = conn.execute(select(s.runs).where(s.runs.c.id == run_id,
+                s.runs.c.conversation_id == conversation_id).with_for_update()).mappings().one()
+            check_transition(run["status"], "paused")
+            now = self._now(conn)
+            reason = "awaiting_generation_gate"
+            conn.execute(self._insert_ignore(s.run_async_state, {
+                "run_id": run_id, "gate_attempts": 0, "required_jobs": [],
+                "created_at": now, "updated_at": now}))
+            conn.execute(update(s.run_async_state).where(s.run_async_state.c.run_id == run_id)
+                .values(waiting_reason=reason, gate_attempts=attempt, updated_at=now))
+            self._discard_model_request(conn, event_data["generation_id"])
+            conn.execute(update(s.runs).where(s.runs.c.id == run_id)
+                .values(status="paused", reason=reason, updated_at=now))
+            conn.execute(update(s.conversations).where(s.conversations.c.id == conversation_id)
+                .values(status="paused"))
+            self._bump_work(conn, conversation_id, run_id=run_id, now=now)
+            conn.execute(update(s.conversation_work).where(
+                s.conversation_work.c.conversation_id == conversation_id)
+                .values(retry_at=now + retry_in))
+            return self._emit_specs(conn, conversation_id, run_id, [
+                EventSpec("model.generation.deferred", event_data),
+                EventSpec("agent.run.paused", {"reason": reason})])
+        return await self.call(operation)
+
+    async def reset_gate_attempts(self, run_id: str) -> None:
+        await self.call(lambda conn: conn.execute(update(s.run_async_state).where(
+            s.run_async_state.c.run_id == run_id).values(gate_attempts=0)))
 
     async def set_run_waiting(self, lease: Lease, run_id: str, *, reason: str | None,
                               required_jobs: list[str], draft_message_id: int | None = None) -> None:
@@ -2589,11 +2682,13 @@ class Store:
         otherwise linger as an unattributed request. Deleting it only when no response is
         linked keeps the invariant safe even if this is called defensively.
         """
-        def operation(conn: Connection) -> None:
-            conn.execute(delete(s.model_requests).where(
-                s.model_requests.c.id == request_id,
-                s.model_requests.c.response_message_id.is_(None)))
-        await self.call(operation)
+        await self.call(lambda conn: self._discard_model_request(conn, request_id))
+
+    @staticmethod
+    def _discard_model_request(conn: Connection, request_id: str) -> None:
+        conn.execute(delete(s.model_requests).where(
+            s.model_requests.c.id == request_id,
+            s.model_requests.c.response_message_id.is_(None)))
 
     async def materialize_job_archive(self, lease: Lease, conversation_id: str,
                                       job_id: str) -> int | None:
@@ -2635,7 +2730,23 @@ class Store:
             if not row:
                 return None
             return {**row[0], "expired": True, "history_message_id": row[0]["message_id"]}
-        return await self.call(operation, write=False)
+        result = await self.call(operation, write=False)
+        if result is not None:
+            return result
+        manifests = await self.call(lambda c: [dict(r) for r in c.execute(select(s.archive_segments).where(
+            s.archive_segments.c.conversation_id == conversation_id, s.archive_segments.c.stream == "messages"
+        ).order_by(s.archive_segments.c.first_id)).mappings()], write=False)
+        if manifests and self.archive_reader is None:
+            from .errors import ArchiveUnavailable
+            raise ArchiveUnavailable("History archive is not configured")
+        for manifest in manifests:
+            assert self.archive_reader is not None
+            for record in await self.archive_reader.load(manifest):
+                row = record["row"]
+                anchor = row.get("job_anchor")
+                if record["type"] == "tool_executions" and anchor and anchor.get("job_id") == job_id:
+                    return {**anchor, "expired": True, "history_message_id": anchor["message_id"]}
+        return None
 
     async def commit_background_reply(self, lease: Lease, job: JSON, envelope: JSON) -> None:
         """Commit ordered response and dependency before dispatch or handoff."""

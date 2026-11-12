@@ -9,6 +9,24 @@ class ConfigurationError(AgentError):
     pass
 
 
+class GenerationDeferred(AgentError):
+    """A host gate refused generation; retry without invoking the model."""
+
+    def __init__(self, reason: str, retry_after_seconds: float | None = None) -> None:
+        import math
+        import re
+        if not isinstance(reason, str) or re.fullmatch(r"[a-z0-9_.-]{1,64}", reason) is None:
+            raise ValueError("reason must be a machine label of 1..64 characters")
+        if retry_after_seconds is not None and (
+                isinstance(retry_after_seconds, bool) or not math.isfinite(retry_after_seconds)
+                or retry_after_seconds < 0):
+            raise ValueError("retry_after_seconds must be finite and nonnegative")
+        self.reason = reason
+        self.retry_after_seconds = retry_after_seconds
+        self.generation_id: str | None = None
+        super().__init__(reason)
+
+
 class GenerationHookError(AgentError):
     """A pre-generation hook refused or failed; no model call was made."""
 
@@ -41,6 +59,17 @@ class ProviderError(AgentError):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.generation_id: str | None = None
+
+
+class ProviderRateLimited(ProviderError):
+    def __init__(self, retry_after_seconds: float | None = None) -> None:
+        self.retry_after_seconds = retry_after_seconds
+        super().__init__("Provider rate limited generation", status_code=429)
+
+
+class ProviderConnectionError(ProviderError):
+    """Connection retries exhausted before the provider received a request."""
 
 
 class ProviderContextOverflow(ProviderError):
@@ -158,3 +187,7 @@ class UnknownAuthorization(AuthorizationError):
 
 class AuthorizationConflict(AuthorizationError):
     """A different decision was already recorded; it was audited."""
+
+
+class ArchiveUnavailable(AgentError):
+    """An immutable history segment could not be read or verified."""

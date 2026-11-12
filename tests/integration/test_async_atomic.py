@@ -68,7 +68,7 @@ async def test_postgres_statement_deadline_interrupts_native_work_and_connection
 async def test_postgres_current_schema_allows_same_boundary_refinement(live):
     config, store, _, _ = live
     conversation = config.memory.collection + "-refinement"
-    await store.create_conversation(conversation, "system")
+    await store.create_conversation(conversation, "system", owner_id="test-owner")
     lease = await store.acquire("run:" + conversation, 30)
     run = await store.start_run(lease, conversation, "task", "request")
     await store.append_message(lease, conversation, role="user", content="tail")

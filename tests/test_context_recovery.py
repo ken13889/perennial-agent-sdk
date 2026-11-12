@@ -114,7 +114,7 @@ async def test_overstated_window_recovers_with_a_smaller_request(config):
         return bulk("payload")
 
     async with sdk_for(tuned, model, run_command=execute) as sdk:
-        result = await sdk.run("c", "Implement the task")
+        result = await sdk.as_owner("test-owner").run("c", "Implement the task")
         assert result.status == "completed", (result.status, result.reason)
         assert result.content == "recovered"
         # Recovery happened, and every accepted request genuinely fit the server.
@@ -144,7 +144,7 @@ async def test_learned_window_is_persisted_and_survives_restart(config):
         return bulk("payload")
 
     async with sdk_for(tuned, model, run_command=execute) as sdk:
-        await sdk.run("c", "Implement the task")
+        await sdk.as_owner("test-owner").run("c", "Implement the task")
         learned = (await sdk._context_policy("c")).window("agent")
         rows = await sdk.store.load_context_checkpoints("c")
         assert rows and min(int(row["window"]) for row in rows) < 50000
@@ -163,7 +163,7 @@ async def test_stale_checkpoint_is_ignored(config):
     tuned = sized(config, window=50000)
     model = MeteredModel([Completion("x")], limit_agent=6000, limit_summary=6000)
     async with sdk_for(tuned, model) as sdk:
-        await sdk.store.create_conversation("c", sdk._system_prompt())
+        await sdk.store.create_conversation("c", sdk._system_prompt(), owner_id="test-owner")
         lease = await sdk.store.acquire("run:c", 30)
         assert lease is not None
         await sdk.store.save_context_checkpoint(lease, "c", {
@@ -225,7 +225,7 @@ async def test_summary_overflow_shrinks_the_summary_budget_not_the_agent_one(con
         return bulk("payload")
 
     async with sdk_for(tuned, model, run_command=execute) as sdk:
-        result = await sdk.run("c", "Implement the task")
+        result = await sdk.as_owner("test-owner").run("c", "Implement the task")
         assert result.status == "completed"
         policy = await sdk._context_policy("c")
         # The summary had its own ceiling and shrank on its own evidence.
@@ -252,9 +252,9 @@ async def test_overflow_after_reactive_compaction_still_recovers(config):
         return bulk("payload", 20000)
 
     async with sdk_for(tuned, model, run_command=execute) as sdk:
-        result = await sdk.run("c", "Implement the task")
+        result = await sdk.as_owner("test-owner").run("c", "Implement the task")
         assert result.status == "completed", (result.status, result.reason)
-        assert (await sdk.status("c"))["summary_until"] > 0
+        assert (await sdk.as_owner("test-owner").status("c"))["summary_until"] > 0
         assert result.content == "recovered after compaction"
 
 
@@ -275,10 +275,10 @@ async def test_overflow_immediately_after_proactive_compaction(config):
         return bulk("payload", 9000)
 
     async with sdk_for(tuned, model, run_command=execute) as sdk:
-        result = await sdk.run("c", "Implement the task")
+        result = await sdk.as_owner("test-owner").run("c", "Implement the task")
         assert result.status == "completed", (result.status, result.reason)
         assert result.content == "finished"
-        events = [event async for event in sdk.events("c", follow=False)]
+        events = [event async for event in sdk.as_owner("test-owner").events("c", follow=False)]
         kinds = [event.kind for event in events]
         assert "context_overflow" in kinds
         assert "compaction_completed" in kinds
@@ -293,7 +293,7 @@ async def test_a_checkpoint_from_another_endpoint_is_not_adopted(config):
     tuned = sized(config, window=50000)
     model = MeteredModel([Completion("x")], limit_agent=6000, limit_summary=6000)
     async with sdk_for(tuned, model) as sdk:
-        await sdk.store.create_conversation("c", sdk._system_prompt())
+        await sdk.store.create_conversation("c", sdk._system_prompt(), owner_id="test-owner")
         mine = (await sdk._context_policy("c")).profile.key
         other = RequestProfile("https://api.example.com/v1", "another-model",
                                "other-counter", "chat").key
@@ -323,7 +323,7 @@ async def test_oversized_latest_tool_result_uses_a_smaller_preview(config):
         return big
 
     async with sdk_for(tuned, model, run_command=execute) as sdk:
-        result = await sdk.run("c", "Implement the task")
+        result = await sdk.as_owner("test-owner").run("c", "Implement the task")
         assert result.status == "completed", (result.status, result.reason)
         messages = await sdk.store.read_messages("c")
         assert any(message.content == big for message in messages), (
@@ -341,11 +341,11 @@ async def test_irreducible_system_prompt_pauses_and_names_the_component(config):
     agent = tuned.agent.model_copy(update={"system_prompt": "policy " * 4000})
     tuned = tuned.model_copy(update={"agent": agent})
     async with sdk_for(tuned, model) as sdk:
-        result = await sdk.run("c", "Implement the task")
+        result = await sdk.as_owner("test-owner").run("c", "Implement the task")
         assert result.status == "paused"
         assert result.reason == "context_configuration_required"
         assert model.accepted == [] and model.rejected == []
-        events = [event async for event in sdk.events("c", follow=False)]
+        events = [event async for event in sdk.as_owner("test-owner").events("c", follow=False)]
         paused = [event for event in events if event.kind == "agent.run.paused"][-1]
         assert paused.data["limiting_component"] == "system_prompt_and_tools"
         assert paused.data["component_tokens"]["retained_messages"] > 0
@@ -430,7 +430,7 @@ async def test_hidden_archive_is_manifested_not_copied_in_full(config):
     """A hidden full-result archive must not inflate a summary request."""
     tuned = sized(config, window=50000)
     async with sdk_for(tuned, ScriptedModel([])) as sdk:
-        await sdk.store.create_conversation("c", sdk._system_prompt())
+        await sdk.store.create_conversation("c", sdk._system_prompt(), owner_id="test-owner")
         archive = Message("c", 2, "user", "z" * 30000,
                           raw={"sdk_generated": "background_result_archive",
                                "context_hidden": True, "job_id": "j", "digest": "abc123"})
@@ -474,7 +474,7 @@ async def test_automatic_delivery_compaction_honours_disabled_history(config):
     model = MeteredModel([], limit_agent=10 ** 9, limit_summary=10 ** 9)
     async with sdk_for(tuned, model) as sdk:
         await sdk.store.create_conversation("c", sdk._system_prompt(False),
-                                            history_search=False)
+                                            history_search=False, owner_id="test-owner")
         lease = await sdk.store.acquire("run:c", 30)
         run = await sdk.store.start_run(lease, "c", "task", "req")
         execution = None
@@ -614,7 +614,7 @@ async def test_rejected_request_does_not_acknowledge_a_job_result(config):
         foreground_yield_after_seconds=0.05, shutdown_grace_seconds=1,
         wait_default_seconds=1, wait_max_seconds=2)})
     async with sdk_for(tuned, ScriptedModel([])) as sdk:
-        await sdk.store.create_conversation("c", sdk._system_prompt())
+        await sdk.store.create_conversation("c", sdk._system_prompt(), owner_id="test-owner")
         lease = await sdk.store.acquire("run:c", 30)
         run = await sdk.store.start_run(lease, "c", "task", "req")
         await sdk.store.record_completion(lease, "c", run["id"],

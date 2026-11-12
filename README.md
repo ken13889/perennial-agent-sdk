@@ -13,6 +13,8 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
 
 ## What is implemented
 
+**Agent loop and memory**
+
 - An autonomous tool-calling loop with four default tools: `search_history`,
   `read_history`, `run_command`, and `execute_skill`. External execution is supplied
   by application callbacks. Opt-in supervised execution adds registered tools/skills,
@@ -21,23 +23,52 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
 - Automatic **pause -> index -> summarize -> commit -> continue** compaction.
   Original system instructions and the latest complete tool round are retained;
   full summarization falls back to upstream-style simplified history.
-- Permanent PostgreSQL transcripts, tool calls/results, local-model reasoning,
-  summary attempts, summaries, execution journals, and durable status events.
-  Message IDs are `1, 2, 3, ...` within each conversation.
+- Permanent transcripts, tool calls/results, local-model reasoning, summary attempts,
+  summaries, execution journals, and durable status events. Message IDs are
+  `1, 2, 3, ...` within each conversation.
 - A single Qdrant collection: immediate native BM25 at compaction, asynchronous
   durable dense-embedding jobs, native reciprocal-rank fusion (RRF), strict
-  conversation filters, and paginated original-history expansion.
-- The newest 1,000 chunks per conversation by default. Eviction affects **only the
+  conversation filters, and paginated original-history expansion. The newest 1,000
+  chunks per conversation are indexed by default; eviction affects **only the
   searchable index**, never original messages or summaries.
-- Concurrent independent conversations, renewable database leases/fencing,
-  request idempotency, interrupted-run recovery, uncertain-side-effect handling,
-  bounded retries, and resumable embedding jobs.
-- Optional file-backed SQLite for development and offline tests. The supplied
-  Docker Compose stacks and live integration tests use PostgreSQL.
 - Per-conversation history-search controls: disable retrieval and indexing while
   keeping foreground compaction and the permanent SQL transcript.
 - Bounded context-overflow recovery with separately learned agent and summary
   budgets, smaller tool previews, and an explicit pause when no request fits.
+
+**Durability and isolation**
+
+- Immutable conversation ownership. User-facing calls go through
+  `agent.as_owner(owner_id)`, which checks the owner on every access; trusted
+  infrastructure uses `agent.as_system()`.
+- Concurrent independent conversations, renewable database leases/fencing, request
+  idempotency, interrupted-run recovery, uncertain-side-effect handling, bounded
+  retries, and resumable embedding jobs.
+- Durable generation deferral: a pre-generation hook (for example a credit check) can
+  refuse a generation, and the run waits and retries with backoff across restarts
+  instead of failing or holding a worker.
+- Conversation deletion, and forking at a complete tool-round boundary.
+- PostgreSQL for production; optional file-backed SQLite for development and offline
+  tests.
+
+**Model endpoints**
+
+- Streamed OpenAI-compatible chat completions with first-token and idle-stall
+  detection. Connect-phase failures retry; failures after the request was sent are
+  never retried silently.
+- Ordered endpoint failover with per-endpoint circuit breakers, used only when the
+  failed endpoint certainly did not generate.
+- Optional per-endpoint admission queues backed by Redis, with adaptive rate limits,
+  live queue position and ETA, and queue statistics for dashboards.
+
+**Storage tiers**
+
+- Optional cold storage: summarized history and events older than a configurable age
+  move to compressed, checksum-verified immutable segments and remain readable
+  transparently.
+
+**Orchestration and operations**
+
 - **Distributed orchestration** for an [external scheduler](docs/orchestration.md): durable
   `suspend` / `resume` / `cancel`; blocking **asynchronous tools** whose executor answers
   later (`ToolPending` -> `waiting_tool` -> `submit_tool_result`), released from any worker;
@@ -46,53 +77,16 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
   external **signal** inbox with deduplication; a versioned, cursor-replayable event log
   (transactional outbox); structured per-attempt **usage records**; and an optional,
   dependency-free **OpenAI-compatible Responses** endpoint.
+- Push-assisted event watching: PostgreSQL notifications wake followers across
+  processes, while the durable cursor query remains authoritative.
+- Optional OpenTelemetry spans and metrics, and operator commands for stuck runs,
+  queues, archives, and conversation deletion.
 
 There is no manual compaction command, speculative/background summarization,
 implicit skill registry, sandbox, local shell runner, or hidden MCP server. Skills
 are supplied by your application. Their instructions are read on demand through
 your command executor. An MCP-backed executor can be added without changing the
 agent loop or adding more model-facing tools.
-
-## Orchestrating agents from an external scheduler
-
-The application supplies routing, sandboxing and authorization policy. The SDK
-enforces hook decisions and exposes durable checkpoints for an external scheduler;
-supervised background execution also has an internal scheduler. Workers sharing
-the database must use matching configuration, tool/skill registrations and executors.
-The following calls assume an open `agent` instance:
-
-```python
-from continuum_agent import ExecutionIdentity, ExternalSignal, ToolResult
-
-result = await agent.run("conv-1", "Build the image.", identity=ExecutionIdentity(
-    agent_id="coder-1", sandbox_id="sbx-9"))             # may return waiting_tool, suspended, ...
-
-for item in await agent.list_runnable():                 # queued, worker died, signals pending
-    await agent.resume(item.conversation_id)             # any worker; one runner per conversation
-
-await agent.submit_tool_result("conv-1", execution_key=key, result=ToolResult("built"),
-                               executor_ref=ref)         # idempotent; makes the run resumable
-await agent.resolve_authorization("conv-1", request_id, "allow", decided_by="alice")
-await agent.submit_signal("conv-1", ExternalSignal(event_id="e1", event_type="git.commit.created",
-                                                    source="forgejo", payload={"sha": "9f2c1ab"}))
-await agent.suspend("conv-1"); await agent.cancel("conv-1")
-page = await agent.read_events("conv-1", after=cursor)   # replay with a saved cursor
-```
-
-An executor callback returns `ToolPending(external_job_id=...)` to say "accepted, answer later";
-the foreground run returns `waiting_tool` and releases its worker while the external
-executor owns the pending operation. Submit its result, then resume the run. See
-[orchestration](docs/orchestration.md), [lifecycle](docs/lifecycle.md),
-[tools and hooks](docs/tools.md), [events and signals](docs/events.md) and the six runnable
-[examples](examples/orchestration/).
-
-## Responses endpoint (optional)
-
-`continuum_agent.responses` is an ASGI app: `POST /v1/responses`, `GET /v1/responses/{id}`,
-`POST /v1/responses/{id}/cancel`, with `previous_response_id` continuing the same durable
-conversation, `background: true`, mandatory authentication and per-principal isolation.
-Client-supplied tools and streaming are refused; instructions are refused by default
-(an explicit server setting can ignore them). See [docs/responses-api.md](docs/responses-api.md).
 
 ## Requirements
 
@@ -101,6 +95,20 @@ or file-backed SQLite, Qdrant **1.20.0+**, a Chat Completions-compatible model
 capable of function tools, and an Embeddings-compatible endpoint. Model servers
 are not bundled with the SDK or its dependency Compose stack.
 The chat and embedding endpoints can be different servers.
+
+Optional features add their own requirements only when enabled:
+
+| Feature | Extra | Additional service |
+| --- | --- | --- |
+| PostgreSQL driver | `postgres` | PostgreSQL |
+| Exact token counting | `tokenizer` | none |
+| Admission queues | `admission` | Redis |
+| Telemetry export | `otel` | your OpenTelemetry exporter |
+| Serving the Responses endpoint | `responses` | none |
+
+The `admission` extra depends on `essential-rate-limiter` 0.2 or later; install that
+package from its repository when your package index does not provide it. Cold
+archival needs no extra: its built-in store writes to a local directory.
 
 Disabling history search skips per-conversation indexing; the default SDK still
 initializes and validates Qdrant at startup.
@@ -190,14 +198,15 @@ async def on_event(event: Event) -> None:
     # Persisted before this optional observer is called. Keep observers lightweight.
     your_logger.info("agent_state", extra={"kind": event.kind, "data": event.data})
 
-async def solve() -> RunResult:
+async def solve(owner_id: str) -> RunResult:
     async with AgentSDK(
         SDKConfig.from_env(),
         run_command=run_command,
         execute_skill=execute_skill,
         on_event=on_event,
     ) as agent:
-        result = await agent.run(
+        user = agent.as_owner(owner_id)
+        result = await user.run(
             "project-42", "Inspect the project and fix the failing tests.",
             request_id="stable-request-id-from-your-app",
         )
@@ -210,29 +219,110 @@ services, not SDK globals. [examples/imported_app.py](examples/imported_app.py)
 provides a complete HTTP-callback example with environment configuration.
 
 Keep an SDK instance open for the application lifetime instead of reopening it per
-message. Many `agent.run(...)` calls for **different conversations** can run
-concurrently. The same conversation admits one live runner. Your app must authorize
-conversation IDs before invoking the SDK; IDs are not authentication credentials.
+message. Many `run(...)` calls for **different conversations** can run concurrently.
+The same conversation admits one live runner.
 
-Pass `generation_hooks=GenerationHooks(...)` to add a pre-generation gate and
-separate success/failure callbacks for future billing or application triggers.
-They receive correlation IDs, request snapshots, timing, and response usage/errors,
-including for summarization and context-recovery retries. See
-[generation hooks](docs/api.md#generation-hooks) for the API and delivery semantics.
+### Owners and scopes
 
-Chat generation does not retry transport failures (timeouts, dropped connections): the
-server may have finished the completion, so a retry could generate and bill it twice.
-HTTP 408/425/429/5xx responses still retry with backoff, and embeddings retain transport
-retries. Re-enable them for a generation endpoint with
-`EndpointConfig(retry_ambiguous_transport=True)`; see
+`AgentSDK` itself exposes no conversation methods. Every conversation call goes
+through one of two scopes:
+
+```python
+user = agent.as_owner(owner_id)   # acting for an authenticated user
+system = agent.as_system()        # trusted infrastructure: schedulers, operators
+```
+
+- A conversation records its owner when it is created, and the owner never changes.
+- Every `as_owner` method checks ownership first. A conversation that belongs to
+  someone else is indistinguishable from one that does not exist: both raise
+  `UnknownConversation`.
+- `as_system` performs no ownership check. Use it only where no user is involved,
+  such as a scheduler resuming what `list_runnable()` returned. Creating a
+  conversation through it requires an explicit `owner_id=`.
+- `user.list_conversations()` returns that owner's conversations, newest first.
+- Tool executors, hooks and generation hooks receive the conversation's `owner_id`.
+
+The SDK trusts the `owner_id` the host passes. Take it from your authenticated
+session, never from a request body or from model output.
+
+### Generation hooks and credit gates
+
+Pass `generation_hooks=GenerationHooks(...)` to add a pre-generation gate and separate
+success/failure callbacks. Hooks receive correlation IDs, the owner, request
+snapshots, timing, and response usage/errors, including for summarization and
+context-recovery retries.
+
+A gate that cannot allow a generation yet raises `GenerationDeferred`. The run pauses
+with reason `awaiting_generation_gate`, releases its worker, and retries with durable
+exponential backoff (5 seconds doubling to 5 minutes by default) until the gate allows
+it:
+
+```python
+from continuum_agent import GenerationDeferred, GenerationHooks
+
+async def check_credit(request) -> None:
+    if not await billing.has_credit(request.owner_id):
+        raise GenerationDeferred("insufficient_credit", retry_after_seconds=60)
+
+# AgentSDK(..., generation_hooks=GenerationHooks(before_generation=check_credit))
+```
+
+`billing` is your service. The deferral reason is a short machine label that appears
+in events, so it must not carry free text. Calling `resume(conversation_id)` retries
+immediately, for example right after the user refills. A hook that fails for any
+other reason is retried the same way, because a failed hook never reached the model.
+See [generation hooks](docs/api.md#generation-hooks).
+
+### Model endpoints: streaming, retries and failover
+
+Chat completions are streamed by default and assembled into one completion; token
+deltas are not exposed. A missing first token or a stalled stream is detected by
+`first_token_timeout_seconds` and `stream_idle_timeout_seconds` rather than by the
+total request timeout. Set `EndpointConfig(stream=False)` for a server that cannot
+stream tool calls.
+
+Retries follow one rule: never repeat a request that may already have generated.
+
+- Connection failures retry, because the request was never sent.
+- HTTP 408/425/429/5xx responses retry with backoff.
+- A failure after the request was sent (timeout, dropped stream) is not retried: the
+  server may have finished the completion, and a retry could generate and bill it
+  twice. Re-enable with `EndpointConfig(retry_ambiguous_transport=True)`. Embeddings
+  always retry.
+
+`SDKConfig.model_fallbacks` lists further endpoints to try in order. The SDK moves to
+the next one only when the current endpoint certainly did not generate, and skips an
+endpoint that keeps failing until its cool-down passes. When no endpoint is
+available the run waits and retries instead of failing. See
 [operations](docs/operations.md#failure-behavior).
+
+### Admission queues
+
+Install the `admission` extra and set `SDKConfig.admission.redis_url` (or
+`ADMISSION_REDIS_URL`) to queue requests per endpoint across all workers. Each
+endpoint and model has its own queue; set `EndpointConfig(queue_key=...)` to share or
+split queues. Leave `rpm`, `tpm` and `rpd` unset to let the limiter learn the
+provider's limits from its responses, or set them when you know the limits.
+
+- A request that must wait emits `model.queue.entered` and `model.queue.admitted`.
+- While waiting, `status(conversation_id)` reports the live position and ETA, and an
+  optional `on_queue_update` observer receives position changes. Live positions are
+  kept in memory and are not written to the database.
+- `agent.queue_stats()` returns depth, running count, ETA, throughput and the learned
+  rate for every queue, from any process.
+- A wait longer than `busy_threshold_seconds` becomes a durable deferral, so a long
+  queue never holds a worker.
+
+Redis is a required service while admission is enabled: if it is unreachable,
+generations wait rather than reach the provider ungated. See
+[admission](docs/admission.md).
 
 ### Optional history search
 
 ```python
-result = await agent.run("batch-job-42", "Inspect this project.", history_search=False)
+result = await user.run("batch-job-42", "Inspect this project.", history_search=False)
 # Change the persisted setting explicitly for subsequent work:
-await agent.reconfigure_history_search("batch-job-42", True)
+await user.reconfigure_history_search("batch-job-42", True)
 ```
 
 With history search disabled, the conversation has no `search_history` or
@@ -245,13 +335,13 @@ See [per-conversation history search](docs/api.md#per-conversation-history-searc
 ### Recovery and status
 
 ```python
-status = await agent.status("project-42")
+status = await user.status("project-42")
 # status, active_run_id, runner_live, requires_resume, summary_until, memory counters
 
-async for event in agent.events("project-42", after=last_event_id, follow=False):
+async for event in user.events("project-42", after=last_event_id, follow=False):
     consume(event)
 
-result = await agent.resume("project-42")  # Continue an interrupted/paused run.
+result = await user.resume("project-42")  # Continue an interrupted/paused run.
 ```
 
 Repeated `run` calls with the same conversation/request ID and identical input
@@ -261,7 +351,7 @@ same request ID is rejected. A new request cannot overwrite an unfinished run.
 If an external callback fails after execution might have started, the SDK raises
 `RecoveryRequired` and records `needs_recovery`. It does **not** blindly retry the
 command. Query your executor for the outcome and supply it with
-`await agent.resolve_tool(conversation_id, error.execution_key, known_result)`,
+`await user.resolve_tool(conversation_id, error.execution_key, known_result)`,
 then resume. Only set `idempotent_executors=frozenset({...})` when your backend
 **durably deduplicates** each key and returns its original result. The SDK cannot
 make arbitrary external effects exactly-once.
@@ -284,8 +374,9 @@ the SDK attempts bounded compaction, summary refinement and preview reduction,
 tracking agent and summary capacity separately for the endpoint profile. If no
 projection fits, the run returns `paused` with reason `context_configuration_required`.
 Inspect its context diagnostics and adjust the model window, instructions or preview
-size before resuming. Repeated empty or truncated generations also pause with
-`model_stalled` or `output_budget_exhausted`. See [context overflow recovery](docs/api.md#context-overflow-recovery).
+size before resuming. Repeated empty, truncated, filtered or over-sized generations
+also pause with `model_stalled` or `output_budget_exhausted`. See
+[context overflow recovery](docs/api.md#context-overflow-recovery).
 
 Local endpoint `reasoning_content` or string `reasoning` fields are persisted and
 indexed separately. They are treated as historical hypotheses, not facts.
@@ -309,6 +400,115 @@ is **always synchronous foreground work**; only dense indexing runs in backgroun
 BM25 is committed before summary publication. A failed embedding server therefore
 does not prevent lexical history retrieval.
 
+### Cold storage for old history
+
+Cold archival is off by default. Enable it with `SDKConfig.archive`
+(`ARCHIVE_ENABLED`, `ARCHIVE_DIRECTORY`, `ARCHIVE_COLD_AFTER_DAYS`), or inject an
+`ArchiveStore` for object storage.
+
+- Only history **before the summary boundary** is archived. The summary and everything
+  after it stay in the database, so resuming an old conversation loads nothing from
+  the archive.
+- A summarized stretch becomes eligible once its newest message is older than
+  `cold_after_days` (30 by default). Each stretch ages on its own: after a resumed
+  conversation is summarized again, the new stretch gets a full period before it
+  moves.
+- Archived history is written as compressed, checksum-verified immutable segments and
+  removed from the database. `read_history`, search-hit expansion and event replay
+  read through to it transparently.
+- A missing or corrupt segment raises `ArchiveUnavailable`; history is never returned
+  silently shortened.
+
+Segments are not encrypted. Give the archive location the same access control and
+at-rest encryption as the database, and include it in backups. See
+[archive storage](docs/operations.md#archive-storage).
+
+### Deleting and forking conversations
+
+```python
+fork = await user.fork_conversation("project-42", "project-42-copy")
+await user.delete_conversation("project-42-copy")
+```
+
+A fork copies history and summary state up to a complete tool-round boundary, keeps
+the same owner, and continues independently; runs and pending work are not copied,
+and its search index is rebuilt by the normal workers. Deletion removes the
+conversation's database rows, search index and archived segments. It refuses while a
+run or job is unfinished, so cancel or resolve those first, and it resumes on its
+own if interrupted. Archived segments shared with a fork are kept until no
+conversation references them.
+
+## Orchestrating agents from an external scheduler
+
+The application supplies routing, sandboxing and authorization policy. The SDK
+enforces hook decisions and exposes durable checkpoints for an external scheduler;
+supervised background execution also has an internal scheduler. Workers sharing
+the database must use matching configuration, tool/skill registrations and executors.
+The following calls assume an open `agent` instance:
+
+```python
+from continuum_agent import ExecutionIdentity, ExternalSignal, ToolResult
+
+user, system = agent.as_owner(owner_id), agent.as_system()
+
+result = await user.run("conv-1", "Build the image.", identity=ExecutionIdentity(
+    agent_id="coder-1", sandbox_id="sbx-9"))        # may return waiting_tool, suspended, ...
+
+for item in await system.list_runnable():           # queued, worker died, signals pending
+    await system.resume(item.conversation_id)       # any worker; one runner per conversation
+
+await user.submit_tool_result("conv-1", execution_key=key, result=ToolResult("built"),
+                              executor_ref=ref)     # idempotent; makes the run resumable
+await user.resolve_authorization("conv-1", request_id, "allow", decided_by="alice")
+await user.submit_signal("conv-1", ExternalSignal(
+    event_id="e1", event_type="git.commit.created", source="forgejo",
+    payload={"sha": "9f2c1ab"}))
+await user.suspend("conv-1")
+await user.cancel("conv-1")
+page = await user.read_events("conv-1", after=cursor)   # replay with a saved cursor
+```
+
+An executor callback returns `ToolPending(external_job_id=...)` to say "accepted, answer later";
+the foreground run returns `waiting_tool` and releases its worker while the external
+executor owns the pending operation. Submit its result, then resume the run. See
+[orchestration](docs/orchestration.md), [lifecycle](docs/lifecycle.md),
+[tools and hooks](docs/tools.md), [events and signals](docs/events.md) and the eight
+runnable [examples](examples/orchestration/), which include a credit gate and an
+admission queue.
+
+## Responses endpoint (optional)
+
+`continuum_agent.responses` is an ASGI app: `POST /v1/responses`, `GET /v1/responses/{id}`,
+`POST /v1/responses/{id}/cancel`, with `previous_response_id` continuing the same durable
+conversation, `background: true`, mandatory authentication and per-principal isolation.
+Each authenticated principal is the owner of the conversations it creates. A response
+whose run is waiting on the host reports `in_progress` with the reason in
+`incomplete_details`. Client-supplied tools and streaming are refused; instructions
+are refused by default (an explicit server setting can ignore them). See
+[docs/responses-api.md](docs/responses-api.md).
+
+## Observability and operator commands
+
+Install the `otel` extra and configure OpenTelemetry in the host to export spans and
+metrics for runs, generations, tools, compaction, admission and archiving. Telemetry
+carries operational metadata only: no prompts, tool content or exception messages,
+and no conversation, run or owner IDs as metric labels. See
+[observability](docs/observability.md).
+
+The `continuum_agent.manage` CLI is operator tooling. It uses the system scope and
+prints no message content or secrets:
+
+```sh
+python -m continuum_agent.manage runs --json           # runs that need attention
+python -m continuum_agent.manage queues                # admission queue statistics
+python -m continuum_agent.manage archive --dry-run     # what is eligible for cold storage
+python -m continuum_agent.manage delete-conversation project-42 --yes
+```
+
+`runs` lists paused, waiting, failed, interrupted and recovery-required runs with
+their reason and owner; `queues` requires admission to be configured. See the
+[runbook](docs/operations.md#find-and-resolve-stuck-runs).
+
 ## Tests
 
 ```sh
@@ -326,11 +526,12 @@ docker compose -f compose.test.yaml down --volumes --remove-orphans
 
 These commands match the offline checks in [CI](.github/workflows/tests.yml).
 CI also validates an installed wheel outside the checkout and runs the Compose
-integration stack. See [docs/status.md](docs/status.md) for verification workflows and the
-scope of historical reports. HTTP mock
-tests are not evidence of a running Qdrant or inference server. The live integration
-suite uses real PostgreSQL/Qdrant but a deterministic test embedder, so it does not
-measure learned semantic quality.
+integration stack. The offline suite needs neither Redis nor OpenTelemetry; the Redis
+admission tests run only when `TEST_REDIS_URL` is set. See
+[docs/status.md](docs/status.md) for verification workflows and the scope of
+historical reports. HTTP mock tests are not evidence of a running Qdrant or inference
+server. The live integration suite uses real PostgreSQL/Qdrant but a deterministic
+test embedder, so it does not measure learned semantic quality.
 
 ## Release tooling and local labs
 
@@ -349,15 +550,22 @@ supported release interface.
 
 ## Documentation and layout
 
-[Current status](docs/status.md) says what this checkout actually verified.
-[Architecture](docs/architecture.md) explains storage, compaction, and crash behavior.
-[Operations](docs/operations.md) covers recovery, scaling, configuration, and backups.
-[API](docs/api.md) documents the SDK and its tool surface.
-[Orchestration](docs/orchestration.md), [lifecycle](docs/lifecycle.md),
-[tools/hooks/usage](docs/tools.md), [events/signals](docs/events.md) and the
-[Responses endpoint](docs/responses-api.md) document the distributed-execution layer.
-[Upstream provenance](docs/upstream.md) maps the Python implementation to Copilot.
-The model-facing JSON schemas are also exported in [docs/tool-schemas.json](docs/tool-schemas.json).
+| Document | Covers |
+| --- | --- |
+| [Current status](docs/status.md) | What this checkout actually verified |
+| [Architecture](docs/architecture.md) | Storage, storage tiers, compaction, crash behavior |
+| [Operations](docs/operations.md) | Recovery, scaling, configuration, backups, runbook |
+| [API](docs/api.md) | The SDK, scopes, hooks and the tool surface |
+| [Orchestration](docs/orchestration.md), [lifecycle](docs/lifecycle.md) | External schedulers and run states |
+| [Tools, hooks and usage](docs/tools.md) | Tool execution, authorization, usage records |
+| [Events and signals](docs/events.md) | The event log and the external signal inbox |
+| [Admission](docs/admission.md) | Queues, rate limits, sizing guidance |
+| [Observability](docs/observability.md) | Span and metric catalog |
+| [Responses endpoint](docs/responses-api.md) | The OpenAI-compatible HTTP surface |
+| [Upstream provenance](docs/upstream.md) | How the implementation maps to Copilot |
+
+The model-facing JSON schemas are also exported in
+[docs/tool-schemas.json](docs/tool-schemas.json).
 
 `src/continuum_agent/` contains the SDK; `tests/` contains the offline and live
 integration suites; `examples/` contains application integration; `vendor/vscode/`

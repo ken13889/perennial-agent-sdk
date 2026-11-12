@@ -44,7 +44,7 @@ async def settled(sdk, job_id, conversation="c"):
 
 
 async def registered(store, conversation="c", content="payload", *, finish=True):
-    await store.create_conversation(conversation, "system")
+    await store.create_conversation(conversation, "system", owner_id="test-owner")
     lease = await store.acquire("run:" + conversation, 30)
     run = await store.start_run(lease, conversation, "task", "req")
     await store.record_completion(lease, conversation, run["id"], tool_completion("job", {}, "t"))
@@ -69,19 +69,20 @@ async def test_full_result_survives_host_ack_archive_and_purge(config):
     async with sdk_for(async_config(config, default_delivery="manual"), model,
         tools=[ToolSpec("job", "d", Args, handler, True)]) as sdk:
         await stop_scheduler(sdk)
-        run = await sdk.run("c", "task")
+        run = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, run.run_id))[0]
         assert await settled(sdk, job_id)
-        await sdk.acknowledge_job_result("c", job_id)
-        assert (await sdk.cleanup_jobs("c", [job_id]))["archived"] == [job_id]
+        await sdk.as_owner("test-owner").acknowledge_job_result("c", job_id)
+        assert (await sdk.as_owner("test-owner").cleanup_jobs("c", [job_id]))["archived"] == [job_id]
         await sdk.supervisor.publish_outbox()
         assert (await sdk.store.purge_archived_jobs(older_than_seconds=0))["count"] == 1
-        historical = await sdk.get_job("c", job_id)
+        historical = await sdk.as_owner("test-owner").get_job("c", job_id)
         assert historical["expired"]
         pointer = historical["history_message_id"]
         messages = await sdk.store.read_messages("c", pointer, pointer)
         assert messages[0].content == body
-        assert await sdk.get_job("another", job_id) is None
+        await sdk.as_owner("test-owner").create_conversation("another")
+        assert await sdk.as_owner("test-owner").get_job("another", job_id) is None
 
 
 async def test_provider_failure_does_not_acknowledge_foreground_result(config):
@@ -92,7 +93,7 @@ async def test_provider_failure_does_not_acknowledge_foreground_result(config):
         tools=[ToolSpec("job", "d", Args, handler, True)]) as sdk:
         await stop_scheduler(sdk)
         with pytest.raises(RuntimeError, match="provider failed"):
-            await sdk.run("c", "task")
+            await sdk.as_owner("test-owner").run("c", "task")
         job = (await sdk.store.list_jobs("c", view="all"))[0][0]
         assert job["retrieved_at"] is None
         requests = await sdk.store.call(lambda conn: [dict(r) for r in conn.execute(
@@ -110,7 +111,7 @@ async def test_coverage_tracks_the_final_rendered_prefix(config):
     model = ScriptedModel([tool_completion("job", {}), Completion("premature final")])
     async with sdk_for(tuned, model, tools=[ToolSpec("job", "d", Args, handler, True)]) as sdk:
         await stop_scheduler(sdk)
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         assert result.reason == "awaiting_result_read"
         job = (await sdk.store.list_jobs("c", view="all"))[0][0]
         assert job["retrieved_at"] is None
@@ -142,11 +143,11 @@ async def test_required_result_cannot_finalize_without_consumption(config, polic
     async with sdk_for(async_config(config, default_delivery=policy), model,
         tools=[ToolSpec("job", "d", Args, handler, True)]) as sdk:
         await stop_scheduler(sdk)
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         assert await settled(sdk, job_id)
         if result.reason == "awaiting_background_jobs":
-            result = await sdk.resume("c")
+            result = await sdk.as_owner("test-owner").resume("c")
         assert result.status == "paused"
         assert result.reason == "awaiting_result_read"
 
@@ -159,14 +160,14 @@ async def test_empty_result_is_consumed_and_can_be_cleaned(config):
     async with sdk_for(async_config(config), model,
         tools=[ToolSpec("job", "d", Args, handler, True)]) as sdk:
         await stop_scheduler(sdk)
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         assert await settled(sdk, job_id)
         if result.status == "paused":
-            result = await sdk.resume("c")
+            result = await sdk.as_owner("test-owner").resume("c")
         assert result.status == "completed"
-        assert (await sdk.get_job("c", job_id))["retrieved"]
-        assert (await sdk.cleanup_jobs("c", [job_id]))["archived"] == [job_id]
+        assert (await sdk.as_owner("test-owner").get_job("c", job_id))["retrieved"]
+        assert (await sdk.as_owner("test-owner").cleanup_jobs("c", [job_id]))["archived"] == [job_id]
 
 
 async def test_settlement_failure_releases_waiter_and_heartbeat(config, monkeypatch):
@@ -199,9 +200,9 @@ async def test_sdk_cancels_the_actual_reference_adapter(config):
     async with sdk_for(async_config(config, default_delivery="manual"), model,
         tools=[ToolSpec("job", "d", Args, None, True, adapter=adapter)]) as sdk:
         await stop_scheduler(sdk)
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
-        await sdk.cancel_job("c", job_id)
+        await sdk.as_owner("test-owner").cancel_job("c", job_id)
         job = await settled(sdk, job_id)
         assert job["state"] == "cancelled"
         assert job["cancel_confirmed_at"]
@@ -255,7 +256,7 @@ async def test_concurrent_admission_reserves_capacity(config):
             await both.wait()
             return result
         sdk.supervisor.admission_error = barrier
-        await asyncio.gather(sdk.run("a", "A"), sdk.run("b", "B"))
+        await asyncio.gather(sdk.as_owner("test-owner").run("a", "A"), sdk.as_owner("test-owner").run("b", "B"))
         assert (await sdk.store.running_job_counts("a"))["running"] == 1
         release.set()
 
@@ -269,7 +270,7 @@ async def test_post_effect_value_error_remains_uncertain(config):
     async with sdk_for(async_config(config), model,
         tools=[ToolSpec("job", "d", Args, handler, True)]) as sdk:
         await stop_scheduler(sdk)
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         job = (await sdk.store.list_jobs("c", view="all"))[0][0]
         assert effects == ["receipt"]
         assert job["state"] == "uncertain"
@@ -298,7 +299,7 @@ async def test_raw_json_schema_and_async_callable_objects(config):
     model = ScriptedModel([tool_completion("job", {"label": "works"}), Completion("done")])
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
         await stop_scheduler(sdk)
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         assert result.status == "completed", (result.status, result.reason)
         assert any(m.role == "tool" and m.content == "works"
                    for m in await sdk.store.read_messages("c"))
@@ -409,7 +410,7 @@ async def test_shutdown_budget_includes_a_hung_backend_cancel(config):
         default_delivery="manual"), model,
         tools=[ToolSpec("job", "d", Args, None, True, adapter=Adapter())]) as sdk:
         await stop_scheduler(sdk)
-        await sdk.run("c", "task")
+        await sdk.as_owner("test-owner").run("c", "task")
         try:
             await asyncio.wait_for(sdk.supervisor.close(), 0.5)
             assert not sdk.supervisor.local_jobs()
@@ -462,7 +463,7 @@ async def test_progress_persistence_is_coalesced(config, monkeypatch):
             writes += 1
             return await original(*args, **kwargs)
         monkeypatch.setattr(sdk.store, "report_job_progress", record)
-        result = await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
         assert result.status == "completed", (result.status, result.reason)
         # Coalescing means far fewer writes than reports. The exact count depends on how
         # long the loop takes against the 100 ms throttle, so a tight bound like 3 flakes
@@ -492,7 +493,7 @@ async def test_completed_run_retires_its_wakeup(config):
     async with sdk_for(async_config(config), model,
         tools=[ToolSpec("job", "d", Args, handler, True)]) as sdk:
         await stop_scheduler(sdk)
-        assert (await sdk.run("c", "task")).status == "completed"
+        assert (await sdk.as_owner("test-owner").run("c", "task")).status == "completed"
         # A scheduler iteration may have deferred this wakeup just before it was
         # cancelled. Re-arm it so the assertion is about retirement, not about an
         # intentional retry interval that has not elapsed yet.
@@ -506,7 +507,7 @@ async def test_completed_run_retires_its_wakeup(config):
 async def test_automatic_resume_is_bound_to_the_expected_run(config):
     async with sdk_for(async_config(config), ScriptedModel([])) as sdk:
         await stop_scheduler(sdk)
-        await sdk.store.create_conversation("c", sdk._system_prompt())
+        await sdk.store.create_conversation("c", sdk._system_prompt(), owner_id="test-owner")
         lease = await sdk.store.acquire("run:c", 30)
         run = await sdk.store.start_run(lease, "c", "task", "request")
         await sdk.store.set_run_waiting(lease, run["id"], reason="awaiting_background_jobs", required_jobs=[])

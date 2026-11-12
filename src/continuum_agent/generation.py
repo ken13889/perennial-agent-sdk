@@ -29,12 +29,29 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Literal
-from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
+from . import telemetry
+from .admission import (
+    AdmissionBusy,
+    AdmissionLease,
+    AdmissionOutcome,
+    AdmissionRequest,
+    AdmissionUnavailable,
+    QueueCoordinator,
+    normalized_endpoint,
+    queue_key_for,
+)
 from .async_utils import bounded
 from .config import EndpointConfig
-from .errors import GenerationHookError
+from .errors import (
+    GenerationDeferred,
+    GenerationHookError,
+    ProviderConnectionError,
+    ProviderError,
+    ProviderRateLimited,
+)
+from .routing import EndpointRouter
 from .types import JSON, ChatModel, Completion, TokenCounter
 
 logger = logging.getLogger("continuum_agent")
@@ -64,6 +81,7 @@ class GenerationRequest:
     details: JSON = field(default_factory=dict)
     metadata: JSON = field(default_factory=dict)
     correlation_id: str | None = None
+    owner_id: str | None = None
 
 
 def _count(value: object) -> int | None:
@@ -101,6 +119,7 @@ class UsageRecord:
     kind: str
     purpose: str
     model: str
+    endpoint: str
     response_model: str | None
     provider_response_id: str | None
     attempt: int
@@ -165,7 +184,7 @@ def build_usage_record(request: GenerationRequest, *, completion: Completion | N
         if reply_to is not None else logical,
         conversation_id=request.conversation_id, run_id=request.run_id,
         correlation_id=request.correlation_id, kind=request.kind, purpose=purpose,
-        model=request.configured_model,
+        model=request.configured_model, endpoint=request.configured_endpoint,
         response_model=raw.get("model") if isinstance(raw.get("model"), str) else None,
         provider_response_id=raw.get("id") if isinstance(raw.get("id"), str) else None,
         attempt=request.attempt, step=request.step,
@@ -248,42 +267,49 @@ class GenerationLifecycle:
 
     def __init__(self, model: ChatModel, counter: TokenCounter, endpoint: EndpointConfig,
                  hooks: GenerationHooks | None, *, model_is_injected: bool,
-                 usage_sink: UsageSink | None = None) -> None:
+                 usage_sink: UsageSink | None = None, admission: QueueCoordinator | None = None,
+                 rate_limit_requeues: int = 3, gate_retry_max_seconds: float = 300, router: EndpointRouter | None = None) -> None:
         self.model, self.counter, self.endpoint = model, counter, endpoint
         self.hooks, self.model_is_injected = hooks, model_is_injected
         self.usage_sink = usage_sink
+        self.admission = admission
+        self.router = router
+        self.rate_limit_requeues = rate_limit_requeues
+        self.gate_retry_max_seconds = gate_retry_max_seconds
 
+    @telemetry.traced('agent.generation', fields=('conversation_id', 'run_id', 'request_id', 'generation_id', 'correlation_id', 'kind', 'attempt'))
     async def complete(self, messages: list[JSON], *, tools: list[JSON] | None,
                        max_output_tokens: int, conversation_id: str, run_id: str,
                        request_id: str | None, kind: Literal["agent", "summary"],
                        generation_id: str | None = None, step: int | None = None,
                        attempt: int = 1, details: JSON | None = None,
                        correlation_id: str | None = None,
-                       estimated_input_tokens: int | None = None) -> Completion:
+                       estimated_input_tokens: int | None = None, owner_id: str | None = None) -> Completion:
         hooks = self.hooks
         sink = self.usage_sink
-        if hooks is None and sink is None:
-            return await self.model.complete(messages, tools=tools,
+        endpoint_config = self.router.endpoints[self.router.index] if self.router else self.endpoint
+        model = self.router.models[self.router.index] if self.router else self.model
+        if hooks is None and sink is None and self.admission is None:
+            return await model.complete(messages, tools=tools,
                 max_output_tokens=max_output_tokens, summarizing=kind == "summary")
         started = time.monotonic()
-        endpoint = urlsplit(self.endpoint.base_url)
         request = GenerationRequest(
             generation_id or str(uuid4()), conversation_id, run_id, request_id, kind,
-            datetime.now(UTC), self.endpoint.model,
-            urlunsplit((endpoint.scheme, endpoint.netloc, endpoint.path, "", "")),
-            f"{type(self.model).__module__}.{type(self.model).__qualname__}",
-            self.model_is_injected,
+            datetime.now(UTC), endpoint_config.model,
+            normalized_endpoint(endpoint_config.base_url),
+            f"{type(model).__module__}.{type(model).__qualname__}",
+            self.model_is_injected and (self.router is None or self.router.index == 0),
             copy.deepcopy(messages) if hooks is not None else [],
             copy.deepcopy(tools) if hooks is not None else None,
             max_output_tokens,
             estimated_input_tokens if estimated_input_tokens is not None
             else self.counter.count(messages, tools), step, attempt,
-            {"extra_body": copy.deepcopy(self.endpoint.extra_body),
-             "timeout_seconds": self.endpoint.timeout_seconds,
-             "transport_retries": self.endpoint.retries,
-             "retry_ambiguous_transport": self.endpoint.retry_ambiguous_transport},
+            {"extra_body": copy.deepcopy(endpoint_config.extra_body),
+             "timeout_seconds": endpoint_config.timeout_seconds,
+             "transport_retries": endpoint_config.retries,
+             "retry_ambiguous_transport": endpoint_config.retry_ambiguous_transport},
             copy.deepcopy(details or {}),
-            copy.deepcopy(hooks.metadata) if hooks is not None else {}, correlation_id)
+            copy.deepcopy(hooks.metadata) if hooks is not None else {}, correlation_id, owner_id=owner_id)
         phase: Literal["before_generation", "model"] = "before_generation"
         model_started: float | None = None
         try:
@@ -296,15 +322,60 @@ class GenerationLifecycle:
                             raise TypeError("Pre-generation hook must return a dict or None")
                         request = replace(request, metadata={**request.metadata,
                                                             **copy.deepcopy(metadata)})
+                except GenerationDeferred as exc:
+                    exc.generation_id = request.generation_id
+                    raise
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     raise GenerationHookError(request.generation_id) from exc
-            phase = "model"
-            model_started = time.monotonic()
-            response = await self.model.complete(messages, tools=tools,
-                max_output_tokens=max_output_tokens, summarizing=kind == "summary")
+            for requeue in range(self.rate_limit_requeues + 1):
+                lease: AdmissionLease | None = None
+                try:
+                    if self.admission is not None:
+                        lease = await self.admission.acquire(AdmissionRequest(
+                            queue_key_for(endpoint_config), request.estimated_input_tokens + max_output_tokens,
+                            requeue > 0, request.generation_id), request)
+                    phase = "model"
+                    model_started = time.monotonic()
+                    response = await model.complete(messages, tools=tools,
+                        max_output_tokens=max_output_tokens, summarizing=kind == "summary")
+                except AdmissionBusy as exc:
+                    raise GenerationDeferred("provider_busy", min(self.gate_retry_max_seconds,
+                        max(0, exc.eta_seconds))) from None
+                except AdmissionUnavailable:
+                    raise GenerationDeferred("admission_unavailable") from None
+                except ProviderRateLimited as exc:
+                    model_started = None
+                    if lease is not None:
+                        await self._complete_admission(lease, AdmissionOutcome("rate_limited",
+                            retry_after_seconds=exc.retry_after_seconds))
+                    if self.admission is None:
+                        raise
+                    if requeue >= self.rate_limit_requeues:
+                        raise GenerationDeferred("provider_rate_limited") from None
+                    continue
+                except asyncio.CancelledError:
+                    if lease is not None:
+                        await self._complete_admission(lease, AdmissionOutcome("released"))
+                    raise
+                except BaseException:
+                    if lease is not None:
+                        await self._complete_admission(lease, AdmissionOutcome("error"))
+                    raise
+                else:
+                    if lease is not None:
+                        reported_usage = response.usage if isinstance(response.usage, dict) else {}
+                        await self._complete_admission(lease, AdmissionOutcome("success",
+                            total_tokens=_count(reported_usage.get("total_tokens")),
+                            output_tokens=_count(reported_usage.get("completion_tokens", reported_usage.get("output_tokens"))),
+                            elapsed_seconds=time.monotonic() - model_started))
+                    break
         except BaseException as exc:
+            if isinstance(exc, (GenerationDeferred, ProviderError)):
+                exc.generation_id = request.generation_id
+            if isinstance(exc, ProviderConnectionError):
+                model_started = None
             finished = time.monotonic()
             usage = build_usage_record(
                 request, completion=None, error=exc, model_invoked=model_started is not None,
@@ -320,6 +391,7 @@ class GenerationLifecycle:
                 await self._notify(lambda: failure_hook(failure), request,
                                    "after_generation_failure")
             raise
+        assert model_started is not None
         finished = time.monotonic()
         usage = build_usage_record(
             request, completion=response, error=None, model_invoked=True,
@@ -334,8 +406,17 @@ class GenerationLifecycle:
                                "after_generation_success")
         return response
 
+    @staticmethod
+    async def _complete_admission(lease: AdmissionLease, outcome: AdmissionOutcome) -> None:
+        # Feedback failure cannot turn an already generated completion into a retry.
+        try:
+            await lease.complete(outcome)
+        except Exception as exc:
+            logger.warning("admission_feedback_failed", extra={"error_type": type(exc).__name__})
+
     async def _record_usage(self, usage: UsageRecord) -> None:
         """Deliver the usage record. Its failure never changes the generation outcome."""
+        telemetry.usage(usage)
         sink = self.usage_sink
         if sink is None:
             return

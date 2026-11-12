@@ -1,6 +1,21 @@
 """Continuum Agent SDK: durable autonomous agents with conversation-scoped memory."""
+from .admission import (
+    AdmissionBusy,
+    AdmissionEstimate,
+    AdmissionGate,
+    AdmissionLease,
+    AdmissionOutcome,
+    AdmissionRequest,
+    AdmissionUnavailable,
+    QueueObserver,
+    QueueStats,
+)
+from .admission_redis import RedisAdmissionGate
+from .archive import ArchiveReader, ArchiveStore, FilesystemArchiveStore
 from .config import (
+    AdmissionConfig,
     AgentConfig,
+    ArchiveConfig,
     AsyncToolConfig,
     DatabaseConfig,
     EmbeddingConfig,
@@ -10,6 +25,7 @@ from .config import (
 )
 from .errors import (
     AgentError,
+    ArchiveUnavailable,
     AuthorizationConflict,
     AuthorizationError,
     CompactionError,
@@ -17,6 +33,7 @@ from .errors import (
     ContextBudgetExceeded,
     ConversationBusy,
     ExecutionIdentityError,
+    GenerationDeferred,
     GenerationHookError,
     IndexUnavailable,
     InvalidSignal,
@@ -24,8 +41,10 @@ from .errors import (
     LifecycleHookRejected,
     PendingRun,
     ProtocolError,
+    ProviderConnectionError,
     ProviderContextOverflow,
     ProviderError,
+    ProviderRateLimited,
     RecoveryRequired,
     RunStateError,
     SignalConflict,
@@ -73,6 +92,7 @@ from .lifecycle import (
     ToolResultReceipt,
 )
 from .providers import ConservativeTokenCounter, HuggingFaceTokenCounter, OpenAICompatible
+from .scopes import OwnerScope, SystemScope
 from .sdk import AgentSDK
 from .signals import ExternalSignal, SignalReceipt
 from .tools import (
@@ -105,8 +125,12 @@ from .types import (
 )
 
 __all__ = [
+    "ArchiveConfig", "ArchiveReader", "ArchiveStore", "ArchiveUnavailable", "FilesystemArchiveStore",
+    "AdmissionConfig", "AdmissionGate", "AdmissionLease", "AdmissionRequest", "AdmissionEstimate",
+    "AdmissionOutcome", "AdmissionBusy", "AdmissionUnavailable", "QueueStats", "QueueObserver",
+    "RedisAdmissionGate", "ProviderRateLimited",
     "CancellableExecutionAdapter", "ReconnectableExecutionAdapter",
-    "AgentSDK", "SDKConfig", "AgentConfig", "AsyncToolConfig", "DatabaseConfig",
+    "AgentSDK", "OwnerScope", "SystemScope", "SDKConfig", "AgentConfig", "AsyncToolConfig", "DatabaseConfig",
     "EndpointConfig", "EmbeddingConfig", "MemoryConfig", "ToolContext", "ToolResult",
     "RunResult", "Event", "EVENT_SCHEMA_VERSION", "Message", "Completion", "TOOL_SCHEMAS",
     "JOB_TOOL_SCHEMAS", "ToolSpec", "SkillSpec",
@@ -115,11 +139,11 @@ __all__ = [
     "HuggingFaceTokenCounter", "AgentError", "CompactionError", "ConfigurationError",
     "ContextBudgetExceeded", "ConversationBusy", "ExecutionIdentityError",
     "IndexUnavailable", "LeaseLost",
-    "PendingRun", "ProtocolError", "ProviderContextOverflow", "ProviderError",
+    "PendingRun", "ProtocolError", "ProviderConnectionError", "ProviderContextOverflow", "ProviderError",
     "RecoveryRequired",
     "GenerationHooks", "GenerationRequest", "GenerationSuccess", "GenerationFailure",
     "BeforeGeneration", "AfterGenerationSuccess", "AfterGenerationFailure",
-    "GenerationHookError", "UsageRecord",
+    "GenerationDeferred", "GenerationHookError", "UsageRecord",
     # orchestration
     "ExecutionIdentity", "ToolCompleted", "ToolPending", "ToolRejected", "ToolDispatchResult",
     "PendingToolRecord", "ToolHooks", "ToolRequest", "ToolDecision", "ToolOutcome",

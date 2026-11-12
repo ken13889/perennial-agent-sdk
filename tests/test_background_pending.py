@@ -30,18 +30,18 @@ async def test_a_detached_job_completed_externally_wakes_the_run_automatically(c
         Completion("started the build; waiting for it"),  # draft while the job is in flight
         Completion("the build result was integrated")])
     async with make_sdk(cfg, model, run_command=executor) as sdk:
-        result = await sdk.run("c", "build in the background")
+        result = await sdk.as_owner("test-owner").run("c", "build in the background")
         assert result.status == "paused" and result.reason == "awaiting_background_jobs"
         # The detached handler runs in its own task; wait for the executor's answer.
         assert await until(lambda: _has_pending(sdk, "c"))
-        pending = await sdk.list_pending_tools("c")
+        pending = await sdk.as_owner("test-owner").list_pending_tools("c")
         assert len(pending) == 1 and pending[0].blocking is False
         job = await sdk.store.get_job_by_execution_key("c", pending[0].execution_key)
         assert job["state"] == "pending" and job["background_visible"] is True
         # The model-facing job list still shows it as active work.
-        listed = await sdk.jobs("c")
+        listed = await sdk.as_owner("test-owner").jobs("c")
         assert [j["state"] for j in listed["jobs"]] == ["pending"]
-        receipt = await sdk.submit_tool_result("c", execution_key=pending[0].execution_key,
+        receipt = await sdk.as_owner("test-owner").submit_tool_result("c", execution_key=pending[0].execution_key,
                                                result="image sha256:ff", executor_ref="docker-gw")
         assert receipt.status == "accepted"
         # The SDK's own scheduler resumes it: a detached job needs no external wake-up.
@@ -53,15 +53,15 @@ async def test_a_detached_job_completed_externally_wakes_the_run_automatically(c
 
 
 async def _has_pending(sdk, conversation_id):
-    return bool(await sdk.list_pending_tools(conversation_id))
+    return bool(await sdk.as_owner("test-owner").list_pending_tools(conversation_id))
 
 
 async def _count_pending(sdk, conversation_id, count):
-    return len(await sdk.list_pending_tools(conversation_id)) == count
+    return len(await sdk.as_owner("test-owner").list_pending_tools(conversation_id)) == count
 
 
 async def _completed(sdk, conversation_id):
-    return (await sdk.status(conversation_id))["status"] == "completed"
+    return (await sdk.as_owner("test-owner").status(conversation_id))["status"] == "completed"
 
 
 async def test_all_three_behaviours_in_one_conversation(config):
@@ -82,11 +82,11 @@ async def test_all_three_behaviours_in_one_conversation(config):
         tool_completion("run_command", {"command": "blocking build"}, "c"),
         Completion("everything is done")])
     async with make_sdk(cfg, model, run_command=mixed) as sdk:
-        result = await sdk.run("c", "do all three")
+        result = await sdk.as_owner("test-owner").run("c", "do all three")
         # The blocking call (C) held the run; A completed and B is detached.
         assert result.status == "waiting_tool" and len(result.waiting_on) == 1
         assert await until(lambda: _count_pending(sdk, "c", 2))
-        pending = {p.tool_call_id: p for p in await sdk.list_pending_tools("c")}
+        pending = {p.tool_call_id: p for p in await sdk.as_owner("test-owner").list_pending_tools("c")}
         assert set(pending) == {"b", "c"}
         assert pending["b"].blocking is False and pending["c"].blocking is True
         replies = {m.tool_call_id: m.content for m in await sdk.store.read_messages("c")
@@ -94,14 +94,14 @@ async def test_all_three_behaviours_in_one_conversation(config):
         assert replies["a"] == "immediate result" and "job_id" in replies["b"]
         assert "c" not in replies, "the blocking call has no reply until its result arrives"
         for call_id, text in (("b", "background done"), ("c", "build done")):
-            await sdk.submit_tool_result("c", execution_key=pending[call_id].execution_key,
+            await sdk.as_owner("test-owner").submit_tool_result("c", execution_key=pending[call_id].execution_key,
                                          result=text, executor_ref="docker-gw")
         # The external completion of the blocking call is what makes the run resumable.
-        assert (await sdk.status("c"))["run_state"] == "queued"
-        done = await sdk.resume("c")
+        assert (await sdk.as_owner("test-owner").status("c"))["run_state"] == "queued"
+        done = await sdk.as_owner("test-owner").resume("c")
         if done.status != "completed":
             assert await until(lambda: _completed(sdk, "c"))
-        assert (await sdk.status("c"))["status"] == "completed"
+        assert (await sdk.as_owner("test-owner").status("c"))["status"] == "completed"
         assert seen == ["quick", "slow background", "blocking build"]
 
 
@@ -121,14 +121,14 @@ async def test_timeout_is_reported_as_timeout_and_never_retried(config):
     async with make_sdk(cfg, model, run_command=slow,
                         tool_hooks=ToolHooks(on_tool_error=on_error)) as sdk:
         with pytest.raises(RecoveryRequired) as error:
-            await sdk.run("c", "go")
+            await sdk.as_owner("test-owner").run("c", "go")
         assert categories == [("timeout", "ExecutionTimeout")]
-        assert (await sdk.status("c"))["run_state"] == "needs_recovery"
+        assert (await sdk.as_owner("test-owner").status("c"))["run_state"] == "needs_recovery"
         names = kinds(await events_of(sdk, "c"))
         assert "tool.requires_recovery" in names and "agent.run.needs_recovery" in names
         model.responses.append(Completion("reconciled"))
-        await sdk.resolve_tool("c", error.value.execution_key, ToolResult("it did run"))
-        assert (await sdk.resume("c")).content == "reconciled"
+        await sdk.as_owner("test-owner").resolve_tool("c", error.value.execution_key, ToolResult("it did run"))
+        assert (await sdk.as_owner("test-owner").resume("c")).content == "reconciled"
 
 
 async def test_executor_unavailable_is_uncertain_not_silently_retried(config):
@@ -140,7 +140,7 @@ async def test_executor_unavailable_is_uncertain_not_silently_retried(config):
     model = ScriptedModel([tool_completion("run_command", {"command": "x"}, "x")])
     async with make_sdk(config, model, run_command=unavailable) as sdk:
         with pytest.raises(RecoveryRequired):
-            await sdk.run("c", "go")
+            await sdk.as_owner("test-owner").run("c", "go")
         with pytest.raises(RecoveryRequired):
-            await sdk.resume("c")
+            await sdk.as_owner("test-owner").resume("c")
     assert calls == [1], "an HTTP-style failure is never retried automatically"

@@ -34,7 +34,7 @@ def build_then_answer(answer: str = "build finished") -> ScriptedModel:
 
 
 async def events_of(sdk: AgentSDK, conversation_id: str) -> list:
-    return [event async for event in sdk.events(conversation_id, follow=False)]
+    return [event async for event in sdk.as_owner("test-owner").events(conversation_id, follow=False)]
 
 
 def kinds(events) -> list[str]:

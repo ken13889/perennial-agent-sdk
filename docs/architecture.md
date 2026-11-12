@@ -345,3 +345,17 @@ lease and resolves the exact backend/name/version before adoption. Outbox claims
 fenced; logical events are persisted exactly once in the event journal with their run
 attribution. Observer callbacks remain best effort and can replay the durable event
 stream by cursor. Progress persistence is coalesced and flushed before settlement.
+
+
+## Cold history
+
+SQL owns the ordered transcript and archive manifests. Optional immutable gzip JSONL
+segments hold aged summarized prefixes and old events; a bounded read-through cache
+merges cold rows with hot rows. There is no rehydration or second database. Watermarks,
+manifest insertion and hot-row deletion commit together after blob verification, under
+the conversation lease. Operational references keep their messages hot. A missing or
+corrupt blob raises `ArchiveUnavailable` instead of returning partial history.
+
+Blob names include a hashed conversation incarnation, so deleting and recreating an
+ID cannot overwrite immutable files still used by a fork. Only authorized conversation
+manifests address blobs; neither the model nor the public API accepts a blob key.

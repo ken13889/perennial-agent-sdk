@@ -46,8 +46,8 @@ async def test_success_context_usage_snapshots_metadata_and_request_replay(confi
 
     hooks = GenerationHooks(before, success, failure, metadata={"application": "test"})
     async with sdk_for(config, model, generation_hooks=hooks) as sdk:
-        first = await sdk.run("c", "question", request_id="caller-request")
-        again = await sdk.run("c", "question", request_id="caller-request")
+        first = await sdk.as_owner("test-owner").run("c", "question", request_id="caller-request")
+        again = await sdk.as_owner("test-owner").run("c", "question", request_id="caller-request")
         assert first == again
         event = seen[0]
         request = event.request
@@ -85,8 +85,8 @@ async def test_pre_hook_rejection_or_timeout_prevents_model_call(config, times_o
     async with sdk_for(config, model, generation_hooks=GenerationHooks(
             before_generation=before, after_generation_failure=failure,
             timeout_seconds=0.03)) as sdk:
-        with pytest.raises(GenerationHookError):
-            await sdk.run("c", "task")
+        result = await sdk.as_owner("test-owner").run("c", "task")
+        assert result.status == "paused" and result.reason == "awaiting_generation_gate"
     assert model.calls == [] and len(failures) == 1
     assert failures[0].phase == "before_generation"
     assert failures[0].model_invoked is False and failures[0].model_elapsed_seconds is None
@@ -106,7 +106,7 @@ async def test_model_failure_preserves_error_and_pre_hook_metadata(config):
     async with sdk_for(config, ScriptedModel([error]), generation_hooks=GenerationHooks(
             before_generation=before, after_generation_failure=failure)) as sdk:
         with pytest.raises(ProviderError) as raised:
-            await sdk.run("c", "task")
+            await sdk.as_owner("test-owner").run("c", "task")
         assert raised.value is error
     event = events[0]
     assert event.error is error and event.error.status_code == 503
@@ -130,7 +130,7 @@ async def test_model_cancellation_reaches_only_failure_hook(config):
 
     async with sdk_for(config, ScriptedModel([blocked]), generation_hooks=GenerationHooks(
             after_generation_success=success, after_generation_failure=failure)) as sdk:
-        task = asyncio.create_task(sdk.run("c", "task"))
+        task = asyncio.create_task(sdk.as_owner("test-owner").run("c", "task"))
         await asyncio.wait_for(started.wait(), 3)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -153,7 +153,7 @@ async def test_cancellation_during_success_hook_finishes_delivery_and_propagates
     async with sdk_for(config, ScriptedModel([Completion("answer")]),
                        generation_hooks=GenerationHooks(after_generation_success=success,
                            after_generation_failure=failure)) as sdk:
-        task = asyncio.create_task(sdk.run("c", "task"))
+        task = asyncio.create_task(sdk.as_owner("test-owner").run("c", "task"))
         await asyncio.wait_for(started.wait(), 3)
         task.cancel()
         await asyncio.sleep(0)
@@ -175,10 +175,10 @@ async def test_post_hook_failure_does_not_repeat_or_replace_generation(config, c
     async with sdk_for(config, model, generation_hooks=hooks) as sdk:
         if provider_fails:
             with pytest.raises(ProviderError) as raised:
-                await sdk.run("c", "task")
+                await sdk.as_owner("test-owner").run("c", "task")
             assert raised.value is error
         else:
-            assert (await sdk.run("c", "task")).content == "answer"
+            assert (await sdk.as_owner("test-owner").run("c", "task")).content == "answer"
     assert len(model.calls) == 1
     assert "generation_hook_failed" in caplog.text
     assert "PRIVATE_BILLING_MARKER" not in caplog.text
@@ -199,7 +199,7 @@ async def test_cancellation_resistant_post_hook_is_bounded(config):
                        generation_hooks=GenerationHooks(after_generation_success=stubborn,
                                                         timeout_seconds=0.03)) as sdk:
         try:
-            result = await asyncio.wait_for(sdk.run("c", "task"), 3)
+            result = await asyncio.wait_for(sdk.as_owner("test-owner").run("c", "task"), 3)
             assert result.content == "answer"
         finally:
             release.set()
@@ -274,7 +274,7 @@ async def test_context_recovery_reports_distinct_attempt_outcomes(config):
 
     async with recovery_sdk_for(sized(config, window=50000), model, run_command=execute,
             generation_hooks=GenerationHooks(before, success, failure)) as sdk:
-        assert (await sdk.run("c", "task")).content == "answer"
+        assert (await sdk.as_owner("test-owner").run("c", "task")).content == "answer"
     assert model.rejected
     assert len(events) == 2 * (len(model.accepted) + len(model.rejected))
     assert len({generation_id for kind, generation_id in events if kind == "before"}) == len(events) // 2
@@ -296,7 +296,7 @@ async def test_concurrent_conversations_keep_hook_context_separate(config):
 
     async with sdk_for(config, EchoModel(), generation_hooks=GenerationHooks(
             before_generation=before, after_generation_success=success)) as sdk:
-        await asyncio.gather(sdk.run("one", "first"), sdk.run("two", "second"))
+        await asyncio.gather(sdk.as_owner("test-owner").run("one", "first"), sdk.as_owner("test-owner").run("two", "second"))
     assert len({event.request.generation_id for event in events}) == 2
     assert {event.request.metadata["account"] for event in events} == {"one", "two"}
     assert all(event.request.metadata["account"] == event.request.conversation_id for event in events)

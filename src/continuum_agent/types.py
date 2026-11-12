@@ -187,6 +187,7 @@ class ToolContext:
     execution: AsyncJobController | None = None
     identity: ExecutionIdentity | None = None
     correlation_id: str | None = None
+    owner_id: str | None = None
 
     @property
     def execution_key(self) -> str:

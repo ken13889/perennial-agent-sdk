@@ -72,22 +72,22 @@ async def main() -> None:
     )]
     async with AgentSDK(config, tools=tools) as sdk:
         conversation = "example-async-tools"
-        result = await sdk.run(
+        result = await sdk.as_owner("example-user").run(
             conversation,
             "Scan warehouse eu-1 (3 pages) in the background, then summarize what you found.",
         )
         print("run status:", result.status, result.reason)
 
-        for job in (await sdk.jobs(conversation))["jobs"]:
+        for job in (await sdk.as_owner("example-user").jobs(conversation))["jobs"]:
             print(f"job {job['job_id']}: {job['state']} {job['tool']} "
                   f"retrieved={job['retrieved']}")
             if not job["retrieved"]:
-                waited = await sdk.wait_for_job(conversation, job["job_id"],
+                waited = await sdk.as_owner("example-user").wait_for_job(conversation, job["job_id"],
                                                 timeout_seconds=60)
                 print("  waited ->", waited["state"])
 
         # Operational cleanup never deletes the transcript, only the job record.
-        print("status:", (await sdk.status(conversation))["jobs"])
+        print("status:", (await sdk.as_owner("example-user").status(conversation))["jobs"])
 
 
 if __name__ == "__main__":

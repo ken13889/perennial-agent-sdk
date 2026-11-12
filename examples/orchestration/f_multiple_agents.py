@@ -37,22 +37,22 @@ async def main() -> dict:
     agents = {f"agent-{n}": f"task {n}" for n in range(1, 5)}
     async with make_worker(config, TaskAwareModel(), run_command=run_command) as sdk:
         started = await asyncio.gather(*(
-            sdk.run(name, task, history_search=False, identity=ExecutionIdentity(
+            sdk.as_owner("example-user").run(name, task, history_search=False, identity=ExecutionIdentity(
                 agent_id=name, sandbox_id="sbx-" + name[-1]))
             for name, task in agents.items()))
         print("all waiting:", {r.conversation_id: r.status for r in started})
-        pending = {p.conversation_id: p for p in await sdk.list_pending_tools()}
+        pending = {p.conversation_id: p for p in await sdk.as_owner("example-user").list_pending_tools()}
 
         for name in reversed(list(agents)):  # complete in the opposite order
-            await sdk.submit_tool_result(
+            await sdk.as_owner("example-user").submit_tool_result(
                 name, execution_key=pending[name].execution_key,
                 result=ToolResult(f"{name} output"), executor_ref="gw")
-        finals = await asyncio.gather(*(sdk.resume(name) for name in agents))
+        finals = await asyncio.gather(*(sdk.as_owner("example-user").resume(name) for name in agents))
         answers = {r.conversation_id: r.content for r in finals}
         for name, answer in answers.items():
             print(name, "->", answer)
         return {"identities": seen, "answers": answers,
-                "pending_after": len(await sdk.list_pending_tools())}
+                "pending_after": len(await sdk.as_owner("example-user").list_pending_tools())}
 
 
 if __name__ == "__main__":
