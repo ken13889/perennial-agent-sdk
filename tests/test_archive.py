@@ -8,7 +8,7 @@ from continuum_agent import (
     ArchiveReader,
     ArchiveUnavailable,
     Completion,
-    FilesystemArchiveStore,
+    FilesystemBlobStore,
     UnknownConversation,
 )
 from continuum_agent import schema as s
@@ -217,7 +217,7 @@ async def test_operational_job_reference_blocks_archive(config):
 
 
 def test_filesystem_atomic_permissions_and_traversal(tmp_path):
-    blobs = FilesystemArchiveStore(tmp_path / "archive")
+    blobs = FilesystemBlobStore(tmp_path / "archive")
     blobs.put("hash/messages/1.jsonl.gz", b"hello")
     assert blobs.get("hash/messages/1.jsonl.gz") == b"hello"
     blobs.put("hash/messages/1.jsonl.gz", b"new")

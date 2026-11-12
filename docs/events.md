@@ -69,8 +69,8 @@ Families that are part of the contract (names are stable within schema `1.0`):
 | Models | `model.generation.deferred`, `model.generation.started`, `.completed`, `.failed`, `model.usage.recorded` |
 | Signals | `signal.received`, `.deduplicated`, `.queued`, `.consumed`, `.conflict` |
 | Conversation | `conversation.identity_changed` |
-
-| Fork | `conversation.forked` | Source ID and copied message boundary. |
+| Fork | `conversation.forked` | Shared-history branch created; nothing is copied. |
+| Attachments | `attachment.handled`, `attachment.handler_failed` | Handler note length or error type only; never text or bytes. |
 | History | `history.archived` | Verified immutable history segment committed. |
 
 Operational events (`job_*`, `compaction_*`, `history_*`, `embedding_*`, `context_*`,

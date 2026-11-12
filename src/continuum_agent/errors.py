@@ -39,6 +39,16 @@ class ConversationBusy(AgentError):
     """Another live runner owns this conversation."""
 
 
+class ConversationHasBranches(AgentError):
+    """A conversation cannot be deleted while another conversation branches from it."""
+
+    def __init__(self, conversation_id: str, count: int) -> None:
+        self.conversation_id = conversation_id
+        self.count = count
+        super().__init__(
+            f"Conversation {conversation_id} has {count} branch(es); delete them first")
+
+
 class LeaseLost(AgentError):
     """The runner has lost its fencing token and must stop."""
 

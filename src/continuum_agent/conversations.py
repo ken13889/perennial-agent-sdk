@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
-from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -13,11 +12,11 @@ from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.engine import Connection
 
 from . import schema as s
-from .errors import ArchiveUnavailable, PendingRun, UnknownConversation
+from .errors import ArchiveUnavailable, ConversationHasBranches, PendingRun, UnknownConversation
 from .leases import run_leased
 from .lifecycle import TERMINAL_RUN_STATES
 from .scopes import validate_owner_id
-from .types import JSON, TERMINAL_JOB_STATES, Chunk, Lease
+from .types import JSON, TERMINAL_JOB_STATES, Lease
 
 if TYPE_CHECKING:
     from .sdk import AgentSDK
@@ -63,6 +62,13 @@ class ConversationOperations:
                 ):
                     raise UnknownConversation(cid)
                 if row["status"] != "deleting":
+                    branches = conn.scalar(
+                        select(func.count())
+                        .select_from(s.conversations)
+                        .where(s.conversations.c.parent_id == cid)
+                    )
+                    if branches:
+                        raise ConversationHasBranches(cid, int(branches))
                     unfinished = conn.scalar(
                         select(func.count())
                         .select_from(s.runs)
@@ -115,20 +121,12 @@ class ConversationOperations:
                                 },
                             )
                         )
-                    attachment_keys = list(conn.scalars(
-                        select(s.attachments.c.key).where(s.attachments.c.conversation_id == cid)))
-                    for key in attachment_keys:
-                        conn.execute(
-                            self.store._insert_ignore(
-                                s.archive_gc,
-                                {
-                                    "key": key,
-                                    "store": "attachments",
-                                    "conversation_id": cid,
-                                    "created_at": self.store._now(conn),
-                                },
-                            )
-                        )
+                    # Files are owner-level, not conversation-level. Deleting this
+                    # conversation removes its links; a file no link references is then
+                    # removed, and its blob only when no file row shares the key.
+                    candidate_files = list(conn.scalars(
+                        select(s.attachments.c.file_id).where(
+                            s.attachments.c.conversation_id == cid)))
                     counts = {}
                     for table in reversed(s.metadata.sorted_tables):
                         if table in (s.conversations, s.archive_gc):
@@ -138,6 +136,24 @@ class ConversationOperations:
                             counts[table.name] = conn.execute(
                                 delete(table).where(predicate)
                             ).rowcount
+                    orphan_ids: list[str] = []
+                    for file_id in set(candidate_files):
+                        still_linked = conn.scalar(
+                            select(func.count()).select_from(s.attachments).where(
+                                s.attachments.c.file_id == file_id))
+                        if still_linked:
+                            continue
+                        orphan_ids.append(file_id)
+                    for file_id in orphan_ids:
+                        key = conn.scalar(select(s.files.c.key).where(
+                            s.files.c.id == file_id))
+                        conn.execute(delete(s.files).where(s.files.c.id == file_id))
+                        if key is not None:
+                            conn.execute(self.store._insert_ignore(
+                                s.archive_gc, {
+                                    "key": key, "store": "files",
+                                    "conversation_id": cid,
+                                    "created_at": self.store._now(conn)}))
                     return counts
 
                 counts = await self.store.call(remove)
@@ -194,11 +210,11 @@ class ConversationOperations:
                 ).first()
                 if row is None:
                     return False
-                if store == "attachments":
+                if store == "files":
                     references = conn.scalar(
                         select(func.count())
-                        .select_from(s.attachments)
-                        .where(s.attachments.c.key == key)
+                        .select_from(s.files)
+                        .where(s.files.c.key == key)
                     )
                 else:
                     references = conn.scalar(
@@ -215,7 +231,7 @@ class ConversationOperations:
                 return True
 
             if await self.store.call(inspect):
-                blobs = (self.sdk.attachment_store.blobs if store == "attachments"
+                blobs = (self.sdk.attachment_store.blobs if store == "files"
                          else self.sdk.archive.reader.blobs)
                 try:
                     await asyncio.to_thread(blobs.delete, key)
@@ -255,225 +271,139 @@ class ConversationOperations:
         owner_id: str,
         expected_owner: str | None = None,
     ) -> JSON:
+        """Create a branch. Despite the historical name, no history is copied.
+
+        The new conversation points at the ancestor that owns the branch-point message;
+        inherited history is read through the lineage. No parent run lease is taken:
+        everything at or below the branch point is immutable.
+        """
         validate_owner_id(owner_id)
         if not target or len(target) > 128 or target == source:
             raise ValueError("Fork requires a distinct ID of 1..128 characters")
-
-        async def operation(lease: Lease) -> JSON:
+        try:
             conversation = await self.store.conversation(source)
-            if expected_owner is not None and not hmac.compare_digest(
-                conversation["owner_id"].encode(), expected_owner.encode()
-            ):
-                raise UnknownConversation(source)
-            if conversation["status"] == "deleting":
-                raise PendingRun("Conversation deletion is in progress")
-            boundary = through if through is not None else conversation["next_message_id"] - 1
-            archived_until = min(boundary, conversation["archived_until"])
-            if boundary <= archived_until:
-                # The boundary lies in cold history. Everything at or before a summary
-                # boundary is a clean boundary by construction, but a boundary *inside*
-                # the summarized prefix is only checkable when the single segment that
-                # contains it is read; loading every colder segment is unnecessary.
-                def segment_start(conn: Connection) -> int:
-                    return int(conn.scalar(select(s.archive_segments.c.first_id).where(
-                        s.archive_segments.c.conversation_id == source,
-                        s.archive_segments.c.stream == "messages",
-                        s.archive_segments.c.first_id <= boundary,
-                        s.archive_segments.c.last_id >= boundary,
-                    )) or max(1, boundary))
-                start = await self.store.call(segment_start, write=False)
-                messages = await self.store.read_messages(source, start, boundary)
-            else:
-                messages = await self.store.read_messages(
-                    source, archived_until + 1, boundary)
-            unfinished = set(
-                await self.store.call(
-                    lambda c: list(
-                        c.scalars(
-                            select(s.runs.c.id).where(
-                                s.runs.c.conversation_id == source,
-                                s.runs.c.status.not_in(TERMINAL_RUN_STATES),
-                            )
+        except KeyError:
+            raise UnknownConversation(source) from None
+        if expected_owner is not None and not hmac.compare_digest(
+            conversation["owner_id"].encode(), expected_owner.encode()
+        ):
+            raise UnknownConversation(source)
+        if conversation["status"] == "deleting":
+            raise PendingRun("Conversation deletion is in progress")
+        boundary = through if through is not None else conversation["next_message_id"] - 1
+        if boundary < 1:
+            raise ValueError("A branch needs an existing message to branch from")
+
+        # Normalization: attach to the ancestor that actually owns the branch point.
+        owner = conversation
+        depth = 0
+        while boundary <= owner["parent_until"]:
+            if owner["parent_id"] is None:
+                raise ValueError("Unclean fork boundary: the branch point has no owner")
+            try:
+                owner = await self.store.conversation(owner["parent_id"])
+            except KeyError:
+                raise UnknownConversation(source) from None
+            depth += 1
+            if depth > self.sdk.config.agent.max_branch_depth:
+                raise ValueError(
+                    f"Branch depth exceeds {self.sdk.config.agent.max_branch_depth}")
+
+        messages = await self.store.read_messages(source, 1, boundary)
+        unfinished = set(
+            await self.store.call(
+                lambda c: list(
+                    c.scalars(
+                        select(s.runs.c.id).where(
+                            s.runs.c.conversation_id == source,
+                            s.runs.c.status.not_in(TERMINAL_RUN_STATES),
                         )
-                    ),
-                    write=False,
-                )
+                    )
+                ),
+                write=False,
             )
-            valid = [0]
-            pending: set[str] = set()
-            incomplete = False
-            for message in messages:
-                incomplete |= message.run_id in unfinished
-                pending.update(call["id"] for call in message.tool_calls)
-                if message.tool_call_id:
-                    pending.discard(message.tool_call_id)
-                if not pending and not incomplete:
-                    valid.append(message.id)
-            if boundary not in valid:
-                nearest = min(valid, key=lambda n: (abs(boundary - n), n))
-                raise ValueError(f"Unclean fork boundary; nearest valid boundary is {nearest}")
-
-            def commit(conn: Connection) -> JSON:
-                self.store._assert_scope(conn, lease, source)
-                existing = (
-                    conn.execute(select(s.conversations).where(s.conversations.c.id == target))
-                    .mappings()
-                    .first()
-                )
-                if existing:
-                    if existing["owner_id"] != owner_id:
-                        raise UnknownConversation(target)
-                    raise ValueError("Fork destination already exists")
-                values = {
-                    k: conversation[k] for k in ("system_prompt", "history_search", "context")
-                }
-                values.update(
-                    id=target,
-                    owner_id=owner_id,
-                    archive_namespace=uuid4().hex,
-                    next_message_id=boundary + 1,
-                    created_at=self.store._now(conn),
-                )
-                # INSERT conflict is resolved without disclosing another owner's ID.
-                inserted = conn.execute(self.store._insert_ignore(s.conversations, values)).rowcount
-                if not inserted:
-                    other = conn.scalar(
-                        select(s.conversations.c.owner_id).where(s.conversations.c.id == target)
-                    )
-                    if other != owner_id:
-                        raise UnknownConversation(target)
-                    raise ValueError("Fork destination already exists")
-                manifests = conn.execute(
-                    select(s.archive_segments).where(
-                        s.archive_segments.c.conversation_id == source,
-                        s.archive_segments.c.stream == "messages",
-                        s.archive_segments.c.first_id <= archived_until,
-                    )
-                ).mappings()
-                for manifest in manifests:
-                    clone = dict(manifest)
-                    clone.update(
-                        conversation_id=target,
-                        last_id=min(boundary, manifest["last_id"]),
-                        clear_run_ids=True,
-                    )
-                    clone["row_count"] = clone["last_id"] - clone["first_id"] + 1
-                    conn.execute(insert(s.archive_segments).values(**clone))
-                for message in messages:
-                    if archived_until < message.id <= boundary:
-                        conn.execute(
-                            insert(s.messages).values(
-                                **{**asdict(message), "conversation_id": target, "run_id": None}
-                            )
-                        )
-                # Attachment rows point at their blob key, so a fork reuses the source
-                # blob and deletion only removes it when no row in any conversation
-                # references that key.
-                for attachment in conn.execute(select(s.attachments).where(
-                        s.attachments.c.conversation_id == source)).mappings():
-                    clone = dict(attachment)
-                    clone["conversation_id"] = target
-                    conn.execute(insert(s.attachments).values(**clone))
-                summary_map: dict[str, str] = {}
-                latest = None
-                summary_until = 0
-                for summary in conn.execute(
-                    select(s.summaries)
-                    .where(
-                        s.summaries.c.conversation_id == source,
-                        s.summaries.c.through_id <= boundary,
-                    )
-                    .order_by(s.summaries.c.through_id, s.summaries.c.created_at)
-                ).mappings():
-                    attempt = dict(
-                        conn.execute(
-                            select(s.summary_attempts).where(
-                                s.summary_attempts.c.id == summary["attempt_id"]
-                            )
-                        )
-                        .mappings()
-                        .one()
-                    )
-                    attempt.update(id=str(uuid4()), conversation_id=target)
-                    conn.execute(insert(s.summary_attempts).values(**attempt))
-                    clone = dict(summary)
-                    latest = str(uuid4())
-                    summary_map[summary["id"]] = latest
-                    clone.update(
-                        id=latest,
-                        conversation_id=target,
-                        attempt_id=attempt["id"],
-                        previous_id=summary_map.get(summary["previous_id"]),
-                    )
-                    conn.execute(insert(s.summaries).values(**clone))
-                    summary_until = summary["through_id"]
-                if conversation["summary_id"] in summary_map:
-                    latest = summary_map[conversation["summary_id"]]
-                    summary_until = conversation["summary_until"]
-                conn.execute(
-                    update(s.conversations)
-                    .where(s.conversations.c.id == target)
-                    .values(
-                        summary_id=latest,
-                        summary_until=summary_until,
-                        archived_until=archived_until,
-                    )
-                )
-                for checkpoint in conn.execute(
-                    select(s.context_checkpoints).where(
-                        s.context_checkpoints.c.conversation_id == source,
-                        s.context_checkpoints.c.summary_through <= summary_until,
-                    )
-                ).mappings():
-                    clone = dict(checkpoint)
-                    clone.update(
-                        conversation_id=target, summary_id=summary_map.get(clone["summary_id"])
-                    )
-                    conn.execute(insert(s.context_checkpoints).values(**clone))
-                chunks = [
-                    Chunk(
-                        **{
-                            key: row[key]
-                            for key in (
-                                "message_id",
-                                "channel",
-                                "ordinal",
-                                "start_char",
-                                "end_char",
-                                "text",
-                            )
-                        },
-                        id=str(uuid4()),
-                        conversation_id=target,
-                    )
-                    for row in conn.execute(
-                        select(s.chunks).where(
-                            s.chunks.c.conversation_id == source,
-                            s.chunks.c.active.is_(True),
-                            s.chunks.c.message_id <= boundary,
-                        )
-                    ).mappings()
-                ]
-                self.store._stage_chunks(
-                    conn, target, chunks, self.sdk.config.memory.max_chunks_per_conversation
-                )
-                event = self.store._event(
-                    conn,
-                    target,
-                    "conversation.forked",
-                    {"source_id": source, "through_message_id": boundary},
-                    None,
-                )
-                return {"conversation_id": target, "through_message_id": boundary, "event": event}
-
-            result = await self.store.call(commit)
-            await self.sdk.events_bus.notify(result.pop("event"))
-            return result
-
-        # The source lease is released when this returns. Reconciling the target index
-        # must not hold the source conversation hostage: it uses its own memory lease.
-        result = await run_leased(
-            self.store, "run:" + source, self.sdk.config.agent.lease_ttl, operation
         )
-        await self.sdk.memory.reconcile(target)
+        valid = [0]
+        pending: set[str] = set()
+        incomplete = False
+        for message in messages:
+            incomplete |= message.run_id in unfinished
+            pending.update(call["id"] for call in message.tool_calls)
+            if message.tool_call_id:
+                pending.discard(message.tool_call_id)
+            if not pending and not incomplete:
+                valid.append(message.id)
+        if boundary not in valid:
+            nearest = min(valid, key=lambda n: (abs(boundary - n), n))
+            raise ValueError(f"Unclean fork boundary; nearest valid boundary is {nearest}")
+
+        def commit(conn: Connection) -> JSON:
+            existing = (
+                conn.execute(select(s.conversations).where(s.conversations.c.id == target))
+                .mappings()
+                .first()
+            )
+            if existing:
+                if existing["owner_id"] != owner_id:
+                    raise UnknownConversation(target)
+                raise ValueError("Fork destination already exists")
+            summary = conn.execute(
+                select(s.summaries)
+                .where(
+                    s.summaries.c.conversation_id == owner["id"],
+                    s.summaries.c.through_id <= boundary,
+                )
+                .order_by(s.summaries.c.through_id.desc(), s.summaries.c.created_at.desc())
+                .limit(1)
+            ).mappings().first()
+            summary_id = summary["id"] if summary else None
+            summary_until = int(summary["through_id"]) if summary else 0
+            values = {
+                k: conversation[k] for k in ("system_prompt", "history_search", "context")
+            }
+            values.update(
+                id=target,
+                owner_id=owner_id,
+                archive_namespace=uuid4().hex,
+                next_message_id=boundary + 1,
+                parent_id=owner["id"],
+                parent_until=boundary,
+                archived_until=boundary,
+                summary_id=summary_id,
+                summary_until=summary_until,
+                created_at=self.store._now(conn),
+            )
+            # INSERT conflict is resolved without disclosing another owner's ID.
+            inserted = conn.execute(self.store._insert_ignore(s.conversations, values)).rowcount
+            if not inserted:
+                other = conn.scalar(
+                    select(s.conversations.c.owner_id).where(s.conversations.c.id == target)
+                )
+                if other != owner_id:
+                    raise UnknownConversation(target)
+                raise ValueError("Fork destination already exists")
+            # Small metadata may be copied; messages, manifests, chunks and summary
+            # text must not be.
+            for checkpoint in conn.execute(
+                select(s.context_checkpoints).where(
+                    s.context_checkpoints.c.conversation_id == owner["id"],
+                    s.context_checkpoints.c.summary_through <= summary_until,
+                )
+            ).mappings():
+                clone = dict(checkpoint)
+                clone["conversation_id"] = target
+                conn.execute(insert(s.context_checkpoints).values(**clone))
+            event = self.store._event(
+                conn,
+                target,
+                "conversation.forked",
+                {"source_id": source, "through_message_id": boundary,
+                 "parent_id": owner["id"]},
+                None,
+            )
+            return {"conversation_id": target, "through_message_id": boundary,
+                    "parent_id": owner["id"], "event": event}
+
+        result = await self.store.call(commit)
+        await self.sdk.events_bus.notify(result.pop("event"))
         return result

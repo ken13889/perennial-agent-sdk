@@ -76,10 +76,11 @@ async def test_search_scopes_all_branches_and_native_text_query(mode,vector):
         return httpx.Response(200, json={"result":{"points":[{"id":"point","score":1,"payload":{"conversation_id":"a"}}]}})
     async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
         index=QdrantIndex(MemoryConfig(), EmbeddingConfig(dimensions=2), client)
-        points=await index.search("a","needle",vector=vector,mode=mode,include_reasoning=False,limit=5)
+        points=await index.search([("a",None)],"needle",vector=vector,mode=mode,include_reasoning=False,limit=5)
         assert len(points)==1
         body=bodies[0]
-        scope={"must":[{"key":"conversation_id","match":{"value":"a"}}],"must_not":[{"key":"channel","match":{"value":"reasoning"}}]}
+        scope={"should":[{"must":[{"key":"conversation_id","match":{"value":"a"}}]}],
+               "must_not":[{"key":"channel","match":{"value":"reasoning"}}]}
         assert body["filter"]==scope
         if mode=="hybrid" and vector:
             assert body["query"]=={"fusion":"rrf"}
@@ -95,7 +96,7 @@ async def test_search_scopes_all_branches_and_native_text_query(mode,vector):
 async def test_defense_in_depth_rejects_foreign_search_result():
     async with httpx.AsyncClient(transport=httpx.MockTransport(lambda req: httpx.Response(200,json={"result":{"points":[{"payload":{"conversation_id":"other"}}]}}))) as client:
         with pytest.raises(ProtocolError):
-            await QdrantIndex(MemoryConfig(), EmbeddingConfig(),client).search("a","secret",vector=None,mode="bm25",include_reasoning=True,limit=2)
+            await QdrantIndex(MemoryConfig(), EmbeddingConfig(),client).search([("a",None)],"secret",vector=None,mode="bm25",include_reasoning=True,limit=2)
 
 
 async def test_lexical_upsert_and_delete_scoped():

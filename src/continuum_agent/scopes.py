@@ -24,6 +24,7 @@ from .types import (
     Attachment,
     Event,
     ExecutionIdentity,
+    FileRef,
     PendingToolRecord,
     RunResult,
     ToolResult,
@@ -87,7 +88,7 @@ class _Scope:
         history_search: bool | None = None,
         correlation_id: str | None = None,
         identity: ExecutionIdentity | None = None,
-        attachments: Sequence[Attachment] = (),
+        attachments: Sequence[Attachment | FileRef] = (),
     ) -> RunResult:
         """Start a run and drive it until it completes or must wait.
 
@@ -133,7 +134,7 @@ class _Scope:
         history_search: bool | None = None,
         correlation_id: str | None = None,
         identity: ExecutionIdentity | None = None,
-        attachments: Sequence[Attachment] = (),
+        attachments: Sequence[Attachment | FileRef] = (),
     ) -> RunResult:
         """Durably accept a run without executing it (``status == "queued"``).
 
@@ -434,8 +435,44 @@ class OwnerScope(_Scope):
         owner_id = await self._authorize(conversation_id, creating=True)
         assert owner_id is not None
         return await self._sdk._create_conversation(
-            conversation_id, identity=identity, history_search=history_search, owner_id=owner_id
-        )
+            conversation_id, identity=identity, history_search=history_search, owner_id=owner_id)
+
+    async def upload_file(
+        self,
+        content: bytes | str,
+        *,
+        filename: str | None,
+        media_type: str,
+        purpose: str = "user_data",
+    ) -> JSON:
+        """Upload bytes or a local path. Returns the file object."""
+        self._sdk._require_started()
+        assert self._owner_id is not None
+        if isinstance(content, (bytes, bytearray)):
+            return await self._sdk._upload_file(
+                self._owner_id, bytes(content), None, filename=filename,
+                media_type=media_type, purpose=purpose)
+        return await self._sdk._upload_file(
+            self._owner_id, None, str(content), filename=filename,
+            media_type=media_type, purpose=purpose)
+
+    async def get_file(self, file_id: str) -> JSON:
+        """One of this owner's files, or ``ValueError`` for unknown/foreign IDs."""
+        self._sdk._require_started()
+        assert self._owner_id is not None
+        return await self._sdk._get_file(self._owner_id, file_id)
+
+    async def list_files(self, *, limit: int = 20, after: str | None = None,
+                         order: str = "desc") -> list[JSON]:
+        self._sdk._require_started()
+        assert self._owner_id is not None
+        return await self._sdk._list_files(self._owner_id, limit=limit, after=after, order=order)
+
+    async def read_file(self, file_id: str) -> bytes:
+        """The uploaded bytes. Streamed by the HTTP layer; bounded here by the file size."""
+        self._sdk._require_started()
+        assert self._owner_id is not None
+        return await self._sdk._read_file(self._owner_id, file_id)
 
     async def list_conversations(self, limit: int = 100, after: str | None = None) -> list[JSON]:
         self._sdk._require_started()

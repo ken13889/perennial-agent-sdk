@@ -1,163 +1,155 @@
-# Image and file input
+# Files of any type
 
-A user turn can carry images, text documents and PDF documents. The model sees them
-while that turn is in the active context. Tool-returned images, model-generated images,
-audio, video, and remote URL fetching are out of scope.
+A user turn can carry any file. Images, PDFs and text are recognised by content; every
+other file (a zip, a `.docx`, a PNG-named zip) is stored and described to the model,
+never executed, unpacked or interpreted. The SDK never fetches a URL: a host that has a
+URL downloads it itself and passes the bytes. Tool-returned files, audio and video are
+out of scope.
 
 ## Public API
 
 ```python
-from continuum_agent import Attachment
+from continuum_agent import Attachment, FileRef
 
-await agent.as_owner(owner_id).run(
-    conversation_id,
-    "What is wrong with this screenshot?",
-    attachments=[Attachment(data=png_bytes, media_type="image/png", name="shot.png")],
-)
+owner = agent.as_owner(owner_id)
+
+# Upload once, reference many times.
+file = await owner.upload_file(b"...", filename="shot.png", media_type="image/png")
+await owner.run(cid, "What is wrong here?", attachments=[FileRef(file["id"])])
+
+# Or upload inline for this turn.
+await owner.run(cid, "look", attachments=[Attachment(png_bytes, "image/png", "shot.png")])
 ```
 
-`Attachment(data: bytes, media_type: str, name: str | None = None)` is frozen.
-`run()` and `enqueue()` accept `attachments: Sequence[Attachment] = ()`.
+`OwnerScope` also exposes `get_file(id)`, `list_files(limit, after, order)` and
+`read_file(id)`. Every read is owner-scoped: a missing file and another owner's file are
+the same `ValueError("Unknown file")`. `run()` and `enqueue()` accept a sequence of
+`Attachment` and `FileRef`; a `FileRef` to an unknown or foreign file is refused before
+anything is written.
 
-**The SDK never fetches a URL.** A host that has a URL downloads it itself and passes
-the bytes. This is the server-side request-forgery boundary.
+`/v1/files` exposes the same registry over HTTP (upload, retrieve, list, content).
 
-## Enabling and limits
-
-Attachments are disabled by default (`SDKConfig.attachments.enabled = False`); passing
-one while disabled raises `ConfigurationError`.
+## Limits
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `directory` | `./attachments` | blob root |
-| `max_bytes_per_file` | 20 MiB | per file |
+| `enabled` | `true` | file support |
+| `directory` | `./attachments` | local blob root |
+| `max_bytes_per_file` | 100 MiB | per file |
 | `max_files_per_message` | 8 | per user turn |
-| `max_bytes_per_message` | 40 MiB | total per user turn |
+| `max_bytes_per_message` | 100 MiB | total per user turn |
+| `max_total_bytes_per_owner` | `None` | optional summed quota per owner |
 | `max_text_chars` | 200 000 | decoded text ceiling |
 | `image_tokens` | 1 600 | token estimate per image sent |
-| `document_tokens_max` | 50 000 | cap for a PDF's byte-based estimate |
-| `cache_max_bytes` | 64 MiB | loaded-blob cache |
+| `document_tokens_max` | 50 000 | cap for a PDF byte estimate |
+| `handler_timeout_seconds` | 30 | attachment handler bound |
+| `handler_max_attempts` | 3 | handler retry budget across runs |
+| `note_max_chars` | 2 000 | stored handler note ceiling |
 
-Environment: `ATTACHMENTS_ENABLED`, `ATTACHMENTS_DIRECTORY`, `ATTACHMENTS_MAX_*`.
+Environment: `ATTACHMENTS_ENABLED`, `ATTACHMENTS_DIRECTORY`, `ATTACHMENTS_MAX_*`,
+`ATTACHMENTS_HANDLER_*`, `ATTACHMENTS_NOTE_MAX_CHARS`.
 
-## Accepted kinds
+## Classification and rendering
 
-The declared media type is confirmed by content:
+Content is classified, never rejected by type:
 
-- `image`: `image/png`, `image/jpeg`, `image/gif`, `image/webp`; the leading bytes must
-  match the format signature.
-- `text`: `text/*`, `application/json`, `application/xml`, `application/yaml`; valid
-  UTF-8 within `max_text_chars`.
-- `document`: `application/pdf`; bytes must start with `%PDF-`.
+- `image`: declared PNG/JPEG/GIF/WebP **and** the signature matches;
+- `document`: declared `application/pdf` **and** starts with `%PDF-`;
+- `text`: declared `text/*`/JSON/XML/YAML, valid UTF-8, within `max_text_chars`;
+- everything else, including a mismatched declared type: `other`.
 
-Anything else is `ValueError` naming the media type only. `name` is display metadata:
-path components and control characters are removed and it is capped at 200 characters.
-It is never used to build a storage path.
+The model sees, per attachment in order:
 
-## What the model receives
-
-Each endpoint declares `EndpointConfig.input_modalities` (default `{"text"}`). Allowed
-values are `"text"`, `"image"`, `"document"`. Enable `"image"` for a vision model and
-`"document"` only for an endpoint that accepts PDF file parts.
-
-A message with attachments is sent with list-valued `content`:
-
-1. the text part first;
-2. `image` → `{"type": "image_url", "image_url": {"url": "data:<type>;base64,..."}}`
-   only when the endpoint has `"image"`;
-3. `text` → an inlined text part, labelled with the attachment's name and ID (every
-   endpoint accepts text);
-4. `document` → a `file` part only when the endpoint has `"document"`.
-
-An attachment the selected endpoint cannot accept becomes a text placeholder, never an
-error and never dropped:
+1. `text` → an inlined text part;
+2. `image` / `document` and the selected endpoint declares the modality → a native part;
+3. otherwise → the link's handler note when present, else:
 
 ```
-[attachment att_…: image/png "screenshot.png", 120 KB — not viewable by this model]
+[file file_… "name.bin" (application/zip, 1234) was uploaded and is stored.
+ It cannot be read in this conversation: no tool is available to open this file type.]
 ```
 
-Failover re-renders per endpoint, so a fallback without vision degrades to placeholders
-instead of failing the run. A message without attachments is sent exactly as before,
-with string content.
+Failover re-renders per endpoint. The same notice is used in the counting view, hook
+snapshot, `transcript_text` and summaries; bytes and base64 never enter any of them.
 
-PDF `file` parts follow the OpenAI-compatible shape. They were verified on
-2026-11-12 against an OpenAI-compatible `chat/completions` endpoint: the provider
-accepted the part and billed its content as prompt tokens. Content extraction is the
-provider's job, so a structurally unusual PDF can still come back with "could not read
-the file". It remains off by default per endpoint; enable `"document"` only after a
-successful test with a real document from your provider. Image parts were verified the
-same day: the endpoint accepted the `image_url` data URL and described the image.
+## Attachment handler
 
-## Storage
+```python
+async def handler(context: AttachmentContext) -> str | None:
+    path = await materialise(context.stream(), context.filename)   # host-specific
+    return f"The file is available at {path}."
 
-Blobs go to a `BlobStore`, not the database. `FilesystemArchiveStore` is the bundled
-implementation and the attachment store is a separate instance rooted at
-`AttachmentConfig.directory`, injectable through `AgentSDK(attachment_store=...)`.
+AgentSDK(config, attachment_handler=handler)
+```
 
-Schema (current `SCHEMA_VERSION`):
+`AttachmentContext` carries `file_id`, `filename`, `media_type`, `kind`, `byte_size`,
+`sha256`, `owner_id`, `conversation_id`, `run_id`, `identity`, plus `read()` and
+`stream()` for the bytes. The handler runs at the start of driving a run, for each linked
+file that is not natively viewable and whose note is still missing. A non-empty result is
+truncated to `note_max_chars` and stored on the link.
 
-- `attachments(conversation_id, id, kind, media_type, name, byte_size, sha256, key,
-  created_at)`, primary key `(conversation_id, id)`. The ID is `att_` plus the first 24
-  hex characters of the content SHA-256, so the same file twice in one conversation is
-  one row and one blob.
-- `messages.attachments` is an ordered JSON list of attachment IDs.
+A handler exception or timeout never fails the run: the default notice is used,
+`attachment.handler_failed` is emitted (type only), the attempt count increases, and it is
+retried at the start of the next run while `note_attempts < handler_max_attempts`.
+`attachment.handled` reports the file ID and note length, never the text. A branch reads
+its parent's notes instead of re-running the handler.
 
-Blob key: `sha256(conversation_id + ":" + archive_namespace)[:32]/<sha256>`. It is
-derived only from stored values, never from caller input.
+## Storage backend (deployment-selected)
 
-Write order: validate → put blob → read back and compare the SHA-256 → insert attachment
-rows and the user message in one transaction inside `start_run`. A crash after the blob
-write leaves an unreferenced blob at a deterministic key that the retry overwrites. The
-run's `input_hash` covers the text and ordered attachment digests, so the same
-`request_id` with different attachments is rejected like different text.
+The backend is read from the **process environment** when `AgentSDK` is constructed.
+There is no constructor argument and it is deliberately absent from `SDKConfig`, so
+embedding code cannot choose it.
 
-Deletion removes attachment rows with the conversation and queues their keys in the
-deletion-intent table with `store="attachments"`; `archive_gc` handles both namespaces.
-A fork copies attachment rows and points at the same blob key; a blob is deleted only
-when no attachment row in any conversation references that key. Cold message segments
-carry the `attachments` ID list; attachment rows and blobs stay where they are when
-messages go cold.
+- `CONTINUUM_ATTACHMENTS_BACKEND=local` (default) → `AttachmentConfig.directory`
+- `CONTINUUM_ATTACHMENTS_BACKEND=s3` → requires `CONTINUUM_ATTACHMENTS_S3_BUCKET`
+  (and optional `..._S3_PREFIX`, `..._S3_REGION`, `..._S3_ENDPOINT_URL`). Credentials
+  come from the standard AWS chain. Install the `s3` extra (`boto3`).
+- An unknown value, or `s3` without a bucket/`boto3`, raises `ConfigurationError` at
+  construction. There is no fallback to local.
+
+`blobstores.py` holds `FilesystemBlobStore` and `S3BlobStore`. Large uploads are spooled
+to a temporary file while hashing and stored from that path; the full content is never
+required in memory. Local storage fsyncs before replace; S3 sends `ChecksumSHA256` and
+does not read the object back. The selected backend is logged once at startup
+(`attachment_backend`, no credentials).
+
+## Data model
+
+`files(id, owner_id, sha256, key, byte_size, media_type, filename, kind, purpose,
+created_at)` is the owner-scoped registry. `attachments(conversation_id, file_id, note,
+note_attempts, created_at)` is the per-conversation link; `messages.attachments` is an
+ordered list of file IDs.
+
+Blob key: `sha256(owner_id)[:32] + "/" + sha256(content)`. Identical bytes uploaded twice
+by one owner are one blob and two file rows, so each upload keeps its own name. Bytes are
+never shared across owners.
+
+`start_run`'s `input_hash` covers the ordered content digests, not the file IDs, so a
+replay with re-uploaded identical bytes is the same request. When `start_run` returns an
+existing run, the file rows this call created inline are deleted.
+
+Deleting a conversation removes its links, then file rows no link in any conversation
+references, then blobs no file row references. A file never linked to a conversation is
+not touched by conversation deletion; conversation deletion remains an operator action.
 
 ## Token accounting
 
-Base64 image data never reaches a token counter. The SDK counts a **counting view** in
-which image and document parts are text placeholders, then adds `image_tokens` per image
-actually sent and `min(ceil(byte_size / 4), document_tokens_max)` per document. These
-are estimates; overflow recovery corrects them from real rejections.
+Base64 never reaches a token counter. The SDK counts a counting view where image and
+document parts are placeholders, then adds `image_tokens` per image and a bounded
+byte-based estimate per document. The hook snapshot is the counting view;
+`GenerationRequest.attachments` carries only metadata.
 
-The hook snapshot (`GenerationRequest.messages`) is the counting view, and
-`GenerationRequest.attachments` carries only `{id, kind, media_type, byte_size}`.
-Nothing logs names, bytes or base64. Telemetry records attachment counts and bytes, not
-per-file attributes.
-
-## Context, history and recovery
-
-Compaction is unchanged: once a turn is before the summary boundary its attachments stop
-costing tokens. A summary request renders the prefix through the same path, so an image
-in the prefix is included only when the summary endpoint declares `"image"`.
-
-`transcript_text` (which backs `read_history`, the search index and chunking) appends one
-placeholder line per attachment. Bytes and base64 never enter chunks, Qdrant or the
-transcript text. The model cannot re-open an old image through `read_history`; the
-placeholder records that it existed, its name and its type.
-
-A missing or corrupt blob raises `AttachmentUnavailable`; the run pauses with reason
-`attachment_unavailable` rather than silently sending the turn without its file.
+A missing or corrupt blob pauses the run with reason `attachment_unavailable` rather than
+silently sending the turn without its file.
 
 ## Security and backups
 
-- Blobs are not encrypted at rest by the SDK. Protect the attachment directory with the
-  same controls as the database and archive.
-- Backups must include the attachment directory; restoring only SQL leaves references
-  pointing at missing blobs and those runs pause as `attachment_unavailable`.
-- Attachment IDs are conversation-scoped: an ID from another conversation never
-  resolves.
-- The Responses endpoint accepts only base64 `data:` URLs and refuses `http:`, `https:`,
-  `file:` and `file_id` references with a 400 that says the server does not fetch URLs.
-  Its `ResponsesConfig.max_body_bytes` (default 1 000 000) applies before attachment
-  limits, and base64 is about 4/3 the file size, so raise it above
-  `AttachmentConfig.max_bytes_per_file * 4 / 3` when accepting large images. The service
-  logs `responses_body_limit_too_small` when the two are inconsistent.
-- A blob-store failure during an inbound Responses request discards the response row
-  and returns 503 `attachment_storage_unavailable`; it does not leave a half-created
-  response behind.
+- Blobs are not encrypted by the SDK. Back up the attachment directory (or bucket) with
+  the database; restoring only SQL leaves references to missing blobs.
+- File IDs are owner-scoped and only resolve through a conversation link (or its
+  lineage). Another owner's file is indistinguishable from a missing one.
+- `GET /v1/files/{id}/content` serves `application/octet-stream` with
+  `X-Content-Type-Options: nosniff` and `Content-Disposition: attachment`, so a browser
+  never renders a stored type.
+- Set `max_total_bytes_per_owner` in production: without it, an authenticated client can
+  fill the storage budget until an operator removes files.

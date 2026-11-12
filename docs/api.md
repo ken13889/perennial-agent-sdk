@@ -412,12 +412,14 @@ concurrent execution with its neighbours in the same response. Consecutive paral
 calls form one batch; everything else runs alone. Durability, call order, authorization
 and per-call lifecycle are unchanged. See `docs/tools.md`.
 
-**Attachments.** `SDKConfig.attachments: AttachmentConfig` (disabled by default) controls
-user-turn images, text documents and PDFs. `run()` and `enqueue()` accept
-`attachments: Sequence[Attachment]`. `EndpointConfig.input_modalities` declares which
-parts an endpoint accepts; unsupported parts become placeholders. The SDK never fetches
-a URL, and image bytes never reach the token counter. See
-[attachments](attachments.md).
+**Files.** `SDKConfig.attachments: AttachmentConfig` controls uploaded files of any
+kind. `run()` and `enqueue()` accept `attachments: Sequence[Attachment | FileRef]`.
+`as_owner(o)` exposes `upload_file`, `get_file`, `list_files` and `read_file`; every
+read is owner-scoped. `EndpointConfig.input_modalities` declares which content an
+endpoint accepts; anything else becomes the default notice or the handler note. The SDK
+never fetches a URL, and file bytes never reach the token counter. Storage is selected
+only by the process environment (`CONTINUUM_ATTACHMENTS_BACKEND=local|s3`), never by a
+constructor argument. See [attachments](attachments.md).
 
 ```python
 from continuum_agent import AgentSDK, ToolSpec, SkillSpec
@@ -770,19 +772,26 @@ events contain the normalized serving endpoint; `model.endpoint.failover` record
 normalized `from`, `to`, and machine `cause` fields.
 
 
-## Delete and fork
+## Delete and branch
 
 `await scope.delete_conversation(conversation_id)` requires all runs and jobs to be
-terminal and no live runner. Cancel unfinished work first. It records durable intent,
-deletes Qdrant points, removes SQL children in dependency order, and deletes unshared
+terminal and no live runner. Cancel unfinished work first. It refuses with
+`ConversationHasBranches` while another conversation names this one as `parent_id`.
+It records durable intent, deletes Qdrant points, removes SQL children in dependency
+order, removes file links and now-unreferenced file rows/blobs, and deletes unshared
 archive blobs. Returns SQL row, point and blob counts. Interrupted deletion retries on
 the next call or maintenance cycle; a deleting conversation cannot start or resume work.
 
-`await scope.fork_conversation(source_id, new_id, through_message_id=None)` copies a
-clean transcript prefix, its valid summary chain, identity, history-search setting and
-context checkpoints. Copied messages have no run IDs. The boundary must include every
-reply to a copied tool call and exclude unfinished runs; an invalid boundary reports
-the nearest valid one. Events, operational jobs, signals and Responses mappings start
-fresh. Cold segments are shared immutably; copied search chunks are indexed normally.
-The owner scope requires ownership of the source and retains that owner. Trusted
+`await scope.fork_conversation(source_id, new_id, through_message_id=None)` creates a
+**shared-history branch**; it copies no messages, chunks, manifests or summary text. The
+new conversation points at the ancestor that owns the branch-point message
+(`parent_id`, `parent_until`) and starts at `next_message_id = parent_until + 1`. Reads
+resolve inherited history through the lineage; inherited rows carry no run ID and the
+branch's events start at 1. The boundary must include every reply to a copied tool call
+and exclude unfinished runs; an invalid boundary reports the nearest valid one. A branch
+references the parent's newest summary at or before the branch point, copies only small
+context checkpoints, and starts its own `archived_until` at the branch point. Creation
+takes no parent run lease: a parent with a run in progress is still branchable from an
+earlier completed point. Depth is bounded by `AgentConfig.max_branch_depth` (default
+256). The owner scope requires ownership of the source and retains that owner. Trusted
 `SystemScope.fork_conversation(..., owner_id=...)` explicitly permits another owner.

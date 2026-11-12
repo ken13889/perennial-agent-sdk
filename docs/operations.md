@@ -307,12 +307,14 @@ full archive. Messages, summaries, raw local-model reasoning, tool results, and
 events are retained indefinitely by this SDK. Plan disk capacity and implement
 explicit application-level deletion/retention policies where required.
 
-User-turn attachments are stored as blobs under
-`SDKConfig.attachments.directory` (default `./attachments`). They are not encrypted at
-rest, so protect that directory with the same controls as the database and archive, and
-include it in every backup. Restoring SQL without the blob directory makes those runs
-pause with `attachment_unavailable` until the files are restored. Original
-reasoning may contain sensitive data and unverified statements.
+Uploaded files are stored under `SDKConfig.attachments.directory`
+(default `./attachments`) for the `local` backend, or in the configured S3 bucket. The
+backend is selected only by `CONTINUUM_ATTACHMENTS_BACKEND`; there is no constructor
+argument. Files are not encrypted at rest, so protect that directory/bucket with the same
+controls as the database and archive, and include it in every backup. Restoring SQL
+without the blob store makes those runs pause with `attachment_unavailable` until the
+files are restored. Original reasoning may contain sensitive data and unverified
+statements.
 
 Default SDK logs include identifiers, phases, counts, timings, and numeric token
 usage only. They do not include prompts, reasoning, commands, or tool output.
@@ -497,11 +499,15 @@ not normally shrink database files.
 
 Cancel unfinished runs and jobs, then call the owner's `delete_conversation` or use
 trusted `SystemScope`. Deletion is durable and idempotent across interrupted steps.
+A conversation that another conversation names as `parent_id` cannot be deleted;
+`ConversationHasBranches` reports the count, and the branches must be removed first.
 A deleting row remains until Qdrant, SQL children and unshared blobs are removed;
 maintenance retries failures. Inspect service error-type logs if storage is unavailable.
-Shared fork blobs stay until the final manifest is removed. Durable garbage-collection
-intents close the crash window between removing SQL references and deleting files.
-Deleting an already removed ID raises the ordinary not-found error.
+Uploaded files are owner-level: deletion removes the conversation's links, then file rows
+no link references, then blobs no file row references. A file never linked to any
+conversation is untouched. Shared archive blobs stay until the final manifest is removed.
+Durable garbage-collection intents close the crash window between removing SQL references
+and deleting files. Deleting an already removed ID raises the ordinary not-found error.
 
 
 ## Find and resolve stuck runs

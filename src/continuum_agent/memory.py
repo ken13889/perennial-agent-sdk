@@ -265,9 +265,13 @@ class Memory:
         return vector
 
     async def search(self, conversation_id: str, query: str, *, limit: int = 8, mode: str = "hybrid",
-                     include_reasoning: bool = True) -> JSON:
+                     include_reasoning: bool = True,
+                     scopes: list[tuple[str, int | None]] | None = None) -> JSON:
         if not query.strip() or len(query) > 4000 or not 1 <= limit <= 20 or mode not in {"bm25", "hybrid", "semantic"}:
             raise ValueError("Invalid history search arguments")
+        effective_scopes: list[tuple[str, int | None]] = (
+            list(scopes) if scopes is not None else [(conversation_id, None)])
+        allowed = {cid: maximum for cid, maximum in effective_scopes}
         vector = None
         degraded_reason = None
         effective_mode = mode
@@ -295,7 +299,7 @@ class Memory:
                     effective_mode = "bm25"
                     await self.events.emit(conversation_id, "history_search_degraded",
                                            {"error_type": type(exc).__name__})
-        points = await self.index.search(conversation_id, query, vector=vector, mode=effective_mode,
+        points = await self.index.search(effective_scopes, query, vector=vector, mode=effective_mode,
                                          include_reasoning=include_reasoning, limit=min(limit * 4, 80))
         hits: list[JSON] = []
         seen: set[tuple[int, str]] = set()
@@ -303,11 +307,15 @@ class Memory:
         # letting overlapping chunks consume all the search result positions.
         for point in points:
             payload = point["payload"]
-            if payload.get("conversation_id") != conversation_id:
+            owner = payload.get("conversation_id")
+            if owner not in allowed:
                 raise ProtocolError("Foreign history result rejected")
+            message_id = int(payload["message_id"])
+            maximum = allowed[owner]
+            if maximum is not None and message_id > maximum:
+                raise ProtocolError("History result beyond the branch point rejected")
             if not include_reasoning and payload.get("channel") == "reasoning":
                 raise ProtocolError("Reasoning exclusion filter was not honored")
-            message_id = int(payload["message_id"])
             key = (message_id, payload["channel"])
             if key in seen:
                 continue

@@ -32,6 +32,21 @@ class Attachment:
             raise TypeError("Attachment.name must be a string or None")
 
 
+@dataclass(frozen=True, slots=True)
+class FileRef:
+    """A reference to a file already uploaded by this owner.
+
+    The file is resolved and authorized before anything is written; an unknown or
+    foreign ID raises ``ValueError("Unknown file")``.
+    """
+
+    file_id: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.file_id, str) or not self.file_id:
+            raise ValueError("FileRef.file_id must be a non-empty string")
+
+
 def json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 

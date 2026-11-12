@@ -4,7 +4,7 @@ WORKDIR /build
 COPY pyproject.toml README.md LICENSE ./
 COPY vendor/vscode/LICENSE.txt ./vendor/vscode/LICENSE.txt
 COPY src ./src
-RUN python -m pip wheel --wheel-dir /wheels '.[postgres,test]'
+RUN python -m pip wheel --wheel-dir /wheels '.[postgres,test,s3]'
 
 FROM python:3.13-slim AS runtime
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
@@ -18,7 +18,7 @@ CMD ["python", "-m", "continuum_agent.manage", "check"]
 FROM runtime AS test
 USER root
 COPY --from=wheels /wheels /wheels
-RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels 'continuum-agent-sdk[test]' && rm -rf /wheels
+RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels 'continuum-agent-sdk[test,s3]' && rm -rf /wheels
 COPY --chown=10001:10001 tests /app/tests
 COPY --chown=10001:10001 examples /app/examples
 COPY --chown=10001:10001 docs /app/docs

@@ -21,16 +21,21 @@ from .admission import (
     normalized_endpoint,
     queue_key_for,
 )
-from .archive import ArchiveReader, ArchiveRepository, BlobStore, FilesystemArchiveStore
+from .archive import ArchiveReader, ArchiveRepository
 from .async_utils import bounded
 from .attachments import (
-    AttachmentStore,
+    AttachmentContext,
+    AttachmentHandler,
     AttachmentUnavailable,
-    LoadedAttachment,
-    PreparedAttachment,
+    FileStore,
+    LoadedFile,
+    classify,
+    clean_name,
     counting_view,
+    spool,
     token_estimate,
 )
+from .blobstores import BlobStore, FilesystemBlobStore, select_attachment_store
 from .compaction import Compactor, render_context, select_boundary
 from .config import SDKConfig
 from .context import ContextBudgetPolicy, Projection, RequestProfile
@@ -124,6 +129,7 @@ from .types import (
     EventCallback,
     EventSpec,
     ExecutionIdentity,
+    FileRef,
     Lease,
     Message,
     PendingToolRecord,
@@ -267,7 +273,7 @@ class AgentSDK:
         generation_hooks: GenerationHooks | None = None,
         admission_gate: AdmissionGate | None = None,
         archive_store: BlobStore | None = None,
-        attachment_store: BlobStore | None = None,
+        attachment_handler: AttachmentHandler | None = None,
         on_queue_update: QueueObserver | None = None,
         tool_hooks: ToolHooks | None = None,
         lifecycle_hooks: LifecycleHooks | None = None,
@@ -286,13 +292,16 @@ class AgentSDK:
         self.config = config
         self.store = Store(config.database)
         self.archive = ArchiveRepository(self.store, ArchiveReader(
-            archive_store if archive_store is not None else FilesystemArchiveStore(config.archive.directory),
+            archive_store if archive_store is not None else FilesystemBlobStore(config.archive.directory),
             config.archive.cache_max_bytes), config.archive, config.agent.lease_ttl)
         self.store.archive_reader = self.archive.reader
-        self.attachment_store = AttachmentStore(
-            attachment_store if attachment_store is not None
-            else FilesystemArchiveStore(config.attachments.directory),
-            config.attachments)
+        # The backend is selected by the deployment environment only. Embedding code
+        # cannot choose it, and an unknown/incomplete setting fails at construction.
+        self.attachment_store = FileStore(select_attachment_store(config.attachments.directory),
+                                          config.attachments)
+        self.attachment_handler = attachment_handler
+        logger.info("attachment_backend", extra={
+            "attachment_backend": type(self.attachment_store.blobs).__name__})
         self.conversations = ConversationOperations(self)
         self.events_bus = EventBus(self.store, on_event, config.agent.event_callback_timeout)
         self.admission_gate = admission_gate
@@ -673,39 +682,138 @@ class AgentSDK:
             + history_sentence
         )
 
-    async def _prepare_attachments(self, conversation_id: str,
-                                   attachments: list[Attachment] | None,
-                                   ) -> list[PreparedAttachment] | None:
-        """Validate and store blobs before the run row exists.
+    async def _store_upload(self, owner_id: str, *, media_type: str, filename: str | None,
+                            purpose: str, data: bytes | None = None,
+                            path: str | None = None,
+                            sha256: str | None = None,
+                            byte_size: int | None = None) -> JSON:
+        """Spool, classify, store and register one uploaded file."""
+        from pathlib import Path
 
-        Blob writes are not transactional; a crash before ``start_run`` leaves only an
-        unreferenced blob at a deterministic key that the retry overwrites. The rows and
-        the user message are inserted in one transaction inside ``start_run``.
+        config = self.config.attachments
+        if not config.enabled:
+            raise ConfigurationError("File uploads are disabled; enable config.attachments")
+        temporary: str | None = None
+        try:
+            if sha256 is None or byte_size is None:
+                temporary, sha256, byte_size = await asyncio.to_thread(spool, data, path)
+                source = temporary
+            else:
+                source = path
+            assert source is not None and sha256 is not None and byte_size is not None
+            if int(byte_size) > config.max_bytes_per_file:
+                raise ValueError(
+                    f"A file may be at most {config.max_bytes_per_file} bytes")
+            kind = await asyncio.to_thread(classify, media_type, source, config)
+            key = await self.attachment_store.store(owner_id, sha256, source)
+            try:
+                return await self.store.create_file(
+                    owner_id=owner_id, kind=kind, media_type=media_type,
+                    filename=clean_name(filename), purpose=purpose, sha256=sha256,
+                    key=key, byte_size=int(byte_size),
+                    max_total_bytes=config.max_total_bytes_per_owner)
+            except BaseException:
+                # The row was never created (for example the owner quota was crossed),
+                # so this upload's blob is unreferenced. Keep it only if another file
+                # row already shares the same key.
+                try:
+                    if not await self.store.key_referenced(key):
+                        await asyncio.to_thread(self.attachment_store.blobs.delete, key)
+                except Exception as exc:
+                    logger.warning("file_blob_cleanup_failed",
+                                   extra={"error_type": type(exc).__name__})
+                raise
+        finally:
+            if temporary is not None:
+                await asyncio.to_thread(Path(temporary).unlink, missing_ok=True)
+
+    async def _upload_file(self, owner_id: str, data: bytes | None, path: str | None, *,
+                           filename: str | None, media_type: str, purpose: str) -> JSON:
+        return await self._store_upload(
+            owner_id, media_type=media_type, filename=filename, purpose=purpose,
+            data=data, path=path)
+
+    async def _get_file(self, owner_id: str, file_id: str) -> JSON:
+        row = await self.store.get_file(file_id, owner_id)
+        if row is None:
+            raise ValueError("Unknown file")
+        return row
+
+    async def _list_files(self, owner_id: str, *, limit: int = 20,
+                          after: str | None = None, order: str = "desc") -> list[JSON]:
+        if order not in {"desc", "asc"}:
+            raise ValueError("order must be desc or asc")
+        try:
+            return await self.store.list_files(
+                owner_id, limit=max(1, min(int(limit), 100)), after=after, order=order)
+        except KeyError:
+            raise ValueError("Unknown file") from None
+
+    async def _read_file(self, owner_id: str, file_id: str) -> bytes:
+        row = await self._get_file(owner_id, file_id)
+        return await self.attachment_store.read(row["key"], row["sha256"])
+
+    async def _delete_uploaded_files(self, file_ids: list[str]) -> None:
+        """Remove file rows created by a refused request and any now-unreferenced blob."""
+        if not file_ids:
+            return
+        keys = await self.store.file_blob_keys(file_ids)
+        await self.store.delete_file_rows(file_ids)
+        for key in keys:
+            try:
+                if await self.store.key_referenced(key):
+                    continue
+                await asyncio.to_thread(self.attachment_store.blobs.delete, key)
+            except Exception as exc:
+                logger.warning("file_blob_cleanup_failed",
+                               extra={"error_type": type(exc).__name__})
+
+    async def _resolve_attachments(self, owner_id: str,
+                                   attachments: list[Attachment | FileRef] | None,
+                                   ) -> tuple[list[JSON], list[str]]:
+        """Resolve inline uploads and ``FileRef``s to durable file rows.
+
+        Returns ``(rows, created_ids)``. ``created_ids`` are rows this call created and
+        that must be removed if the run is never written.
         """
         if not attachments:
-            return None
-        conversation = await self.store.conversation(conversation_id)
-        return await self.attachment_store.prepare(
-            conversation_id, str(conversation["archive_namespace"]), list(attachments))
-
-    async def _discard_prepared_attachments(
-            self, prepared: list[PreparedAttachment] | None) -> None:
-        """Delete prepared blobs that no attachment row references.
-
-        Blobs are written before ``start_run`` exists. When that start fails (a request-ID
-        conflict, a pending run, a lost lease) or finds an existing run, nothing will ever
-        reference the freshly written keys, and conversation deletion cannot collect a key
-        with no row. A key another conversation already references (a fork, or an identical
-        file sent earlier) is kept.
-        """
-        for item in prepared or []:
-            try:
-                if await self.store.attachment_key_referenced(item.key):
-                    continue
-                await asyncio.to_thread(self.attachment_store.blobs.delete, item.key)
-            except Exception as exc:
-                logger.warning("attachment_blob_cleanup_failed",
-                               extra={"error_type": type(exc).__name__})
+            return [], []
+        config = self.config.attachments
+        if not config.enabled:
+            raise ConfigurationError(
+                "File uploads are disabled; enable config.attachments before sending files")
+        if len(attachments) > config.max_files_per_message:
+            raise ValueError(
+                f"A message may carry at most {config.max_files_per_message} files")
+        rows: list[JSON] = []
+        created: list[str] = []
+        total = 0
+        try:
+            for item in attachments:
+                if isinstance(item, FileRef):
+                    row = await self.store.get_file(item.file_id, owner_id)
+                    if row is None:
+                        raise ValueError("Unknown file")
+                elif isinstance(item, Attachment):
+                    if len(item.data) > config.max_bytes_per_file:
+                        raise ValueError(
+                            f"A file may be at most {config.max_bytes_per_file} bytes")
+                    row = await self._store_upload(
+                        owner_id, media_type=item.media_type,
+                        filename=item.name, purpose="user_data", data=item.data)
+                    created.append(row["id"])
+                else:
+                    raise TypeError("attachments must be Attachment or FileRef")
+                total += int(row["byte_size"])
+                rows.append(row)
+        except BaseException:
+            await self._delete_uploaded_files(created)
+            raise
+        if total > config.max_bytes_per_message:
+            await self._delete_uploaded_files(created)
+            raise ValueError(
+                f"A message may carry at most {config.max_bytes_per_message} file bytes")
+        return rows, created
 
     async def _ensure_conversation(self, conversation_id: str, history_search: bool | None,
                                    identity: ExecutionIdentity | None, owner_id: str) -> None:
@@ -754,7 +862,7 @@ class AgentSDK:
     async def _run(self, conversation_id: str, user_message: str, *, request_id: str | None = None,
                   history_search: bool | None = None, correlation_id: str | None = None,
                   identity: ExecutionIdentity | None = None, owner_id: str,
-                  attachments: list[Attachment] | None = None) -> RunResult:
+                  attachments: list[Attachment | FileRef] | None = None) -> RunResult:
         """Start a run and drive it until it completes or must wait.
 
         The result's ``status`` is ``completed`` or says what the run is waiting for
@@ -778,16 +886,17 @@ class AgentSDK:
         await self.hooks.gate("before_run", await self._lifecycle_context(
             "before_run", conversation_id, correlation_id=correlation_id, identity=identity, owner_id=owner_id))
         await self._ensure_conversation(conversation_id, history_search, identity, owner_id)
-        prepared = await self._prepare_attachments(conversation_id, attachments)
+        prepared, created_files = await self._resolve_attachments(owner_id, attachments)
         try:
             result = await self._with_runner(conversation_id, user_message,
                                              request_id or str(uuid4()),
                                              correlation_id=correlation_id,
-                                             attachments=prepared)
+                                             attachments=prepared,
+                                             created_file_ids=created_files)
         except BaseException as exc:
-            # A lease or start failure means no run (and so no attachment row) was ever
-            # committed; only then does this delete anything.
-            await self._discard_prepared_attachments(prepared)
+            # No run was committed, so the rows this call created are ordinary
+            # unreferenced uploads and must not accumulate.
+            await self._delete_uploaded_files(created_files)
             if isinstance(exc, Exception):
                 await self._observe_lifecycle("on_run_error", conversation_id,
                                               correlation_id=correlation_id,
@@ -800,7 +909,7 @@ class AgentSDK:
                       request_id: str | None = None, history_search: bool | None = None,
                       correlation_id: str | None = None,
                       identity: ExecutionIdentity | None = None, owner_id: str,
-                      attachments: list[Attachment] | None = None) -> RunResult:
+                      attachments: list[Attachment | FileRef] | None = None) -> RunResult:
         """Durably accept a run without executing it (``status == "queued"``).
 
         A scheduler uses this to separate *accepting* work from *running* it: the run is
@@ -814,28 +923,24 @@ class AgentSDK:
             "before_run", conversation_id, correlation_id=correlation_id, identity=identity, owner_id=owner_id))
         await self._ensure_conversation(conversation_id, history_search, identity, owner_id)
         rid = request_id or str(uuid4())
-        prepared = await self._prepare_attachments(conversation_id, attachments)
-        attachment_rows = None if prepared is None else [
-            {"id": item.id, "kind": item.kind, "media_type": item.media_type,
-             "name": item.name, "byte_size": item.byte_size, "sha256": item.sha256,
-             "key": item.key} for item in prepared]
+        prepared, created_files = await self._resolve_attachments(owner_id, attachments)
 
         async def operation(lease: Lease) -> RunResult:
             run = await self.store.start_run(
                 lease, conversation_id, user_message, rid, status="queued",
-                correlation_id=correlation_id, attachments=attachment_rows,
+                correlation_id=correlation_id, attachments=prepared,
                 events=[EventSpec("agent.run.queued", {"reason": "enqueued"})])
             if not run.get("_created", True):
-                # A replayed request references its original rows; a fresh blob written
-                # above has no row and must not be left behind.
-                await self._discard_prepared_attachments(prepared)
+                # A replayed request references its original rows; a fresh upload has
+                # no link and must not be left behind.
+                await self._delete_uploaded_files(created_files)
             await self.events_bus.publish(run["_events"])
             return await self._result(run)
         try:
             return await run_leased(self.store, "run:" + conversation_id,
                                     self.config.agent.lease_ttl, operation)
         except BaseException:
-            await self._discard_prepared_attachments(prepared)
+            await self._delete_uploaded_files(created_files)
             raise
 
     async def _reconfigure_history_search(self, conversation_id: str, enabled: bool) -> JSON:
@@ -878,7 +983,8 @@ class AgentSDK:
                            join_scheduler: bool = False,
                            expected_run_id: str | None = None,
                            correlation_id: str | None = None,
-                           attachments: list[PreparedAttachment] | None = None) -> RunResult:
+                           attachments: list[JSON] | None = None,
+                           created_file_ids: list[str] | None = None) -> RunResult:
         # A host call must not fail merely because this SDK's own scheduler is already
         # driving that conversation: the collision is internal, so reporting
         # ConversationBusy would push an implementation detail onto the caller. Waiting
@@ -903,7 +1009,8 @@ class AgentSDK:
                 return await self._owned_run(lease, conversation_id, user_message, request_id,
                                              automatic=automatic, expected_run_id=expected_run_id,
                                              correlation_id=correlation_id,
-                                             attachments=attachments)
+                                             attachments=attachments,
+                                             created_file_ids=created_file_ids)
             result = await run_leased(self.store, "run:" + conversation_id,
                                       self.config.agent.lease_ttl, operation)
             if tracked is not None and not tracked.done():
@@ -924,22 +1031,19 @@ class AgentSDK:
                          request_id: str | None, *, automatic: bool = False,
                          expected_run_id: str | None = None,
                          correlation_id: str | None = None,
-                         attachments: list[PreparedAttachment] | None = None) -> RunResult:
+                         attachments: list[JSON] | None = None,
+                         created_file_ids: list[str] | None = None) -> RunResult:
         run: JSON | None = None
         try:
             if user_message is not None:
-                attachment_rows = None if not attachments else [
-                    {"id": item.id, "kind": item.kind, "media_type": item.media_type,
-                     "name": item.name, "byte_size": item.byte_size,
-                     "sha256": item.sha256, "key": item.key} for item in attachments]
                 run = await self.store.start_run(lease, conversation_id, user_message,
                                                  request_id or str(uuid4()),
                                                  correlation_id=correlation_id,
-                                                 attachments=attachment_rows)
+                                                 attachments=attachments)
                 if not run.get("_created", True):
-                    # The request replay found its original run; the blob written just
-                    # above is referenced by nothing and would never be collected.
-                    await self._discard_prepared_attachments(attachments)
+                    # The request replay found its original run; uploads made just above
+                    # are referenced by nothing and would never be collected.
+                    await self._delete_uploaded_files(created_file_ids or [])
             else:
                 conversation = await self._conversation(conversation_id)
                 if not conversation["active_run_id"]:
@@ -981,6 +1085,8 @@ class AgentSDK:
                                   {"steps_so_far": run["steps"], "from_state": run["status"],
                                    "automatic": automatic})])
             await self.events_bus.publish(events)
+            conversation_row = await self.store.conversation(conversation_id)
+            await self._run_attachment_handlers(lease, conversation_id, run, conversation_row)
             return await self._drive_with_endpoints(
                 lease, conversation_id, run, automatic=automatic)
         except (GenerationDeferred, GenerationHookError) as exc:
@@ -1826,7 +1932,7 @@ class AgentSDK:
         }
 
     async def _load_attachments(self, conversation_id: str,
-                                messages: list[Message]) -> dict[str, LoadedAttachment]:
+                                messages: list[Message]) -> dict[str, LoadedFile]:
         identifiers: list[str] = []
         for message in messages:
             for identifier in message.attachments:
@@ -1834,10 +1940,79 @@ class AgentSDK:
                     identifiers.append(identifier)
         if not identifiers:
             return {}
-        conversation = await self.store.conversation(conversation_id)
-        rows = await self.store.attachments_for(conversation_id, identifiers)
-        return await self.attachment_store.load(
-            conversation_id, str(conversation["archive_namespace"]), rows)
+        lineage = await self.store.lineage_ids(conversation_id)
+        rows = await self.store.attachments_for(conversation_id, identifiers, lineage)
+        loaded: dict[str, LoadedFile] = {}
+        for row in rows:
+            data = await self.attachment_store.read(row["key"], row["sha256"])
+            loaded[row["id"]] = LoadedFile(
+                row["id"], row["kind"], row["media_type"], row.get("filename"), data,
+                note=row.get("note"), byte_size=int(row["byte_size"]))
+        return loaded
+
+    def _viewable_modalities(self) -> frozenset[str]:
+        modalities: set[str] = set()
+        for endpoint in (self.config.model, *self.config.model_fallbacks):
+            modalities |= set(endpoint.input_modalities)
+        return frozenset(modalities)
+
+    async def _run_attachment_handlers(self, lease: Lease, conversation_id: str,
+                                       run: JSON, conversation: JSON) -> None:
+        """Offer non-viewable files to the host handler once, before generation.
+
+        A handler failure or timeout never fails the run. The note is stored on the
+        conversation's link; a branch reads its parent's notes instead of re-running.
+        """
+        handler = self.attachment_handler
+        if handler is None:
+            return
+        config = self.config.attachments
+        rows = await self.store.pending_attachment_files(
+            conversation_id, config.handler_max_attempts)
+        if not rows:
+            return
+        modalities = self._viewable_modalities()
+        identity = ExecutionIdentity.from_json((conversation.get("context") or {}).get("identity"))
+        for row in rows:
+            kind = row["kind"]
+            viewable = (kind == "text"
+                        or (kind == "image" and "image" in modalities)
+                        or (kind == "document" and "document" in modalities))
+            if viewable:
+                continue
+
+            async def read(key: str = row["key"], sha: str = row["sha256"]) -> bytes:
+                return await self.attachment_store.read(key, sha)
+
+            def stream(key: str = row["key"]):
+                return self.attachment_store.iter_bytes(key)
+
+            context = AttachmentContext(
+                file_id=row["id"], filename=row.get("filename"),
+                media_type=row["media_type"], kind=kind,
+                byte_size=int(row["byte_size"]), sha256=row["sha256"],
+                owner_id=conversation["owner_id"], conversation_id=conversation_id,
+                run_id=run["id"], identity=identity, read=read, stream=stream)
+            try:
+                note = await asyncio.wait_for(
+                    handler(context), timeout=config.handler_timeout_seconds)
+            except Exception as exc:
+                await self.store.set_attachment_note(
+                    conversation_id, row["id"], None, increment_attempts=True)
+                with suppress(Exception):
+                    await self.events_bus.emit(
+                        conversation_id, "attachment.handler_failed",
+                        {"file_id": row["id"], "error_type": type(exc).__name__},
+                        run["id"], lease=lease)
+                continue
+            text = note.strip()[:config.note_max_chars] if isinstance(note, str) else ""
+            await self.store.set_attachment_note(
+                conversation_id, row["id"], text or None, increment_attempts=True)
+            with suppress(Exception):
+                await self.events_bus.emit(
+                    conversation_id, "attachment.handled",
+                    {"file_id": row["id"], "note_length": len(text)},
+                    run["id"], lease=lease)
 
     async def _pause_attachment(self, lease: Lease, conversation_id: str,
                                 run_id: str) -> RunResult:
@@ -2609,7 +2784,9 @@ class AgentSDK:
                 if len(json_text(value)) <= budget or page["max_chars"] <= 1:
                     return value
                 page["max_chars"] = max(1, page["max_chars"] // 2)
-        value = await self.memory.search(conversation_id, **arguments)
+        value = await self.memory.search(
+            conversation_id, scopes=await self.store.history_scopes(conversation_id),
+            **arguments)
         while len(json_text(value)) > budget and value["hits"]:
             if len(value["hits"]) > 1:
                 value["hits"].pop()
@@ -3481,6 +3658,8 @@ class AgentSDK:
                         "run_state": run_state,
                         "last_message_id": conversation["next_message_id"] - 1,
                         "summary_until": conversation["summary_until"],
+                        "parent_id": conversation.get("parent_id"),
+                        "parent_until": conversation.get("parent_until"),
                         "pending_signals": await self.store.signals.count_pending(conversation_id),
                         "identity": identity.to_json() if identity else None,
                         "memory": await self.store.memory_stats(conversation_id)}

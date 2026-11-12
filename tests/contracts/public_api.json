@@ -94,6 +94,7 @@
     "gate_retry_base_seconds": "<class 'float'>",
     "gate_retry_max_seconds": "<class 'float'>",
     "lease_ttl": "<class 'float'>",
+    "max_branch_depth": "<class 'int'>",
     "max_output_tokens": "<class 'int'>",
     "max_pending_signals": "<class 'int'>",
     "max_signal_payload_bytes": "<class 'int'>",
@@ -204,17 +205,40 @@
   },
   "AttachmentConfig": {
    "fields": {
-    "cache_max_bytes": "<class 'int'>",
     "directory": "<class 'str'>",
     "document_tokens_max": "<class 'int'>",
     "enabled": "<class 'bool'>",
+    "handler_max_attempts": "<class 'int'>",
+    "handler_timeout_seconds": "<class 'float'>",
     "image_tokens": "<class 'int'>",
     "max_bytes_per_file": "<class 'int'>",
     "max_bytes_per_message": "<class 'int'>",
     "max_files_per_message": "<class 'int'>",
-    "max_text_chars": "<class 'int'>"
+    "max_text_chars": "<class 'int'>",
+    "max_total_bytes_per_owner": "int | None",
+    "note_max_chars": "<class 'int'>"
    },
    "kind": "class"
+  },
+  "AttachmentContext": {
+   "fields": {
+    "byte_size": "int",
+    "conversation_id": "str",
+    "file_id": "str",
+    "filename": "str | None",
+    "identity": "ExecutionIdentity | None",
+    "kind": "str",
+    "media_type": "str",
+    "owner_id": "str",
+    "read": "Callable[[], Awaitable[bytes]]",
+    "run_id": "str",
+    "sha256": "str",
+    "stream": "Callable[[], AsyncIterator[bytes]]"
+   },
+   "kind": "class"
+  },
+  "AttachmentHandler": {
+   "kind": "_CallableGenericAlias"
   },
   "AuthorizationConflict": {
    "kind": "class"
@@ -240,7 +264,9 @@
    "methods": {
     "delete": "(self, key: 'str') -> 'None'",
     "get": "(self, key: 'str') -> 'bytes'",
-    "put": "(self, key: 'str', data: 'bytes') -> 'None'"
+    "iter_bytes": "(self, key: 'str', chunk_size: 'int' = 1048576) -> 'Iterator[bytes]'",
+    "put": "(self, key: 'str', data: 'bytes') -> 'None'",
+    "put_file": "(self, key: 'str', path: 'str | Path') -> 'None'"
    }
   },
   "CancelReceipt": {
@@ -297,6 +323,9 @@
    "kind": "class"
   },
   "ConversationBusy": {
+   "kind": "class"
+  },
+  "ConversationHasBranches": {
    "kind": "class"
   },
   "DatabaseConfig": {
@@ -437,12 +466,20 @@
     "digest": "(self) -> 'str'"
    }
   },
-  "FilesystemArchiveStore": {
+  "FileRef": {
+   "fields": {
+    "file_id": "str"
+   },
+   "kind": "class"
+  },
+  "FilesystemBlobStore": {
    "kind": "class",
    "methods": {
     "delete": "(self, key: 'str') -> 'None'",
     "get": "(self, key: 'str') -> 'bytes'",
-    "put": "(self, key: 'str', data: 'bytes') -> 'None'"
+    "iter_bytes": "(self, key: 'str', chunk_size: 'int' = 1048576) -> 'Iterator[bytes]'",
+    "put": "(self, key: 'str', data: 'bytes') -> 'None'",
+    "put_file": "(self, key: 'str', path: 'str | Path') -> 'None'"
    }
   },
   "GenerationDeferred": {
@@ -636,29 +673,33 @@
     "cleanup_jobs": "async (self, conversation_id: 'str', job_ids: 'list[str] | None' = None, *, older_than_seconds: 'float | None' = None) -> 'JSON'",
     "create_conversation": "async (self, conversation_id: 'str', *, identity: 'ExecutionIdentity | None' = None, history_search: 'bool | None' = None) -> 'JSON'",
     "delete_conversation": "async (self, conversation_id: 'str') -> 'JSON'",
-    "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment]' = ()) -> 'RunResult'",
+    "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment | FileRef]' = ()) -> 'RunResult'",
     "events": "(self, conversation_id: 'str', after: 'int' = 0, *, follow: 'bool' = True) -> 'AsyncIterator[Event]'",
     "fork_conversation": "async (self, source_id: 'str', new_id: 'str', *, through_message_id: 'int | None' = None) -> 'JSON'",
+    "get_file": "async (self, file_id: 'str') -> 'JSON'",
     "get_job": "async (self, conversation_id: 'str', job_id: 'str', *, preview_chars: 'int | None' = None, cursor: 'str | None' = None, max_chars: 'int | None' = None) -> 'JSON | None'",
     "get_run_result": "async (self, conversation_id: 'str', run_id: 'str') -> 'RunResult'",
     "jobs": "async (self, conversation_id: 'str', *, view: 'str' = 'active', cursor: 'str | None' = None, limit: 'int' = 50) -> 'JSON'",
     "list_conversations": "async (self, limit: 'int' = 100, after: 'str | None' = None) -> 'list[JSON]'",
+    "list_files": "async (self, *, limit: 'int' = 20, after: 'str | None' = None, order: 'str' = 'desc') -> 'list[JSON]'",
     "list_pending_authorizations": "async (self, conversation_id: 'str | None' = None, *, limit: 'int' = 100) -> 'list[PendingAuthorization]'",
     "list_pending_tools": "async (self, conversation_id: 'str | None' = None, *, limit: 'int' = 100) -> 'list[PendingToolRecord]'",
     "pending_signals": "async (self, conversation_id: 'str', *, limit: 'int' = 100) -> 'list[JSON]'",
     "pending_work": "async (self, conversation_id: 'str') -> 'PendingWork'",
     "read_events": "async (self, conversation_id: 'str', after: 'int' = 0, *, limit: 'int' = 200) -> 'EventPage'",
+    "read_file": "async (self, file_id: 'str') -> 'bytes'",
     "reconfigure_history_search": "async (self, conversation_id: 'str', enabled: 'bool') -> 'JSON'",
     "reconfigure_identity": "async (self, conversation_id: 'str', identity: 'ExecutionIdentity | None') -> 'JSON'",
     "resolve_async_job": "async (self, conversation_id: 'str', job_id: 'str', result: 'ToolResult | str | JSON') -> 'JSON | None'",
     "resolve_authorization": "async (self, conversation_id: 'str', authorization_request_id: 'str', decision: \"Literal['allow', 'deny']\", *, decided_by: 'str | None' = None, reason: 'str | None' = None) -> 'AuthorizationReceipt'",
     "resolve_tool": "async (self, conversation_id: 'str', execution_key: 'str', result: 'ToolResult | str | JSON') -> 'int'",
     "resume": "async (self, conversation_id: 'str') -> 'RunResult'",
-    "run": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment]' = ()) -> 'RunResult'",
+    "run": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment | FileRef]' = ()) -> 'RunResult'",
     "status": "async (self, conversation_id: 'str') -> 'JSON'",
     "submit_signal": "async (self, conversation_id: 'str', signal: 'ExternalSignal') -> 'SignalReceipt'",
     "submit_tool_result": "async (self, conversation_id: 'str', *, execution_key: 'str', result: 'ToolResult | str | JSON', executor_ref: 'str | None' = None, external_job_id: 'str | None' = None, completed_by: 'str | None' = None) -> 'ToolResultReceipt'",
     "suspend": "async (self, conversation_id: 'str', *, reason: 'str | None' = None) -> 'SuspendReceipt'",
+    "upload_file": "async (self, content: 'bytes | str', *, filename: 'str | None', media_type: 'str', purpose: 'str' = 'user_data') -> 'JSON'",
     "wait_for_job": "async (self, conversation_id: 'str', job_id: 'str', timeout_seconds: 'float | None' = None) -> 'JSON | None'"
    }
   },
@@ -807,6 +848,16 @@
    },
    "kind": "class"
   },
+  "S3BlobStore": {
+   "kind": "class",
+   "methods": {
+    "delete": "(self, key: 'str') -> 'None'",
+    "get": "(self, key: 'str') -> 'bytes'",
+    "iter_bytes": "(self, key: 'str', chunk_size: 'int' = 1048576) -> 'Iterator[bytes]'",
+    "put": "(self, key: 'str', data: 'bytes') -> 'None'",
+    "put_file": "(self, key: 'str', path: 'str | Path') -> 'None'"
+   }
+  },
   "SDKConfig": {
    "fields": {
     "admission": "<class 'continuum_agent.config.AdmissionConfig'>",
@@ -878,7 +929,7 @@
     "cleanup_jobs": "async (self, conversation_id: 'str', job_ids: 'list[str] | None' = None, *, older_than_seconds: 'float | None' = None) -> 'JSON'",
     "create_conversation": "async (self, conversation_id: 'str', *, owner_id: 'str', identity: 'ExecutionIdentity | None' = None, history_search: 'bool | None' = None) -> 'JSON'",
     "delete_conversation": "async (self, conversation_id: 'str') -> 'JSON'",
-    "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment]' = ()) -> 'RunResult'",
+    "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment | FileRef]' = ()) -> 'RunResult'",
     "events": "(self, conversation_id: 'str', after: 'int' = 0, *, follow: 'bool' = True) -> 'AsyncIterator[Event]'",
     "fork_conversation": "async (self, source_id: 'str', new_id: 'str', *, through_message_id: 'int | None' = None, owner_id: 'str | None' = None) -> 'JSON'",
     "get_job": "async (self, conversation_id: 'str', job_id: 'str', *, preview_chars: 'int | None' = None, cursor: 'str | None' = None, max_chars: 'int | None' = None) -> 'JSON | None'",
@@ -899,7 +950,7 @@
     "resolve_authorization": "async (self, conversation_id: 'str', authorization_request_id: 'str', decision: \"Literal['allow', 'deny']\", *, decided_by: 'str | None' = None, reason: 'str | None' = None) -> 'AuthorizationReceipt'",
     "resolve_tool": "async (self, conversation_id: 'str', execution_key: 'str', result: 'ToolResult | str | JSON') -> 'int'",
     "resume": "async (self, conversation_id: 'str') -> 'RunResult'",
-    "run": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment]' = ()) -> 'RunResult'",
+    "run": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment | FileRef]' = ()) -> 'RunResult'",
     "status": "async (self, conversation_id: 'str') -> 'JSON'",
     "submit_signal": "async (self, conversation_id: 'str', signal: 'ExternalSignal') -> 'SignalReceipt'",
     "submit_tool_result": "async (self, conversation_id: 'str', *, execution_key: 'str', result: 'ToolResult | str | JSON', executor_ref: 'str | None' = None, external_job_id: 'str | None' = None, completed_by: 'str | None' = None) -> 'ToolResultReceipt'",
@@ -1166,10 +1217,22 @@
    "methods": {
     "cancel": "async (self, principal: 'Principal', response_id: 'str') -> 'JSON'",
     "close": "async (self) -> 'None'",
+    "conversation_items": "async (self, principal: 'Principal', conversation_id: 'str', *, limit: 'int' = 20, after: 'str | None' = None, order: 'str' = 'desc') -> 'JSON'",
+    "conversation_object": "(row: 'JSON') -> 'JSON'",
     "create": "async (self, principal: 'Principal', body: 'Any', *, idempotency_key: 'str | None' = None) -> 'JSON'",
+    "create_conversation": "async (self, principal: 'Principal', body: 'Any') -> 'JSON'",
+    "file_content": "async (self, principal: 'Principal', file_id: 'str') -> 'tuple[bytes, JSON]'",
+    "file_object": "(row: 'JSON') -> 'JSON'",
     "get": "async (self, principal: 'Principal', response_id: 'str') -> 'JSON'",
+    "get_conversation": "async (self, principal: 'Principal', conversation_id: 'str') -> 'JSON'",
+    "get_conversation_item": "async (self, principal: 'Principal', conversation_id: 'str', item_id: 'str') -> 'JSON'",
+    "get_file": "async (self, principal: 'Principal', file_id: 'str') -> 'JSON'",
+    "list_conversations": "async (self, principal: 'Principal', *, limit: 'int' = 20, after: 'str | None' = None) -> 'JSON'",
+    "list_files": "async (self, principal: 'Principal', *, limit: 'int' = 20, after: 'str | None' = None, order: 'str' = 'desc') -> 'JSON'",
     "parse": "(self, body: 'Any', principal: 'Principal') -> '_Parsed'",
-    "start": "async (self) -> 'None'"
+    "start": "async (self) -> 'None'",
+    "update_conversation": "async (self, principal: 'Principal', conversation_id: 'str', body: 'Any') -> 'JSON'",
+    "upload_file": "async (self, principal: 'Principal', *, path: 'str', sha256: 'str', byte_size: 'int', media_type: 'str', filename: 'str | None', purpose: 'str') -> 'JSON'"
    }
   },
   "create_responses_app": {

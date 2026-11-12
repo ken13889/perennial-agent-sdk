@@ -27,7 +27,9 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
 from dataclasses import dataclass, field
@@ -36,22 +38,22 @@ from urllib.parse import parse_qs
 from uuid import uuid4
 
 from .attachments import AttachmentUnavailable
-from .errors import AgentError, ConfigurationError, ConversationBusy, PendingRun
+from .errors import AgentError, ArchiveUnavailable, ConfigurationError, ConversationBusy, PendingRun
 from .responses_store import TERMINAL_RESPONSE_STATES
 from .sdk import AgentSDK
-from .types import JSON, Attachment, ExecutionIdentity, json_text
+from .types import JSON, Attachment, ExecutionIdentity, FileRef, json_text
 
 logger = logging.getLogger("continuum_agent")
 
 _ID = re.compile(r"^resp_[0-9a-f]{48}$")
 _IDEMPOTENCY = re.compile(r"^[\x21-\x7e]{1,128}$")
 # Everything the adapter understands. Anything else is refused by name, never ignored.
-_SUPPORTED_FIELDS = frozenset({"model", "input", "previous_response_id", "background",
-                               "metadata", "store", "instructions", "stream", "user"})
+_SUPPORTED_FIELDS = frozenset({"model", "input", "previous_response_id", "conversation",
+                               "background", "metadata", "store", "instructions", "stream",
+                               "user"})
 _REFUSED_FEATURES = {
     "tools": "Tools are configured by the platform; a client cannot add them.",
     "tool_choice": "Tools are configured by the platform; a client cannot choose them.",
-    "conversation": "Use previous_response_id; the conversation is managed by the server.",
     "reasoning": "Reasoning controls are not supported.",
     "temperature": "Sampling parameters are not supported.",
     "top_p": "Sampling parameters are not supported.",
@@ -161,7 +163,8 @@ class _Parsed:
     background: bool
     metadata: JSON
     request_hash: str
-    attachments: tuple[Attachment, ...] = ()
+    attachments: tuple[Attachment | FileRef, ...] = ()
+    conversation_id: str | None = None
 
 
 class ResponsesService:
@@ -243,6 +246,22 @@ class ResponsesService:
             raise ResponsesError(404, "previous_response_not_found",
                                  "The previous response was not found.",
                                  param="previous_response_id")
+        conversation_value = body.get("conversation")
+        conversation_id: str | None = None
+        if conversation_value is not None:
+            if previous is not None:
+                raise ResponsesError(
+                    400, "invalid_request",
+                    "'conversation' and 'previous_response_id' are mutually exclusive.")
+            if isinstance(conversation_value, str):
+                conversation_id = conversation_value
+            elif (isinstance(conversation_value, dict)
+                  and isinstance(conversation_value.get("id"), str)):
+                conversation_id = conversation_value["id"]
+            else:
+                raise ResponsesError(400, "invalid_type",
+                                     "'conversation' must be an ID or {\"id\": ...}.",
+                                     param="conversation")
         background = body.get("background", False)
         if not isinstance(background, bool):
             raise ResponsesError(400, "invalid_type", "'background' must be a boolean",
@@ -256,16 +275,20 @@ class ResponsesService:
                 f"'metadata' must hold at most {self.config.max_metadata_items} string pairs "
                 "(keys up to 64 characters, values up to 512).", param="metadata")
         text, attachments = self._input_text(body.get("input"))
+        # The definitive request hash is computed asynchronously in ``create`` once a
+        # file_id's content digest is known; this placeholder never reaches storage.
         request_hash = hashlib.sha256(json_text({
             "model": model, "input": text, "previous": previous,
+            "conversation": conversation_id,
             "background": background, "metadata": metadata,
             "attachments": [hashlib.sha256(item.data).hexdigest()
+                            if isinstance(item, Attachment) else "file:" + item.file_id
                             for item in attachments]}).encode()).hexdigest()
         return _Parsed(model, text, previous, background, metadata, request_hash,
-                       tuple(attachments))
+                       tuple(attachments), conversation_id)
 
-    def _input_text(self, value: Any) -> tuple[str, list[Attachment]]:
-        attachments: list[Attachment] = []
+    def _input_text(self, value: Any) -> tuple[str, list[Attachment | FileRef]]:
+        attachments: list[Attachment | FileRef] = []
         if isinstance(value, str):
             parts = [value]
         elif isinstance(value, list) and value:
@@ -298,17 +321,33 @@ class ResponsesService:
                         if kind == "input_text" and isinstance(part.get("text"), str):
                             parts.append(part["text"])
                             continue
-                        if kind == "input_image" and isinstance(part.get("image_url"), str):
+                        if kind == "input_image":
+                            file_id = part.get("file_id")
+                            if file_id is not None:
+                                if not isinstance(file_id, str) or not file_id:
+                                    raise ResponsesError(
+                                        400, "invalid_input", "file_id must be a string",
+                                        param=param + ".content")
+                                attachments.append(FileRef(file_id))
+                                continue
+                            if not isinstance(part.get("image_url"), str):
+                                raise ResponsesError(
+                                    400, "invalid_input",
+                                    "input_image requires image_url or file_id",
+                                    param=param + ".content")
                             media_type, data = self._decode_data_url(
                                 part["image_url"], param + ".content")
                             attachments.append(Attachment(data, media_type))
                             continue
                         if kind == "input_file":
                             if part.get("file_id") is not None:
-                                raise ResponsesError(
-                                    400, "unsupported_file_reference",
-                                    "file_id references are not supported; send file_data.",
-                                    param=param + ".content")
+                                file_id = part["file_id"]
+                                if not isinstance(file_id, str) or not file_id:
+                                    raise ResponsesError(
+                                        400, "invalid_input", "file_id must be a string",
+                                        param=param + ".content")
+                                attachments.append(FileRef(file_id))
+                                continue
                             file_data = part.get("file_data")
                             if not isinstance(file_data, str):
                                 raise ResponsesError(
@@ -368,9 +407,30 @@ class ResponsesService:
         return media_type, data
 
     # -- operations ------------------------------------------------------------- #
+    async def _request_hash(self, principal: Principal, parsed: _Parsed) -> str:
+        digests: list[str] = []
+        for item in parsed.attachments:
+            if isinstance(item, FileRef):
+                try:
+                    row = await self.sdk._get_file(principal.id, item.file_id)
+                except ValueError:
+                    raise ResponsesError(
+                        404, "file_not_found", "The file was not found.",
+                        param="input") from None
+                digests.append(row["sha256"])
+            else:
+                digests.append(hashlib.sha256(item.data).hexdigest())
+        return hashlib.sha256(json_text({
+            "model": parsed.model, "input": parsed.input_text,
+            "previous": parsed.previous_response_id,
+            "conversation": parsed.conversation_id,
+            "background": parsed.background,
+            "metadata": parsed.metadata, "attachments": digests}).encode()).hexdigest()
+
     async def create(self, principal: Principal, body: Any, *,
                      idempotency_key: str | None = None) -> JSON:
         parsed = self.parse(body, principal)
+        request_hash = await self._request_hash(principal, parsed)
         repo = self.sdk.store.responses
         if parsed.previous_response_id is not None:
             previous = await repo.get(parsed.previous_response_id)
@@ -379,13 +439,16 @@ class ResponsesService:
                                      "The previous response was not found.",
                                      param="previous_response_id")
             conversation_id = previous["conversation_id"]
+        elif parsed.conversation_id is not None:
+            await self._owned_conversation(principal, parsed.conversation_id)
+            conversation_id = parsed.conversation_id
         else:
-            conversation_id = "rc_" + uuid4().hex
+            conversation_id = "conv_" + uuid4().hex
             await self.sdk.as_owner(principal.id).create_conversation(conversation_id, identity=principal.identity)
         created = await repo.create(
             principal_id=principal.id, conversation_id=conversation_id, model=parsed.model,
             input_text=parsed.input_text, background=parsed.background,
-            metadata=parsed.metadata, request_hash=parsed.request_hash,
+            metadata=parsed.metadata, request_hash=request_hash,
             previous_response_id=parsed.previous_response_id, idempotency_key=idempotency_key)
         outcome = created["outcome"]
         if outcome == "replayed":
@@ -402,14 +465,10 @@ class ResponsesService:
                 409, "previous_response_not_completed",
                 "The previous response has not completed; wait for it before continuing.",
                 param="previous_response_id")
-        if outcome == "fork":
-            raise ResponsesError(
-                409, "conversation_fork_unsupported",
-                "This response already has a continuation. Conversations are linear: continue "
-                "from the latest response.", param="previous_response_id")
         if outcome != "created":
             raise ResponsesError(400, "invalid_request", "The request could not be created")
         row = created["row"]
+        conversation_id = row["conversation_id"]
         try:
             run = await self.sdk.as_owner(principal.id).enqueue(
                 conversation_id, parsed.input_text, request_id=row["id"],
@@ -444,6 +503,287 @@ class ResponsesService:
 
     async def get(self, principal: Principal, response_id: str) -> JSON:
         return await self._present(await self._refresh(await self._owned(principal, response_id)))
+
+    # -- files ------------------------------------------------------------------ #
+    @staticmethod
+    def file_object(row: JSON) -> JSON:
+        return {"id": row["id"], "object": "file", "bytes": int(row["byte_size"]),
+                "created_at": int(row["created_at"]),
+                "filename": row.get("filename"), "purpose": row["purpose"]}
+
+    async def upload_file(self, principal: Principal, *, path: str, sha256: str,
+                          byte_size: int, media_type: str, filename: str | None,
+                          purpose: str) -> JSON:
+        if purpose not in {"user_data", "assistants", "vision"}:
+            raise ResponsesError(400, "invalid_purpose",
+                                 "purpose must be user_data, assistants or vision",
+                                 param="purpose")
+        try:
+            row = await self.sdk._store_upload(
+                principal.id, media_type=media_type, filename=filename,
+                purpose=purpose, path=path, sha256=sha256, byte_size=byte_size)
+        except ValueError as exc:
+            raise ResponsesError(413, "file_too_large", str(exc), param="file") from None
+        except ConfigurationError as exc:
+            raise ResponsesError(503, "storage_unavailable", str(exc)) from None
+        return self.file_object(row)
+
+    async def get_file(self, principal: Principal, file_id: str) -> JSON:
+        try:
+            row = await self.sdk._get_file(principal.id, file_id)
+        except ValueError:
+            raise ResponsesError(404, "file_not_found", "The file was not found.") from None
+        return self.file_object(row)
+
+    async def list_files(self, principal: Principal, *, limit: int = 20,
+                         after: str | None = None, order: str = "desc") -> JSON:
+        try:
+            rows = await self.sdk._list_files(
+                principal.id, limit=limit + 1, after=after, order=order)
+        except ValueError:
+            raise ResponsesError(400, "invalid_cursor", "Invalid cursor") from None
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        data = [self.file_object(row) for row in rows]
+        return {"object": "list", "data": data,
+                "first_id": data[0]["id"] if data else None,
+                "last_id": data[-1]["id"] if data else None,
+                "has_more": has_more}
+
+    async def file_content(self, principal: Principal, file_id: str) -> tuple[bytes, JSON]:
+        try:
+            row = await self.sdk._get_file(principal.id, file_id)
+        except ValueError:
+            raise ResponsesError(404, "file_not_found", "The file was not found.") from None
+        data = await self.sdk._read_file(principal.id, file_id)
+        return data, row
+
+    # -- conversations ---------------------------------------------------------- #
+    def _validate_metadata(self, value: Any) -> JSON:
+        metadata = value or {}
+        if (not isinstance(metadata, dict)
+                or len(metadata) > self.config.max_metadata_items
+                or any(not isinstance(k, str) or not 1 <= len(k) <= 64
+                       or not isinstance(v, str) or len(v) > 512
+                       for k, v in metadata.items())):
+            raise ResponsesError(
+                400, "invalid_metadata",
+                f"'metadata' must hold at most {self.config.max_metadata_items} string "
+                "pairs (keys up to 64 characters, values up to 512).", param="metadata")
+        return metadata
+
+    async def _owned_conversation(self, principal: Principal, conversation_id: str) -> JSON:
+        try:
+            row = await self.sdk.store.conversation(conversation_id)
+        except KeyError:
+            raise ResponsesError(404, "conversation_not_found",
+                                 "The conversation was not found.") from None
+        if row["owner_id"] != principal.id:
+            raise ResponsesError(404, "conversation_not_found",
+                                 "The conversation was not found.")
+        return row
+
+    @staticmethod
+    def conversation_object(row: JSON) -> JSON:
+        result: JSON = {
+            "id": row["id"], "object": "conversation",
+            "created_at": int(row["created_at"]),
+            "metadata": dict(row.get("metadata") or {}),
+        }
+        if row.get("parent_id"):
+            result["parent_id"] = row["parent_id"]
+            result["parent_until"] = int(row.get("parent_until") or 0)
+        return result
+
+    async def create_conversation(self, principal: Principal, body: Any) -> JSON:
+        if not isinstance(body, dict):
+            raise ResponsesError(400, "invalid_request", "The body must be a JSON object")
+        for name in body:
+            if name not in {"metadata", "items"}:
+                raise ResponsesError(400, "unknown_parameter",
+                                     f"Unknown parameter: '{name}'.", param=name)
+        if body.get("items"):
+            raise ResponsesError(400, "unsupported_parameter",
+                                 "Supplying items at creation is not supported.",
+                                 param="items")
+        metadata = self._validate_metadata(body.get("metadata"))
+        identifier = "conv_" + uuid4().hex
+        await self.sdk.as_owner(principal.id).create_conversation(
+            identifier, identity=principal.identity)
+        row = await self.sdk.store.set_conversation_metadata(identifier, metadata or None)
+        return self.conversation_object(row)
+
+    async def get_conversation(self, principal: Principal, conversation_id: str) -> JSON:
+        return self.conversation_object(
+            await self._owned_conversation(principal, conversation_id))
+
+    async def update_conversation(self, principal: Principal, conversation_id: str,
+                                  body: Any) -> JSON:
+        await self._owned_conversation(principal, conversation_id)
+        if not isinstance(body, dict):
+            raise ResponsesError(400, "invalid_request", "The body must be a JSON object")
+        for name in body:
+            if name != "metadata":
+                raise ResponsesError(400, "unknown_parameter",
+                                     f"Unknown parameter: '{name}'.", param=name)
+        metadata = self._validate_metadata(body.get("metadata"))
+        row = await self.sdk.store.set_conversation_metadata(
+            conversation_id, metadata or None)
+        return self.conversation_object(row)
+
+    async def list_conversations(self, principal: Principal, *, limit: int = 20,
+                                 after: str | None = None) -> JSON:
+        try:
+            rows = await self.sdk.store.list_conversations(
+                principal.id, max(1, min(limit, 100)), after)
+        except Exception as exc:
+            if type(exc).__name__ == "UnknownConversation":
+                raise ResponsesError(400, "invalid_cursor", "Invalid cursor") from None
+            raise
+        return {"object": "list", "data": [self.conversation_object(row) for row in rows],
+                "first_id": rows[0]["id"] if rows else None,
+                "last_id": rows[-1]["id"] if rows else None,
+                "has_more": len(rows) >= limit}
+
+    @staticmethod
+    def _item_id(conversation_id: str, message_id: int, ordinal: int) -> str:
+        raw = f"{conversation_id}\0{message_id}\0{ordinal}".encode()
+        return "itm_" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    def _decode_item_id(self, value: str, conversation_id: str) -> tuple[int, int]:
+        try:
+            raw = base64.urlsafe_b64decode(value[len("itm_"):] + "===").decode()
+            owner, message_id, ordinal = raw.split("\0")
+            if owner != conversation_id:
+                raise ValueError
+            return int(message_id), int(ordinal)
+        except Exception:
+            raise ResponsesError(400, "invalid_cursor", "Invalid item cursor") from None
+
+    async def _message_items(self, conversation_id: str, message: Any,
+                             files: dict[str, JSON]) -> list[JSON]:
+        items: list[JSON] = []
+        identifier = self._item_id
+        if message.role == "user":
+            content: list[JSON] = []
+            if message.content:
+                content.append({"type": "input_text", "text": message.content})
+            for file_id in message.attachments:
+                row = files.get(file_id)
+                if row is None:
+                    continue
+                kind = row["kind"]
+                content.append({
+                    "type": "input_image" if kind == "image" else "input_file",
+                    "file_id": file_id,
+                    "filename": row.get("filename"),
+                })
+            items.append({"id": identifier(conversation_id, message.id, 0),
+                          "type": "message", "status": "completed", "role": "user",
+                          "content": content, "_mid": message.id, "_ord": 0})
+        elif message.role == "assistant":
+            ordinal = 0
+            if message.content:
+                items.append({
+                    "id": identifier(conversation_id, message.id, ordinal),
+                    "type": "message", "status": "completed", "role": "assistant",
+                    "content": [{"type": "output_text", "text": message.content,
+                                 "annotations": []}],
+                    "_mid": message.id, "_ord": ordinal})
+                ordinal += 1
+            for call in message.tool_calls:
+                function = call.get("function") or {}
+                items.append({
+                    "id": identifier(conversation_id, message.id, ordinal),
+                    "type": "function_call", "status": "completed",
+                    "call_id": call.get("id"), "name": function.get("name"),
+                    "arguments": function.get("arguments"),
+                    "_mid": message.id, "_ord": ordinal})
+                ordinal += 1
+        elif message.role == "tool":
+            items.append({
+                "id": identifier(conversation_id, message.id, 0),
+                "type": "function_call_output", "status": "completed",
+                "call_id": message.tool_call_id, "output": message.content,
+                "_mid": message.id, "_ord": 0})
+        return items
+
+    async def _items_for_range(self, conversation_id: str, start: int, end: int,
+                               lineage: list[str]) -> list[JSON]:
+        messages = await self.sdk.store.read_messages(conversation_id, start, end)
+        identifiers = [fid for message in messages for fid in message.attachments]
+        rows = await self.sdk.store.attachments_for(
+            conversation_id, identifiers, lineage) if identifiers else []
+        files = {row["id"]: row for row in rows}
+        items: list[JSON] = []
+        for message in messages:
+            items.extend(await self._message_items(conversation_id, message, files))
+        return items
+
+    async def conversation_items(self, principal: Principal, conversation_id: str, *,
+                                 limit: int = 20, after: str | None = None,
+                                 order: str = "desc") -> JSON:
+        conversation = await self._owned_conversation(principal, conversation_id)
+        last = int(conversation["next_message_id"]) - 1
+        cursor = self._decode_item_id(after, conversation_id) if after else None
+        lineage = await self.sdk.store.lineage_ids(conversation_id)
+        collected: list[JSON] = []
+        batch = 100
+        first = True
+        if order == "desc":
+            message_id = cursor[0] if cursor else last
+            while message_id >= 1 and len(collected) < limit + 1:
+                start = max(1, message_id - batch + 1)
+                items = await self._items_for_range(conversation_id, start, message_id, lineage)
+                for item in reversed(items):
+                    if first and cursor is not None and (
+                            item["_mid"], item["_ord"]) >= cursor:
+                        continue
+                    collected.append(item)
+                    if len(collected) >= limit + 1:
+                        break
+                first = False
+                message_id = start - 1
+        else:
+            message_id = cursor[0] if cursor else 1
+            while message_id <= last and len(collected) < limit + 1:
+                end = min(last, message_id + batch - 1)
+                items = await self._items_for_range(conversation_id, message_id, end, lineage)
+                for item in items:
+                    if first and cursor is not None and (
+                            item["_mid"], item["_ord"]) <= cursor:
+                        continue
+                    collected.append(item)
+                    if len(collected) >= limit + 1:
+                        break
+                first = False
+                message_id = end + 1
+        has_more = len(collected) > limit
+        data = []
+        for item in collected[:limit]:
+            item = dict(item)
+            item.pop("_mid", None)
+            item.pop("_ord", None)
+            data.append(item)
+        return {"object": "list", "data": data,
+                "first_id": data[0]["id"] if data else None,
+                "last_id": data[-1]["id"] if data else None,
+                "has_more": has_more}
+
+    async def get_conversation_item(self, principal: Principal, conversation_id: str,
+                                    item_id: str) -> JSON:
+        await self._owned_conversation(principal, conversation_id)
+        message_id, ordinal = self._decode_item_id(item_id, conversation_id)
+        lineage = await self.sdk.store.lineage_ids(conversation_id)
+        items = await self._items_for_range(
+            conversation_id, message_id, message_id, lineage)
+        for item in items:
+            if item["_ord"] == ordinal:
+                item = dict(item)
+                item.pop("_mid", None)
+                item.pop("_ord", None)
+                return item
+        raise ResponsesError(404, "item_not_found", "The item was not found.")
 
     async def cancel(self, principal: Principal, response_id: str) -> JSON:
         row = await self._owned(principal, response_id)
@@ -548,6 +888,7 @@ class ResponsesService:
             output = await self._output(row, run)
             updated = await self.sdk.store.responses.update(
                 row["id"], status="completed", output=output, usage=usage,
+                last_message_id=run.get("final_message_id"),
                 completed_at=time.time())
             return updated or await self._row(row["id"])
         if status == "cancelled":
@@ -630,6 +971,7 @@ class ResponsesService:
             "instructions": None,
             "max_output_tokens": None, "max_tool_calls": None,
             "metadata": dict(row["metadata"] or {}), "model": row["model"],
+            "conversation": {"id": row["conversation_id"]},
             "output": row["output"] if completed and row["output"] else [],
             "parallel_tool_calls": False, "previous_response_id": row["previous_response_id"],
             "reasoning": {"effort": None, "summary": None}, "store": True,
@@ -667,17 +1009,144 @@ class _Request:
     body: bytes = b""
 
 
+async def parse_multipart_file(receive: Receive, content_type: str, max_bytes: int
+                               ) -> tuple[str, str | None, str, str, int, str]:
+    """Stream a ``multipart/form-data`` upload to a temporary file.
+
+    The whole body is never buffered. The size limit is enforced while reading, and a
+    crossed limit is reported as soon as it happens. Returns
+    ``(temporary_path, filename, media_type, sha256, byte_size, purpose)``.
+    """
+    from python_multipart.multipart import MultipartParser, parse_options_header
+
+    _, options = parse_options_header(content_type.encode("latin-1"))
+    boundary = options.get(b"boundary")
+    if not boundary:
+        raise ResponsesError(400, "invalid_content_type",
+                             "multipart/form-data with a boundary is required")
+    state: dict[str, Any] = {
+        "headers": {}, "field": bytearray(), "value": bytearray(),
+        "name": None, "file": None, "temporary": None, "hasher": hashlib.sha256(),
+        "size": 0, "too_large": False, "filename": None, "media_type": None,
+        "purpose": bytearray(),
+    }
+
+    def part_begin() -> None:
+        state["headers"], state["field"], state["value"] = {}, bytearray(), bytearray()
+        state["name"] = None
+
+    def header_field(data: bytes, start: int, end: int) -> None:
+        state["field"] += data[start:end]
+
+    def header_value(data: bytes, start: int, end: int) -> None:
+        state["value"] += data[start:end]
+
+    def header_end() -> None:
+        name = bytes(state["field"]).decode("latin-1").lower()
+        state["headers"][name] = bytes(state["value"]).decode("latin-1")
+        state["field"], state["value"] = bytearray(), bytearray()
+
+    def headers_finished() -> None:
+        _, options = parse_options_header(
+            state["headers"].get("content-disposition", "").encode("latin-1"))
+        name = options.get(b"name")
+        state["name"] = name.decode("latin-1") if name else None
+        if state["name"] == "file":
+            filename = options.get(b"filename")
+            state["filename"] = (filename.decode("latin-1")
+                                 if filename else None)
+            state["media_type"] = state["headers"].get(
+                "content-type", "application/octet-stream").split(";", 1)[0].strip()
+            fd, temporary = tempfile.mkstemp()
+            state["temporary"] = temporary
+            state["file"] = os.fdopen(fd, "wb")
+            state["size"] = 0
+            state["hasher"] = hashlib.sha256()
+
+    def part_data(data: bytes, start: int, end: int) -> None:
+        if state["name"] == "file":
+            if state["too_large"]:
+                return
+            chunk = data[start:end]
+            state["size"] += len(chunk)
+            if state["size"] > max_bytes:
+                state["too_large"] = True
+                return
+            state["hasher"].update(chunk)
+            state["file"].write(chunk)
+        elif state["name"] == "purpose":
+            state["purpose"] += data[start:end]
+
+    def part_end() -> None:
+        if state["name"] == "file" and state["file"] is not None:
+            state["file"].close()
+            state["file"] = None
+        state["name"] = None
+
+    parser = MultipartParser(boundary, {
+        "on_part_begin": part_begin, "on_header_field": header_field,
+        "on_header_value": header_value, "on_header_end": header_end,
+        "on_headers_finished": headers_finished, "on_part_data": part_data,
+        "on_part_end": part_end,
+    })
+
+    def cleanup() -> None:
+        if state["file"] is not None:
+            state["file"].close()
+            state["file"] = None
+        if state["temporary"] is not None:
+            try:
+                os.unlink(state["temporary"])
+            except OSError:
+                pass
+            state["temporary"] = None
+
+    try:
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                cleanup()
+                raise ResponsesError(400, "client_disconnected", "The client disconnected")
+            parser.write(message.get("body", b""))
+            if state["too_large"]:
+                cleanup()
+                raise ResponsesError(
+                    413, "file_too_large",
+                    f"The file exceeds the {max_bytes}-byte per-file limit", param="file")
+            if not message.get("more_body"):
+                break
+        parser.finalize()
+    except ResponsesError:
+        raise
+    except Exception as exc:
+        cleanup()
+        raise ResponsesError(400, "invalid_multipart",
+                             "The multipart body could not be parsed") from exc
+    if state["temporary"] is None:
+        cleanup()
+        raise ResponsesError(400, "missing_file", "A 'file' part is required")
+    purpose = bytes(state["purpose"]).decode("latin-1").strip() or "user_data"
+    return (state["temporary"], state["filename"], state["media_type"],
+            state["hasher"].hexdigest(), int(state["size"]), purpose)
+
+
 def create_responses_app(service: ResponsesService, authenticator: Authenticator
                          ) -> Callable[[Scope, Receive, Send], Awaitable[None]]:
     """Build the ASGI application. Authentication is mandatory: there is no open mode."""
     config = service.config
 
-    async def respond(send: Send, status: int, payload: JSON,
+    async def respond(send: Send, status: int, payload: JSON | bytes,
                       headers: list[tuple[bytes, bytes]] | None = None) -> None:
-        body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
-        await send({"type": "http.response.start", "status": status, "headers": [
-            (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
-            (b"cache-control", b"no-store"), *(headers or [])]})
+        if isinstance(payload, (bytes, bytearray)):
+            body = bytes(payload)
+            base = [(b"content-length", str(len(body)).encode()),
+                    (b"cache-control", b"no-store"), *(headers or [])]
+        else:
+            body = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
+            base = [(b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode()),
+                    (b"cache-control", b"no-store"), *(headers or [])]
+        await send({"type": "http.response.start", "status": status, "headers": base})
         await send({"type": "http.response.body", "body": body})
 
     async def read_body(receive: Receive, declared: int | None) -> bytes:
@@ -697,7 +1166,7 @@ def create_responses_app(service: ResponsesService, authenticator: Authenticator
             if not message.get("more_body"):
                 return b"".join(chunks)
 
-    async def handle(request: _Request, receive: Receive) -> tuple[int, JSON, list[tuple[bytes, bytes]]]:
+    async def handle(request: _Request, receive: Receive) -> tuple[int, JSON | bytes, list[tuple[bytes, bytes]]]:
         principal = await authenticator(request.headers)
         if principal is None:
             return 401, ResponsesError(
@@ -746,6 +1215,152 @@ def create_responses_app(service: ResponsesService, authenticator: Authenticator
                                            "Use POST for this endpoint").body(), [
                     (b"allow", b"POST")]
             return 200, await service.cancel(principal, parts[3]), []
+
+        async def json_body() -> Any:
+            content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+            if content_type != config.required_content_type:
+                raise ResponsesError(
+                    415, "unsupported_media_type",
+                    f"Content-Type must be {config.required_content_type}")
+            declared = request.headers.get("content-length")
+            body = await read_body(
+                receive, int(declared) if declared and declared.isdigit() else None)
+            try:
+                return json.loads(body)
+            except (ValueError, UnicodeDecodeError):
+                raise ResponsesError(400, "invalid_json", "The body is not valid JSON") from None
+
+        if path == "/v1/conversations":
+            if request.method == "POST":
+                return 200, await service.create_conversation(principal, await json_body()), []
+            if request.method == "GET":
+                for name in request.query:
+                    if name not in {"limit", "after"}:
+                        raise ResponsesError(
+                            400, "unknown_parameter",
+                            f"Unknown query parameter: '{name[:40]}'.", param=name[:40])
+                try:
+                    limit = int(request.query.get("limit", ["20"])[0])
+                except ValueError:
+                    raise ResponsesError(400, "invalid_parameter",
+                                         "limit must be an integer", param="limit") from None
+                if not 1 <= limit <= 100:
+                    raise ResponsesError(400, "invalid_parameter",
+                                         "limit must be between 1 and 100", param="limit")
+                after = request.query.get("after", [None])[0]
+                return 200, await service.list_conversations(
+                    principal, limit=limit, after=after), []
+            return 405, ResponsesError(405, "method_not_allowed",
+                                       "Use GET or POST for this endpoint").body(), [
+                (b"allow", b"GET, POST")]
+        if len(parts) == 4 and parts[:3] == ["", "v1", "conversations"]:
+            if request.method == "GET":
+                return 200, await service.get_conversation(principal, parts[3]), []
+            if request.method == "POST":
+                return 200, await service.update_conversation(
+                    principal, parts[3], await json_body()), []
+            return 405, ResponsesError(405, "method_not_allowed",
+                                       "Use GET or POST for this endpoint").body(), [
+                (b"allow", b"GET, POST")]
+        if len(parts) == 5 and parts[:3] == ["", "v1", "conversations"] and parts[4] == "items":
+            if request.method != "GET":
+                return 405, ResponsesError(405, "method_not_allowed",
+                                           "Use GET for this endpoint").body(), [
+                    (b"allow", b"GET")]
+            for name in request.query:
+                if name not in {"limit", "after", "order"}:
+                    raise ResponsesError(
+                        400, "unknown_parameter",
+                        f"Unknown query parameter: '{name[:40]}'.", param=name[:40])
+            try:
+                limit = int(request.query.get("limit", ["20"])[0])
+            except ValueError:
+                raise ResponsesError(400, "invalid_parameter",
+                                     "limit must be an integer", param="limit") from None
+            if not 1 <= limit <= 100:
+                raise ResponsesError(400, "invalid_parameter",
+                                     "limit must be between 1 and 100", param="limit")
+            order = request.query.get("order", ["desc"])[0]
+            if order not in {"asc", "desc"}:
+                raise ResponsesError(400, "invalid_parameter",
+                                     "order must be asc or desc", param="order")
+            after = request.query.get("after", [None])[0]
+            return 200, await service.conversation_items(
+                principal, parts[3], limit=limit, after=after, order=order), []
+        if len(parts) == 6 and parts[:3] == ["", "v1", "conversations"] and parts[4] == "items":
+            if request.method != "GET":
+                return 405, ResponsesError(405, "method_not_allowed",
+                                           "Use GET for this endpoint").body(), [
+                    (b"allow", b"GET")]
+            return 200, await service.get_conversation_item(
+                principal, parts[3], parts[5]), []
+        if path == "/v1/files":
+            if request.method == "POST":
+                content_type = request.headers.get("content-type", "")
+                if not content_type.lower().startswith("multipart/form-data"):
+                    return 415, ResponsesError(
+                        415, "unsupported_media_type",
+                        "Content-Type must be multipart/form-data").body(), []
+                temporary, filename, media_type, sha256, byte_size, purpose = \
+                    await parse_multipart_file(
+                        receive, content_type,
+                        service.sdk.config.attachments.max_bytes_per_file)
+                try:
+                    payload = await service.upload_file(
+                        principal, path=temporary, sha256=sha256, byte_size=byte_size,
+                        media_type=media_type or "application/octet-stream",
+                        filename=filename, purpose=purpose)
+                finally:
+                    try:
+                        os.unlink(temporary)
+                    except OSError:
+                        pass
+                return 200, payload, []
+            if request.method == "GET":
+                for name in request.query:
+                    if name not in {"limit", "after", "order"}:
+                        raise ResponsesError(
+                            400, "unknown_parameter",
+                            f"Unknown query parameter: '{name[:40]}'.", param=name[:40])
+                try:
+                    limit = int(request.query.get("limit", ["20"])[0])
+                except ValueError:
+                    raise ResponsesError(400, "invalid_parameter", "limit must be an integer",
+                                         param="limit") from None
+                if not 1 <= limit <= 100:
+                    raise ResponsesError(400, "invalid_parameter",
+                                         "limit must be between 1 and 100", param="limit")
+                order = request.query.get("order", ["desc"])[0]
+                if order not in {"asc", "desc"}:
+                    raise ResponsesError(400, "invalid_parameter",
+                                         "order must be asc or desc", param="order")
+                after = request.query.get("after", [None])[0]
+                return 200, await service.list_files(
+                    principal, limit=limit, after=after, order=order), []
+            return 405, ResponsesError(405, "method_not_allowed",
+                                       "Use GET or POST for this endpoint").body(), [
+                (b"allow", b"GET, POST")]
+        if len(parts) == 4 and parts[:3] == ["", "v1", "files"]:
+            if request.method != "GET":
+                return 405, ResponsesError(405, "method_not_allowed",
+                                           "Use GET for this endpoint").body(), [
+                    (b"allow", b"GET")]
+            return 200, await service.get_file(principal, parts[3]), []
+        if len(parts) == 5 and parts[:3] == ["", "v1", "files"] and parts[4] == "content":
+            if request.method != "GET":
+                return 405, ResponsesError(405, "method_not_allowed",
+                                           "Use GET for this endpoint").body(), [
+                    (b"allow", b"GET")]
+            data, row = await service.file_content(principal, parts[3])
+            from .attachments import clean_name
+            name = clean_name(row.get("filename")) or row["id"]
+            headers = [
+                (b"content-type", b"application/octet-stream"),
+                (b"x-content-type-options", b"nosniff"),
+                (b"content-disposition",
+                 f'attachment; filename="{name}"'.encode("latin-1", "replace")),
+            ]
+            return 200, data, headers
         raise ResponsesError(404, "not_found", "Unknown endpoint")
 
     async def app(scope: Scope, receive: Receive, send: Send) -> None:
@@ -776,6 +1391,10 @@ def create_responses_app(service: ResponsesService, authenticator: Authenticator
             await respond(send, status, payload, extra)
         except ResponsesError as exc:
             await respond(send, exc.status, exc.body())
+        except ArchiveUnavailable:
+            await respond(send, 503, ResponsesError(
+                503, "history_unavailable",
+                "Stored history is temporarily unavailable.", error_type="server_error").body())
         except asyncio.CancelledError:
             raise
         except Exception as exc:

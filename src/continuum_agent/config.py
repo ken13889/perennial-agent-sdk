@@ -226,6 +226,9 @@ class AgentConfig(FrozenConfig):
     safety_tokens: int = Field(default=1024, ge=0)
     compaction_ratio: float = Field(default=0.75, gt=0, lt=1)
     max_steps: int = Field(default=100, ge=1)
+    # Shared-history branching depth is bounded at creation so a lineage read stays a
+    # bounded walk.
+    max_branch_depth: int = Field(default=256, ge=1, le=10_000)
     max_tool_calls_per_response: int = Field(default=16, ge=1, le=128)
     # Consecutive unusable responses (truncated and empty) before pausing for the host.
     # A reasoning model legitimately returns `length` with no content while it spends its
@@ -336,21 +339,27 @@ class ArchiveConfig(FrozenConfig):
 
 
 class AttachmentConfig(FrozenConfig):
-    """Limits and storage for user-turn attachments.
+    """Limits and storage for uploaded files.
 
-    Disabled by default: a deployment that has not thought about blob storage, backups
-    and retention must not silently start writing files.
+    Files are accepted regardless of type: unrecognised content is stored and described
+    to the model, never executed or interpreted. A deployment that has not thought about
+    blob storage should set ``max_total_bytes_per_owner``.
     """
 
-    enabled: bool = False
+    enabled: bool = True
     directory: str = "./attachments"
-    max_bytes_per_file: int = Field(default=20 * 1024 * 1024, ge=1)
+    max_bytes_per_file: int = Field(default=100 * 1024 * 1024, ge=1)
     max_files_per_message: int = Field(default=8, ge=1)
-    max_bytes_per_message: int = Field(default=40 * 1024 * 1024, ge=1)
+    max_bytes_per_message: int = Field(default=100 * 1024 * 1024, ge=1)
+    # Optional summed byte quota per owner. ``None`` disables the quota.
+    max_total_bytes_per_owner: int | None = Field(default=None, ge=1)
     max_text_chars: int = Field(default=200_000, ge=1)
     image_tokens: int = Field(default=1600, ge=1)
     document_tokens_max: int = Field(default=50_000, ge=1)
-    cache_max_bytes: int = Field(default=64 * 1024 * 1024, ge=0)
+    # Attachment handler: bounded timeout and retry budget. A failure never fails a run.
+    handler_timeout_seconds: float = Field(default=30, gt=0)
+    handler_max_attempts: int = Field(default=3, ge=1)
+    note_max_chars: int = Field(default=2000, ge=1)
 
 
 class SDKConfig(FrozenConfig):
@@ -395,13 +404,19 @@ class SDKConfig(FrozenConfig):
                                   directory=os.getenv("ARCHIVE_DIRECTORY", "./archive"),
                                   cold_after_days=float(os.getenv("ARCHIVE_COLD_AFTER_DAYS", "30"))),
             attachments=AttachmentConfig(
-                enabled=os.getenv("ATTACHMENTS_ENABLED", "false").lower() == "true",
+                enabled=os.getenv("ATTACHMENTS_ENABLED", "true").lower() == "true",
                 directory=os.getenv("ATTACHMENTS_DIRECTORY", "./attachments"),
-                max_bytes_per_file=_env_int("ATTACHMENTS_MAX_BYTES_PER_FILE", 20 * 1024 * 1024),
+                max_bytes_per_file=_env_int("ATTACHMENTS_MAX_BYTES_PER_FILE", 100 * 1024 * 1024),
                 max_files_per_message=_env_int("ATTACHMENTS_MAX_FILES_PER_MESSAGE", 8),
                 max_bytes_per_message=_env_int(
-                    "ATTACHMENTS_MAX_BYTES_PER_MESSAGE", 40 * 1024 * 1024),
+                    "ATTACHMENTS_MAX_BYTES_PER_MESSAGE", 100 * 1024 * 1024),
                 max_text_chars=_env_int("ATTACHMENTS_MAX_TEXT_CHARS", 200_000),
+                max_total_bytes_per_owner=_optional_env_int(
+                    "ATTACHMENTS_MAX_TOTAL_BYTES_PER_OWNER"),
+                note_max_chars=_env_int("ATTACHMENTS_NOTE_MAX_CHARS", 2000),
+                handler_timeout_seconds=float(
+                    os.getenv("ATTACHMENTS_HANDLER_TIMEOUT_SECONDS", "30")),
+                handler_max_attempts=_env_int("ATTACHMENTS_HANDLER_MAX_ATTEMPTS", 3),
             ),
             database=DatabaseConfig(
                 url=os.getenv("DATABASE_URL", DatabaseConfig().url),

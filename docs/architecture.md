@@ -357,14 +357,30 @@ the conversation lease. Operational references keep their messages hot. A missin
 corrupt blob raises `ArchiveUnavailable` instead of returning partial history.
 
 Blob names include a hashed conversation incarnation, so deleting and recreating an
-ID cannot overwrite immutable files still used by a fork. Only authorized conversation
+ID cannot overwrite immutable files still used by a branch. Only authorized conversation
 manifests address blobs; neither the model nor the public API accepts a blob key.
 
-User-turn attachments use the same `BlobStore` protocol but a separate rooted instance
-and namespace. `attachments` rows carry the media type, size, digest and blob key;
-`messages.attachments` is an ordered ID list. A content-addressed ID makes the same
-file twice in one conversation one row and one blob. Forking copies rows and shares the
-key; deletion goes through the same deletion-intent table with
-`store="attachments"`, and a blob is removed only when no conversation references its
-key. Attachment bytes never enter SQL, events, hooks or the search index. See
-[attachments](attachments.md).
+Uploaded files use a separate rooted store selected by the deployment environment
+(`CONTINUUM_ATTACHMENTS_BACKEND=local|s3`; no constructor argument). The `files` table is
+an owner-scoped registry: one row per upload with its own ID and name, one blob per
+distinct `(owner, content)` key. `attachments` is the per-conversation link
+`(conversation_id, file_id)` with an optional handler note; `messages.attachments` is an
+ordered file-ID list. Deleting a conversation removes its links, then file rows no link
+references, then blobs no file row references. File bytes never enter SQL, events, hooks
+or the search index. See [attachments](attachments.md).
+
+## Shared-history branching
+
+A branch is a conversation with `parent_id` and `parent_until`; it stores none of its
+parent's messages, chunks, manifests or summary text. History reads resolve the lineage
+once into ordered `(conversation, first_id, last_id)` segments and split a requested
+range across them, reading each segment from its owner's hot rows and archive manifests.
+Inherited rows are returned with the requested conversation ID and no run ID. Events are
+not inherited. The branch references the parent's newest summary at or before the branch
+point and starts `archived_until` at that point, so its sweep archives only its own rows
+and history search indexes only its own messages. Search scopes are
+`[(conversation_id, max_message_id | None), ...]`; a Qdrant query uses one filter with a
+`should` clause per scope. Branch normalization attaches a branch at an inherited message
+to the ancestor that owns it, so chains only grow when a branch adds its own messages.
+Creation is validated and inserted in one transaction and takes no parent run lease. A
+parent with branches cannot be deleted until they are (`ConversationHasBranches`).

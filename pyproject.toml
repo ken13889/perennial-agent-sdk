@@ -23,10 +23,13 @@ admission = ["essential-rate-limiter>=0.3,<0.4"]
 postgres = ["psycopg[binary]>=3.2,<4"]
 tokenizer = ["transformers>=4.51,<6"]
 test = ["pytest>=8.3,<10", "pytest-asyncio>=1.0,<2", "pytest-cov>=6,<8", "PyYAML>=6,<7",
-        "openai>=1.60,<3", "uvicorn>=0.30,<1"]
-# The Responses adapter itself is a plain ASGI application and needs nothing extra; this
-# extra only adds a server to run it with.
-responses = ["uvicorn>=0.30,<1"]
+        "openai>=1.60,<3", "uvicorn>=0.30,<1", "python-multipart>=0.0.9,<1"]
+# The Responses adapter itself is a plain ASGI application; this extra adds the
+# server and the streaming multipart parser used by POST /v1/files.
+responses = ["uvicorn>=0.30,<1", "python-multipart>=0.0.9,<1"]
+# Optional S3/MinIO storage for uploaded files. The backend is selected by the process
+# environment (CONTINUUM_ATTACHMENTS_BACKEND=s3), never by SDK configuration.
+s3 = ["boto3>=1.34,<2"]
 dev = ["ruff>=0.11,<1", "mypy>=1.15,<2", "build>=1.2,<2", "types-jsonschema"]
 
 [tool.setuptools.packages.find]
@@ -65,5 +68,5 @@ check_untyped_defs = true
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-module = ["transformers", "jsonschema", "jsonschema.*", "essential_rate_limiter", "essential_rate_limiter.*"]
+module = ["transformers", "jsonschema", "jsonschema.*", "essential_rate_limiter", "essential_rate_limiter.*", "boto3", "boto3.*"]
 ignore_missing_imports = true

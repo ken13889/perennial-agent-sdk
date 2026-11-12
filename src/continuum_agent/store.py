@@ -5,6 +5,7 @@ import contextvars
 import hashlib
 import hmac
 import logging
+import secrets
 import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -371,7 +372,8 @@ class Store:
 
     async def create_conversation(self, conversation_id: str, system_prompt: str, *, owner_id: str,
                                   history_search: bool = True,
-                                  context: JSON | None = None) -> None:
+                                  context: JSON | None = None,
+                                  metadata: JSON | None = None) -> None:
         """Create the conversation, or verify it matches the requested configuration.
 
         Both the system prompt and the history-search flag are durable: the prompt text
@@ -385,9 +387,11 @@ class Store:
             raise TypeError("history_search must be a boolean")
         def operation(conn: Connection) -> None:
             conn.execute(self._insert_ignore(s.conversations, {
-                "id": conversation_id, "owner_id": owner_id, "system_prompt": system_prompt, "next_message_id": 1,
+                "id": conversation_id, "owner_id": owner_id, "system_prompt": system_prompt,
+                "next_message_id": 1,
                 "next_event_id": 1, "summary_until": 0, "status": "idle",
                 "history_search": history_search, "context": context or None,
+                "metadata": metadata or None,
                 "next_signal_id": 1, "created_at": self._now(conn),
             }))
             existing = conn.execute(select(
@@ -452,6 +456,16 @@ class Store:
             return dict(row)
         return await self.call(operation, write=False)
 
+    async def set_conversation_metadata(self, conversation_id: str, metadata: JSON | None) -> JSON:
+        def operation(conn: Connection) -> JSON:
+            updated = conn.execute(update(s.conversations).where(
+                s.conversations.c.id == conversation_id).values(metadata=metadata))
+            if not updated.rowcount:
+                raise KeyError("Unknown conversation")
+            return dict(conn.execute(select(s.conversations).where(
+                s.conversations.c.id == conversation_id)).mappings().one())
+        return await self.call(operation)
+
     def _append(self, conn: Connection, conversation_id: str, *, role: str, content: str = "", reasoning: str = "", tool_calls: list[JSON] | None = None,
                 tool_call_id: str | None = None, name: str | None = None, raw: JSON | None = None, run_id: str | None = None, finish_reason: str | None = None,
                 attachments: list[str] | None = None) -> Message:
@@ -467,28 +481,22 @@ class Store:
         conn.execute(insert(s.messages).values(**values))
         return Message(**values)
 
-    def _insert_attachments(self, conn: Connection, conversation_id: str,
-                            rows: list[JSON] | None) -> list[str]:
-        """Insert attachment rows idempotently and return their IDs in message order.
+    def _link_files(self, conn: Connection, conversation_id: str,
+                    rows: list[JSON] | None) -> list[str]:
+        """Link uploaded files to a conversation in message order.
 
-        The ID is the content digest, so the same file sent twice in one conversation is
-        one row and one blob. An existing row is reused rather than duplicated.
+        A file row is durable from the moment it is uploaded, so linking is only the
+        per-conversation association; the same bytes may back many files with distinct
+        names.
         """
         identifiers: list[str] = []
         for row in rows or []:
             identifier = str(row["id"])
             if identifier not in identifiers:
                 identifiers.append(identifier)
-            exists = conn.scalar(select(func.count()).select_from(s.attachments).where(
-                s.attachments.c.conversation_id == conversation_id,
-                s.attachments.c.id == identifier))
-            if exists:
-                continue
-            conn.execute(insert(s.attachments).values(
-                conversation_id=conversation_id, id=identifier, kind=row["kind"],
-                media_type=row["media_type"], name=row.get("name"),
-                byte_size=int(row["byte_size"]), sha256=row["sha256"], key=row["key"],
-                created_at=self._now(conn)))
+            conn.execute(self._insert_ignore(s.attachments, {
+                "conversation_id": conversation_id, "file_id": identifier,
+                "note": None, "note_attempts": 0, "created_at": self._now(conn)}))
         return identifiers
 
     async def append_message(self, lease: Lease, conversation_id: str, **fields: Any) -> Message:
@@ -499,8 +507,44 @@ class Store:
             return self._append(conn, conversation_id, **fields)
         return await self.call(operation)
 
-    async def _history_rows(self, cid: str, stream: str, start: int,
-                            end: int | None = None, limit: int | None = None) -> list[JSON]:
+    def _lineage_segments(self, conn: Connection,
+                          cid: str) -> list[tuple[str, int, int]] | None:
+        """Ordered ``(conversation_id, first_id, last_id)`` segments for a lineage.
+
+        Each conversation owns the messages after its own ``parent_until`` up to the
+        branch point at which its child forked. A single walk of ``parent_id`` yields
+        them; a cycle or a missing parent ends the walk defensively.
+        """
+        chain: list[tuple[str, int, int, str | None]] = []
+        current: str | None = cid
+        seen: set[str] = set()
+        while current is not None and current not in seen:
+            seen.add(current)
+            row = conn.execute(select(
+                s.conversations.c.parent_id, s.conversations.c.parent_until,
+                s.conversations.c.next_message_id,
+            ).where(s.conversations.c.id == current)).mappings().first()
+            if row is None:
+                if not chain:
+                    return None
+                break
+            chain.append((current, int(row["parent_until"]),
+                          int(row["next_message_id"]), row["parent_id"]))
+            current = row["parent_id"]
+        chain.reverse()
+        segments: list[tuple[str, int, int]] = []
+        for index, (conversation_id, parent_until, next_id, _parent) in enumerate(chain):
+            first = max(1, parent_until + 1)
+            last = next_id - 1
+            if index + 1 < len(chain):
+                last = min(last, chain[index + 1][1])
+            if first <= last:
+                segments.append((conversation_id, first, last))
+        return segments
+
+    async def _history_rows_single(self, cid: str, stream: str, start: int,
+                                   end: int | None = None,
+                                   limit: int | None = None) -> list[JSON]:
         """Read a contiguous range without locking the conversation row.
 
         The archiver commits the manifest, the watermark and the deletion of the hot
@@ -564,12 +608,63 @@ class Store:
                 return rows
         raise ArchiveUnavailable("History range is not contiguous")
 
+    async def _history_rows(self, cid: str, stream: str, start: int,
+                            end: int | None = None, limit: int | None = None) -> list[JSON]:
+        """Read a range through the conversation's lineage.
+
+        Events are not inherited. Message rows inherited from an ancestor are returned
+        with the requested conversation's ID and no run ID, so callers cannot mistake
+        another conversation's execution for this one's.
+        """
+        if stream != "messages":
+            return await self._history_rows_single(cid, stream, start, end, limit)
+
+        def resolve(conn: Connection) -> tuple[list[tuple[str, int, int]], int] | None:
+            segments = self._lineage_segments(conn, cid)
+            if segments is None:
+                return None
+            last = conn.scalar(select(s.conversations.c.next_message_id).where(
+                s.conversations.c.id == cid))
+            return segments, int(last or 0) - 1
+
+        snapshot = await self.call(resolve, write=False)
+        if snapshot is None:
+            return []
+        segments, last = snapshot
+        stop = min(end if end is not None else last,
+                   start + limit - 1 if limit is not None else 2**63 - 1, last)
+        if stop < start:
+            return []
+        rows: list[JSON] = []
+        for owner_id, first, segment_last in segments:
+            low, high = max(start, first), min(stop, segment_last)
+            if low > high:
+                continue
+            part = await self._history_rows_single(owner_id, "messages", low, high)
+            for row in part:
+                if owner_id != cid:
+                    row = {**row, "conversation_id": cid, "run_id": None}
+                rows.append(row)
+        return rows
+
+    async def history_scopes(self, cid: str) -> list[tuple[str, int | None]]:
+        """Retrieval scopes for a branch: its own messages and inherited ancestors."""
+        def operation(conn: Connection) -> list[tuple[str, int | None]]:
+            segments = self._lineage_segments(conn, cid)
+            if segments is None:
+                return []
+            return [(owner, None if owner == cid else last)
+                    for owner, _first, last in segments]
+        return await self.call(operation, write=False)
+
     async def list_conversations(self, owner_id: str, limit: int = 100,
                                  after: str | None = None) -> list[JSON]:
         """The owner's conversations, newest first, without internal or prompt fields."""
         columns = (s.conversations.c.id, s.conversations.c.status,
                    s.conversations.c.created_at, s.conversations.c.summary_until,
-                   s.conversations.c.history_search, s.conversations.c.active_run_id)
+                   s.conversations.c.history_search, s.conversations.c.active_run_id,
+                   s.conversations.c.parent_id, s.conversations.c.parent_until,
+                   s.conversations.c.metadata)
 
         def operation(conn: Connection) -> list[JSON]:
             statement = select(*columns).where(
@@ -597,34 +692,156 @@ class Store:
     async def read_messages(self, conversation_id: str, start_id: int = 1, end_id: int | None = None) -> list[Message]:
         return [Message(**row) for row in await self._history_rows(conversation_id, "messages", max(1, start_id), end_id)]
 
-    async def attachment_key_referenced(self, key: str) -> bool:
-        """Whether any conversation still references this blob key.
+    async def create_file(self, *, owner_id: str, kind: str, media_type: str,
+                          filename: str | None, purpose: str, sha256: str, key: str,
+                          byte_size: int, max_total_bytes: int | None = None) -> JSON:
+        """Insert a file row for one upload. Identical bytes stay one blob, many rows."""
+        def operation(conn: Connection) -> JSON:
+            if max_total_bytes is not None:
+                total = conn.scalar(select(func.coalesce(func.sum(s.files.c.byte_size), 0)).where(
+                    s.files.c.owner_id == owner_id))
+                if int(total or 0) + int(byte_size) > max_total_bytes:
+                    raise ValueError("The owner's total upload quota would be exceeded")
+            identifier = "file_" + secrets.token_hex(16)
+            row: JSON = dict(
+                id=identifier, owner_id=owner_id, sha256=sha256, key=key,
+                byte_size=int(byte_size), media_type=media_type, filename=filename,
+                kind=kind, purpose=purpose, created_at=self._now(conn))
+            conn.execute(insert(s.files).values(**row))
+            return row
+        return await self.call(operation)
 
-        Used to decide whether a prepared-but-unused blob may be deleted. The check is
-        deliberately global: a forked conversation points at the same key, so only a
-        key no row references anywhere is safe to remove.
-        """
+    async def get_file(self, file_id: str, owner_id: str) -> JSON | None:
+        def operation(conn: Connection) -> JSON | None:
+            row = conn.execute(select(s.files).where(
+                s.files.c.id == file_id, s.files.c.owner_id == owner_id)).mappings().first()
+            return dict(row) if row else None
+        return await self.call(operation, write=False)
+
+    async def list_files(self, owner_id: str, *, limit: int = 20, after: str | None = None,
+                         order: str = "desc") -> list[JSON]:
+        def operation(conn: Connection) -> list[JSON]:
+            statement = select(s.files).where(s.files.c.owner_id == owner_id)
+            if after is not None:
+                cursor = conn.execute(select(s.files).where(
+                    s.files.c.id == after, s.files.c.owner_id == owner_id)).mappings().first()
+                if cursor is None:
+                    raise KeyError(after)
+                comparison = (s.files.c.created_at < cursor["created_at"]) if order == "desc" \
+                    else (s.files.c.created_at > cursor["created_at"])
+                statement = statement.where(comparison | (
+                    (s.files.c.created_at == cursor["created_at"]) & (
+                        s.files.c.id < cursor["id"] if order == "desc"
+                        else s.files.c.id > cursor["id"])))
+            ordering = (s.files.c.created_at.desc(), s.files.c.id.desc()) if order == "desc" \
+                else (s.files.c.created_at, s.files.c.id)
+            return [dict(row) for row in conn.execute(
+                statement.order_by(*ordering).limit(limit)).mappings()]
+        return await self.call(operation, write=False)
+
+    async def delete_file_rows(self, file_ids: list[str]) -> None:
+        if not file_ids:
+            return
+        await self.call(lambda conn: conn.execute(
+            delete(s.files).where(s.files.c.id.in_(file_ids))))
+
+    async def file_blob_keys(self, file_ids: list[str]) -> list[str]:
+        if not file_ids:
+            return []
+        return await self.call(lambda conn: list(conn.scalars(
+            select(s.files.c.key).where(s.files.c.id.in_(file_ids)))), write=False)
+
+    async def key_referenced(self, key: str) -> bool:
+        """Whether any file row still references this blob key."""
         def operation(conn: Connection) -> bool:
-            return bool(conn.scalar(select(func.count()).select_from(s.attachments).where(
-                s.attachments.c.key == key)))
+            return bool(conn.scalar(select(func.count()).select_from(s.files).where(
+                s.files.c.key == key)))
         return await self.call(operation, write=False)
 
     async def attachments_for(self, conversation_id: str,
-                              identifiers: list[str]) -> list[JSON]:
-        """Attachment rows for one conversation, in the requested order.
+                              identifiers: list[str],
+                              conversation_ids: list[str] | None = None) -> list[JSON]:
+        """File rows plus the note for one conversation (or its lineage), in order.
 
-        Scoping by conversation is an authorization boundary: an attachment ID from
-        another conversation must never resolve here.
+        Scoping by conversation is an authorization boundary: a file ID from another
+        conversation must never resolve here. For inherited messages the caller passes
+        the lineage so the owning link's note is used.
         """
         if not identifiers:
             return []
+        scopes = conversation_ids or [conversation_id]
+
         def operation(conn: Connection) -> list[JSON]:
-            rows = conn.execute(select(s.attachments).where(
-                s.attachments.c.conversation_id == conversation_id,
-                s.attachments.c.id.in_(identifiers))).mappings()
+            links = conn.execute(select(s.attachments).where(
+                s.attachments.c.conversation_id.in_(scopes),
+                s.attachments.c.file_id.in_(identifiers))).mappings()
+            notes = {row["file_id"]: (row["note"], int(row["note_attempts"] or 0))
+                     for row in links}
+            rows = conn.execute(select(s.files).where(
+                s.files.c.id.in_(identifiers))).mappings()
             found = {row["id"]: dict(row) for row in rows}
-            return [found[identifier] for identifier in identifiers if identifier in found]
+            result = []
+            for identifier in identifiers:
+                if identifier not in found or identifier not in notes:
+                    # A file that this conversation (or its lineage) never linked is
+                    # not readable through it, even to its owner.
+                    continue
+                item = found[identifier]
+                item["note"], item["note_attempts"] = notes.get(identifier, (None, 0))
+                result.append(item)
+            return result
         return await self.call(operation, write=False)
+
+    async def lineage_ids(self, conversation_id: str) -> list[str]:
+        """Conversations whose history an inherited read may consult, nearest first."""
+        def operation(conn: Connection) -> list[str]:
+            result: list[str] = []
+            current: str | None = conversation_id
+            seen: set[str] = set()
+            while current is not None and current not in seen:
+                seen.add(current)
+                result.append(current)
+                current = conn.scalar(select(s.conversations.c.parent_id).where(
+                    s.conversations.c.id == current))
+            return result
+        return await self.call(operation, write=False)
+
+    async def pending_attachment_files(self, conversation_id: str,
+                                       max_attempts: int) -> list[JSON]:
+        """Linked files of this conversation whose handler note is still missing.
+
+        Retrying across runs uses the durable link, not the current run's input message,
+        so a transient handler failure is eventually offered the same file again.
+        """
+        def operation(conn: Connection) -> list[JSON]:
+            rows = conn.execute(
+                select(s.files, s.attachments.c.note, s.attachments.c.note_attempts)
+                .select_from(s.attachments.join(
+                    s.files, s.attachments.c.file_id == s.files.c.id))
+                .where(
+                    s.attachments.c.conversation_id == conversation_id,
+                    s.attachments.c.note.is_(None),
+                    s.attachments.c.note_attempts < max_attempts,
+                )).mappings()
+            result = []
+            for row in rows:
+                item = dict(row)
+                item["note"], item["note_attempts"] = (
+                    item.pop("note"), int(item.pop("note_attempts") or 0))
+                result.append(item)
+            return result
+        return await self.call(operation, write=False)
+
+    async def set_attachment_note(self, conversation_id: str, file_id: str,
+                                  note: str | None, *, increment_attempts: bool = False) -> None:
+        def operation(conn: Connection) -> None:
+            values: JSON = {"note": note}
+            if increment_attempts:
+                values["note_attempts"] = s.attachments.c.note_attempts + 1
+            conn.execute(update(s.attachments).where(
+                s.attachments.c.conversation_id == conversation_id,
+                s.attachments.c.file_id == file_id).values(**values))
+        await self.call(operation)
 
     async def get_summary(self, summary_id: str | None) -> JSON | None:
         if summary_id is None:
@@ -720,7 +937,7 @@ class Store:
                           input_hash=input_hash, status=status, steps=0, created_at=now,
                           correlation_id=correlation_id or run_id, updated_at=now)
             conn.execute(insert(s.runs).values(**values))
-            attachment_ids = self._insert_attachments(conn, conversation_id, attachments)
+            attachment_ids = self._link_files(conn, conversation_id, attachments)
             message = self._append(conn, conversation_id, role="user", content=text,
                                    run_id=run_id, attachments=attachment_ids)
             conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(input_message_id=message.id))

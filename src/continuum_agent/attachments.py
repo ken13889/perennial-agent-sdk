@@ -1,4 +1,4 @@
-"""User-turn attachment validation, blob storage, and rendering.
+"""File validation, owner-scoped storage, classification and rendering.
 
 Two boundaries are enforced here and nowhere else:
 
@@ -6,21 +6,23 @@ Two boundaries are enforced here and nowhere else:
   itself. This is the server-side request-forgery boundary.
 * Bytes and base64 never enter a token counter, an event, a hook snapshot, the search
   index, or a log. The model receives an image only when its endpoint declares the
-  ``image`` modality; every other case degrades to a text placeholder.
+  ``image`` modality; every other case degrades to a text notice or a handler note.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
 import hashlib
+import os
 import re
-from collections import OrderedDict
+import tempfile
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 
-from .archive import BlobStore
+from .blobstores import BlobStore
 from .config import AttachmentConfig
-from .errors import ConfigurationError
-from .types import JSON, Attachment, Message
+from .types import JSON, ExecutionIdentity, Message
 
 _TEXT_TYPES = frozenset({"application/json", "application/xml", "application/yaml"})
 _IMAGE_SIGNATURES: dict[str, tuple[bytes, ...]] = {
@@ -33,7 +35,7 @@ _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 class AttachmentUnavailable(Exception):
-    """A stored attachment's blob is missing or corrupt.
+    """A stored file's blob is missing or corrupt.
 
     The run pauses instead of silently sending the turn without the file: a model that
     cannot see an attached image must be told so, not asked to guess its contents.
@@ -41,181 +43,169 @@ class AttachmentUnavailable(Exception):
 
 
 @dataclass(frozen=True, slots=True)
-class LoadedAttachment:
-    id: str
-    kind: str
-    media_type: str
-    name: str | None
-    data: bytes
+class AttachmentContext:
+    """Metadata plus on-demand byte access handed to an ``attachment_handler``."""
 
-    @property
-    def byte_size(self) -> int:
-        return len(self.data)
+    file_id: str
+    filename: str | None
+    media_type: str
+    kind: str
+    byte_size: int
+    sha256: str
+    owner_id: str
+    conversation_id: str
+    run_id: str
+    identity: ExecutionIdentity | None
+    read: Callable[[], Awaitable[bytes]]
+    stream: Callable[[], AsyncIterator[bytes]]
+
+
+AttachmentHandler = Callable[[AttachmentContext], Awaitable[str | None]]
 
 
 @dataclass(frozen=True, slots=True)
-class PreparedAttachment:
+class LoadedFile:
     id: str
     kind: str
     media_type: str
-    name: str | None
-    byte_size: int
-    sha256: str
-    key: str
+    filename: str | None
+    data: bytes
+    note: str | None = None
+    byte_size: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.byte_size:
+            object.__setattr__(self, "byte_size", len(self.data))
 
 
-def _clean_name(name: str | None) -> str | None:
+def clean_name(name: str | None) -> str | None:
+    """Client-supplied display name. Never used in a storage key."""
     if name is None:
         return None
     cleaned = _CONTROL.sub("", name.replace("\\", "/").rsplit("/", 1)[-1]).strip()
     return cleaned[:200] or None
 
 
-def classify(media_type: str, data: bytes, config: AttachmentConfig) -> str:
-    """Confirm the declared type from content and return the kind."""
-    lowered = media_type.split(";", 1)[0].strip().lower()
-    if lowered in _IMAGE_SIGNATURES:
-        if lowered == "image/webp":
-            if not (data[:4] == b"RIFF" and data[8:12] == b"WEBP"):
-                raise ValueError(f"Attachment content does not match media type {media_type}")
-        elif not any(data.startswith(signature) for signature in _IMAGE_SIGNATURES[lowered]):
-            raise ValueError(f"Attachment content does not match media type {media_type}")
-        return "image"
-    if lowered == "application/pdf":
-        if not data.startswith(b"%PDF-"):
-            raise ValueError("Attachment content is not a PDF")
-        return "document"
-    if lowered.startswith("text/") or lowered in _TEXT_TYPES:
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValueError("Attachment is not valid UTF-8 text") from exc
-        if len(text) > config.max_text_chars:
-            raise ValueError(
-                f"Text attachment is longer than {config.max_text_chars} characters")
-        return "text"
-    raise ValueError(f"Unsupported attachment media type: {media_type}")
+def owner_prefix(owner_id: str) -> str:
+    return hashlib.sha256(owner_id.encode()).hexdigest()[:32]
 
 
-def validate(attachments: list[Attachment], config: AttachmentConfig) -> list[tuple[str, str, str | None, bytes, str]]:
-    """Validate a whole message's attachments before anything is stored.
-
-    Returns ``(kind, media_type, name, raw_bytes, sha256)`` per attachment. Nothing is
-    written until the whole message passes, so a bad file cannot leave partial state.
-    """
-    if not attachments:
-        return []
-    if not config.enabled:
-        raise ConfigurationError(
-            "Attachments are disabled; enable SDKConfig.attachments before sending files")
-    if len(attachments) > config.max_files_per_message:
-        raise ValueError(
-            f"A message may carry at most {config.max_files_per_message} attachments")
-    total = 0
-    prepared = []
-    for attachment in attachments:
-        if len(attachment.data) > config.max_bytes_per_file:
-            raise ValueError(
-                f"Attachment exceeds the {config.max_bytes_per_file}-byte per-file limit")
-        total += len(attachment.data)
-        kind = classify(attachment.media_type, attachment.data, config)
-        prepared.append((kind, attachment.media_type, _clean_name(attachment.name),
-                         attachment.data, hashlib.sha256(attachment.data).hexdigest()))
-    if total > config.max_bytes_per_message:
-        raise ValueError(
-            f"A message may carry at most {config.max_bytes_per_message} attachment bytes")
-    return prepared
-
-
-def blob_key(conversation_id: str, archive_namespace: str, sha256: str) -> str:
+def blob_key(owner_id: str, sha256: str) -> str:
     """A deterministic key derived only from stored values, never from caller input."""
-    prefix = hashlib.sha256(
-        (conversation_id + ":" + archive_namespace).encode()).hexdigest()[:32]
-    return f"{prefix}/{sha256}"
+    return f"{owner_prefix(owner_id)}/{sha256}"
 
 
-class AttachmentStore:
-    """Bounded, SHA-verified blob access for user-turn attachments."""
+def classify(media_type: str, path: str | Path, config: AttachmentConfig) -> str:
+    """Return the kind from content; never reject on type."""
+    lowered = media_type.split(";", 1)[0].strip().lower()
+    size = os.path.getsize(path)
+    with open(path, "rb") as source:
+        head = source.read(16)
+        if lowered in _IMAGE_SIGNATURES:
+            if lowered == "image/webp":
+                if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+                    return "image"
+            elif any(head.startswith(signature) for signature in _IMAGE_SIGNATURES[lowered]):
+                return "image"
+        if lowered == "application/pdf" and head.startswith(b"%PDF-"):
+            return "document"
+        if lowered.startswith("text/") or lowered in _TEXT_TYPES:
+            # A text file is inlined only when it is genuinely valid UTF-8 and within
+            # the configured character budget. Otherwise it is stored as "other".
+            if size > config.max_text_chars * 4 + 1:
+                return "other"
+            source.seek(0)
+            try:
+                text = source.read().decode("utf-8")
+            except UnicodeDecodeError:
+                return "other"
+            if len(text) > config.max_text_chars:
+                return "other"
+            return "text"
+    return "other"
+
+
+def spool(data: bytes | None, path: str | Path | None) -> tuple[str, str, int]:
+    """Copy content to a temporary file while hashing it.
+
+    Returns ``(temporary_path, sha256, byte_size)``. The caller owns deletion.
+    """
+    fd, temporary = tempfile.mkstemp()
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with os.fdopen(fd, "wb") as output:
+            if data is not None:
+                digest.update(data)
+                size = len(data)
+                output.write(data)
+            else:
+                assert path is not None
+                with open(path, "rb") as source:
+                    while True:
+                        chunk = source.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+                        size += len(chunk)
+                        output.write(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+    except BaseException:
+        Path(temporary).unlink(missing_ok=True)
+        raise
+    return temporary, digest.hexdigest(), size
+
+
+class FileStore:
+    """Owner-scoped file blobs. Rows are created by the store inside a transaction."""
 
     def __init__(self, blobs: BlobStore, config: AttachmentConfig) -> None:
         self.blobs = blobs
         self.config = config
-        # Verified bytes only, keyed by blob key. Metadata (name, media type, kind) is
-        # never cached: two owners may store identical bytes under different names, and
-        # serving one owner's name to another would leak display metadata.
-        self._cache: OrderedDict[str, bytes] = OrderedDict()
-        self._cache_bytes = 0
 
-    async def prepare(self, conversation_id: str, archive_namespace: str,
-                      attachments: list[Attachment],
-                      ) -> list[PreparedAttachment]:
-        validated = validate(attachments, self.config)
-        prepared: list[PreparedAttachment] = []
-        for kind, media_type, name, data, digest in validated:
-            key = blob_key(conversation_id, archive_namespace, digest)
-            await asyncio.to_thread(self.blobs.put, key, data)
-            stored = await asyncio.to_thread(self.blobs.get, key)
-            if hashlib.sha256(stored).hexdigest() != digest:
-                raise AttachmentUnavailable("Stored attachment failed its integrity check")
-            prepared.append(PreparedAttachment(
-                id="att_" + digest[:24], kind=kind, media_type=media_type,
-                name=name, byte_size=len(data), sha256=digest, key=key))
-        # The same file sent twice in one message is one row and one blob.
-        unique: OrderedDict[str, PreparedAttachment] = OrderedDict()
-        for item in prepared:
-            unique.setdefault(item.id, item)
-        return list(unique.values())
+    async def store(self, owner_id: str, sha256: str, temporary: str) -> str:
+        """Store spooled bytes. Returns the blob key. Integrity is verified on read."""
+        key = blob_key(owner_id, sha256)
+        await asyncio.to_thread(self.blobs.put_file, key, temporary)
+        return key
 
-    async def load(self, conversation_id: str, archive_namespace: str,
-                   rows: list[JSON]) -> dict[str, LoadedAttachment]:
-        loaded: dict[str, LoadedAttachment] = {}
-        for row in rows:
-            identifier = row["id"]
-            key = row.get("key") or blob_key(
-                conversation_id, archive_namespace, row["sha256"])
-            data = self._cache.get(key)
-            if data is not None:
-                self._cache.move_to_end(key)
-            else:
-                try:
-                    data = await asyncio.to_thread(self.blobs.get, key)
-                except Exception as exc:
-                    raise AttachmentUnavailable(
-                        f"Attachment {identifier} is unavailable") from exc
-                if hashlib.sha256(data).hexdigest() != row["sha256"]:
-                    raise AttachmentUnavailable(
-                        f"Attachment {identifier} failed its integrity check")
-                self._put_cache(key, data)
-            # Built from this caller's own row on every load, never from cache metadata.
-            loaded[identifier] = LoadedAttachment(
-                identifier, row["kind"], row["media_type"], row.get("name"), data)
-        return loaded
+    async def read(self, key: str, sha256: str) -> bytes:
+        try:
+            data = await asyncio.to_thread(self.blobs.get, key)
+        except Exception as exc:
+            raise AttachmentUnavailable("Stored file is unavailable") from exc
+        if hashlib.sha256(data).hexdigest() != sha256:
+            raise AttachmentUnavailable("Stored file failed its integrity check")
+        return data
 
-    def _put_cache(self, key: str, data: bytes) -> None:
-        size = len(data)
-        if size > self.config.cache_max_bytes:
-            return
-        while self._cache and self._cache_bytes + size > self.config.cache_max_bytes:
-            _, evicted = self._cache.popitem(last=False)
-            self._cache_bytes -= len(evicted)
-        self._cache[key] = data
-        self._cache_bytes += size
+    async def iter_bytes(self, key: str, chunk_size: int = 1024 * 1024) -> AsyncIterator[bytes]:
+        iterator = iter(self.blobs.iter_bytes(key, chunk_size))
+        sentinel = object()
+
+        def step() -> object:
+            try:
+                return next(iterator)
+            except StopIteration:
+                return sentinel
+
+        while True:
+            chunk = await asyncio.to_thread(step)
+            if chunk is sentinel:
+                return
+            yield chunk  # type: ignore[misc]
 
 
-def placeholder(item: LoadedAttachment) -> str:
-    label = f' "{item.name}"' if item.name else ""
-    return (f"[attachment {item.id}: {item.media_type}{label}, {item.byte_size} bytes — "
-            "not viewable by this model]")
+def default_notice(identifier: str, filename: str | None, media_type: str, size: int) -> str:
+    name = filename or "unnamed"
+    return (f'[file {identifier} "{name}" ({media_type}, {size}) was uploaded and is stored. '
+            "It cannot be read in this conversation: no tool is available to open this "
+            "file type.]")
 
 
-def message_parts(message: Message, loaded: dict[str, LoadedAttachment],
+def message_parts(message: Message, loaded: dict[str, LoadedFile],
                   modalities: frozenset[str]) -> list[JSON] | None:
-    """Render a message with attachments, or ``None`` when it has none.
-
-    The text part always comes first. A text attachment is inlined as text for every
-    endpoint. An image or document becomes a structured part only when the endpoint
-    declares the modality; otherwise a placeholder is sent, never an error.
-    """
+    """Render a message with attachments, or ``None`` when it has none."""
     if not message.attachments:
         return None
     parts: list[JSON] = []
@@ -224,19 +214,18 @@ def message_parts(message: Message, loaded: dict[str, LoadedAttachment],
     for identifier in message.attachments:
         item = loaded.get(identifier)
         if item is None:
-            # A missing row is an integrity problem, not a reason to silently drop the
-            # turn: the caller's loader raises before this point in normal operation.
-            parts.append({"type": "text", "text": f"[attachment {identifier}: unavailable]"})
+            parts.append({"type": "text", "text": f"[file {identifier}: unavailable]"})
             continue
         if item.kind == "text":
             try:
                 text = item.data.decode("utf-8")
             except UnicodeDecodeError:
-                parts.append({"type": "text", "text": placeholder(item)})
+                parts.append({"type": "text", "text": item.note or default_notice(
+                    item.id, item.filename, item.media_type, item.byte_size)})
                 continue
             parts.append({"type": "text", "text": (
-                f"[attachment {item.id}: {item.media_type}"
-                + (f' "{item.name}"' if item.name else "") + "]\n" + text)})
+                f"[file {item.id}: {item.media_type}"
+                + (f' "{item.filename}"' if item.filename else "") + "]\n" + text)})
             continue
         if item.kind == "image" and "image" in modalities:
             encoded = base64.b64encode(item.data).decode("ascii")
@@ -246,10 +235,11 @@ def message_parts(message: Message, loaded: dict[str, LoadedAttachment],
         if item.kind == "document" and "document" in modalities:
             encoded = base64.b64encode(item.data).decode("ascii")
             parts.append({"type": "file", "file": {
-                "filename": item.name or item.id,
+                "filename": item.filename or item.id,
                 "file_data": f"data:{item.media_type};base64,{encoded}"}})
             continue
-        parts.append({"type": "text", "text": placeholder(item)})
+        parts.append({"type": "text", "text": item.note or default_notice(
+            item.id, item.filename, item.media_type, item.byte_size)})
     return parts
 
 

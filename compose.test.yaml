@@ -17,6 +17,14 @@ services:
     image: qdrant/qdrant:v1.20.0
     tmpfs:
       - /qdrant/storage
+  minio:
+    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
+    command: server /data
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio-secret
+    tmpfs:
+      - /data
   tests:
     build:
       context: .
@@ -24,9 +32,15 @@ services:
     environment:
       TEST_DATABASE_URL: postgresql+psycopg://agent:test-only-password@postgres:5432/agent_test
       TEST_QDRANT_URL: http://qdrant:6333
+      TEST_S3_ENDPOINT_URL: http://minio:9000
+      TEST_S3_BUCKET: agent-files
+      AWS_ACCESS_KEY_ID: minio
+      AWS_SECRET_ACCESS_KEY: minio-secret
       REQUIRE_INTEGRATION: '1'
     depends_on:
       postgres:
         condition: service_healthy
       qdrant:
+        condition: service_started
+      minio:
         condition: service_started

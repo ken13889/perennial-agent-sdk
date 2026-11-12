@@ -1,7 +1,9 @@
-"""Attachment validation, storage, rendering, token accounting and lifecycle."""
+"""Files of any type, owner-scoped storage, the handler hook, and rendering."""
 from __future__ import annotations
 
+import asyncio
 import base64
+import inspect
 import json
 from pathlib import Path
 
@@ -13,15 +15,20 @@ from continuum_agent import (
     AttachmentConfig,
     Completion,
     ConfigurationError,
+    FileRef,
     ProtocolError,
+    S3BlobStore,
 )
-from continuum_agent.attachments import counting_view, token_estimate
-from continuum_agent.responses import ResponsesConfig, ResponsesError, ResponsesService
-from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter
+from continuum_agent.attachments import AttachmentContext, counting_view, token_estimate
+from continuum_agent.responses import ResponsesConfig, ResponsesService
+from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"IMAGE-SENTINEL-" + b"x" * 64
 PDF = b"%PDF-1.7\n" + b"pdf" * 10
 TEXT = b"hello attachment"
+ZIP = b"PK\x03\x04" + b"zipdata"
+DOCX = b"PK\x03\x04docx"
+DOCX_MEDIA = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 
 def attached_config(config, tmp_path: Path, *, modalities=("text", "image", "document"),
@@ -42,6 +49,10 @@ def sdk_for(config, model, **kwargs):
 def user_message(model, index=-1):
     return [message for message in model.calls[index]["messages"]
             if message["role"] == "user"][-1]
+
+
+def blob_files(tmp_path):
+    return [path for path in (tmp_path / "attachments").rglob("*") if path.is_file()]
 
 
 async def test_image_is_rendered_as_a_data_url_when_the_endpoint_has_vision(config, tmp_path):
@@ -72,6 +83,28 @@ async def test_text_attachment_is_inlined_and_pdf_is_a_file_part(config, tmp_pat
     assert file_part["file"]["file_data"].startswith("data:application/pdf;base64,")
 
 
+@pytest.mark.parametrize("media_type,data", [
+    ("application/zip", ZIP),
+    (DOCX_MEDIA, DOCX),
+    ("image/png", ZIP),          # a PNG-declared zip is not an image
+    ("application/pdf", b"nope"),
+    ("text/plain", b"\xff\xfe broken"),
+])
+async def test_unknown_or_mismatched_types_are_stored_as_other(config, tmp_path, media_type, data):
+    model = ScriptedModel([Completion("done")])
+    async with sdk_for(attached_config(config, tmp_path), model) as sdk:
+        await sdk.as_owner("owner").run(
+            "c", "see", attachments=[Attachment(data, media_type, "file.bin")])
+        files = await sdk.store.list_files("owner")
+    assert files[0]["kind"] == "other"
+    content = user_message(model)["content"]
+    notice = next(part for part in content if part["type"] == "text" and part is not content[0])
+    assert notice["text"].startswith("[file file_")
+    assert "was uploaded and is stored" in notice["text"]
+    assert "no tool is available to open this file type" in notice["text"]
+    assert "PK" not in json.dumps(model.calls[-1]["messages"])
+
+
 async def test_unsupported_modality_becomes_a_placeholder_not_an_error(config, tmp_path):
     model = ScriptedModel([Completion("done")])
     async with sdk_for(attached_config(config, tmp_path, modalities=("text",)), model) as sdk:
@@ -80,8 +113,8 @@ async def test_unsupported_modality_becomes_a_placeholder_not_an_error(config, t
     content = user_message(model)["content"]
     placeholder = next(part for part in content if part["type"] == "text"
                        and part is not content[0])
-    assert "not viewable" in placeholder["text"]
-    assert placeholder["text"].startswith("[attachment att_")
+    assert "was uploaded and is stored" in placeholder["text"]
+    assert "shot.png" in placeholder["text"]
 
 
 async def test_a_message_without_attachments_is_byte_identical(config, tmp_path):
@@ -91,39 +124,140 @@ async def test_a_message_without_attachments_is_byte_identical(config, tmp_path)
     assert user_message(model)["content"] == "plain"
 
 
-@pytest.mark.parametrize("media_type,data", [
-    ("image/png", b"not a png"),
-    ("application/pdf", b"not a pdf"),
-    ("text/plain", b"\xff\xfe broken"),
-    ("application/zip", b"PK\x03\x04"),
-])
-async def test_validation_rejects_wrong_or_unsupported_content(config, tmp_path, media_type, data):
-    model = ScriptedModel([Completion("done")])
-    async with sdk_for(attached_config(config, tmp_path), model) as sdk:
-        with pytest.raises(ValueError):
-            await sdk.as_owner("owner").run(
-                "c", "x", attachments=[Attachment(data, media_type)])
-
-
-async def test_attachments_are_refused_when_disabled(config):
-    model = ScriptedModel([Completion("done")])
-    async with sdk_for(config, model) as sdk:
-        with pytest.raises(ConfigurationError):
-            await sdk.as_owner("owner").run(
-                "c", "x", attachments=[Attachment(PNG, "image/png")])
-
-
-async def test_the_same_file_twice_is_one_row_and_one_blob(config, tmp_path):
-    model = ScriptedModel([Completion("done")])
-    cfg = attached_config(config, tmp_path)
+async def test_same_bytes_two_names_is_one_blob_and_two_rows(config, tmp_path):
+    model = ScriptedModel([Completion("done"), Completion("done")])
+    cfg = attached_config(config, tmp_path, modalities=("text",))
     async with sdk_for(cfg, model) as sdk:
+        owner = sdk.as_owner("owner")
+        await owner.run("c1", "one", attachments=[Attachment(PNG, "image/png", "a.png")])
+        await owner.run("c2", "two", attachments=[Attachment(PNG, "image/png", "b.png")])
+        files = await sdk.store.list_files("owner")
+    assert len(files) == 2
+    assert len({row["key"] for row in files}) == 1
+    assert len(blob_files(tmp_path)) == 1
+    first = json.dumps(model.calls[-2]["messages"])
+    second = json.dumps(model.calls[-1]["messages"])
+    assert "a.png" in first and "b.png" not in first
+    assert "b.png" in second and "a.png" not in second
+
+
+async def test_same_bytes_two_owners_is_two_blobs(config, tmp_path):
+    model = ScriptedModel([Completion("done"), Completion("done")])
+    cfg = attached_config(config, tmp_path, modalities=("text",))
+    async with sdk_for(cfg, model) as sdk:
+        await sdk.as_owner("alice").run(
+            "a", "look", attachments=[Attachment(PNG, "image/png", "a-secret.png")])
+        await sdk.as_owner("bob").run(
+            "b", "look", attachments=[Attachment(PNG, "image/png", "b.png")])
+        files = await sdk.store.list_files("alice")
+        bob_files = await sdk.store.list_files("bob")
+    assert files[0]["key"] != bob_files[0]["key"]
+    assert len(blob_files(tmp_path)) == 2
+    bob_prompt = json.dumps(model.calls[-1]["messages"])
+    assert "b.png" in bob_prompt
+    assert "a-secret.png" not in bob_prompt
+
+
+async def test_file_ref_resolves_and_unknown_or_foreign_ref_is_refused(config, tmp_path):
+    model = ScriptedModel([Completion("done")])
+    cfg = attached_config(config, tmp_path, modalities=("text",))
+    async with sdk_for(cfg, model) as sdk:
+        alice = sdk.as_owner("alice")
+        uploaded = await alice.upload_file(
+            TEXT, filename="a.txt", media_type="text/plain")
+        with pytest.raises(ValueError, match="Unknown file"):
+            await sdk.as_owner("bob").run(
+                "b", "x", attachments=[FileRef(uploaded["id"])])
+        await alice.run("a", "read", attachments=[FileRef(uploaded["id"])])
+    assert "hello attachment" in json.dumps(model.calls[-1]["messages"])
+
+
+async def test_handler_note_is_stored_rendered_and_called_once(config, tmp_path):
+    model = ScriptedModel([tool_completion("run_command", {"command": "echo hi"}),
+                           Completion("done"), Completion("done")])
+    calls: list[AttachmentContext] = []
+
+    async def handler(context):
+        calls.append(context)
+        return "sandbox path: /work/input.bin"
+
+    cfg = attached_config(config, tmp_path, modalities=("text",),
+                          handler_timeout_seconds=1.0)
+    async with sdk_for(cfg, model, attachment_handler=handler) as sdk:
+        owner = sdk.as_owner("owner")
+        await owner.run("c", "see",
+                        attachments=[Attachment(ZIP, "application/zip", "in.bin")])
+        # A second run does not re-run the handler: the note is durable.
+        await owner.run("c", "again")
+        events = await sdk_events(sdk)
+        assert len(calls) == 1
+        prompt = json.dumps(model.calls[0]["messages"])
+        assert "sandbox path: /work/input.bin" in prompt
+        assert "attachment.handled" in events
+
+
+async def sdk_events(sdk):
+    from sqlalchemy import select
+
+    from continuum_agent import schema as s
+    rows = await sdk.store.call(
+        lambda conn: [dict(r) for r in conn.execute(select(s.events)).mappings()],
+        write=False)
+    return {row["kind"] for row in rows}
+
+
+async def test_handler_failure_and_timeout_never_fail_the_run_and_are_retried(config, tmp_path):
+    model = ScriptedModel([Completion("done"), Completion("done"), Completion("done")])
+    attempts = {"count": 0}
+
+    async def failing(context):
+        attempts["count"] += 1
+        raise RuntimeError("boom")
+
+    cfg = attached_config(config, tmp_path, modalities=("text",),
+                          handler_max_attempts=2, handler_timeout_seconds=0.01)
+    async with sdk_for(cfg, model, attachment_handler=failing) as sdk:
+        owner = sdk.as_owner("owner")
+        first = await owner.run("c", "see",
+                                attachments=[Attachment(ZIP, "application/zip")])
+        assert first.status == "completed"
+        second = await owner.run("c", "again")
+        assert second.status == "completed"
+        # Two runs, max_attempts two: the handler is not called past the limit.
+        third = await owner.run("c", "third")
+        assert third.status == "completed"
+    assert attempts["count"] == 2
+
+
+async def test_handler_timeout_is_isolated(config, tmp_path):
+    model = ScriptedModel([Completion("done")])
+    stuck = asyncio.Event()
+
+    async def slow(context):
+        await stuck.wait()
+        return "never"
+
+    cfg = attached_config(config, tmp_path, modalities=("text",),
+                          handler_timeout_seconds=0.01)
+    async with sdk_for(cfg, model, attachment_handler=slow) as sdk:
+        result = await sdk.as_owner("owner").run(
+            "c", "see", attachments=[Attachment(ZIP, "application/zip")])
+    assert result.status == "completed"
+
+
+async def test_handler_is_not_called_for_a_viewable_image(config, tmp_path):
+    model = ScriptedModel([Completion("done")])
+    calls = []
+
+    async def handler(context):
+        calls.append(context)
+        return "unused"
+
+    cfg = attached_config(config, tmp_path)  # image modality is declared
+    async with sdk_for(cfg, model, attachment_handler=handler) as sdk:
         await sdk.as_owner("owner").run(
-            "c", "two",
-            attachments=[Attachment(PNG, "image/png", "a.png"),
-                         Attachment(PNG, "image/png", "b.png")])
-        files = list((tmp_path / "attachments").rglob("*"))
-        blobs = [path for path in files if path.is_file()]
-        assert len(blobs) == 1
+            "c", "look", attachments=[Attachment(PNG, "image/png")])
+    assert calls == []
 
 
 async def test_spy_counter_never_receives_base64(config, tmp_path):
@@ -156,7 +290,7 @@ def test_token_estimate_uses_a_fixed_image_estimate_and_a_bounded_document_estim
     assert count_view[0]["content"] == "x\n[image attachment]\n[document attachment]"
 
 
-async def test_history_text_and_search_contain_a_placeholder_not_bytes(config, tmp_path):
+async def test_history_text_contains_a_notice_not_bytes(config, tmp_path):
     model = ScriptedModel([Completion("done")])
     cfg = attached_config(config, tmp_path)
     async with sdk_for(cfg, model) as sdk:
@@ -165,7 +299,7 @@ async def test_history_text_and_search_contain_a_placeholder_not_bytes(config, t
         messages = await sdk.store.read_messages("c")
         from continuum_agent.memory import transcript_text
         text = transcript_text(messages, include_reasoning=True)
-        assert "[attachment att_" in text
+        assert "[attachment file_" in text
         assert "IMAGE-SENTINEL" not in text
         rows = await sdk.store.attachments_for("c", messages[0].attachments)
         assert rows and rows[0]["media_type"] == "image/png"
@@ -180,14 +314,12 @@ async def test_a_missing_blob_pauses_with_attachment_unavailable(config, tmp_pat
 
         def broken(_key):
             raise FileNotFoundError("missing")
-        sdk.attachment_store._cache.clear()
-        sdk.attachment_store._cache_bytes = 0
         sdk.attachment_store.blobs.get = broken
         result = await owner.run("c", "again")
         assert result.status == "paused" and result.reason == "attachment_unavailable"
 
 
-async def test_attachment_ids_are_scoped_to_their_conversation(config, tmp_path):
+async def test_file_rows_are_owner_scoped(config, tmp_path):
     model = ScriptedModel([Completion("done")])
     cfg = attached_config(config, tmp_path)
     async with sdk_for(cfg, model) as sdk:
@@ -199,108 +331,127 @@ async def test_attachment_ids_are_scoped_to_their_conversation(config, tmp_path)
         assert await sdk.store.attachments_for("c", [identifier])
 
 
-async def test_fork_reuses_the_blob_and_deletion_is_reference_counted(config, tmp_path):
-    model = ScriptedModel([Completion("done"), Completion("done")])
+async def test_deleting_a_conversation_removes_unreferenced_files(config, tmp_path):
+    model = ScriptedModel([Completion("done")])
     cfg = attached_config(config, tmp_path)
     async with sdk_for(cfg, model) as sdk:
         owner = sdk.as_owner("owner")
-        await owner.run("source", "look", attachments=[Attachment(PNG, "image/png")])
-        await owner.fork_conversation("source", "fork")
-        await owner.delete_conversation("source")
-        blobs = [path for path in (tmp_path / "attachments").rglob("*") if path.is_file()]
-        assert blobs, "the fork still references the blob"
-        # A run on the fork still loads the historical image.
-        await owner.run("fork", "again")
-        assert "data:image/png;base64," in json.dumps(model.calls[-1]["messages"])
-        await owner.delete_conversation("fork")
-        assert not [path for path in (tmp_path / "attachments").rglob("*")
-                    if path.is_file()]
+        await owner.run("c", "look", attachments=[Attachment(PNG, "image/png")])
+        assert blob_files(tmp_path)
+        await owner.delete_conversation("c")
+        assert await sdk.store.list_files("owner") == []
+        assert not blob_files(tmp_path)
 
 
-async def test_cache_never_serves_another_owners_file_name(config, tmp_path):
-    model = ScriptedModel([Completion("done"), Completion("done")])
-    cfg = attached_config(config, tmp_path, modalities=("text",))
+async def test_max_total_bytes_per_owner_refuses_the_crossing_upload(config, tmp_path):
+    model = ScriptedModel([Completion("done")])
+    cfg = attached_config(config, tmp_path, max_total_bytes_per_owner=len(PNG) + 10)
     async with sdk_for(cfg, model) as sdk:
-        await sdk.as_owner("alice").run(
-            "a", "look", attachments=[Attachment(PNG, "image/png", "a-secret.png")])
-        await sdk.as_owner("bob").run(
-            "b", "look", attachments=[Attachment(PNG, "image/png", "b.png")])
-    bob_prompt = json.dumps(model.calls[-1]["messages"])
-    assert "b.png" in bob_prompt
-    assert "a-secret.png" not in bob_prompt
+        owner = sdk.as_owner("owner")
+        await owner.run("c", "one", attachments=[Attachment(PNG, "image/png")])
+        with pytest.raises(ValueError, match="quota"):
+            await owner.run("c2", "two", attachments=[Attachment(PNG + b"x", "image/png")])
 
 
-async def test_a_refused_start_leaves_no_unreferenced_blob(config, tmp_path):
-    model = ScriptedModel([Completion("done"), Completion("done")])
+def test_backend_selection_and_no_constructor_argument(monkeypatch, config):
+    assert "attachment_store" not in inspect.signature(AgentSDK.__init__).parameters
+    monkeypatch.setenv("CONTINUUM_ATTACHMENTS_BACKEND", "nonsense")
+    with pytest.raises(ConfigurationError):
+        AgentSDK(config)
+    monkeypatch.setenv("CONTINUUM_ATTACHMENTS_BACKEND", "s3")
+    monkeypatch.delenv("CONTINUUM_ATTACHMENTS_S3_BUCKET", raising=False)
+    with pytest.raises(ConfigurationError):
+        AgentSDK(config)
+
+
+class FakeS3:
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+
+    def put_object(self, *, Bucket, Key, Body, ChecksumSHA256=None):
+        self.objects[Key] = Body
+
+    def upload_file(self, path, bucket, key, ExtraArgs=None):
+        self.objects[key] = Path(path).read_bytes()
+
+    def get_object(self, *, Bucket, Key):
+        data = self.objects[Key]
+
+        class Body:
+            def read(self, size=-1):
+                nonlocal data
+                if size < 0:
+                    chunk, data = data, b""
+                else:
+                    chunk, data = data[:size], data[size:]
+                return chunk
+
+            def close(self):
+                pass
+
+        return {"Body": Body()}
+
+    def delete_object(self, *, Bucket, Key):
+        self.objects.pop(Key, None)
+
+
+def test_s3_backend_stores_reads_and_deletes(tmp_path):
+    client = FakeS3()
+    store = S3BlobStore("bucket", prefix="p", client=client)
+    store.put("k", b"hello")
+    assert store.get("k") == b"hello"
+    assert list(store.iter_bytes("k")) == [b"hello"]
+    target = tmp_path / "large"
+    target.write_bytes(b"x" * 100)
+    store.put_file("large", target)
+    assert store.get("large") == b"x" * 100
+    store.delete("k")
+    assert "p/k" not in client.objects
+
+
+async def test_upload_file_python_api_and_pagination(config, tmp_path):
+    model = ScriptedModel([])
+    cfg = attached_config(config, tmp_path)
+    async with sdk_for(cfg, model) as sdk:
+        owner = sdk.as_owner("owner")
+        first = await owner.upload_file(b"one", filename="one.txt", media_type="text/plain")
+        second = await owner.upload_file(b"two", filename="two.txt", media_type="text/plain")
+        assert (await owner.get_file(first["id"]))["filename"] == "one.txt"
+        assert await owner.read_file(first["id"]) == b"one"
+        page = await owner.list_files(limit=1)
+        assert len(page) == 1 and page[0]["id"] == second["id"]
+        next_page = await owner.list_files(limit=1, after=page[0]["id"])
+        assert next_page[0]["id"] == first["id"]
+        with pytest.raises(ValueError, match="Unknown file"):
+            await sdk.as_owner("other").get_file(first["id"])
+
+
+async def test_a_refused_start_leaves_no_unreferenced_file(config, tmp_path):
+    model = ScriptedModel([Completion("done")])
     cfg = attached_config(config, tmp_path)
     other = PNG + b"different"
     async with sdk_for(cfg, model) as sdk:
         owner = sdk.as_owner("owner")
         await owner.run("c", "first", request_id="rid",
                         attachments=[Attachment(PNG, "image/png", "a.png")])
-
-        def blobs():
-            return [path for path in (tmp_path / "attachments").rglob("*")
-                    if path.is_file()]
-
-        assert len(blobs()) == 1
-        # The request ID is reused with different text; preparation writes a new blob,
-        # then the start is refused. The fresh blob must be removed.
+        assert len(blob_files(tmp_path)) == 1
         with pytest.raises(ProtocolError):
             await owner.run("c", "second", request_id="rid",
                             attachments=[Attachment(other, "image/png", "b.png")])
-        assert len(blobs()) == 1
-        # Identical bytes are already referenced by the first run; a failed start must
-        # not delete the blob another row still points at.
-        with pytest.raises(ProtocolError):
-            await owner.run("c", "third", request_id="rid",
-                            attachments=[Attachment(PNG, "image/png", "a.png")])
-        assert len(blobs()) == 1
+        assert len(blob_files(tmp_path)) == 1
+        assert len(await sdk.store.list_files("owner")) == 1
 
 
-async def test_responses_body_limit_warning_and_storage_failure(config, tmp_path, caplog):
-    import logging
-
+async def test_responses_inline_upload_creates_a_file_row(config, tmp_path):
     model = ScriptedModel([Completion("done")])
     cfg = attached_config(config, tmp_path)
     async with sdk_for(cfg, model) as sdk:
-        with caplog.at_level(logging.WARNING, logger="continuum_agent"):
-            service = ResponsesService(sdk, ResponsesConfig(max_body_bytes=1_024))
-        assert "responses_body_limit_too_small" in caplog.text
-
-        def broken(*_args, **_kwargs):
-            raise OSError("disk full")
-        sdk.attachment_store.blobs.put = broken
+        service = ResponsesService(sdk, ResponsesConfig())
+        from continuum_agent.responses import Principal
         encoded = base64.b64encode(PNG).decode()
         body = {"model": "continuum-local", "input": [{
             "role": "user", "content": [
                 {"type": "input_text", "text": "see"},
                 {"type": "input_image", "image_url": f"data:image/png;base64,{encoded}"}]}]}
-        from continuum_agent.responses import Principal
-        with pytest.raises(ResponsesError) as error:
-            await service.create(Principal("alice"), body)
-        assert error.value.status == 503
-        assert error.value.code == "attachment_storage_unavailable"
-        assert await sdk.store.responses.unfinished() == []
-
-
-def test_responses_parse_accepts_data_urls_and_refuses_remote_urls():
-    service = ResponsesService.__new__(ResponsesService)
-    service.config = ResponsesConfig(max_body_bytes=10_000_000)
-    encoded = base64.b64encode(PNG).decode()
-    text, attachments = service._input_text([{
-        "role": "user", "content": [
-            {"type": "input_text", "text": "see"},
-            {"type": "input_image", "image_url": f"data:image/png;base64,{encoded}"}]}])
-    assert text == "see" and len(attachments) == 1
-    assert attachments[0].media_type == "image/png"
-    with pytest.raises(Exception) as error:
-        service._input_text([{"role": "user", "content": [
-            {"type": "input_image", "image_url": "https://example.test/x.png"}]}])
-    assert "does not fetch URLs" in str(error.value)
-    with pytest.raises(ResponsesError):
-        service._input_text([{"role": "user", "content": [
-            {"type": "input_file", "file_id": "file-1"}]}])
-    with pytest.raises(ResponsesError):
-        service._input_text([{"role": "user", "content": [
-            {"type": "input_image", "image_url": "data:image/png;base64,not*base64"}]}])
+        await service.create(Principal("owner"), body)
+        assert len(await sdk.store.list_files("owner")) == 1

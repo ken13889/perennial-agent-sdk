@@ -12,7 +12,9 @@ from .admission import (
     QueueStats,
 )
 from .admission_redis import RedisAdmissionGate
-from .archive import ArchiveReader, BlobStore, FilesystemArchiveStore
+from .archive import ArchiveReader
+from .attachments import AttachmentContext, AttachmentHandler
+from .blobstores import BlobStore, FilesystemBlobStore, S3BlobStore
 from .config import (
     AdmissionConfig,
     AgentConfig,
@@ -34,6 +36,7 @@ from .errors import (
     ConfigurationError,
     ContextBudgetExceeded,
     ConversationBusy,
+    ConversationHasBranches,
     ExecutionIdentityError,
     GenerationDeferred,
     GenerationHookError,
@@ -119,6 +122,7 @@ from .types import (
     Event,
     ExecutionAdapter,
     ExecutionIdentity,
+    FileRef,
     JobCancelled,
     Message,
     PendingToolRecord,
@@ -134,7 +138,8 @@ from .types import (
 )
 
 __all__ = [
-    "ArchiveConfig", "ArchiveReader", "BlobStore", "ArchiveUnavailable", "FilesystemArchiveStore",
+    "ArchiveConfig", "ArchiveReader", "BlobStore", "ArchiveUnavailable", "FilesystemBlobStore",
+    "S3BlobStore", "FileRef", "AttachmentContext", "AttachmentHandler",
     "Attachment", "AttachmentConfig",
     "AdmissionConfig", "AdmissionGate", "AdmissionLease", "AdmissionRequest", "AdmissionEstimate",
     "AdmissionOutcome", "AdmissionBusy", "AdmissionUnavailable", "AdmissionMisconfigured",
@@ -149,7 +154,7 @@ __all__ = [
     "AdapterStatus", "OpenAICompatible", "OpenAIResponses", "build_chat_model",
     "ConservativeTokenCounter",
     "HuggingFaceTokenCounter", "AgentError", "CompactionError", "ConfigurationError",
-    "ContextBudgetExceeded", "ConversationBusy", "ExecutionIdentityError",
+    "ContextBudgetExceeded", "ConversationBusy", "ConversationHasBranches", "ExecutionIdentityError",
     "IndexUnavailable", "LeaseLost",
     "PendingRun", "ProtocolError", "ProviderConnectionError", "ProviderContextOverflow", "ProviderError",
     "RecoveryRequired",

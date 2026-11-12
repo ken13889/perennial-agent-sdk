@@ -25,7 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 metadata = MetaData()
 versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
 conversations = Table(
@@ -33,6 +33,12 @@ conversations = Table(
     Column("id", String(128), primary_key=True),
     Column("owner_id", String(128), nullable=False),
     Column("system_prompt", Text, nullable=False),
+    # Shared-history branching. A child conversation points at the ancestor that owns
+    # message `parent_until`; it stores none of that history itself.
+    Column("parent_id", ForeignKey("conversations.id")),
+    Column("parent_until", BigInteger, nullable=False, default=0),
+    # Client-supplied key/value pairs surfaced by the Conversations API.
+    Column("metadata", JSON),
     Column("next_message_id", BigInteger, nullable=False, default=1),
     Column("next_event_id", BigInteger, nullable=False, default=1),
     Column("summary_until", BigInteger, nullable=False, default=0),
@@ -57,6 +63,21 @@ conversations = Table(
     Column("created_at", Float, nullable=False),
 )
 Index("ix_conversations_owner_created", conversations.c.owner_id, conversations.c.created_at)
+files = Table(
+    "files", metadata,
+    Column("id", String(64), primary_key=True),
+    Column("owner_id", String(128), nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("key", String(256), nullable=False),
+    Column("byte_size", BigInteger, nullable=False),
+    Column("media_type", String(128), nullable=False),
+    Column("filename", String(200)),
+    Column("kind", String(16), nullable=False),
+    Column("purpose", String(32), nullable=False),
+    Column("created_at", Float, nullable=False),
+)
+Index("ix_files_owner_created", files.c.owner_id, files.c.created_at, files.c.id)
+Index("ix_files_key", files.c.key)
 leases = Table(
     "leases", metadata,
     Column("resource", String(180), primary_key=True),
@@ -111,16 +132,14 @@ messages = Table(
 attachments = Table(
     "attachments", metadata,
     Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
-    Column("id", String(64), primary_key=True),
-    Column("kind", String(16), nullable=False),
-    Column("media_type", String(128), nullable=False),
-    Column("name", String(200)),
-    Column("byte_size", BigInteger, nullable=False),
-    Column("sha256", String(64), nullable=False),
-    Column("key", String(256), nullable=False),
+    Column("file_id", ForeignKey("files.id"), primary_key=True),
+    # Text the model is told about a file it cannot view natively. NULL means the
+    # default notice is used. Only ever written by the attachment handler.
+    Column("note", Text),
+    Column("note_attempts", Integer, nullable=False, default=0),
     Column("created_at", Float, nullable=False),
 )
-Index("ix_attachments_key", attachments.c.key)
+Index("ix_attachments_file", attachments.c.file_id)
 events = Table(
     "events", metadata,
     Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
@@ -475,7 +494,8 @@ responses = Table(
     Column("principal_id", String(128), nullable=False),
     Column("conversation_id", ForeignKey("conversations.id"), nullable=False),
     Column("sequence", Integer, nullable=False),
-    Column("previous_response_id", String(64), unique=True),
+    Column("previous_response_id", String(64)),
+    Column("last_message_id", BigInteger),
     Column("run_id", String(36)),
     Column("idempotency_key", String(128)),
     Column("request_hash", String(64), nullable=False),

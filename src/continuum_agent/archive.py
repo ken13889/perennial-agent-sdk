@@ -8,12 +8,9 @@ import gzip
 import hashlib
 import json
 import logging
-import os
-import tempfile
 import time
 from collections import OrderedDict
-from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING
 
 from sqlalchemy import delete, func, insert, or_, select, update
 from sqlalchemy.engine import Connection
@@ -21,6 +18,7 @@ from sqlalchemy.exc import NoResultFound
 
 from . import schema as s
 from . import telemetry
+from .blobstores import BlobStore
 from .config import ArchiveConfig
 from .errors import ArchiveUnavailable, ConversationBusy
 from .leases import run_leased
@@ -30,89 +28,6 @@ if TYPE_CHECKING:
     from .store import Store
 
 logger = logging.getLogger("continuum_agent")
-
-
-class BlobStore(Protocol):
-    """Opaque byte storage shared by cold archive segments and attachments.
-
-    A store must reject keys that escape its root and must be safe to call from the
-    event loop's worker threads (the filesystem implementation fsyncs before replace).
-    """
-
-    def put(self, key: str, data: bytes) -> None: ...
-    def get(self, key: str) -> bytes: ...
-    def delete(self, key: str) -> None: ...
-
-
-def _private(path: Path) -> None:
-    if os.name != "nt":
-        path.chmod(0o700 if path.is_dir() else 0o600)
-        return
-    import ctypes
-    from ctypes import wintypes
-
-    security = ctypes.WinDLL("advapi32", use_last_error=True)
-    descriptor = wintypes.LPVOID()
-    convert = security.ConvertStringSecurityDescriptorToSecurityDescriptorW
-    convert.argtypes = [
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.LPVOID),
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    apply = security.SetFileSecurityW
-    apply.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.LPVOID]
-    # Protected owner-only ACLs prevent inherited broad permissions on new segments.
-    if not convert("D:P(A;;FA;;;OW)", 1, ctypes.byref(descriptor), None):
-        raise OSError("Cannot create private archive permissions")
-    try:
-        if not apply(str(path), 0x80000004, descriptor):
-            raise OSError("Cannot set private archive permissions")
-    finally:
-        free = ctypes.WinDLL("kernel32").LocalFree
-        free.argtypes = [wintypes.LPVOID]
-        free(descriptor)
-
-
-class FilesystemArchiveStore:
-    def __init__(self, root: str | Path) -> None:
-        self.root = Path(root).resolve()
-
-    def _path(self, key: str) -> Path:
-        path = (self.root / key).resolve()
-        if not key or path == self.root or not path.is_relative_to(self.root):
-            raise ValueError("Archive key escapes root")
-        return path
-
-    def put(self, key: str, data: bytes) -> None:
-        path = self._path(key)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _private(path.parent)
-        fd, temporary = tempfile.mkstemp(dir=path.parent)
-        try:
-            _private(Path(temporary))
-            with os.fdopen(fd, "wb") as output:
-                fd = -1
-                output.write(data)
-                output.flush()
-                os.fsync(output.fileno())
-            os.replace(temporary, path)
-            if os.name != "nt":
-                directory = os.open(path.parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-        finally:
-            if fd >= 0:
-                os.close(fd)
-            Path(temporary).unlink(missing_ok=True)
-
-    def get(self, key: str) -> bytes:
-        return self._path(key).read_bytes()
-
-    def delete(self, key: str) -> None:
-        self._path(key).unlink(missing_ok=True)
 
 
 def encode_segment(cid: str, stream: str, rows: list[JSON], tools: list[JSON]) -> bytes:

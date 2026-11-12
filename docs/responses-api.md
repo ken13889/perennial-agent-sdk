@@ -35,6 +35,46 @@ input and an ID; the server restored the history, context policy and memory itse
 | `POST /v1/responses` | Create a response (synchronous, or `background: true`). Honors `Idempotency-Key`. |
 | `GET /v1/responses/{id}` | Retrieve it, durably; works after a restart. |
 | `POST /v1/responses/{id}/cancel` | Cancel a `background` response. Idempotent. |
+| `POST /v1/files` | Upload a file (`multipart/form-data`, `file` + `purpose`). |
+| `GET /v1/files/{id}` | Retrieve a file object. |
+| `GET /v1/files` | Owner-scoped cursor list (`limit`, `after`, `order`). |
+| `GET /v1/files/{id}/content` | Stream the bytes. |
+| `POST /v1/conversations` | Create a conversation (optional `metadata`). |
+| `GET /v1/conversations/{id}` | Retrieve it (`parent_id` when branched). |
+| `POST /v1/conversations/{id}` | Replace `metadata`. |
+| `GET /v1/conversations` | **Extension:** owner-scoped cursor list. |
+| `GET /v1/conversations/{id}/items` | Paginated conversation items. |
+| `GET /v1/conversations/{id}/items/{item_id}` | One item. |
+
+There is no `DELETE` route for responses, conversations, items or files, and
+`POST .../items` is 405. Conversation deletion is an operator action only.
+
+### Files
+
+`POST /v1/files` streams `multipart/form-data` to a temporary file while hashing it; the
+JSON `max_body_bytes` limit does not apply. The per-file limit is enforced while reading
+and answered with 413 as soon as it is crossed, leaving no file row and no blob. Accepted
+`purpose` values are `user_data`, `assistants` and `vision`; others are 400. A file object
+is `{"id", "object": "file", "bytes", "created_at", "filename", "purpose"}`.
+`GET /v1/files/{id}/content` serves `application/octet-stream` with
+`X-Content-Type-Options: nosniff` and `Content-Disposition: attachment`.
+
+### Conversations and items
+
+`POST /v1/conversations` accepts optional `metadata`; a non-empty `items` is 400
+`unsupported_parameter`. `GET /v1/conversations` is a documented extension: an
+owner-scoped cursor list. Items are paged with `limit` (1..100, default 20), `after` (an
+item ID) and `order` (`desc` default, `asc`), returning
+`{"object": "list", "data", "first_id", "last_id", "has_more"}`.
+
+One stored message maps to one or more items in a fixed order: a user `message` with
+`input_text` plus one `input_image`/`input_file` part per attachment carrying `file_id`
+and filename; an assistant `message` with `output_text` when it has content, then one
+`function_call` per tool call; a tool message as `function_call_output`. Reasoning and
+the conversation summary are not exposed. Item IDs encode `(message_id, ordinal)`, so a
+cursor resumes exactly, including inside a multi-item message. Pages are filled from
+bounded range reads through the lineage, so cold storage and inherited parent history are
+covered; a malformed or foreign cursor is 400 `invalid_cursor`.
 
 ## Compatibility matrix
 
@@ -43,20 +83,21 @@ input and an ID; the server restored the history, context policy and memory itse
 | `model` | **Supported.** Must be in `ResponsesConfig.models` (and the principal's list). Selects nothing: the SDK's configured model serves the request. Unknown/unauthorized → 404 `model_not_found`. |
 | `input` (string) | **Supported.** |
 | Request body size | `ResponsesConfig.max_body_bytes` (default 1 000 000) is applied before attachment validation. A base64 data URL is about 4/3 the file size, so the default rejects a file larger than roughly 750 KB. Raise `max_body_bytes` when you enable larger attachments; `ResponsesService` logs `responses_body_limit_too_small` at construction when the limit cannot carry one maximum-size file. |
-| `input` (item list) | **Supported for user content:** `{"role":"user","content": str \| [{"type":"input_text","text":...}]}`. When attachments are enabled, `input_image` (`image_url` must be a base64 `data:` URL) and `input_file` (`file_data` must be a base64 `data:` URL) are accepted. Remote URLs → 400 `url_not_allowed`; `file_id` → 400 `unsupported_file_reference`; invalid base64 → 400 `invalid_base64`. System / developer / assistant roles → 400 `unsupported_role`; other parts → 400 `unsupported_content_type`. |
-| `previous_response_id` | **Supported**, linear only. See lineage below. |
+| `input` (item list) | **Supported for user content:** `{"role":"user","content": str \| [{"type":"input_text","text":...}]}`. When files are enabled, `input_image` accepts `image_url` (base64 `data:` URL) or `file_id`; `input_file` accepts `file_data` (base64 `data:` URL) or `file_id`. Remote URLs → 400 `url_not_allowed`; unknown/foreign `file_id` → 404 `file_not_found`; invalid base64 → 400 `invalid_base64`. System / developer / assistant roles → 400 `unsupported_role`; other parts → 400 `unsupported_content_type`. |
+| `previous_response_id` | **Supported.** Continuing the conversation's tip appends in place; continuing an older response creates a shared-history branch. |
+| `conversation` | **Supported.** An ID string or `{"id": ...}`. Mutually exclusive with `previous_response_id`. Appends to that conversation's tip; an unfinished run there is 409 `conversation_busy`. |
 | `background` | **Supported.** Returns `queued`; the run continues without the connection. |
 | `metadata` | **Supported** (≤16 string pairs; keys ≤64, values ≤512), stored and echoed. |
 | `store` | `true` only. Responses are always stored (400 otherwise). |
 | `instructions` | **Refused** (400) by default; `ResponsesConfig(instructions="ignore")` drops them. The agent's instructions always come from its trusted profile, never from a client. |
 | `tools`, `tool_choice`, `parallel_tool_calls`, `max_tool_calls` | **Refused.** A client cannot add tools; the platform configures them. |
 | `stream: true` | **Not supported (400 `unsupported_stream`).** See *Streaming*. |
-| `temperature`, `top_p`, `max_output_tokens`, `reasoning`, `text`, `truncation`, `include`, `conversation`, `prompt`, `service_tier`, `safety_identifier`, `prompt_cache_key`, `stream_options`, ... | **Refused by name** (400). Nothing is silently ignored. |
+| `temperature`, `top_p`, `max_output_tokens`, `reasoning`, `text`, `truncation`, `include`, `prompt`, `service_tier`, `safety_identifier`, `prompt_cache_key`, `stream_options`, ... | **Refused by name** (400). Nothing is silently ignored. |
 | `user` | Accepted and ignored: the caller is identified by authentication, not by this field. |
 | Unknown fields | 400 `unknown_parameter`. |
 | `GET` query parameters | Only `stream=false`; others are refused. |
 | `DELETE`, `input_items` listing | Not implemented (404). |
-| Response object | `object: "response"`, `status` ∈ `queued`, `in_progress`, `completed`, `failed`, `cancelled`; `output` holds one assistant `message` with `output_text` content; `usage` is present only when the model server reported it (provider-reported sums, never estimates). Parses with the official client. |
+| Response object | `object: "response"`, `status` ∈ `queued`, `in_progress`, `completed`, `failed`, `cancelled`; `conversation: {"id": ...}`; `output` holds one assistant `message` with `output_text` content; `usage` is present only when the model server reported it (provider-reported sums, never estimates). Parses with the official client. |
 
 Errors use the OpenAI shape: `{"error": {"message", "type", "param", "code"}}`.
 
@@ -67,16 +108,24 @@ conversation-local message IDs (`1, 2, 3, ...`), and no conversation, run or mes
 in a response.
 
 The `responses` table maps each ID transactionally to conversation, SDK run, `previous_response_id`,
-sequence, status, input, output items, usage, error and timestamps. Lineage is **linear**,
-enforced by unique constraints:
+sequence, status, input, output items, usage, error, timestamps and the last message its run wrote.
 
-* continuing from a response that already has a continuation → 409 `conversation_fork_unsupported`;
-* two clients continuing the same response concurrently → exactly one succeeds, the rest get 409
-  (the database arbitrates; history is never mutated by the loser);
-* continuing a response that is not `completed` (still running, failed, cancelled) → 409
-  `previous_response_not_completed`;
-* continuing while the conversation has another unfinished run → 409 `conversation_busy`; the
-  refused attempt leaves nothing behind, so retrying works.
+* continuing a response that is still its conversation's tip appends in place;
+* continuing an older response creates a **branch**: a new conversation with
+  `parent_id = P.conversation` and `parent_until = P.last_message_id`. The branch stores
+  no parent history; reads resolve it through the lineage. Three clients continuing an
+  old response get three distinct conversations sharing the parent's history, each answer
+  sees only history up to `P`;
+* the tip-or-branch decision is made while the previous response row is locked, so two
+  concurrent continuations of the same tip produce one in-place continuation and one
+  branch — never an error and never two responses in one slot;
+* an `Idempotency-Key` replay returns the original response and never branches;
+* continuing a response that is not `completed` → 409 `previous_response_not_completed`;
+* continuing while the target conversation has another unfinished run → 409
+  `conversation_busy`; the refused attempt leaves nothing behind.
+
+Branching is shared-history, not copying (`docs/architecture.md`). Every response object
+carries `"conversation": {"id": ...}`.
 
 ## Background and durability
 

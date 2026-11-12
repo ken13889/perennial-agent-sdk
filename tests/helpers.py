@@ -146,9 +146,19 @@ class FakeIndex:
     async def point_ids(self, conversation_id: str) -> set[str]:
         return {key for key, value in self.points.items() if value["payload"]["conversation_id"] == conversation_id}
 
-    async def search(self, conversation_id: str, query: str, *, vector, mode, include_reasoning, limit):
-        self.operations.append(("search", conversation_id, mode, include_reasoning))
-        candidates = [p for p in self.points.values() if p["payload"]["conversation_id"] == conversation_id
+    async def search(self, scopes: list[tuple[str, int | None]], query: str, *, vector, mode, include_reasoning, limit):
+        self.operations.append(("search", scopes, mode, include_reasoning))
+        allowed = {cid: maximum for cid, maximum in scopes}
+
+        def in_scope(point: JSON) -> bool:
+            payload = point["payload"]
+            owner = payload["conversation_id"]
+            if owner not in allowed:
+                return False
+            maximum = allowed[owner]
+            return maximum is None or int(payload["message_id"]) <= maximum
+
+        candidates = [p for p in self.points.values() if in_scope(p)
                       and (include_reasoning or p["payload"]["channel"] != "reasoning")]
         terms = set(re.findall(r"\w+", query.lower()))
         tokenized = {p["id"]: Counter(re.findall(r"\w+", p["payload"]["text"].lower())) for p in candidates}

@@ -18,7 +18,8 @@ class HistoryIndex(Protocol):
     async def delete(self, conversation_id: str, ids: list[str]) -> None: ...
     async def delete_conversation(self, conversation_id: str) -> None: ...
     async def update_dense(self, conversation_id: str, point_id: str, vector: list[float]) -> None: ...
-    async def search(self, conversation_id: str, query: str, *, vector: list[float] | None,
+    async def search(self, scopes: list[tuple[str, int | None]], query: str, *,
+                     vector: list[float] | None,
                      mode: str, include_reasoning: bool, limit: int) -> list[JSON]: ...
     async def point_ids(self, conversation_id: str) -> set[str]: ...
 
@@ -113,6 +114,20 @@ class QdrantIndex:
             result["must_not"] = [{"key": "channel", "match": {"value": "reasoning"}}]
         return result
 
+    @staticmethod
+    def lineage_filter(scopes: list[tuple[str, int | None]], include_reasoning: bool) -> JSON:
+        """A branch searches each ancestor up to its own branch point."""
+        should: list[JSON] = []
+        for conversation_id, max_message_id in scopes:
+            must: list[JSON] = [{"key": "conversation_id", "match": {"value": conversation_id}}]
+            if max_message_id is not None:
+                must.append({"key": "message_id", "range": {"lte": int(max_message_id)}})
+            should.append({"must": must})
+        result: JSON = {"should": should}
+        if not include_reasoning:
+            result["must_not"] = [{"key": "channel", "match": {"value": "reasoning"}}]
+        return result
+
     async def upsert_lexical(self, conversation_id: str, chunks: list[JSON]) -> None:
         points = []
         for chunk in chunks:
@@ -147,9 +162,10 @@ class QdrantIndex:
             "points": [{"id": point_id, "vector": {self.vector_name: vector}}],
         })
 
-    async def search(self, conversation_id: str, query: str, *, vector: list[float] | None,
+    async def search(self, scopes: list[tuple[str, int | None]], query: str, *,
+                     vector: list[float] | None,
                      mode: str, include_reasoning: bool, limit: int) -> list[JSON]:
-        scope = self.scope(conversation_id, include_reasoning)
+        scope = self.lineage_filter(scopes, include_reasoning)
         body: JSON = {"filter": scope, "limit": limit, "with_payload": True, "with_vector": False}
         if vector is not None and mode == "hybrid":
             body.update(prefetch=[
@@ -162,9 +178,17 @@ class QdrantIndex:
             body.update(query={"text": query}, using="text")
         _, response = await self._request("POST", self.collection_path + "/points/query", body)
         points = response.get("result", {}).get("points", [])
+        allowed = {cid: maximum for cid, maximum in scopes}
         for point in points:
-            if point.get("payload", {}).get("conversation_id") != conversation_id:
-                raise ProtocolError("Qdrant returned a foreign conversation despite the mandatory filter")
+            payload = point.get("payload", {})
+            owner = payload.get("conversation_id")
+            if owner not in allowed:
+                raise ProtocolError(
+                    "Qdrant returned a foreign conversation despite the mandatory filter")
+            maximum = allowed[owner]
+            if maximum is not None and int(payload.get("message_id") or 0) > maximum:
+                raise ProtocolError(
+                    "Qdrant returned history beyond the branch point")
         return points
 
     async def point_ids(self, conversation_id: str) -> set[str]:

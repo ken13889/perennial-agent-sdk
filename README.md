@@ -25,10 +25,11 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
   Every call is journaled before dispatch, a failure never cancels a sibling, and a
   resumed run commits finished external results from their durable job rows. Capacity
   is per conversation; there is no database-wide running cap.
-- User-turn attachments: images, text documents and PDFs stored as blobs and rendered
-  per endpoint capability. Image bytes never reach the token counter; an endpoint
-  without vision degrades to a text placeholder. The SDK never fetches URLs. See
-  [attachments](docs/attachments.md).
+- Files of any type: an owner-scoped registry with local or S3 storage selected only
+  by the deployment environment. Images, PDFs and text are recognised by content;
+  everything else is stored and described, never sent to the model as bytes. An
+  optional `attachment_handler` can return what the model should be told (for example
+  a sandbox path). The SDK never fetches URLs. See [attachments](docs/attachments.md).
 - Automatic **pause -> index -> summarize -> commit -> continue** compaction.
   Original system instructions and the latest complete tool round are retained;
   full summarization falls back to upstream-style simplified history.
@@ -56,7 +57,9 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
 - Durable generation deferral: a pre-generation hook (for example a credit check) can
   refuse a generation, and the run waits and retries with backoff across restarts
   instead of failing or holding a worker.
-- Conversation deletion, and forking at a complete tool-round boundary.
+- Conversation deletion, and shared-history branching at a complete tool-round
+  boundary: a branch stores nothing of its parent's history and reads it through the
+  lineage.
 - PostgreSQL for production; optional file-backed SQLite for development and offline
   tests.
 
@@ -444,20 +447,27 @@ Segments are not encrypted. Give the archive location the same access control an
 at-rest encryption as the database, and include it in backups. See
 [archive storage](docs/operations.md#archive-storage).
 
-### Deleting and forking conversations
+### Deleting and branching conversations
 
 ```python
-fork = await user.fork_conversation("project-42", "project-42-copy")
-await user.delete_conversation("project-42-copy")
+branch = await user.fork_conversation("project-42", "project-42-branch")
+await user.delete_conversation("project-42-branch")
 ```
 
-A fork copies history and summary state up to a complete tool-round boundary, keeps
-the same owner, and continues independently; runs and pending work are not copied,
-and its search index is rebuilt by the normal workers. Deletion removes the
-conversation's database rows, search index and archived segments. It refuses while a
-run or job is unfinished, so cancel or resolve those first, and it resumes on its
-own if interrupted. Archived segments shared with a fork are kept until no
-conversation references them.
+A branch references history at a complete tool-round boundary instead of copying it.
+It keeps the same owner, starts its own event sequence and search index, and continues
+independently; inherited messages carry no run ID. It references the parent's newest
+summary at or before the branch point, and the parent's note for an inherited file.
+Branching takes no parent run lease, so a parent with a run in progress is still
+branchable from an earlier completed point. Creating a branch from an inherited message
+attaches it to the ancestor that owns that message;
+`AgentConfig.max_branch_depth` bounds the chain.
+
+Deletion removes the conversation's database rows, search index, archived segments and
+file links, then file rows and blobs no other conversation references. It refuses while
+a run or job is unfinished (cancel or resolve those first) and while another conversation
+branches from it (`ConversationHasBranches`); it resumes on its own if interrupted.
+Archived segments shared with a branch are kept until no conversation references them.
 
 ## Orchestrating agents from an external scheduler
 
@@ -581,7 +591,7 @@ supported release interface.
 | [Tools, hooks and usage](docs/tools.md) | Tool execution, authorization, usage records |
 | [Events and signals](docs/events.md) | The event log and the external signal inbox |
 | [Admission](docs/admission.md) | Queues, rate limits, fair ordering, sizing guidance |
-| [Attachments](docs/attachments.md) | Images, text and PDF input, storage, token estimates |
+| [Attachments](docs/attachments.md) | Files of any type, storage, handler, token estimates |
 | [Observability](docs/observability.md) | Span and metric catalog |
 | [Responses endpoint](docs/responses-api.md) | The OpenAI-compatible HTTP surface |
 | [Upstream provenance](docs/upstream.md) | How the implementation maps to Copilot |

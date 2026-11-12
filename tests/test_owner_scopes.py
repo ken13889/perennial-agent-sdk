@@ -73,7 +73,7 @@ async def test_owner_listing_paginates_and_system_creation_requires_owner(config
         # other internal columns.
         assert set(page[0]) == {
             "id", "status", "created_at", "summary_until", "history_search",
-            "active_run_id",
+            "active_run_id", "parent_id", "parent_until", "metadata",
         }
         with pytest.raises(TypeError):
             await sdk.as_system().create_conversation("system")
