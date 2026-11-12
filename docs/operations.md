@@ -411,10 +411,13 @@ restart polling after supervision ends.
 ### Chat stream failure behavior
 
 Chat SSE assembly retains no partial response after a stall or premature EOF. The
-first event deadline defaults to 60 seconds and the inter-event deadline to 30;
-`timeout_seconds` also bounds total time per attempt. A server must emit a finish
-reason and `[DONE]`. Set `EndpointConfig(stream=False)` for a server without streaming
-tool-call support. Embeddings continue to use JSON.
+first chunk (and the response headers) is bounded by `timeout_seconds`; after the
+first chunk only `stream_idle_timeout_seconds=30` bounds the gaps between events, so
+a long generation is not cut off mid-stream. Set
+`EndpointConfig(max_generation_seconds=...)` for an optional total cap; the default is
+no cap. A server must emit a finish reason and `[DONE]`. Set
+`EndpointConfig(stream=False)` for a server without streaming tool-call support, in
+which case `timeout_seconds` bounds the whole attempt; embeddings continue to use JSON.
 
 Connect-phase failures are safe to retry and always use the configured backoff.
 A failure after sending is ambiguous and obeys `retry_ambiguous_transport`; enabling
@@ -441,10 +444,17 @@ client, admission queue and learned context profile. Set `context_window` on a
 smaller fallback so prompt rendering and output reservation fit its capacity.
 Only failures known not to have generated output trigger failover. Check
 `model.endpoint.failover` and usage endpoint fields to identify the serving provider.
-Circuits skip repeatedly unavailable endpoints for the configured cooldown and
-probe them afterward. The router is always present: a single configured endpoint is
-a router of one, so an outage pauses the run with `no_endpoint_available` and it
-resumes after the endpoint returns, exactly as it would with fallbacks.
+A refused connection or retryable HTTP status counts as a broken endpoint and trips
+its circuit; queue pressure (`provider_busy`) and rate limiting
+(`provider_rate_limited`) are saturation, not breakage — they move to the next
+endpoint but never open the circuit. Circuits skip repeatedly unavailable endpoints
+for the configured cooldown and probe them afterward; the probe stops gating the
+endpoint as soon as its request is on the wire. The router is always present: a
+single configured endpoint is a router of one, so an outage pauses the run with
+`no_endpoint_available` and it resumes after the endpoint returns, exactly as it
+would with fallbacks. When every tried endpoint was merely saturated, the run defers
+with `provider_busy` (or `provider_rate_limited`) and the queue ETA drives the retry,
+so a full queue is not reported as an outage.
 
 
 ## Archive storage
@@ -456,6 +466,14 @@ or `ARCHIVE_ENABLED=true` and `ARCHIVE_DIRECTORY`. Defaults: 30 days cold age,
 eligible segments until that budget is spent). Each summarized stretch ages independently.
 Never-summarized history stays hot. Events belonging to unfinished runs and unpublished
 outbox records stay hot. `status()["archive"]` reports watermarks and segment counts.
+
+`cache_max_bytes` bounds the cache by the size of the **decoded JSON text** of each
+segment, not by the resident memory those rows occupy. Parsed Python objects — dicts,
+lists, and per-row wrappers for `tool_calls` and `raw` — are commonly three to five
+times larger than the text they came from, so plan resident memory at that multiple.
+For example, a 64 MiB cache may hold segments totalling 64 MiB of JSON text but
+occupy roughly 200–320 MiB while they are resident. Lower `cache_max_bytes` if the
+archive worker's memory ceiling is tighter than that.
 
 Back up the SQL database and archive directory together. Segments are unencrypted:
 the directory needs the same access controls and at-rest encryption as the database.

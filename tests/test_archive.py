@@ -397,3 +397,51 @@ async def test_archive_sweep_runs_as_its_own_task(config):
         assert sdk._archive_sweeper is not None
         assert sdk._archive_sweeper.get_name() == "archive-sweeper"
     assert sdk._archive_sweeper is None
+
+
+async def test_returned_rows_do_not_share_nested_values_with_the_cache(store):
+    """A caller mutating tool_calls/raw must not corrupt what later reads return."""
+    archive, _ = setup_archive(store, segment_max_messages=8)
+    await store.create_conversation("nested", "system", owner_id="test-owner")
+    lease = await store.acquire("run:nested", 30)
+    await store.append_message(
+        lease, "nested", role="assistant", content="one",
+        tool_calls=[{"id": "call-1", "function": {"name": "f", "arguments": "{}"}}],
+        raw={"nested": {"k": 1}})
+    await store.release(lease)
+    await age(store, "nested", 1)
+    assert await archive.archive("nested", "messages")
+    first = (await store.read_messages("nested"))[0]
+    first.tool_calls[0]["id"] = "mutated"
+    first.raw["nested"]["k"] = 99
+    second = (await store.read_messages("nested"))[0]
+    assert second.tool_calls[0]["id"] == "call-1"
+    assert second.raw["nested"]["k"] == 1
+
+
+async def test_a_failing_conversation_does_not_stop_the_sweep(store):
+    """One conversation's blob failure is logged and the sweep moves on."""
+    archive, blobs = setup_archive(store)
+    await append_messages(store, "a-first", ["one"])
+    await append_messages(store, "b-second", ["two"])
+    await age(store, "a-first", 1)
+    await age(store, "b-second", 1)
+    original = blobs.put
+    calls = {"n": 0}
+
+    def put(key, data):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("private path")
+        return original(key, data)
+
+    blobs.put = put
+    results = await archive.sweep()
+    assert results
+    assert (await store.conversation("b-second"))["archived_until"] == 1
+    assert (await store.conversation("a-first"))["archived_until"] == 0
+    # The rotating cursor moved past the failing conversation; the next sweep wraps
+    # around and archives it once the failure clears.
+    blobs.put = original
+    await archive.sweep()
+    assert (await store.conversation("a-first"))["archived_until"] == 1

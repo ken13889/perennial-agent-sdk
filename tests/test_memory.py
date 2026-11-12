@@ -206,3 +206,10 @@ async def test_invalid_read_args(memory, kwargs):
 async def test_invalid_search_args(memory, kwargs):
     with pytest.raises(ValueError):
         await memory.search("a", **kwargs)
+
+
+async def test_read_history_accepts_an_end_past_the_transcript(memory, store):
+    """The read_history tool lets the model ask beyond the end; the existing rows are returned."""
+    await append_messages(store, "m", ["first", "second"])
+    page = await memory.read("m", 1, end_id=100)
+    assert page["message_ids"] == [1, 2]

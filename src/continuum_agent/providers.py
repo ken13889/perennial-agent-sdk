@@ -146,15 +146,22 @@ class OpenAICompatible:
         headers = {"Content-Type": "application/json"}
         if self.config.api_key:
             headers["Authorization"] = "Bearer " + self.config.api_key.get_secret_value()
+        streaming = bool(payload.get("stream"))
         for attempt in range(self.config.retries + 1):
             retry_after = None
             attempt_started = time.monotonic()
             try:
-                async with asyncio.timeout(self.config.timeout_seconds):
+                # A streamed request is bounded by ``timeout_seconds`` only until its
+                # first chunk; the guard is rescheduled afterwards (see
+                # ``_stream_deltas``) so a long generation is not cut off mid-stream.
+                # A non-streamed request, and an embedding, keep the total budget.
+                async with asyncio.timeout(self.config.timeout_seconds) as guard:
                     async with self.client.stream("POST",
                             self.config.base_url.rstrip("/") + path,
                             json=payload, headers=headers,
-                            timeout=self.config.timeout_seconds) as response:
+                            timeout=(httpx.Timeout(
+                                None, connect=min(10, self.config.timeout_seconds))
+                                if streaming else self.config.timeout_seconds)) as response:
                         if response.status_code >= 400:
                             await response.aread()
                             try:
@@ -175,8 +182,9 @@ class OpenAICompatible:
                             if attempt == self.config.retries:
                                 raise ProviderError("Model endpoint transient failures exhausted retries", status_code=response.status_code)
                         else:
-                            if payload.get("stream"):
-                                return await self._accumulate_stream(response, started=attempt_started)
+                            if streaming:
+                                return await self._accumulate_stream(
+                                    response, started=attempt_started, guard=guard)
                             await response.aread()
                             try:
                                 result = response.json()
@@ -206,18 +214,21 @@ class OpenAICompatible:
             await asyncio.sleep(delay * (1 + random.random() * 0.1))
         raise AssertionError("unreachable")
 
-    async def _stream_deltas(self, response: httpx.Response) -> AsyncIterator[JSON]:
+    async def _stream_deltas(self, response: httpx.Response,
+                             guard: asyncio.Timeout | None = None,
+                             started: float | None = None) -> AsyncIterator[JSON]:
         """Only a DONE marker completes a stream; EOF must never commit partial output."""
         lines = response.aiter_lines().__aiter__()
         pending: list[str] = []
         first = self.config.first_token_timeout_seconds
         deadline = time.monotonic() + first if first is not None else None
+        awaiting_first_chunk = True
         while True:
             ended = False
             try:
                 # ``timeout(None)`` applies no local deadline. The enclosing request
-                # timeout (``timeout_seconds``) still bounds the whole stream, which is
-                # what "no first-token timeout" means.
+                # guard bounds the wait for the first chunk; after that only this idle
+                # gap and the optional generation cap apply.
                 timeout = max(0, deadline - time.monotonic()) if deadline is not None else None
                 async with asyncio.timeout(timeout):
                     line = await anext(lines)
@@ -239,11 +250,21 @@ class OpenAICompatible:
                 if not isinstance(chunk, dict):
                     raise ProtocolError("Streaming chunk must be an object")
                 yield chunk
+                if awaiting_first_chunk and guard is not None:
+                    # The first chunk proves the endpoint is generating. From here the
+                    # idle timeout proves liveness, so the whole-request budget is
+                    # replaced by the optional total generation cap (or removed).
+                    awaiting_first_chunk = False
+                    cap = self.config.max_generation_seconds
+                    elapsed = time.monotonic() - (started if started is not None
+                                                  else time.monotonic())
+                    guard.reschedule(None if cap is None else max(0.0, cap - elapsed))
                 deadline = time.monotonic() + self.config.stream_idle_timeout_seconds
             if ended:
                 raise httpx.ReadError("Model stream ended without DONE")
 
-    async def _accumulate_stream(self, response: httpx.Response, *, started: float | None = None) -> JSON:
+    async def _accumulate_stream(self, response: httpx.Response, *, started: float | None = None,
+                                 guard: asyncio.Timeout | None = None) -> JSON:
         content: list[str] = []
         reasoning: list[str] = []
         calls: dict[int, JSON] = {}
@@ -252,7 +273,7 @@ class OpenAICompatible:
         finish_reason: str | None = None
         started = time.monotonic() if started is None else started
         first_token = True
-        async for chunk in self._stream_deltas(response):
+        async for chunk in self._stream_deltas(response, guard=guard, started=started):
             if chunk.get("id") is not None:
                 result["id"] = chunk["id"]
             if chunk.get("model") is not None:

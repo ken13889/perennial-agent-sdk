@@ -662,12 +662,18 @@ content, reasoning, and indexed tool-call fragments into one validated `Completi
 It exposes no partial tokens. Endpoints without tool-call streaming can use
 `stream=False`; embedding requests ignore these streaming settings.
 
-`first_token_timeout_seconds` defaults to `None`, meaning the first data event is
-bounded only by `timeout_seconds`; set a positive value to fail faster. A local
-model can spend longer than a minute evaluating a large prompt. `stream_idle_timeout_seconds=30`
-bounds gaps between events. `timeout_seconds`
-bounds each whole HTTP attempt, including body consumption. A stream without DONE
-or a finish reason is an ambiguous transport failure and its partial output is discarded.
+`first_token_timeout_seconds` defaults to `None`: the wait for the first data event is
+then bounded by `timeout_seconds`. A local model can spend longer than a minute
+evaluating a large prompt, so set a positive value only to fail faster.
+`stream_idle_timeout_seconds=30` bounds gaps between events. For a streamed request
+`timeout_seconds` is **not** a total budget: it bounds only the wait for the response
+headers and the first chunk, after which only the idle timeout applies, so a long
+generation by a slow model is not cut off mid-stream. Set
+`max_generation_seconds` to impose an optional total cap on a streamed generation;
+`None` (default) means liveness alone bounds it. Non-streamed requests (`stream=False`)
+and embeddings keep `timeout_seconds` as the total per attempt. A stream without DONE
+or a finish reason, an idle gap, or an expired total cap is an ambiguous transport
+failure and its partial output is discarded.
 Connect errors and connect timeouts always retry. Read failures, stalls, and dropped
 streams retry only with `retry_ambiguous_transport=True`; connect exhaustion raises
 `ProviderConnectionError`, while ambiguous failures raise `ProviderError`.

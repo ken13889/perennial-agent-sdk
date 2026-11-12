@@ -35,6 +35,7 @@ from .async_utils import bounded
 from .config import AsyncToolConfig, DatabaseConfig
 from .delivery import result_span
 from .errors import (
+    ArchiveUnavailable,
     ConfigurationError,
     ExecutionIdentityError,
     LeaseLost,
@@ -482,15 +483,26 @@ class Store:
         concurrent read, but never a consistent mix. A bounded retry closes that window
         instead of taking a row lock that made every follower and ``status`` call queue
         behind the running agent (and, on SQLite, behind the global write lock).
+
+        The requested range is clamped to the last ID that exists in the same snapshot.
+        A caller may legitimately ask for a range past the end (the model-facing
+        ``read_history`` tool suggests ``message_id + 2``), and demanding contiguity of a
+        range that was never written turned that into a spurious archive failure.
         """
-        def operation(conn: Connection) -> tuple[list[JSON], list[JSON], int, int] | None:
+        def operation(conn: Connection) -> tuple[list[JSON], list[JSON], int, int, str] | None:
             conversation = conn.execute(select(s.conversations).where(
                 s.conversations.c.id == cid)).mappings().first()
             if not conversation:
                 return None
+            next_column = "next_message_id" if stream == "messages" else "next_event_id"
+            last = conversation[next_column] - 1
+            stop = min(end if end is not None else last,
+                       start + limit - 1 if limit is not None else 2**63 - 1, last)
+            status = conversation["status"]
+            if stop < start:
+                # Nothing exists in the requested window; there is nothing to verify.
+                return [], [], 0, start - 1, status
             watermark = conversation["archived_until" if stream == "messages" else "events_archived_until"]
-            stop = min(end if end is not None else conversation["next_message_id" if stream == "messages" else "next_event_id"] - 1,
-                       start + limit - 1 if limit is not None else 2**63 - 1)
             manifests = [dict(r) for r in conn.execute(select(s.archive_segments).where(
                 s.archive_segments.c.conversation_id == cid, s.archive_segments.c.stream == stream,
                 s.archive_segments.c.last_id >= start, s.archive_segments.c.first_id <= stop,
@@ -498,24 +510,33 @@ class Store:
             table = s.messages if stream == "messages" else s.events
             hot = [dict(r) for r in conn.execute(select(table).where(table.c.conversation_id == cid,
                 table.c.id >= start, table.c.id <= stop).order_by(table.c.id)).mappings()]
-            return manifests, hot, watermark, stop
+            return manifests, hot, watermark, stop, status
         for _ in range(3):
             snapshot = await self.call(operation, write=False)
             if snapshot is None:
                 return []
-            manifests, hot, watermark, stop = snapshot
+            manifests, hot, watermark, stop, status = snapshot
+            if stop < start:
+                return []
             cold: list[JSON] = []
             if start <= min(watermark, stop):
                 if self.archive_reader is None:
-                    from .errors import ArchiveUnavailable
                     raise ArchiveUnavailable("History archive is not configured")
-                cold = await self.archive_reader.rows(manifests, cid, stream, start, min(watermark, stop))
+                try:
+                    cold = await self.archive_reader.rows(
+                        manifests, cid, stream, start, min(watermark, stop))
+                except ArchiveUnavailable:
+                    # Deletion removes manifests and blobs before the conversation row,
+                    # so an in-flight delete can leave a snapshot whose cold range is no
+                    # longer readable. Return what the snapshot still holds.
+                    if status != "deleting":
+                        raise
             rows = cold + hot
+            if status == "deleting":
+                return rows
             if [row["id"] for row in rows] == list(range(start, stop + 1)):
                 return rows
-        from .errors import ArchiveUnavailable
-        raise ArchiveUnavailable(
-            "History read raced an archive commit; the range is not contiguous")
+        raise ArchiveUnavailable("History range is not contiguous")
 
     async def list_conversations(self, owner_id: str, limit: int = 100,
                                  after: str | None = None) -> list[JSON]:
@@ -2787,7 +2808,6 @@ class Store:
             s.archive_segments.c.conversation_id == conversation_id, s.archive_segments.c.stream == "messages"
         ).order_by(s.archive_segments.c.first_id)).mappings()], write=False)
         if manifests and self.archive_reader is None:
-            from .errors import ArchiveUnavailable
             raise ArchiveUnavailable("History archive is not configured")
         for manifest in manifests:
             assert self.archive_reader is not None

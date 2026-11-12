@@ -167,13 +167,14 @@ async def test_streaming_429_preserves_retry_after(monkeypatch):
     assert len(calls) == 2 and len(sleeps) == 1 and 2 <= sleeps[0] <= 2.2
 
 
-async def test_total_budget_bounds_an_otherwise_live_stream():
+async def test_max_generation_seconds_bounds_an_otherwise_live_stream():
+    """A stream is bounded only by the optional total cap, not by timeout_seconds."""
     body = Body([(0.02, sse([delta({"content": "x"})], done=False))] * 100)
     started = time.monotonic()
     async with httpx.AsyncClient(transport=httpx.MockTransport(
             lambda request: httpx.Response(200, stream=body))) as client:
-        config = EndpointConfig(timeout_seconds=0.08, first_token_timeout_seconds=1,
-                                stream_idle_timeout_seconds=1)
+        config = EndpointConfig(timeout_seconds=1, first_token_timeout_seconds=1,
+                                stream_idle_timeout_seconds=1, max_generation_seconds=0.08)
         with pytest.raises(ProviderError, match="may have been processed"):
             await OpenAICompatible(config, client).complete([], max_output_tokens=10)
     assert body.closed and time.monotonic() - started < 1
@@ -184,3 +185,68 @@ def test_first_token_timeout_defaults_to_no_fixed_deadline():
     config = EndpointConfig()
     assert config.first_token_timeout_seconds is None
     assert config.stream_idle_timeout_seconds == 30
+
+
+def stream_segment(value, finish=None):
+    return ("data: " + json.dumps(delta(value, finish)) + "\n\n").encode()
+
+
+async def test_a_long_stream_is_not_cut_off_by_the_first_chunk_timeout():
+    """timeout_seconds bounds the first chunk, not a whole generation still streaming."""
+    parts = [
+        (0, stream_segment({"content": "a"})),
+        (0.08, stream_segment({"content": "b"})),
+        (0.08, stream_segment({"content": "c"}, "stop")),
+        (0, b"data: [DONE]\n\n"),
+    ]
+    body = Body(parts)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=body))) as client:
+        config = EndpointConfig(timeout_seconds=0.1, stream_idle_timeout_seconds=1)
+        completion = await OpenAICompatible(config, client).complete([], max_output_tokens=10)
+    assert completion.content == "abc" and body.closed
+
+
+async def test_max_generation_seconds_caps_a_streamed_generation():
+    """An optional total cap aborts a stream that would otherwise keep going."""
+    parts = [
+        (0, stream_segment({"content": "a"})),
+        (0.2, stream_segment({"content": "b"}, "stop")),
+        (0, b"data: [DONE]\n\n"),
+    ]
+    body = Body(parts)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=body))) as client:
+        config = EndpointConfig(timeout_seconds=5, stream_idle_timeout_seconds=5,
+                                max_generation_seconds=0.08)
+        with pytest.raises(ProviderError, match="may have been processed"):
+            await OpenAICompatible(config, client).complete([], max_output_tokens=10)
+    assert body.closed
+
+
+async def test_no_first_chunk_within_timeout_seconds_aborts():
+    """The first-chunk wait is still bounded when no first-token timeout is set."""
+    parts = [(0.2, stream_segment({"content": "late"}, "stop")), (0, b"data: [DONE]\n\n")]
+    body = Body(parts)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=body))) as client:
+        config = EndpointConfig(timeout_seconds=0.05, stream_idle_timeout_seconds=5)
+        with pytest.raises(ProviderError, match="may have been processed"):
+            await OpenAICompatible(config, client).complete([], max_output_tokens=10)
+    assert body.closed
+
+
+async def test_idle_gap_after_the_first_chunk_still_aborts():
+    """Once data flows, the idle timeout is what bounds a stalled stream."""
+    parts = [
+        (0, stream_segment({"content": "a"})),
+        (0.2, stream_segment({"content": "b"}, "stop")),
+        (0, b"data: [DONE]\n\n"),
+    ]
+    body = Body(parts)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=body))) as client:
+        config = EndpointConfig(timeout_seconds=5, stream_idle_timeout_seconds=0.05)
+        with pytest.raises(ProviderError, match="may have been processed"):
+            await OpenAICompatible(config, client).complete([], max_output_tokens=10)
+    assert body.closed

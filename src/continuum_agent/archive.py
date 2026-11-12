@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import gzip
 import hashlib
 import json
@@ -196,12 +197,14 @@ class ArchiveReader:
             for record in await self.load(manifest):
                 if record["type"] != stream:
                     continue
-                # Only the rows actually returned are copied. The cached records are
-                # shared and must never be mutated.
-                row = dict(record["row"])
-                if max(start, manifest["first_id"]) <= row["id"] <= min(
+                source = record["row"]
+                if max(start, manifest["first_id"]) <= source["id"] <= min(
                     end, manifest["last_id"]
                 ):
+                    # Copy only the rows actually returned, and copy them deeply: a
+                    # shallow copy would share nested values (tool_calls, raw) with the
+                    # cached record, so a caller mutating one would corrupt later reads.
+                    row = copy.deepcopy(source)
                     row["conversation_id"] = cid
                     if manifest.get("clear_run_ids") and stream == "messages":
                         row["run_id"] = None
@@ -217,6 +220,9 @@ class ArchiveRepository:
         self, store: Store, reader: ArchiveReader, config: ArchiveConfig, ttl: float
     ) -> None:
         self.store, self.reader, self.config, self.ttl = store, reader, config, ttl
+        # Rotates between sweeps so a conversation that is persistently busy or failing
+        # cannot starve every conversation ordered after it.
+        self.cursor = ""
 
     def candidate(
         self, conn: Connection, cid: str, stream: str
@@ -448,7 +454,8 @@ class ArchiveRepository:
             return None
 
     @staticmethod
-    def eligible_candidates(conn: Connection, cutoff: float) -> list[str]:
+    def eligible_candidates(conn: Connection, cutoff: float,
+                            after: str | None = None) -> list[str]:
         """Conversations with at least one potentially eligible row.
 
         Selection happens without a lease: taking the run lease merely to discover that
@@ -468,12 +475,13 @@ class ArchiveRepository:
             events.c.id <= s.conversations.c.next_event_id - 1,
             events.c.created_at <= cutoff,
         ).exists()
-        return list(conn.scalars(
-            select(s.conversations.c.id).where(
-                s.conversations.c.status != "deleting",
-                or_(message_ready, event_ready),
-            ).order_by(s.conversations.c.id)
-        ))
+        statement = select(s.conversations.c.id).where(
+            s.conversations.c.status != "deleting",
+            or_(message_ready, event_ready),
+        )
+        if after:
+            statement = statement.where(s.conversations.c.id > after)
+        return list(conn.scalars(statement.order_by(s.conversations.c.id)))
 
     async def _eligible(self, cid: str, stream: str) -> bool:
         """Whether ``candidate`` would produce rows, checked without a lease."""
@@ -491,26 +499,43 @@ class ArchiveRepository:
     ) -> list[JSON]:
         deadline = time.monotonic() + self.config.sweep_budget_seconds
         if conversation_id is None:
-            def query(conn: Connection) -> list[str]:
+            def query(conn: Connection, after: str | None) -> list[str]:
                 cutoff = self.store._now(conn) - self.config.cold_after_days * 86400
-                return self.eligible_candidates(conn, cutoff)
-            ids = await self.store.call(query, write=False)
+                return self.eligible_candidates(conn, cutoff, after)
+            ids = await self.store.call(
+                lambda conn: query(conn, self.cursor or None), write=False)
+            if not ids and self.cursor:
+                # Reached the end of the rotation; start over next time so a
+                # conversation that became eligible at a lower ID is not skipped.
+                self.cursor = ""
+                ids = await self.store.call(lambda conn: query(conn, None), write=False)
         else:
             ids = [conversation_id]
         results: list[JSON] = []
+        visited: str | None = None
         for cid in ids:
             if time.monotonic() >= deadline:
                 break
-            for stream in ("messages", "events"):
-                # Keep going while this conversation has eligible segments, so a backlog
-                # drains several segments per sweep instead of one per interval.
-                while time.monotonic() < deadline and await self._eligible(cid, stream):
-                    result = await self.archive(cid, stream, dry_run=dry_run)
-                    if not result:
-                        break
-                    results.append(result)
-                    if dry_run:
-                        break
+            visited = cid
+            try:
+                for stream in ("messages", "events"):
+                    # Keep going while this conversation has eligible segments, so a
+                    # backlog drains several segments per sweep instead of one per
+                    # interval.
+                    while time.monotonic() < deadline and await self._eligible(cid, stream):
+                        result = await self.archive(cid, stream, dry_run=dry_run)
+                        if not result:
+                            break
+                        results.append(result)
+                        if dry_run:
+                            break
+            except Exception as exc:
+                # One conversation's blob or manifest failure must not stop the sweep;
+                # the rotating cursor moves past it so it cannot starve the rest.
+                logger.warning("archive_sweep_conversation_failed", extra={
+                    "conversation_id": cid, "error_type": type(exc).__name__})
+        if conversation_id is None and visited is not None:
+            self.cursor = visited
         return results
 
     async def stats(self, cid: str) -> JSON:

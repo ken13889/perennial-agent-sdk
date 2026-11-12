@@ -89,7 +89,7 @@ from .lifecycle import (
 from .memory import Memory
 from .providers import ConservativeTokenCounter, OpenAICompatible
 from .qdrant import HistoryIndex, QdrantIndex
-from .routing import EndpointRouter, endpoint_unavailable
+from .routing import EndpointRouter, endpoint_broken, endpoint_saturated, endpoint_unavailable
 from .scopes import OwnerScope, SystemScope
 from .signals import ExternalSignal, SignalReceipt, signal_view
 from .store import Store
@@ -900,13 +900,35 @@ class AgentSDK:
         previous: int | None = None
         cause = "circuit_open"
         generation_id: str | None = None
+        # Each attempted endpoint contributes either saturation (queue/rate pressure) or
+        # a break (connection/transient status). The distinction drives both the circuit
+        # breaker and which deferral the run reports when nothing is left to try.
+        saturated: list[tuple[str, float | None]] = []
+        broken = False
         while True:
             selected = router.choose(attempted)
             if selected is None:
-                deferred = GenerationDeferred("no_endpoint_available")
+                skipped = any(index not in attempted
+                              for index in range(len(router.endpoints)))
+                if saturated and not broken and not skipped:
+                    # Every endpoint was merely saturated: report queue pressure, not an
+                    # outage, and let the smallest queue ETA schedule the retry.
+                    reasons = {reason for reason, _ in saturated}
+                    waits = [wait for _, wait in saturated if wait is not None]
+                    deferred = GenerationDeferred(
+                        "provider_busy" if "provider_busy" in reasons
+                        else "provider_rate_limited",
+                        min(waits) if waits else None)
+                else:
+                    deferred = GenerationDeferred("no_endpoint_available")
                 deferred.generation_id = generation_id or str(uuid4())
                 raise deferred
             with router.bind(selected):
+                # A probe must not gate the endpoint for the whole generation. Once the
+                # request is on the wire (admitted to the queue or awaiting a response),
+                # other requests may use the endpoint again; a re-failure re-opens the
+                # circuit, so traffic is still limited to one probe per cooldown instant.
+                router.probing[selected] = False
                 try:
                     if previous is not None or selected != 0:
                         await self.events_bus.emit(conversation_id, "model.endpoint.failover", {
@@ -918,7 +940,15 @@ class AgentSDK:
                     if not endpoint_unavailable(exc):
                         router.probing[selected] = False
                         raise
-                    router.failed(selected)
+                    if endpoint_broken(exc):
+                        router.failed(selected)
+                        broken = True
+                    else:
+                        # Saturation releases the probe without counting as a failure,
+                        # so a busy queue cannot open the circuit or throttle the queue.
+                        assert endpoint_saturated(exc) and isinstance(exc, GenerationDeferred)
+                        router.probing[selected] = False
+                        saturated.append((exc.reason, exc.retry_after_seconds))
                     generation_id = getattr(exc, "generation_id", None)
                     if generation_id:
                         await self.store.discard_model_request(generation_id)

@@ -211,3 +211,64 @@ async def test_single_endpoint_outage_defers_and_completes_after_recovery(config
         assert deferred[-1].data["reason"] == "no_endpoint_available"
         clock[0] = 31
         assert (await owner.resume("c")).content == "recovered"
+
+
+async def test_busy_admission_never_opens_the_circuit(config):
+    """Queue pressure is saturation, not breakage: ten deferrals leave the circuit closed."""
+    gate, model = Gate(error=AdmissionBusy(5, 2)), ScriptedModel([])
+    async with make_sdk(config, model, admission_gate=gate) as sdk:
+        owner = sdk.as_owner("alice")
+        assert (await owner.run("c", "go")).reason == "awaiting_generation_gate"
+        for _ in range(9):
+            assert (await owner.resume("c")).reason == "awaiting_generation_gate"
+        assert sdk.router.failures[0] == 0 and sdk.router.open_until[0] == 0
+        assert not model.calls
+
+
+async def test_primary_broken_and_fallback_busy_is_an_outage(config, monkeypatch):
+    """Broken plus saturated is reported as no endpoint, not as a busy queue."""
+    config = configuration(config)
+
+    class BusyBackup(Gate):
+        async def acquire(self, request, on_wait):
+            if request.queue_key == queue_key_for(config.model_fallbacks[0]):
+                raise AdmissionBusy(10)
+            return await super().acquire(request, on_wait)
+
+    primary, backup = ScriptedModel([ProviderConnectionError("down")]), ScriptedModel([])
+    gate = BusyBackup()
+    async with make_sdk(config, primary, admission_gate=gate) as sdk:
+        backup_model(sdk, backup, monkeypatch)
+        result = await sdk.as_owner("alice").run("c", "go")
+        assert result.reason == "awaiting_generation_gate"
+        deferred = [e for e in await sdk.store.list_events("c")
+                    if e.kind == "model.generation.deferred"]
+        assert deferred[-1].data["reason"] == "no_endpoint_available"
+        assert not backup.calls
+
+
+async def test_a_probe_does_not_block_other_requests_while_generating(config, monkeypatch):
+    """The half-open probe gates the circuit, not throughput: others may use the endpoint."""
+    config = config.model_copy(update={"agent": config.agent.model_copy(update={
+        "failover_trip_failures": 1, "failover_cooldown_seconds": 30})})
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(messages):
+        started.set()
+        await release.wait()
+        return Completion("probe")
+
+    model = ScriptedModel([ProviderConnectionError("down"), slow, Completion("second")])
+    clock = [0.0]
+    async with make_sdk(config, model) as sdk:
+        monkeypatch.setattr(sdk.router, "_now", lambda: clock[0])
+        owner = sdk.as_owner("alice")
+        assert (await owner.run("a", "go")).reason == "awaiting_generation_gate"
+        assert sdk.router.open_until[0] == 30
+        clock[0] = 31
+        probe = asyncio.create_task(owner.run("b", "go"))
+        await asyncio.wait_for(started.wait(), 5)
+        # The probe is still generating, yet a second request is allowed through.
+        assert (await owner.run("c", "go")).content == "second"
+        release.set()
+        assert (await probe).content == "probe"

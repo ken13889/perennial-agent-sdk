@@ -50,6 +50,12 @@ class EndpointConfig(FrozenConfig):
     # run. The gap between chunks still has its own bound below.
     first_token_timeout_seconds: float | None = Field(default=None, gt=0)
     stream_idle_timeout_seconds: float = Field(default=30, gt=0)
+    # For a streamed request ``timeout_seconds`` bounds only the wait for the response
+    # headers and the first chunk; it is not a total budget. After data starts flowing
+    # only the idle timeout applies, so a slow local model can finish a long answer.
+    # Set ``max_generation_seconds`` to impose an optional total cap; ``None`` (default)
+    # means the stream is bounded only by liveness.
+    max_generation_seconds: float | None = Field(default=None, gt=0)
     timeout_seconds: float = Field(default=120, gt=0)
     retries: int = Field(default=3, ge=0, le=10)
     retry_base_seconds: float = Field(default=0.25, ge=0)

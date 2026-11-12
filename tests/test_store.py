@@ -137,3 +137,24 @@ def test_postgres_claim_lock_sql():
 async def test_conversation_identifier_validation(store, value):
     with pytest.raises(ValueError):
         await store.create_conversation(value, "system", owner_id="test-owner")
+
+
+async def test_history_reads_past_the_end_return_existing_rows(store):
+    """Asking for a range past the last message returns what exists, not an error."""
+    from tests.conftest import append_messages
+
+    await append_messages(store, "end", ["one", "two", "three", "four"])
+    assert [m.id for m in await store.read_messages("end", 1, 100)] == [1, 2, 3, 4]
+    assert await store.read_messages("end", 50, 60) == []
+    assert [m.id for m in await store.read_messages("end", 2)] == [2, 3, 4]
+
+
+async def test_event_reads_past_the_end_return_existing_rows(store):
+    """The same clamp applies to the event stream and to limit-based reads."""
+    from tests.conftest import append_messages
+
+    await append_messages(store, "events-end", ["one"])
+    for index in range(4):
+        await store.emit("events-end", "tick", {"i": index})
+    assert [e.id for e in await store.list_events("events-end", after=0, limit=200)] == [1, 2, 3, 4]
+    assert await store.list_events("events-end", after=50) == []

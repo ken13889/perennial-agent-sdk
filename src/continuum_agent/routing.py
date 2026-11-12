@@ -15,11 +15,28 @@ from .types import ChatModel
 TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
 
 
-def endpoint_unavailable(error: BaseException) -> bool:
+def endpoint_broken(error: BaseException) -> bool:
+    """The endpoint failed in a way that counts toward opening its circuit.
+
+    Only failures known not to have generated a completion belong here: a refused
+    connection, or a retryable HTTP status after retries.
+    """
     return (isinstance(error, ProviderConnectionError)
-            or isinstance(error, ProviderError) and error.status_code in TRANSIENT_STATUSES
-            or isinstance(error, GenerationDeferred)
+            or isinstance(error, ProviderError) and error.status_code in TRANSIENT_STATUSES)
+
+
+def endpoint_saturated(error: BaseException) -> bool:
+    """The endpoint is healthy but currently cannot take more work.
+
+    Queue pressure and rate limiting are normal under load, not evidence that the
+    endpoint is broken, so they must never open the circuit breaker.
+    """
+    return (isinstance(error, GenerationDeferred)
             and error.reason in {"provider_busy", "provider_rate_limited"})
+
+
+def endpoint_unavailable(error: BaseException) -> bool:
+    return endpoint_broken(error) or endpoint_saturated(error)
 
 
 class EndpointRouter:

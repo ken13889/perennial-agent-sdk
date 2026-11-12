@@ -98,10 +98,11 @@ async def test_wait_events_live_status_and_observer_throttle(config):
         assert (await sdk.queue_stats())[0]["admitted_total"] == 1
 
 
-@pytest.mark.parametrize("error,reason", [(AdmissionBusy(999, 3), "no_endpoint_available"),
-                                         (AdmissionUnavailable(), "admission_unavailable"),
-                                         (AdmissionMisconfigured(), "admission_misconfigured")])
-async def test_busy_and_unavailable_defer_and_resume(config, error, reason):
+@pytest.mark.parametrize("error,reason,retry_after", [
+    (AdmissionBusy(40, 3), "provider_busy", 40),
+    (AdmissionUnavailable(), "admission_unavailable", None),
+    (AdmissionMisconfigured(), "admission_misconfigured", None)])
+async def test_busy_and_unavailable_defer_and_resume(config, error, reason, retry_after):
     gate, model = Gate(error=error), ScriptedModel([Completion("ok")])
     async with make_sdk(config, model, admission_gate=gate) as sdk:
         owner = sdk.as_owner("alice")
@@ -109,7 +110,11 @@ async def test_busy_and_unavailable_defer_and_resume(config, error, reason):
         assert result.reason == "awaiting_generation_gate" and not model.calls
         event = next(e for e in await sdk.store.list_events("c") if e.kind == "model.generation.deferred")
         assert event.data["reason"] == reason and event.data["generation_id"]
-        assert event.data["retry_in_seconds"] <= config.agent.gate_retry_max_seconds
+        if retry_after is not None:
+            # A busy queue defers for its own ETA, not a generic backoff.
+            assert event.data["retry_in_seconds"] == retry_after
+        else:
+            assert event.data["retry_in_seconds"] <= config.agent.gate_retry_max_seconds
         gate.error = None
         assert (await owner.resume("c")).content == "ok"
         assert not gate.lock.locked()
