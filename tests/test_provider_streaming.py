@@ -250,3 +250,38 @@ async def test_idle_gap_after_the_first_chunk_still_aborts():
         with pytest.raises(ProviderError, match="may have been processed"):
             await OpenAICompatible(config, client).complete([], max_output_tokens=10)
     assert body.closed
+
+
+async def test_a_stream_finishing_inside_max_generation_seconds_completes():
+    """A set cap must not abort a stream that finishes well inside it."""
+    parts = [
+        (0, stream_segment({"content": "a"})),
+        (0.2, stream_segment({"content": "b"}, "stop")),
+        (0, b"data: [DONE]\n\n"),
+    ]
+    body = Body(parts)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=body))) as client:
+        config = EndpointConfig(timeout_seconds=5, stream_idle_timeout_seconds=5,
+                                max_generation_seconds=600)
+        completion = await OpenAICompatible(config, client).complete([], max_output_tokens=10)
+    assert completion.content == "ab" and body.closed
+
+
+async def test_max_generation_seconds_aborts_at_the_cap_not_at_the_first_chunk():
+    """The abort happens when the cap elapses, not right after the first chunk."""
+    parts = [
+        (0, stream_segment({"content": "a"})),
+        (0.5, stream_segment({"content": "b"}, "stop")),
+        (0, b"data: [DONE]\n\n"),
+    ]
+    body = Body(parts)
+    started = time.monotonic()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=body))) as client:
+        config = EndpointConfig(timeout_seconds=5, stream_idle_timeout_seconds=5,
+                                max_generation_seconds=0.2)
+        with pytest.raises(ProviderError, match="may have been processed"):
+            await OpenAICompatible(config, client).complete([], max_output_tokens=10)
+    elapsed = time.monotonic() - started
+    assert body.closed and elapsed >= 0.15

@@ -150,6 +150,7 @@ class OpenAICompatible:
         for attempt in range(self.config.retries + 1):
             retry_after = None
             attempt_started = time.monotonic()
+            loop_started = asyncio.get_running_loop().time()
             try:
                 # A streamed request is bounded by ``timeout_seconds`` only until its
                 # first chunk; the guard is rescheduled afterwards (see
@@ -184,7 +185,8 @@ class OpenAICompatible:
                         else:
                             if streaming:
                                 return await self._accumulate_stream(
-                                    response, started=attempt_started, guard=guard)
+                                    response, started=attempt_started, guard=guard,
+                                    loop_started=loop_started)
                             await response.aread()
                             try:
                                 result = response.json()
@@ -216,7 +218,8 @@ class OpenAICompatible:
 
     async def _stream_deltas(self, response: httpx.Response,
                              guard: asyncio.Timeout | None = None,
-                             started: float | None = None) -> AsyncIterator[JSON]:
+                             started: float | None = None,
+                             loop_started: float | None = None) -> AsyncIterator[JSON]:
         """Only a DONE marker completes a stream; EOF must never commit partial output."""
         lines = response.aiter_lines().__aiter__()
         pending: list[str] = []
@@ -254,17 +257,24 @@ class OpenAICompatible:
                     # The first chunk proves the endpoint is generating. From here the
                     # idle timeout proves liveness, so the whole-request budget is
                     # replaced by the optional total generation cap (or removed).
+                    # ``reschedule`` expects an ABSOLUTE event-loop time, so elapsed
+                    # time is measured on that same clock; mixing it with the monotonic
+                    # clock put the deadline in the past and aborted every stream.
                     awaiting_first_chunk = False
                     cap = self.config.max_generation_seconds
-                    elapsed = time.monotonic() - (started if started is not None
-                                                  else time.monotonic())
-                    guard.reschedule(None if cap is None else max(0.0, cap - elapsed))
+                    if cap is None:
+                        guard.reschedule(None)
+                    else:
+                        loop_now = asyncio.get_running_loop().time()
+                        base = loop_now if loop_started is None else loop_started
+                        guard.reschedule(loop_now + max(0.0, cap - (loop_now - base)))
                 deadline = time.monotonic() + self.config.stream_idle_timeout_seconds
             if ended:
                 raise httpx.ReadError("Model stream ended without DONE")
 
     async def _accumulate_stream(self, response: httpx.Response, *, started: float | None = None,
-                                 guard: asyncio.Timeout | None = None) -> JSON:
+                                 guard: asyncio.Timeout | None = None,
+                                 loop_started: float | None = None) -> JSON:
         content: list[str] = []
         reasoning: list[str] = []
         calls: dict[int, JSON] = {}
@@ -273,7 +283,8 @@ class OpenAICompatible:
         finish_reason: str | None = None
         started = time.monotonic() if started is None else started
         first_token = True
-        async for chunk in self._stream_deltas(response, guard=guard, started=started):
+        async for chunk in self._stream_deltas(
+                response, guard=guard, started=started, loop_started=loop_started):
             if chunk.get("id") is not None:
                 result["id"] = chunk["id"]
             if chunk.get("model") is not None:

@@ -708,9 +708,12 @@ transport failures, protocol errors, context overflow and non-retryable rejectio
 do not move to a different endpoint.
 
 `AgentConfig.failover_trip_failures=3` and `failover_cooldown_seconds=30` control
-in-process circuits. An open endpoint is skipped until one request probes it after
-the cooldown. All endpoints unavailable produces a durable
-`GenerationDeferred("no_endpoint_available")` wait. Circuit state is process-local.
+in-process circuits. An open endpoint is skipped until its cooldown elapses; after
+that every request may use it again, and one qualifying failure re-opens the circuit.
+When every tried endpoint was only saturated (busy or rate limited), the deferred
+reason is `provider_busy` or `provider_rate_limited` and the queue ETA drives the
+retry; `no_endpoint_available` means at least one endpoint was broken or its circuit
+was open. Circuit state is process-local.
 
 `EndpointConfig.context_window` optionally overrides the agent's configured window.
 The SDK renders again for the endpoint it uses, caps output reservations to fit its

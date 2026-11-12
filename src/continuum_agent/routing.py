@@ -49,7 +49,6 @@ class EndpointRouter:
         self.models: list[ChatModel] = [primary, *self._clients]
         self.failures = [0] * len(self.endpoints)
         self.open_until = [0.0] * len(self.endpoints)
-        self.probing = [False] * len(self.endpoints)
         self._index: ContextVar[int] = ContextVar("continuum_endpoint", default=0)
         self.trip = config.agent.failover_trip_failures
         self.cooldown = config.agent.failover_cooldown_seconds
@@ -71,23 +70,23 @@ class EndpointRouter:
             self._index.reset(token)
 
     def choose(self, attempted: set[int]) -> int | None:
+        # A circuit that has cooled down is open to every request again. There is no
+        # single-probe gate: one qualifying failure re-opens it immediately, which is
+        # enough to stop a persistent outage from being retried on every request.
         now = self._now()
         for index in range(len(self.endpoints)):
-            if index in attempted or self.probing[index] or self.open_until[index] > now:
+            if index in attempted or self.open_until[index] > now:
                 continue
-            if self.open_until[index]:
-                self.probing[index] = True
             return index
         return None
 
     def failed(self, index: int) -> None:
         self.failures[index] += 1
-        self.probing[index] = False
         if self.failures[index] >= self.trip:
             self.open_until[index] = self._now() + self.cooldown
 
     def succeeded(self, index: int) -> None:
-        self.failures[index], self.open_until[index], self.probing[index] = 0, 0.0, False
+        self.failures[index], self.open_until[index] = 0, 0.0
 
     async def aclose(self) -> None:
         results = await asyncio.gather(*(client.close() for client in self._clients),

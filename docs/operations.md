@@ -448,8 +448,8 @@ A refused connection or retryable HTTP status counts as a broken endpoint and tr
 its circuit; queue pressure (`provider_busy`) and rate limiting
 (`provider_rate_limited`) are saturation, not breakage — they move to the next
 endpoint but never open the circuit. Circuits skip repeatedly unavailable endpoints
-for the configured cooldown and probe them afterward; the probe stops gating the
-endpoint as soon as its request is on the wire. The router is always present: a
+for the configured cooldown, then accept all requests again; one qualifying failure
+immediately re-opens the circuit. The router is always present: a
 single configured endpoint is a router of one, so an outage pauses the run with
 `no_endpoint_available` and it resumes after the endpoint returns, exactly as it
 would with fallbacks. When every tried endpoint was merely saturated, the run defers

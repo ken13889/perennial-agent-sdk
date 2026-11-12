@@ -445,3 +445,27 @@ async def test_a_failing_conversation_does_not_stop_the_sweep(store):
     blobs.put = original
     await archive.sweep()
     assert (await store.conversation("a-first"))["archived_until"] == 1
+
+
+async def test_sweep_wraps_around_to_conversations_before_the_cursor(store):
+    """One sweep covers every eligible conversation even with the cursor mid-list."""
+    archive, _ = setup_archive(store)
+    for cid in ("a", "b", "c"):
+        await append_messages(store, cid, ["cold"])
+        await age(store, cid, 1)
+    archive.cursor = "b"
+    results = await archive.sweep()
+    assert len(results) == 3
+    for cid in ("a", "b", "c"):
+        assert (await store.conversation(cid))["archived_until"] == 1
+
+
+async def test_a_dry_run_does_not_move_the_sweep_cursor(store):
+    """Inspection is side-effect free: the rotation only advances on a real sweep."""
+    archive, _ = setup_archive(store)
+    for cid in ("a", "b", "c"):
+        await append_messages(store, cid, ["cold"])
+        await age(store, cid, 1)
+    archive.cursor = "b"
+    await archive.sweep(dry_run=True)
+    assert archive.cursor == "b"

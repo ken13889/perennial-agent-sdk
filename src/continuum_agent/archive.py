@@ -502,20 +502,25 @@ class ArchiveRepository:
             def query(conn: Connection, after: str | None) -> list[str]:
                 cutoff = self.store._now(conn) - self.config.cold_after_days * 86400
                 return self.eligible_candidates(conn, cutoff, after)
+            # Resume after the last conversation processed previously, then wrap around
+            # to the ones before the cursor in the same sweep. Without the wrap-around a
+            # conversation that became eligible at a lower ID waited a full interval.
             ids = await self.store.call(
                 lambda conn: query(conn, self.cursor or None), write=False)
-            if not ids and self.cursor:
-                # Reached the end of the rotation; start over next time so a
-                # conversation that became eligible at a lower ID is not skipped.
-                self.cursor = ""
-                ids = await self.store.call(lambda conn: query(conn, None), write=False)
+            if self.cursor:
+                wrapped = await self.store.call(lambda conn: query(conn, None), write=False)
+                ids += [cid for cid in wrapped if cid <= self.cursor]
         else:
             ids = [conversation_id]
         results: list[JSON] = []
         visited: str | None = None
+        seen: set[str] = set()
         for cid in ids:
             if time.monotonic() >= deadline:
                 break
+            if cid in seen:
+                continue
+            seen.add(cid)
             visited = cid
             try:
                 for stream in ("messages", "events"):
@@ -534,7 +539,8 @@ class ArchiveRepository:
                 # the rotating cursor moves past it so it cannot starve the rest.
                 logger.warning("archive_sweep_conversation_failed", extra={
                     "conversation_id": cid, "error_type": type(exc).__name__})
-        if conversation_id is None and visited is not None:
+        # A dry run inspects without committing, so it must not advance the rotation.
+        if conversation_id is None and visited is not None and not dry_run:
             self.cursor = visited
         return results
 

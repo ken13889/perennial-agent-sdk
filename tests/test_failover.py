@@ -247,8 +247,8 @@ async def test_primary_broken_and_fallback_busy_is_an_outage(config, monkeypatch
         assert not backup.calls
 
 
-async def test_a_probe_does_not_block_other_requests_while_generating(config, monkeypatch):
-    """The half-open probe gates the circuit, not throughput: others may use the endpoint."""
+async def test_a_cooled_down_endpoint_opens_to_all_requests(config, monkeypatch):
+    """After the cooldown the endpoint is open to everyone, not to a single probe."""
     config = config.model_copy(update={"agent": config.agent.model_copy(update={
         "failover_trip_failures": 1, "failover_cooldown_seconds": 30})})
     started, release = asyncio.Event(), asyncio.Event()
@@ -256,7 +256,7 @@ async def test_a_probe_does_not_block_other_requests_while_generating(config, mo
     async def slow(messages):
         started.set()
         await release.wait()
-        return Completion("probe")
+        return Completion("slow")
 
     model = ScriptedModel([ProviderConnectionError("down"), slow, Completion("second")])
     clock = [0.0]
@@ -266,9 +266,29 @@ async def test_a_probe_does_not_block_other_requests_while_generating(config, mo
         assert (await owner.run("a", "go")).reason == "awaiting_generation_gate"
         assert sdk.router.open_until[0] == 30
         clock[0] = 31
-        probe = asyncio.create_task(owner.run("b", "go"))
+        first = asyncio.create_task(owner.run("b", "go"))
         await asyncio.wait_for(started.wait(), 5)
-        # The probe is still generating, yet a second request is allowed through.
+        # The first request is still generating, yet a second is allowed through.
         assert (await owner.run("c", "go")).content == "second"
         release.set()
-        assert (await probe).content == "probe"
+        assert (await first).content == "slow"
+
+
+async def test_a_failure_right_after_the_cooldown_reopens_the_circuit(config, monkeypatch):
+    """One qualifying failure after the cooldown re-opens the circuit immediately."""
+    config = config.model_copy(update={"agent": config.agent.model_copy(update={
+        "failover_trip_failures": 1, "failover_cooldown_seconds": 30})})
+    model = ScriptedModel([
+        ProviderConnectionError("down"),
+        ProviderConnectionError("still down"),
+        Completion("never"),
+    ])
+    clock = [0.0]
+    async with make_sdk(config, model) as sdk:
+        monkeypatch.setattr(sdk.router, "_now", lambda: clock[0])
+        owner = sdk.as_owner("alice")
+        assert (await owner.run("a", "go")).reason == "awaiting_generation_gate"
+        assert sdk.router.open_until[0] == 30
+        clock[0] = 31
+        assert (await owner.run("b", "go")).reason == "awaiting_generation_gate"
+        assert sdk.router.open_until[0] == 61

@@ -924,11 +924,6 @@ class AgentSDK:
                 deferred.generation_id = generation_id or str(uuid4())
                 raise deferred
             with router.bind(selected):
-                # A probe must not gate the endpoint for the whole generation. Once the
-                # request is on the wire (admitted to the queue or awaiting a response),
-                # other requests may use the endpoint again; a re-failure re-opens the
-                # circuit, so traffic is still limited to one probe per cooldown instant.
-                router.probing[selected] = False
                 try:
                     if previous is not None or selected != 0:
                         await self.events_bus.emit(conversation_id, "model.endpoint.failover", {
@@ -938,16 +933,14 @@ class AgentSDK:
                     return await self._drive(lease, conversation_id, run, automatic=automatic)
                 except Exception as exc:
                     if not endpoint_unavailable(exc):
-                        router.probing[selected] = False
                         raise
                     if endpoint_broken(exc):
                         router.failed(selected)
                         broken = True
                     else:
-                        # Saturation releases the probe without counting as a failure,
-                        # so a busy queue cannot open the circuit or throttle the queue.
+                        # Saturation does not count as a failure, so a busy queue cannot
+                        # open the circuit or throttle the queue.
                         assert endpoint_saturated(exc) and isinstance(exc, GenerationDeferred)
-                        router.probing[selected] = False
                         saturated.append((exc.reason, exc.retry_after_seconds))
                     generation_id = getattr(exc, "generation_id", None)
                     if generation_id:
@@ -957,8 +950,6 @@ class AgentSDK:
                                                   else type(exc).__name__)
                     run = await self.store.get_run(run["id"])
                     automatic = True
-                finally:
-                    router.probing[selected] = False
 
     async def _defer_generation(self, lease: Lease, conversation_id: str, run_id: str,
                                 error: GenerationDeferred | GenerationHookError) -> RunResult:
