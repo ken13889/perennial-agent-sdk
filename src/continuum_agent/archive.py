@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import asyncio
-import copy
 import gzip
 import hashlib
 import json
+import logging
 import os
 import tempfile
+import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
-from sqlalchemy import delete, func, insert, select, update
+from sqlalchemy import delete, func, insert, or_, select, update
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import NoResultFound
 
 from . import schema as s
 from . import telemetry
@@ -25,6 +27,8 @@ from .types import JSON, Lease
 
 if TYPE_CHECKING:
     from .store import Store
+
+logger = logging.getLogger("continuum_agent")
 
 
 class ArchiveStore(Protocol):
@@ -128,24 +132,31 @@ def encode_segment(cid: str, stream: str, rows: list[JSON], tools: list[JSON]) -
 
 
 class ArchiveReader:
-    def __init__(self, blobs: ArchiveStore, cache_segments: int = 32) -> None:
+    def __init__(self, blobs: ArchiveStore, cache_max_bytes: int = 64 * 1024 * 1024) -> None:
         self.blobs = blobs
-        self.capacity = cache_segments
-        self.cache: OrderedDict[tuple[str, str, int], tuple[str, list[JSON]]] = OrderedDict()
+        self.capacity = cache_max_bytes
+        # Cached records are immutable: callers copy the rows they return instead of
+        # deep-copying the whole segment. A decoded 8 MiB segment is much larger than
+        # its compressed form, so bounding by segment count did not bound memory.
+        self.cache: OrderedDict[
+            tuple[str, str, int], tuple[str, tuple[JSON, ...], int]
+        ] = OrderedDict()
+        self._cache_bytes = 0
 
     async def load(self, manifest: JSON) -> list[JSON]:
         cache_key = (manifest["conversation_id"], manifest["stream"], manifest["first_id"])
         cached = self.cache.get(cache_key)
         if cached is not None and cached[0] == manifest["sha256"]:
             self.cache.move_to_end(cache_key)
-            return copy.deepcopy(cached[1])
+            return list(cached[1])
         try:
             data = await asyncio.to_thread(self.blobs.get, manifest["key"])
             if hashlib.sha256(data).hexdigest() != manifest["sha256"]:
                 raise ValueError("Checksum mismatch")
 
-            def decode() -> list[JSON]:
-                lines = gzip.decompress(data).decode().splitlines()
+            def decode() -> tuple[list[JSON], int]:
+                raw = gzip.decompress(data)
+                lines = raw.decode().splitlines()
                 header = json.loads(lines[0])
                 if header["format"] != 1 or header["stream"] != manifest["stream"]:
                     raise ValueError("Unsupported segment")
@@ -154,17 +165,28 @@ class ArchiveReader:
                 expected = list(range(header["first_id"], header["last_id"] + 1))
                 if [r["id"] for r in rows] != expected:
                     raise ValueError("Incomplete segment")
-                return records
+                return records, len(raw)
 
-            records = await asyncio.to_thread(decode)
-        except Exception:
+            records, decoded_bytes = await asyncio.to_thread(decode)
+        except Exception as exc:
+            logger.warning("archive_segment_unavailable", extra={
+                "error_type": type(exc).__name__,
+                "key_digest": hashlib.sha256(manifest["key"].encode()).hexdigest()[:16],
+            })
             raise ArchiveUnavailable("History archive is unavailable or corrupt") from None
-        if self.capacity:
-            self.cache[cache_key] = (manifest["sha256"], records)
-            self.cache.move_to_end(cache_key)
-            while len(self.cache) > self.capacity:
-                self.cache.popitem(last=False)
-        return copy.deepcopy(records)
+        frozen = tuple(records)
+        # A segment larger than the whole cache is served uncached rather than evicting
+        # every other entry for something that cannot fit.
+        if self.capacity and decoded_bytes <= self.capacity:
+            previous = self.cache.pop(cache_key, None)
+            if previous is not None:
+                self._cache_bytes -= previous[2]
+            self.cache[cache_key] = (manifest["sha256"], frozen, decoded_bytes)
+            self._cache_bytes += decoded_bytes
+            while self._cache_bytes > self.capacity and self.cache:
+                _, (_, _, evicted) = self.cache.popitem(last=False)
+                self._cache_bytes -= evicted
+        return list(frozen)
 
     async def rows(
         self, manifests: list[JSON], cid: str, stream: str, start: int, end: int
@@ -172,10 +194,14 @@ class ArchiveReader:
         rows: list[JSON] = []
         for manifest in manifests:
             for record in await self.load(manifest):
-                row = record["row"]
-                if record["type"] == stream and max(start, manifest["first_id"]) <= row[
-                    "id"
-                ] <= min(end, manifest["last_id"]):
+                if record["type"] != stream:
+                    continue
+                # Only the rows actually returned are copied. The cached records are
+                # shared and must never be mutated.
+                row = dict(record["row"])
+                if max(start, manifest["first_id"]) <= row["id"] <= min(
+                    end, manifest["last_id"]
+                ):
                     row["conversation_id"] = cid
                     if manifest.get("clear_run_ids") and stream == "messages":
                         row["run_id"] = None
@@ -191,7 +217,6 @@ class ArchiveRepository:
         self, store: Store, reader: ArchiveReader, config: ArchiveConfig, ttl: float
     ) -> None:
         self.store, self.reader, self.config, self.ttl = store, reader, config, ttl
-        self.cursor = ""
 
     def candidate(
         self, conn: Connection, cid: str, stream: str
@@ -314,6 +339,16 @@ class ArchiveRepository:
                 data = await asyncio.to_thread(encode_segment, cid, stream, rows, tools)
                 if len(data) <= self.config.segment_max_bytes:
                     break
+                if len(rows) == 1:
+                    # A single row cannot be split. Refusing it left the prefix blocked
+                    # forever with no user-visible signal, so it is archived alone as an
+                    # oversized segment. Only identifiers and sizes are logged.
+                    logger.warning("archive_segment_oversized", extra={
+                        "conversation_id": cid, "stream": stream,
+                        "first_id": rows[0]["id"], "last_id": rows[0]["id"],
+                        "bytes": len(data), "limit_bytes": self.config.segment_max_bytes,
+                    })
+                    break
                 rows = rows[: len(rows) // 2]
             if not rows:
                 return None
@@ -337,7 +372,11 @@ class ArchiveRepository:
                 verified = await asyncio.to_thread(self.reader.blobs.get, key)
                 if hashlib.sha256(verified).hexdigest() != digest:
                     raise ValueError("Checksum mismatch")
-            except Exception:
+            except Exception as exc:
+                logger.warning("archive_write_failed", extra={
+                    "error_type": type(exc).__name__,
+                    "key_digest": hashlib.sha256(key.encode()).hexdigest()[:16],
+                })
                 raise ArchiveUnavailable(
                     "History archive could not be written or verified"
                 ) from None
@@ -408,36 +447,70 @@ class ArchiveRepository:
         except ConversationBusy:
             return None
 
+    @staticmethod
+    def eligible_candidates(conn: Connection, cutoff: float) -> list[str]:
+        """Conversations with at least one potentially eligible row.
+
+        Selection happens without a lease: taking the run lease merely to discover that
+        nothing is eligible made a user's ``run()`` fail with ``ConversationBusy`` during
+        a sweep. The exact reference/boundary checks still happen under the lease.
+        """
+        messages, events = s.messages, s.events
+        message_ready = select(1).where(
+            messages.c.conversation_id == s.conversations.c.id,
+            messages.c.id > s.conversations.c.archived_until,
+            messages.c.id <= s.conversations.c.summary_until,
+            messages.c.created_at <= cutoff,
+        ).exists()
+        event_ready = select(1).where(
+            events.c.conversation_id == s.conversations.c.id,
+            events.c.id > s.conversations.c.events_archived_until,
+            events.c.id <= s.conversations.c.next_event_id - 1,
+            events.c.created_at <= cutoff,
+        ).exists()
+        return list(conn.scalars(
+            select(s.conversations.c.id).where(
+                s.conversations.c.status != "deleting",
+                or_(message_ready, event_ready),
+            ).order_by(s.conversations.c.id)
+        ))
+
+    async def _eligible(self, cid: str, stream: str) -> bool:
+        """Whether ``candidate`` would produce rows, checked without a lease."""
+        def check(conn: Connection) -> bool:
+            try:
+                _, rows, _ = self.candidate(conn, cid, stream)
+            except NoResultFound:
+                return False
+            return bool(rows)
+        return await self.store.call(check, write=False)
+
     @telemetry.traced('agent.archive.sweep', fields=('conversation_id',))
     async def sweep(
         self, conversation_id: str | None = None, *, dry_run: bool = False
     ) -> list[JSON]:
+        deadline = time.monotonic() + self.config.sweep_budget_seconds
         if conversation_id is None:
-
             def query(conn: Connection) -> list[str]:
-                return list(
-                    conn.scalars(
-                        select(s.conversations.c.id)
-                        .where(s.conversations.c.id > self.cursor)
-                        .order_by(s.conversations.c.id)
-                        .limit(self.config.sweep_batch)
-                    )
-                )
-
+                cutoff = self.store._now(conn) - self.config.cold_after_days * 86400
+                return self.eligible_candidates(conn, cutoff)
             ids = await self.store.call(query, write=False)
-            if not ids:
-                self.cursor = ""
-                ids = await self.store.call(query, write=False)
-            if ids:
-                self.cursor = ids[-1]
         else:
             ids = [conversation_id]
-        results = []
+        results: list[JSON] = []
         for cid in ids:
+            if time.monotonic() >= deadline:
+                break
             for stream in ("messages", "events"):
-                result = await self.archive(cid, stream, dry_run=dry_run)
-                if result:
+                # Keep going while this conversation has eligible segments, so a backlog
+                # drains several segments per sweep instead of one per interval.
+                while time.monotonic() < deadline and await self._eligible(cid, stream):
+                    result = await self.archive(cid, stream, dry_run=dry_run)
+                    if not result:
+                        break
                     results.append(result)
+                    if dry_run:
+                        break
         return results
 
     async def stats(self, cid: str) -> JSON:

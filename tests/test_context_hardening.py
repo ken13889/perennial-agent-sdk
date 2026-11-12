@@ -199,3 +199,41 @@ def test_full_summary_trim_keeps_original_user_requirement(config):
         budget=Projection(50000, 1000, 12000), ceiling=base + 10, schemas=[])
     assert "CRITICAL REQUIREMENT" in str(prompt)
     assert prompt[-1]["content"] == SUMMARY_REQUEST
+
+
+async def test_refinement_reads_only_the_range_the_summary_owns(store, memory, config, monkeypatch):
+    """Refining a chained summary must not reload the entire permanent transcript."""
+    from continuum_agent import CompactionError
+
+    await store.create_conversation("c", "system", owner_id="test-owner")
+    lease = await store.acquire("run:c", 30)
+    run = await store.start_run(lease, "c", "task", "request")
+    for i in range(4):
+        await store.append_message(lease, "c", role="user" if i % 2 == 0 else "assistant",
+                                   content=f"m{i + 1}")
+    attempt = await store.record_summary_attempt(lease, "c", run["id"], 2, "full", {}, None, 1)
+    first = await store.commit_summary(lease, "c", 2, "first", attempt, None)
+    attempt = await store.record_summary_attempt(lease, "c", run["id"], 4, "full", {}, None, 1)
+    second = await store.commit_summary(lease, "c", 4, "second", attempt, first)
+    conversation = await store.conversation("c")
+    previous = await store.get_summary(conversation["summary_id"])
+    assert previous["id"] == second and previous["previous_id"] == first
+
+    starts = []
+    original = store.read_messages
+
+    async def spy(cid, start_id=1, end_id=None):
+        starts.append(start_id)
+        return await original(cid, start_id, end_id)
+
+    monkeypatch.setattr(store, "read_messages", spy)
+    compactor = Compactor(store, ScriptedModel([Completion(SUMMARY)]), memory,
+                          TestCounter(), config.agent, EventBus(store))
+    try:
+        await compactor.compact(lease, conversation, [], previous, run["id"],
+                                allow_refine=True)
+    except CompactionError:
+        pass
+    # The parent summary covers 1..2, so the owned range starts at 3, never at 1.
+    assert starts == [2 + 1]
+    await store.release(lease)

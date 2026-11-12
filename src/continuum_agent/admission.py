@@ -93,6 +93,15 @@ class AdmissionUnavailable(Exception):
     """Admission coordination is unavailable; generation must fail closed."""
 
 
+class AdmissionMisconfigured(Exception):
+    """Admission is reachable but its configuration or call contract is wrong.
+
+    This is deliberately separate from :class:`AdmissionUnavailable`: a limits
+    mismatch between workers or an unknown queue key is an operator error, not a
+    transient Redis outage, and the two must be distinguishable in events and metrics.
+    """
+
+
 class AdmissionLease(Protocol):
     async def complete(self, outcome: AdmissionOutcome) -> None: ...
 

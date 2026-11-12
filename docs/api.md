@@ -662,8 +662,10 @@ content, reasoning, and indexed tool-call fragments into one validated `Completi
 It exposes no partial tokens. Endpoints without tool-call streaming can use
 `stream=False`; embedding requests ignore these streaming settings.
 
-`first_token_timeout_seconds=60` bounds the first data event;
-`stream_idle_timeout_seconds=30` bounds gaps between events. `timeout_seconds`
+`first_token_timeout_seconds` defaults to `None`, meaning the first data event is
+bounded only by `timeout_seconds`; set a positive value to fail faster. A local
+model can spend longer than a minute evaluating a large prompt. `stream_idle_timeout_seconds=30`
+bounds gaps between events. `timeout_seconds`
 bounds each whole HTTP attempt, including body consumption. A stream without DONE
 or a finish reason is an ambiguous transport failure and its partial output is discarded.
 Connect errors and connect timeouts always retry. Read failures, stalls, and dropped

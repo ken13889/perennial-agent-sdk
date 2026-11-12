@@ -44,6 +44,9 @@
     "complete": "async (self, outcome: 'AdmissionOutcome') -> 'None'"
    }
   },
+  "AdmissionMisconfigured": {
+   "kind": "class"
+  },
   "AdmissionOutcome": {
    "fields": {
     "elapsed_seconds": "float | None",
@@ -125,13 +128,13 @@
   },
   "ArchiveConfig": {
    "fields": {
-    "cache_segments": "<class 'int'>",
+    "cache_max_bytes": "<class 'int'>",
     "cold_after_days": "<class 'float'>",
     "directory": "<class 'str'>",
     "enabled": "<class 'bool'>",
     "segment_max_bytes": "<class 'int'>",
     "segment_max_messages": "<class 'int'>",
-    "sweep_batch": "<class 'int'>",
+    "sweep_budget_seconds": "<class 'float'>",
     "sweep_interval_seconds": "<class 'float'>"
    },
    "kind": "class"
@@ -293,7 +296,7 @@
     "context_window": "int | None",
     "dimensions": "<class 'int'>",
     "extra_body": "dict[str, typing.Any]",
-    "first_token_timeout_seconds": "<class 'float'>",
+    "first_token_timeout_seconds": "float | None",
     "model": "<class 'str'>",
     "queue_key": "str | None",
     "retries": "<class 'int'>",
@@ -315,7 +318,7 @@
     "base_url": "<class 'str'>",
     "context_window": "int | None",
     "extra_body": "dict[str, typing.Any]",
-    "first_token_timeout_seconds": "<class 'float'>",
+    "first_token_timeout_seconds": "float | None",
     "model": "<class 'str'>",
     "queue_key": "str | None",
     "retries": "<class 'int'>",

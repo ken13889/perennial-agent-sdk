@@ -247,7 +247,7 @@ class AgentSDK:
         self.store = Store(config.database)
         self.archive = ArchiveRepository(self.store, ArchiveReader(
             archive_store if archive_store is not None else FilesystemArchiveStore(config.archive.directory),
-            config.archive.cache_segments), config.archive, config.agent.lease_ttl)
+            config.archive.cache_max_bytes), config.archive, config.agent.lease_ttl)
         self.store.archive_reader = self.archive.reader
         self.conversations = ConversationOperations(self)
         self.events_bus = EventBus(self.store, on_event, config.agent.event_callback_timeout)
@@ -262,8 +262,10 @@ class AgentSDK:
             defer_rate_limits=self.admission_gate is not None)
         if isinstance(self.model, OpenAICompatible) and self.admission_gate is not None:
             self.model.defer_rate_limits = True
-        self.router = (EndpointRouter(config, self.model, admission=self.admission_gate is not None)
-                       if config.model_fallbacks else None)
+        # A single endpoint is a router of one. Omitting the router here made an outage
+        # of that endpoint fail the run, while the same outage with fallbacks paused it.
+        self.router = EndpointRouter(
+            config, self.model, admission=self.admission_gate is not None)
         self.embedder = embedder or OpenAICompatible(config.embedding,
             defer_rate_limits=self.admission_gate is not None)
         if isinstance(self.embedder, OpenAICompatible) and self.admission_gate is not None:
@@ -325,6 +327,7 @@ class AgentSDK:
         self._closed = False
         self._run_tasks: set[asyncio.Task[object]] = set()
         self._scheduler: asyncio.Task[None] | None = None
+        self._archive_sweeper: asyncio.Task[None] | None = None
         # (conversation, job, start, end, request) awaiting a durable response commit.
         # Keyed per conversation: one conversation's pending acknowledgements must never
         # be flushed by another conversation's boundary.
@@ -388,6 +391,11 @@ class AgentSDK:
             # durable job rows and outbox events, so archival, publication, and purge must
             # run in every mode. Gate wakeups also run in foreground-only configurations.
             self._scheduler = asyncio.create_task(self._run_scheduler(), name="async-work-scheduler")
+            if self.config.archive.enabled:
+                # Blob I/O must never delay wakeups or reconciliation, so the sweep has
+                # its own task and its own shutdown stage.
+                self._archive_sweeper = asyncio.create_task(
+                    self._run_archive_sweep(), name="archive-sweeper")
             self._started = True
             return self
         except BaseException:
@@ -414,6 +422,11 @@ class AgentSDK:
             self._scheduler.cancel()
             await stage(asyncio.gather(self._scheduler, return_exceptions=True), "scheduler")
             self._scheduler = None
+        if self._archive_sweeper:
+            self._archive_sweeper.cancel()
+            await stage(asyncio.gather(self._archive_sweeper, return_exceptions=True),
+                        "archive_sweeper")
+            self._archive_sweeper = None
         current = asyncio.current_task()
         tasks = set(self._resume_tasks.values()) | {t for t in self._run_tasks if t is not current}
         for task in tasks:
@@ -456,8 +469,7 @@ class AgentSDK:
             await stage(self.queue_coordinator.aclose(), "queue_observers")
         if self._owned_admission and self.admission_gate is not None:
             await stage(self.admission_gate.aclose(), "admission")
-        if self.router is not None:
-            await stage(self.router.aclose(), "fallback_models")
+        await stage(self.router.aclose(), "fallback_models")
         if self._owned_model:
             await stage(cast(OpenAICompatible, self.model).close(), "model")
         if self._owned_embedder:
@@ -492,8 +504,8 @@ class AgentSDK:
         estimate and the chat template that framed the request. Keying observations by all
         four is what stops one model's rejection from shrinking another model's requests.
         """
-        endpoint = self.router.endpoints[self.router.index] if self.router else self.config.model
-        model = self.router.models[self.router.index] if self.router else self.model
+        endpoint = self.router.endpoints[self.router.index]
+        model = self.router.models[self.router.index]
         return RequestProfile(
             endpoint=normalized_endpoint(endpoint.base_url),
             model=endpoint.model,
@@ -521,7 +533,7 @@ class AgentSDK:
             # evicted (and lose its learned capacity) just because it was created first.
             self._budgets.move_to_end(conversation_id)
             return policy
-        endpoint = self.router.endpoints[self.router.index] if self.router else self.config.model
+        endpoint = self.router.endpoints[self.router.index]
         agent_config = self.config.agent
         if endpoint.context_window is not None:
             output_ceiling = max(1, (endpoint.context_window - agent_config.safety_tokens) // 2)
@@ -856,9 +868,8 @@ class AgentSDK:
                                   {"steps_so_far": run["steps"], "from_state": run["status"],
                                    "automatic": automatic})])
             await self.events_bus.publish(events)
-            if self.router is not None:
-                return await self._drive_with_endpoints(lease, conversation_id, run, automatic=automatic)
-            return await self._drive(lease, conversation_id, run, automatic=automatic)
+            return await self._drive_with_endpoints(
+                lease, conversation_id, run, automatic=automatic)
         except (GenerationDeferred, GenerationHookError) as exc:
             if run is None:
                 raise
@@ -885,7 +896,6 @@ class AgentSDK:
     async def _drive_with_endpoints(self, lease: Lease, conversation_id: str, run: JSON,
                                     *, automatic: bool) -> RunResult:
         router = self.router
-        assert router is not None
         attempted: set[int] = set()
         previous: int | None = None
         cause = "circuit_open"
@@ -1031,7 +1041,7 @@ class AgentSDK:
 
     async def _record_usage(self, usage: UsageRecord) -> None:
         """Durable usage record for one physical model attempt (``model.usage.recorded``)."""
-        if self.router is not None and usage.status == "success" and usage.model_invoked:
+        if usage.status == "success" and usage.model_invoked:
             self.router.succeeded(self.router.index)
         if usage.model_invoked:
             await self.store.reset_gate_attempts(usage.run_id)
@@ -1427,8 +1437,8 @@ class AgentSDK:
             generated += 1
 
             await self.events_bus.emit(conversation_id, "model.generation.completed", {
-                "endpoint": normalized_endpoint((self.router.endpoints[self.router.index]
-                    if self.router else self.config.model).base_url),
+                "endpoint": normalized_endpoint(
+                    self.router.endpoints[self.router.index].base_url),
                 "generation_id": model_request_id,
                 "message_id": message.id, "finish_reason": shown_finish,
                 "tool_calls": len(completion.tool_calls), "usage": {
@@ -2544,6 +2554,24 @@ class AgentSDK:
         }, run_id, lease=lease, status="running")
         return len(selected)
 
+    async def _run_archive_sweep(self) -> None:
+        """Archive cold history on its own schedule.
+
+        Kept out of ``_run_scheduler`` so a slow blob store cannot delay wakeups,
+        reconciliation, or retention. The sweep itself is budgeted and stops between
+        segments, and cancellation is honoured between statements.
+        """
+        interval = self.config.archive.sweep_interval_seconds
+        while not self._closed:
+            try:
+                await self.archive.sweep()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("archive_sweep_failed",
+                               extra=safe_error_metadata(exc, operation="archive_sweep"))
+            await asyncio.sleep(interval)
+
     async def _run_scheduler(self) -> None:
         """Consume durable wakeups, reconcile abandoned work, and run retention.
 
@@ -2556,7 +2584,6 @@ class AgentSDK:
         background = self.config.async_tools.enabled
         next_sweep = 0.0
         next_publish = 0.0
-        next_archive = 0.0
         while not self._closed:
             try:
                 rows = await self.store.pending_work_conversations(gate_only=not background)
@@ -2574,9 +2601,6 @@ class AgentSDK:
                 # before it archives/purges (purge refuses a job whose completion event
                 # is still owed), so running a separate publish-only cycle first would
                 # duplicate the work and halve the useful tick rate.
-                if self.config.archive.enabled and now >= next_archive:
-                    next_archive = now + self.config.archive.sweep_interval_seconds
-                    await self.archive.sweep()
                 if now >= next_sweep:
                     next_sweep = now + interval
                     next_publish = now + self.config.async_tools.outbox_publish_seconds
@@ -3222,9 +3246,11 @@ class AgentSDK:
                                        {"job_id": job_id, "state": resolved["state"]}, job["run_id"])
         return job_summary(resolved) if resolved else None
 
-    def _events(self, conversation_id: str, after: int = 0, *, follow: bool = True) -> AsyncIterator[Event]:
+    def _events(self, conversation_id: str, after: int = 0, *, follow: bool = True,
+                authorize=None) -> AsyncIterator[Event]:
         self._require_started()
-        return self.events_bus.watch(conversation_id, after, follow=follow)
+        return self.events_bus.watch(
+            conversation_id, after, follow=follow, authorize=authorize)
 
 
     async def _recovery_target(self, job: JSON) -> ExecutionTarget | None:

@@ -7,9 +7,6 @@ import unicodedata
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Literal
 
-from sqlalchemy import select
-
-from . import schema as s
 from .errors import UnknownConversation
 from .lifecycle import (
     AuthorizationReceipt,
@@ -386,9 +383,15 @@ class _Scope:
     async def events(
         self, conversation_id: str, after: int = 0, *, follow: bool = True
     ) -> AsyncIterator[Event]:
-        await self._authorize(conversation_id)
-        async for event in self._sdk._events(conversation_id, after, follow=follow):
+        async def authorize() -> None:
+            # Once per fetched batch, not once per event: a busy conversation costs one
+            # ownership read per page while a deleted conversation still stops the
+            # stream at the next page.
             await self._authorize(conversation_id)
+
+        async for event in self._sdk._events(
+            conversation_id, after, follow=follow, authorize=authorize
+        ):
             yield event
 
 
@@ -419,38 +422,8 @@ class OwnerScope(_Scope):
 
     async def list_conversations(self, limit: int = 100, after: str | None = None) -> list[JSON]:
         self._sdk._require_started()
-
-        def query(conn):
-            statement = select(s.conversations).where(s.conversations.c.owner_id == self._owner_id)
-            if after is not None:
-                cursor = (
-                    conn.execute(
-                        select(s.conversations).where(
-                            s.conversations.c.id == after,
-                            s.conversations.c.owner_id == self._owner_id,
-                        )
-                    )
-                    .mappings()
-                    .first()
-                )
-                if cursor is None:
-                    raise UnknownConversation(after)
-                from sqlalchemy import tuple_
-
-                statement = statement.where(
-                    tuple_(s.conversations.c.created_at, s.conversations.c.id)
-                    < tuple_(cursor["created_at"], cursor["id"])
-                )
-            return [
-                dict(row)
-                for row in conn.execute(
-                    statement.order_by(
-                        s.conversations.c.created_at.desc(), s.conversations.c.id.desc()
-                    ).limit(max(1, min(limit, 500)))
-                ).mappings()
-            ]
-
-        return await self._sdk.store.call(query, write=False)
+        assert self._owner_id is not None
+        return await self._sdk.store.list_conversations(self._owner_id, limit, after)
 
 
 class SystemScope(_Scope):

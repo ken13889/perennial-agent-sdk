@@ -16,6 +16,7 @@ from continuum_agent import schema as s
 from continuum_agent.compaction import Compactor
 from continuum_agent.events import EventBus
 from continuum_agent.generation import GenerationLifecycle
+from continuum_agent.routing import EndpointRouter
 from tests.helpers import SUMMARY, EchoModel, ScriptedModel, TestCounter, tool_completion
 from tests.test_compaction import seed_rounds
 from tests.test_context_recovery import MeteredModel, bulk, sized
@@ -105,9 +106,10 @@ async def test_model_failure_preserves_error_and_pre_hook_metadata(config):
 
     async with sdk_for(config, ScriptedModel([error]), generation_hooks=GenerationHooks(
             before_generation=before, after_generation_failure=failure)) as sdk:
-        with pytest.raises(ProviderError) as raised:
-            await sdk.as_owner("test-owner").run("c", "task")
-        assert raised.value is error
+        # A retryable status from a single endpoint is an outage, not a run failure: the
+        # run waits for the generation gate so it can complete when the provider returns.
+        result = await sdk.as_owner("test-owner").run("c", "task")
+        assert result.reason == "awaiting_generation_gate"
     event = events[0]
     assert event.error is error and event.error.status_code == 503
     assert event.model_invoked and event.phase == "model"
@@ -215,7 +217,8 @@ async def test_summary_attempts_are_hooked_before_summary_validation(store, memo
 
     model = ScriptedModel([], [Completion("invalid summary"), Completion(SUMMARY)])
     lifecycle = GenerationLifecycle(model, TestCounter(), config.model,
-        GenerationHooks(after_generation_success=success), model_is_injected=True)
+        GenerationHooks(after_generation_success=success), model_is_injected=True,
+        router=EndpointRouter(config, model, admission=False))
     compactor = Compactor(store, model, memory, TestCounter(), config.agent,
                           EventBus(store), generation=lifecycle)
     await compactor.compact(lease, await store.conversation("c"),
@@ -242,7 +245,7 @@ async def test_pre_hook_rejection_does_not_fall_back_to_simple_summary(store, me
     model = ScriptedModel([])
     lifecycle = GenerationLifecycle(model, TestCounter(), config.model,
         GenerationHooks(before_generation=before, after_generation_failure=failure),
-        model_is_injected=True)
+        model_is_injected=True, router=EndpointRouter(config, model, admission=False))
     compactor = Compactor(store, model, memory, TestCounter(), config.agent,
                           EventBus(store), generation=lifecycle)
     with pytest.raises(GenerationHookError):

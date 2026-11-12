@@ -23,6 +23,8 @@ if TYPE_CHECKING:
     from .sdk import AgentSDK
 
 logger = logging.getLogger("continuum_agent")
+# Deletion retries are independent of the archive sweep's old batch size.
+_DELETE_RETRY_BATCH = 100
 
 
 def scoped_predicate(table: Any, cid: str) -> Any:
@@ -203,7 +205,7 @@ class ConversationOperations:
                 c.scalars(
                     select(s.conversations.c.id)
                     .where(s.conversations.c.status == "deleting")
-                    .limit(self.sdk.config.archive.sweep_batch)
+                    .limit(_DELETE_RETRY_BATCH)
                 )
             ),
             write=False,
@@ -236,7 +238,25 @@ class ConversationOperations:
                 raise UnknownConversation(source)
             if conversation["status"] == "deleting":
                 raise PendingRun("Conversation deletion is in progress")
-            messages = await self.store.read_messages(source)
+            boundary = through if through is not None else conversation["next_message_id"] - 1
+            archived_until = min(boundary, conversation["archived_until"])
+            if boundary <= archived_until:
+                # The boundary lies in cold history. Everything at or before a summary
+                # boundary is a clean boundary by construction, but a boundary *inside*
+                # the summarized prefix is only checkable when the single segment that
+                # contains it is read; loading every colder segment is unnecessary.
+                def segment_start(conn: Connection) -> int:
+                    return int(conn.scalar(select(s.archive_segments.c.first_id).where(
+                        s.archive_segments.c.conversation_id == source,
+                        s.archive_segments.c.stream == "messages",
+                        s.archive_segments.c.first_id <= boundary,
+                        s.archive_segments.c.last_id >= boundary,
+                    )) or max(1, boundary))
+                start = await self.store.call(segment_start, write=False)
+                messages = await self.store.read_messages(source, start, boundary)
+            else:
+                messages = await self.store.read_messages(
+                    source, archived_until + 1, boundary)
             unfinished = set(
                 await self.store.call(
                     lambda c: list(
@@ -250,7 +270,6 @@ class ConversationOperations:
                     write=False,
                 )
             )
-            boundary = through if through is not None else conversation["next_message_id"] - 1
             valid = [0]
             pending: set[str] = set()
             incomplete = False
@@ -295,7 +314,6 @@ class ConversationOperations:
                     if other != owner_id:
                         raise UnknownConversation(target)
                     raise ValueError("Fork destination already exists")
-                archived_until = min(boundary, conversation["archived_until"])
                 manifests = conn.execute(
                     select(s.archive_segments).where(
                         s.archive_segments.c.conversation_id == source,
@@ -413,9 +431,12 @@ class ConversationOperations:
 
             result = await self.store.call(commit)
             await self.sdk.events_bus.notify(result.pop("event"))
-            await self.sdk.memory.reconcile(target)
             return result
 
-        return await run_leased(
+        # The source lease is released when this returns. Reconciling the target index
+        # must not hold the source conversation hostage: it uses its own memory lease.
+        result = await run_leased(
             self.store, "run:" + source, self.sdk.config.agent.lease_ttl, operation
         )
+        await self.sdk.memory.reconcile(target)
+        return result

@@ -192,3 +192,22 @@ async def test_routing_is_request_local_under_concurrent_conversations(config, m
         assert (await first).content == "backup"
         usage = [e.data for e in await sdk.store.list_events("one") if e.kind == "model.usage.recorded"]
         assert usage[-1]["endpoint"] == normalized_endpoint(config.model_fallbacks[0].base_url)
+
+
+async def test_single_endpoint_outage_defers_and_completes_after_recovery(config, monkeypatch):
+    """One endpoint is a router of one: an outage waits instead of failing the run."""
+    config = config.model_copy(update={"agent": config.agent.model_copy(
+        update={"failover_trip_failures": 1})})
+    assert not config.model_fallbacks
+    primary = ScriptedModel([ProviderConnectionError("down"), Completion("recovered")])
+    clock = [0.0]
+    async with make_sdk(config, primary) as sdk:
+        monkeypatch.setattr(sdk.router, "_now", lambda: clock[0])
+        owner = sdk.as_owner("alice")
+        result = await owner.run("c", "go")
+        assert result.reason == "awaiting_generation_gate" and result.steps == 0
+        deferred = [e for e in await sdk.store.list_events("c")
+                    if e.kind == "model.generation.deferred"]
+        assert deferred[-1].data["reason"] == "no_endpoint_available"
+        clock[0] = 31
+        assert (await owner.resume("c")).content == "recovered"

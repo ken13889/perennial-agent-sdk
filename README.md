@@ -276,10 +276,11 @@ See [generation hooks](docs/api.md#generation-hooks).
 ### Model endpoints: streaming, retries and failover
 
 Chat completions are streamed by default and assembled into one completion; token
-deltas are not exposed. A missing first token or a stalled stream is detected by
-`first_token_timeout_seconds` and `stream_idle_timeout_seconds` rather than by the
-total request timeout. Set `EndpointConfig(stream=False)` for a server that cannot
-stream tool calls.
+deltas are not exposed. A stalled stream is detected by
+`stream_idle_timeout_seconds`, and the whole attempt by `timeout_seconds`;
+`first_token_timeout_seconds` is `None` by default so a local model may spend longer
+than a minute evaluating a large prompt. Set `EndpointConfig(stream=False)` for a
+server that cannot stream tool calls.
 
 Retries follow one rule: never repeat a request that may already have generated.
 

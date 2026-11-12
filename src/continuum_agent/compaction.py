@@ -423,16 +423,18 @@ class Compactor:
                 raise ContextBudgetExceeded("No older completed turn/round can be compacted safely")
             # Re-cover exactly what the current summary covers. The prefix is no longer
             # active, so it is read back from the permanent transcript rather than guessed.
-            transcript = await self.store.read_messages(conversation["id"], 1, through_id)
-            prefix = [message for message in transcript if message.id <= through_id]
+            # Only the range this summary owns is read: starting at id 1 pulled every
+            # colder segment into memory even though the parent summary already replaces
+            # them.
+            parent_id = previous.get("previous_id")
+            parent = await self.store.get_summary(parent_id) if parent_id else None
+            start_id = int(parent["through_id"]) + 1 if parent else 1
+            prefix = await self.store.read_messages(
+                conversation["id"], start_id, through_id)
             if not prefix:
                 raise ContextBudgetExceeded("The summarized prefix is no longer in the transcript")
             tail = messages
-            parent_id = previous.get("previous_id")
-            parent = await self.store.get_summary(parent_id) if parent_id else None
             previous_text = parent["text"] if parent else None
-            if parent:
-                prefix = [message for message in prefix if message.id > parent["through_id"]]
             refine = True
         else:
             prefix, tail = messages[:boundary], messages[boundary:]
@@ -539,7 +541,7 @@ class Compactor:
                         raise
                     last_error = exc
                 except Exception as exc:
-                    if self.generation is not None and self.generation.router is not None:
+                    if self.generation is not None:
                         from .routing import endpoint_unavailable
                         if endpoint_unavailable(exc):
                             raise

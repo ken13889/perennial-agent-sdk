@@ -11,3 +11,8 @@ dist/
 *.db
 *.db-shm
 *.db-wal
+# Per-run gate logs are local artifacts, not deliverables.
+reports/gate-*.txt
+reports/final-*.txt
+reports/owner-*.txt
+reports/limiter-*.txt

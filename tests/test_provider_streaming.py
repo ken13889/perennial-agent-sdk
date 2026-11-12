@@ -177,3 +177,10 @@ async def test_total_budget_bounds_an_otherwise_live_stream():
         with pytest.raises(ProviderError, match="may have been processed"):
             await OpenAICompatible(config, client).complete([], max_output_tokens=10)
     assert body.closed and time.monotonic() - started < 1
+
+
+def test_first_token_timeout_defaults_to_no_fixed_deadline():
+    """A local model may legitimately spend longer than a minute before its first token."""
+    config = EndpointConfig()
+    assert config.first_token_timeout_seconds is None
+    assert config.stream_idle_timeout_seconds == 30

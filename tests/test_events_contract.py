@@ -11,13 +11,16 @@ from continuum_agent import (
     EVENT_SCHEMA_VERSION,
     AgentConfig,
     Completion,
+    EndpointConfig,
     ExecutionIdentity,
     GenerationHooks,
     ProviderError,
+    SDKConfig,
     UsageRecord,
 )
 from continuum_agent import schema as s
 from continuum_agent.generation import GenerationLifecycle
+from continuum_agent.routing import EndpointRouter
 from continuum_agent.types import EventSpec
 from tests.helpers import ScriptedModel, TestCounter, tool_completion
 from tests.orch import PendingExecutor, build_then_answer, events_of, kinds, make_sdk
@@ -227,10 +230,11 @@ async def test_summary_and_recovery_purposes_and_logical_ids():
 
     async def sink(record):
         records.append(record)
-    from continuum_agent import EndpointConfig
+    endpoint = EndpointConfig()
     model = ScriptedModel([], summaries=[Completion("s1"), Completion("s2")])
-    lifecycle = GenerationLifecycle(model, TestCounter(), EndpointConfig(), None,
-                                    model_is_injected=True, usage_sink=sink)
+    router = EndpointRouter(SDKConfig(model=endpoint), model, admission=False)
+    lifecycle = GenerationLifecycle(model, TestCounter(), endpoint, None,
+                                    model_is_injected=True, usage_sink=sink, router=router)
     for refine in (False, True):
         await lifecycle.complete(
             [{"role": "user", "content": "x"}], tools=None, max_output_tokens=10,
@@ -259,3 +263,20 @@ async def test_tool_events_carry_no_arguments_or_output(config):
         await sdk.as_owner("test-owner").run("c", "go")
         dump = str([e.data for e in await events_of(sdk, "c")])
         assert "SECRET-ARG" not in dump and "SECRET-OUTPUT" not in dump
+
+
+def test_event_registry_identity_never_exposes_database_credentials():
+    """The in-memory registry key must not be a password-bearing URL."""
+    from sqlalchemy.engine import make_url
+
+    from continuum_agent.events import EventBus
+
+    class FakeStore:
+        sqlite = False
+        engine = type("Engine", (), {
+            "url": make_url("postgresql+psycopg://user:secret-password@db.example/app")
+        })()
+
+    bus = EventBus(FakeStore())
+    assert bus._identity.startswith("sha256:")
+    assert "secret-password" not in bus._identity

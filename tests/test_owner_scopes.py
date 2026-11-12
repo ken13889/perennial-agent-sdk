@@ -69,6 +69,12 @@ async def test_owner_listing_paginates_and_system_creation_requires_owner(config
         page = await alice.list_conversations(limit=1)
         rest = await alice.list_conversations(after=page[0]["id"])
         assert {row["id"] for row in page + rest} == {"one", "two"}
+        # Operational listings never expose the system prompt, identity context, or
+        # other internal columns.
+        assert set(page[0]) == {
+            "id", "status", "created_at", "summary_until", "history_search",
+            "active_run_id",
+        }
         with pytest.raises(TypeError):
             await sdk.as_system().create_conversation("system")
         await sdk.as_system().create_conversation("system", owner_id="service")
@@ -133,3 +139,38 @@ async def test_secondary_identifiers_and_global_listings_are_owner_scoped(config
             "private", execution_key=key, result="ok", executor_ref="docker-gw"
         )
         assert (await alice.resume("private")).content == "done"
+
+
+async def test_events_authorizes_once_per_fetched_batch(config, monkeypatch):
+    """A busy stream must not read ownership once per yielded event."""
+    async with make_sdk(config, ScriptedModel([])) as sdk:
+        alice = sdk.as_owner("alice")
+        await alice.create_conversation("c")
+        for i in range(5):
+            await sdk.store.emit("c", "tick", {"i": i})
+        calls = []
+        original = alice._authorize
+
+        async def spy(conversation_id, *, creating=False):
+            calls.append(conversation_id)
+            return await original(conversation_id, creating=creating)
+
+        monkeypatch.setattr(alice, "_authorize", spy)
+        streamed = [event async for event in alice.events("c", follow=False)]
+        assert len(streamed) == 5
+        # One authorization for the page of events and one for the terminal empty page,
+        # never one per event.
+        assert calls == ["c", "c"]
+
+
+async def test_events_stream_stops_when_the_conversation_is_deleted(config):
+    """Authorization is re-checked per page, so a deleted conversation still ends the stream."""
+    async with make_sdk(config, ScriptedModel([])) as sdk:
+        alice = sdk.as_owner("alice")
+        await alice.create_conversation("c")
+        await sdk.store.emit("c", "one")
+        iterator = alice.events("c", after=0, follow=True).__aiter__()
+        assert (await iterator.__anext__()).kind == "one"
+        await alice.delete_conversation("c")
+        with pytest.raises(UnknownConversation):
+            await iterator.__anext__()

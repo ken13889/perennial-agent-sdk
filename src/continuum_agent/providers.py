@@ -210,11 +210,16 @@ class OpenAICompatible:
         """Only a DONE marker completes a stream; EOF must never commit partial output."""
         lines = response.aiter_lines().__aiter__()
         pending: list[str] = []
-        deadline = time.monotonic() + self.config.first_token_timeout_seconds
+        first = self.config.first_token_timeout_seconds
+        deadline = time.monotonic() + first if first is not None else None
         while True:
             ended = False
             try:
-                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                # ``timeout(None)`` applies no local deadline. The enclosing request
+                # timeout (``timeout_seconds``) still bounds the whole stream, which is
+                # what "no first-token timeout" means.
+                timeout = max(0, deadline - time.monotonic()) if deadline is not None else None
+                async with asyncio.timeout(timeout):
                     line = await anext(lines)
             except StopAsyncIteration:
                 line, ended = "", True

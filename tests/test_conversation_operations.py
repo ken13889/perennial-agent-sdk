@@ -258,3 +258,19 @@ async def test_index_delete_failure_keeps_intent_and_rows(config):
         await scope.delete_conversation("source")
         with pytest.raises(UnknownConversation):
             await scope.delete_conversation("source")
+
+
+async def test_fork_at_a_summary_boundary_is_valid_from_cold_history(config):
+    """A boundary at or before summary_until is clean by construction and needs no hot rows."""
+    blobs = Blobs()
+    async with make_sdk(config, ScriptedModel([Completion("answer"), Completion("answer")]), archive_store=blobs) as sdk:
+        scope = sdk.as_owner("alice")
+        await scope.run("source", "question")
+        await scope.run("source", "follow-up")
+        await age(sdk.store, "source", 2)
+        await sdk.archive.archive("source", "messages")
+        assert (await sdk.store.conversation("source"))["archived_until"] == 2
+        result = await scope.fork_conversation("source", "fork", through_message_id=2)
+        assert result["through_message_id"] == 2
+        assert [m.content for m in await sdk.store.read_messages("fork")] == [
+            "question", "answer"]

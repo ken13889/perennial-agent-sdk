@@ -1,12 +1,14 @@
 """Redis admission adapter. The optional limiter is imported only on construction."""
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
 from .admission import (
     AdmissionBusy,
     AdmissionEstimate,
+    AdmissionMisconfigured,
     AdmissionOutcome,
     AdmissionRequest,
     AdmissionUnavailable,
@@ -14,6 +16,8 @@ from .admission import (
     queue_key_for,
 )
 from .config import AdmissionConfig, EndpointConfig
+
+logger = logging.getLogger("continuum_agent")
 
 
 class _RedisAdmissionLease:
@@ -38,6 +42,7 @@ class _RedisAdmissionLease:
 
 class RedisAdmissionGate:
     def __init__(self, config: AdmissionConfig, endpoints: Sequence[EndpointConfig]) -> None:
+        import essential_rate_limiter
         from essential_rate_limiter import (
             CompletionFeedback,
             CompletionStatus,
@@ -47,6 +52,11 @@ class RedisAdmissionGate:
         )
         if config.redis_url is None:
             raise ValueError("Redis admission requires redis_url")
+        # Optional attribute: a limiter build that does not define it simply leaves the
+        # tuple empty, and those failures still map to AdmissionUnavailable.
+        configuration_errors = getattr(essential_rate_limiter, "ConfigurationMismatchError", None)
+        self._configuration_errors = ((configuration_errors,)
+                                      if isinstance(configuration_errors, type) else ())
         self._limiter = DistributedRateLimiter.redis_from_url(
             config.redis_url.get_secret_value(), namespace=config.namespace,
             socket_timeout=5, socket_connect_timeout=5)
@@ -73,7 +83,14 @@ class RedisAdmissionGate:
             return _RedisAdmissionLease(lease, self._feedback, self._statuses)
         except self._busy as exc:
             raise AdmissionBusy(exc.eta_seconds, exc.queue_position) from None
+        except (KeyError, ValueError, *self._configuration_errors) as exc:
+            logger.warning("admission_misconfigured",
+                           extra={"error_type": type(exc).__name__})
+            raise AdmissionMisconfigured(
+                "Admission is reachable but misconfigured") from None
         except Exception as exc:
+            logger.warning("admission_unavailable",
+                           extra={"error_type": type(exc).__name__})
             raise AdmissionUnavailable("Admission coordination failed") from exc
 
     async def stats(self, queue_key: str) -> QueueStats:
@@ -86,6 +103,8 @@ class RedisAdmissionGate:
                 snapshot.adaptive_cooldown_remaining_seconds,
                 snapshot.rate_limit_backoff_remaining_seconds, snapshot.rate_limit_backoff_level)
         except Exception as exc:
+            logger.warning("admission_stats_unavailable",
+                           extra={"error_type": type(exc).__name__})
             raise AdmissionUnavailable("Admission snapshot unavailable") from exc
 
     async def aclose(self) -> None:

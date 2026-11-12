@@ -4,6 +4,7 @@ from .admission import (
     AdmissionEstimate,
     AdmissionGate,
     AdmissionLease,
+    AdmissionMisconfigured,
     AdmissionOutcome,
     AdmissionRequest,
     AdmissionUnavailable,
@@ -127,7 +128,8 @@ from .types import (
 __all__ = [
     "ArchiveConfig", "ArchiveReader", "ArchiveStore", "ArchiveUnavailable", "FilesystemArchiveStore",
     "AdmissionConfig", "AdmissionGate", "AdmissionLease", "AdmissionRequest", "AdmissionEstimate",
-    "AdmissionOutcome", "AdmissionBusy", "AdmissionUnavailable", "QueueStats", "QueueObserver",
+    "AdmissionOutcome", "AdmissionBusy", "AdmissionUnavailable", "AdmissionMisconfigured",
+    "QueueStats", "QueueObserver",
     "RedisAdmissionGate", "ProviderRateLimited",
     "CancellableExecutionAdapter", "ReconnectableExecutionAdapter",
     "AgentSDK", "OwnerScope", "SystemScope", "SDKConfig", "AgentConfig", "AsyncToolConfig", "DatabaseConfig",

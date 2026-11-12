@@ -37,7 +37,7 @@ class Blobs:
 def setup_archive(store, **kwargs):
     blobs = Blobs()
     config = ArchiveConfig(cold_after_days=1, **kwargs)
-    reader = ArchiveReader(blobs, config.cache_segments)
+    reader = ArchiveReader(blobs, config.cache_max_bytes)
     store.archive_reader = reader
     return ArchiveRepository(store, reader, config, 30), blobs
 
@@ -57,7 +57,7 @@ async def age(store, cid, through):
 
 
 async def test_ranges_events_and_lru(store):
-    archive, blobs = setup_archive(store, segment_max_messages=2, cache_segments=1)
+    archive, blobs = setup_archive(store, segment_max_messages=2, cache_max_bytes=1024 * 1024)
     await append_messages(store, "ranges", ["one", "two", "three", "four", "hot"])
     for i in range(5):
         await store.emit("ranges", "test.event", {"i": i})
@@ -71,7 +71,8 @@ async def test_ranges_events_and_lru(store):
         expected = [m for m in before if m.id >= start and (end is None or m.id <= end)]
         assert await store.read_messages("ranges", start, end) == expected
     assert (await store.list_events("ranges", after=1, limit=3)) == events[1:4]
-    assert len(archive.reader.cache) == 1
+    assert len(archive.reader.cache) == 3
+    assert archive.reader._cache_bytes <= archive.reader.capacity
     assert await store.call(lambda c: c.scalar(select(func.count()).select_from(s.messages))) == 1
     assert len(blobs.data) == 3
 
@@ -231,7 +232,7 @@ def test_filesystem_atomic_permissions_and_traversal(tmp_path):
 
 
 async def test_busy_oversized_sweep_and_verify_failure(store):
-    archive, blobs = setup_archive(store, segment_max_bytes=256, sweep_batch=1)
+    archive, blobs = setup_archive(store, segment_max_bytes=256)
     await append_messages(store, "busy", ["old"])
     await age(store, "busy", 1)
     lease = await store.acquire("run:busy", 30)
@@ -242,7 +243,10 @@ async def test_busy_oversized_sweep_and_verify_failure(store):
     assert blobs.data == {}
     await append_messages(store, "oversized", [os.urandom(4000).hex()])
     await age(store, "oversized", 1)
-    assert await archive.archive("oversized", "messages") is None
+    # A single row larger than the limit cannot be split; it is archived alone rather
+    # than blocking this conversation's prefix forever.
+    assert (await archive.archive("oversized", "messages"))["last_id"] == 1
+    assert (await store.conversation("oversized"))["archived_until"] == 1
     original = blobs.get
     blobs.get = lambda key: b"corrupt"
     with pytest.raises(ArchiveUnavailable):
@@ -269,7 +273,7 @@ async def test_unfinished_run_events_stay_hot(store, status):
 
 
 async def test_missing_reader_and_manifest_integrity(store):
-    archive, blobs = setup_archive(store, cache_segments=0)
+    archive, blobs = setup_archive(store, cache_max_bytes=0)
     await append_messages(store, "reader", ["one"])
     await age(store, "reader", 1)
     await archive.archive("reader", "messages")
@@ -298,3 +302,98 @@ async def test_missing_reader_and_manifest_integrity(store):
         )
         with pytest.raises(ArchiveUnavailable):
             await store.read_messages("reader")
+
+
+async def test_history_reads_use_a_read_only_transaction(store, monkeypatch):
+    """A history read must never take a transaction that locks the conversation row."""
+    archive, _ = setup_archive(store)
+    await append_messages(store, "ro", ["one", "two"])
+    await age(store, "ro", 1)
+    await archive.archive("ro", "messages")
+    writes = []
+    original = store.call
+
+    async def spy(operation, *, write: bool = True):
+        writes.append(write)
+        return await original(operation, write=write)
+
+    monkeypatch.setattr(store, "call", spy)
+    assert [m.id for m in await store.read_messages("ro")] == [1, 2]
+    await store.list_events("ro")
+    assert writes and not any(writes), "history reads must request write=False"
+
+
+async def test_history_read_retries_when_a_commit_makes_the_range_non_contiguous(store, monkeypatch):
+    """A read that races an archive commit retries instead of returning a gap."""
+    archive, _ = setup_archive(store)
+    await append_messages(store, "race", ["one", "two"])
+    await age(store, "race", 1)
+    await archive.archive("race", "messages")
+    real_rows = archive.reader.rows
+    calls = {"n": 0}
+
+    async def flaky(manifests, cid, stream, start, end):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # The first snapshot observes the deleted hot row but not yet the manifest
+            # rows: exactly the half-applied ordering a lock used to prevent.
+            return []
+        return await real_rows(manifests, cid, stream, start, end)
+
+    monkeypatch.setattr(archive.reader, "rows", flaky)
+    messages = await store.read_messages("race", 1, 2)
+    assert [(m.id, m.content) for m in messages] == [(1, "one"), (2, "two")]
+    assert calls["n"] == 2
+
+
+async def test_sweep_takes_no_lease_when_nothing_is_eligible(store, monkeypatch):
+    """Selecting candidates must not reserve a conversation's run lease."""
+    archive, _ = setup_archive(store)
+    await append_messages(store, "fresh", ["one", "two"])
+    import continuum_agent.archive as archive_module
+    leases = []
+    original = archive_module.run_leased
+
+    async def spy(*args, **kwargs):
+        leases.append(args[1])
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(archive_module, "run_leased", spy)
+    assert await archive.sweep() == []
+    assert leases == []
+    # The run lease is still free, so a user's run() cannot see ConversationBusy.
+    lease = await store.acquire("run:fresh", 30)
+    assert lease is not None
+    await store.release(lease)
+
+
+async def test_cache_is_bounded_by_decoded_bytes_not_segment_count(store):
+    """A cache smaller than one decoded segment keeps nothing, however many segments exist."""
+    archive, _ = setup_archive(store, segment_max_messages=1, cache_max_bytes=1)
+    await append_messages(store, "bytes", ["a", "b", "c"])
+    await age(store, "bytes", 3)
+    for _ in range(3):
+        await archive.archive("bytes", "messages")
+    assert [m.id for m in await store.read_messages("bytes", 1, 3)] == [1, 2, 3]
+    assert len(archive.reader.cache) == 0
+    assert archive.reader._cache_bytes == 0
+
+
+async def test_one_sweep_drains_multiple_segments(store):
+    """A single sweep keeps archiving eligible segments instead of one per interval."""
+    archive, _ = setup_archive(store, segment_max_messages=1)
+    await append_messages(store, "drain", ["a", "b", "c"])
+    await age(store, "drain", 3)
+    results = await archive.sweep()
+    assert len(results) == 3
+    assert (await store.conversation("drain"))["archived_until"] == 3
+
+
+async def test_archive_sweep_runs_as_its_own_task(config):
+    """The sweep must not run inline in the scheduler; it has its own bounded task."""
+    enabled = config.model_copy(update={
+        "archive": config.archive.model_copy(update={"enabled": True})})
+    async with make_sdk(enabled, ScriptedModel([])) as sdk:
+        assert sdk._archive_sweeper is not None
+        assert sdk._archive_sweeper.get_name() == "archive-sweeper"
+    assert sdk._archive_sweeper is None

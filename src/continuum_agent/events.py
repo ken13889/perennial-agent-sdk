@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from pathlib import Path
 
 from . import telemetry
@@ -26,8 +27,13 @@ class EventBus:
         self.store = store
         self.callback = callback
         self.callback_timeout = callback_timeout
+        # The registry key is process-local and never rendered. A database URL with its
+        # password must not become an in-memory identity, so the non-SQLite key is a
+        # digest of the URL rather than the URL itself.
         self._identity = (os.path.normcase(str(Path(str(store.engine.url.database)).resolve()))
-                          if store.sqlite else store.engine.url.render_as_string(hide_password=False))
+                          if store.sqlite else "sha256:" + hashlib.sha256(
+                              store.engine.url.render_as_string(
+                                  hide_password=False).encode()).hexdigest())
         self._listener: PostgresEventListener | None = None
 
     @property
@@ -82,7 +88,9 @@ class EventBus:
                 logger.warning("agent_event_callback_failed", extra={"event_id": event.id})
 
     async def watch(self, conversation_id: str, after: int = 0, *, follow: bool = True,
-                    poll_seconds: float | None = None) -> AsyncIterator[Event]:
+                    poll_seconds: float | None = None,
+                    authorize: Callable[[], Awaitable[None]] | None = None
+                    ) -> AsyncIterator[Event]:
         if after < 0 or poll_seconds is not None and poll_seconds <= 0:
             raise ValueError("Invalid event cursor or poll interval")
         signals = self.signals
@@ -91,6 +99,10 @@ class EventBus:
             # cannot disappear into a lost notification.
             ticket = signals._subscribe(conversation_id)
             try:
+                # One authorization per fetched page. A per-event check re-read the
+                # conversation row for every event a busy log yielded.
+                if authorize is not None:
+                    await authorize()
                 batch = await self.store.list_events(conversation_id, after)
                 for event in batch:
                     yield event

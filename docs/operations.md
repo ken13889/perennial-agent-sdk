@@ -425,8 +425,10 @@ unchanged.
 ### Admission operations
 
 Redis becomes a required service when admission is enabled. Coordination failures
-pause generation with `admission_unavailable`; a long queue pauses with
-`provider_busy`. Both retry durably without holding a worker. A 429 releases its
+pause generation with `admission_unavailable`; a limits mismatch between workers or
+an unknown queue key pauses with `admission_misconfigured`, which is an operator
+error rather than a Redis outage. A long queue pauses with `provider_busy`. All three
+retry durably without holding a worker. A 429 releases its
 slot with Retry-After feedback, requeues at the front up to the configured number
 of requeues, then defers durably. Other retryable HTTP statuses retain their local
 provider retry policy. See [admission](admission.md) for dashboard signals and setup.
@@ -440,16 +442,18 @@ smaller fallback so prompt rendering and output reservation fit its capacity.
 Only failures known not to have generated output trigger failover. Check
 `model.endpoint.failover` and usage endpoint fields to identify the serving provider.
 Circuits skip repeatedly unavailable endpoints for the configured cooldown and
-probe them afterward. When all are unavailable the run waits durably. With no
-fallbacks configured, provider errors keep the single-endpoint behavior.
+probe them afterward. The router is always present: a single configured endpoint is
+a router of one, so an outage pauses the run with `no_endpoint_available` and it
+resumes after the endpoint returns, exactly as it would with fallbacks.
 
 
 ## Archive storage
 
 Set `SDKConfig(archive=ArchiveConfig(enabled=True, directory="/private/agent-archive"))`
 or `ARCHIVE_ENABLED=true` and `ARCHIVE_DIRECTORY`. Defaults: 30 days cold age,
-500 messages and 8 MiB compressed per segment, 32 cached segments, 20 conversations
-per sweep and a 3600-second interval. Each summarized stretch ages independently.
+500 messages and 8 MiB compressed per segment, a 64 MiB decoded cache, a
+3600-second interval, and a 60-second budget per sweep (the sweep keeps archiving
+eligible segments until that budget is spent). Each summarized stretch ages independently.
 Never-summarized history stays hot. Events belonging to unfinished runs and unpublished
 outbox records stay hot. `status()["archive"]` reports watermarks and segment counts.
 
@@ -507,8 +511,9 @@ distinguish provider saturation from endpoint failure. See [observability](obser
 
 `archive` runs one bounded sweep using the configured age and segment limits, even
 when automatic archiving is disabled. `--dry-run` reports eligible ranges without
-writing blobs or deleting rows. Without `--conversation`, it examines at most
-`sweep_batch` conversations. Delete refuses without `--yes`, a live runner or any
+writing blobs or deleting rows. Without `--conversation`, it examines every
+conversation with an eligible row until `sweep_budget_seconds` is spent. Delete
+refuses without `--yes`, a live runner or any
 unfinished run/job; cancel work first. Retry a partially completed deletion with the
 same command after restoring storage connectivity.
 

@@ -44,7 +44,11 @@ class EndpointConfig(FrozenConfig):
     rpd: int | None = Field(default=None, gt=0)
     queue_key: str | None = None
     stream: bool = True
-    first_token_timeout_seconds: float = Field(default=60, gt=0)
+    # ``None`` means the first token is bounded only by ``timeout_seconds``. A local
+    # model evaluating a large prompt can legitimately take longer than a minute before
+    # its first token, and a fixed first-token deadline turned that work into a failed
+    # run. The gap between chunks still has its own bound below.
+    first_token_timeout_seconds: float | None = Field(default=None, gt=0)
     stream_idle_timeout_seconds: float = Field(default=30, gt=0)
     timeout_seconds: float = Field(default=120, gt=0)
     retries: int = Field(default=3, ge=0, le=10)
@@ -300,9 +304,13 @@ class ArchiveConfig(FrozenConfig):
     cold_after_days: float = Field(default=30, ge=0)
     segment_max_messages: int = Field(default=500, ge=1)
     segment_max_bytes: int = Field(default=8 * 1024 * 1024, ge=256)
-    cache_segments: int = Field(default=32, ge=0)
+    # Bounded by decoded bytes, not segment count: a decoded 8 MiB segment is far
+    # larger than its compressed form, and a fixed count of them can exhaust memory.
+    cache_max_bytes: int = Field(default=64 * 1024 * 1024, ge=0)
     sweep_interval_seconds: float = Field(default=3600, gt=0)
-    sweep_batch: int = Field(default=20, ge=1)
+    # One sweep keeps archiving eligible segments until this budget is spent, so a
+    # backlog drains at a useful rate without delaying wakeups and reconciliation.
+    sweep_budget_seconds: float = Field(default=60, gt=0)
 
 
 class SDKConfig(FrozenConfig):

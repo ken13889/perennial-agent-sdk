@@ -7,6 +7,7 @@ from continuum_agent import (
     AdmissionBusy,
     AdmissionConfig,
     AdmissionEstimate,
+    AdmissionMisconfigured,
     AdmissionOutcome,
     AdmissionUnavailable,
     Completion,
@@ -97,8 +98,9 @@ async def test_wait_events_live_status_and_observer_throttle(config):
         assert (await sdk.queue_stats())[0]["admitted_total"] == 1
 
 
-@pytest.mark.parametrize("error,reason", [(AdmissionBusy(999, 3), "provider_busy"),
-                                         (AdmissionUnavailable(), "admission_unavailable")])
+@pytest.mark.parametrize("error,reason", [(AdmissionBusy(999, 3), "no_endpoint_available"),
+                                         (AdmissionUnavailable(), "admission_unavailable"),
+                                         (AdmissionMisconfigured(), "admission_misconfigured")])
 async def test_busy_and_unavailable_defer_and_resume(config, error, reason):
     gate, model = Gate(error=error), ScriptedModel([Completion("ok")])
     async with make_sdk(config, model, admission_gate=gate) as sdk:

@@ -35,6 +35,7 @@ from . import telemetry
 from .admission import (
     AdmissionBusy,
     AdmissionLease,
+    AdmissionMisconfigured,
     AdmissionOutcome,
     AdmissionRequest,
     AdmissionUnavailable,
@@ -268,7 +269,8 @@ class GenerationLifecycle:
     def __init__(self, model: ChatModel, counter: TokenCounter, endpoint: EndpointConfig,
                  hooks: GenerationHooks | None, *, model_is_injected: bool,
                  usage_sink: UsageSink | None = None, admission: QueueCoordinator | None = None,
-                 rate_limit_requeues: int = 3, gate_retry_max_seconds: float = 300, router: EndpointRouter | None = None) -> None:
+                 rate_limit_requeues: int = 3, gate_retry_max_seconds: float = 300,
+                 router: EndpointRouter) -> None:
         self.model, self.counter, self.endpoint = model, counter, endpoint
         self.hooks, self.model_is_injected = hooks, model_is_injected
         self.usage_sink = usage_sink
@@ -287,8 +289,8 @@ class GenerationLifecycle:
                        estimated_input_tokens: int | None = None, owner_id: str | None = None) -> Completion:
         hooks = self.hooks
         sink = self.usage_sink
-        endpoint_config = self.router.endpoints[self.router.index] if self.router else self.endpoint
-        model = self.router.models[self.router.index] if self.router else self.model
+        endpoint_config = self.router.endpoints[self.router.index]
+        model = self.router.models[self.router.index]
         if hooks is None and sink is None and self.admission is None:
             return await model.complete(messages, tools=tools,
                 max_output_tokens=max_output_tokens, summarizing=kind == "summary")
@@ -298,7 +300,7 @@ class GenerationLifecycle:
             datetime.now(UTC), endpoint_config.model,
             normalized_endpoint(endpoint_config.base_url),
             f"{type(model).__module__}.{type(model).__qualname__}",
-            self.model_is_injected and (self.router is None or self.router.index == 0),
+            self.model_is_injected and self.router.index == 0,
             copy.deepcopy(messages) if hooks is not None else [],
             copy.deepcopy(tools) if hooks is not None else None,
             max_output_tokens,
@@ -343,6 +345,8 @@ class GenerationLifecycle:
                 except AdmissionBusy as exc:
                     raise GenerationDeferred("provider_busy", min(self.gate_retry_max_seconds,
                         max(0, exc.eta_seconds))) from None
+                except AdmissionMisconfigured:
+                    raise GenerationDeferred("admission_misconfigured") from None
                 except AdmissionUnavailable:
                     raise GenerationDeferred("admission_unavailable") from None
                 except ProviderRateLimited as exc:

@@ -23,6 +23,7 @@ from sqlalchemy import (
     or_,
     select,
     true,
+    tuple_,
     update,
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -473,10 +474,20 @@ class Store:
 
     async def _history_rows(self, cid: str, stream: str, start: int,
                             end: int | None = None, limit: int | None = None) -> list[JSON]:
-        def operation(conn: Connection) -> tuple[list[JSON], list[JSON], int, int]:
-            conversation = conn.execute(select(s.conversations).where(s.conversations.c.id == cid).with_for_update()).mappings().first()
+        """Read a contiguous range without locking the conversation row.
+
+        The archiver commits the manifest, the watermark and the deletion of the hot
+        rows in one transaction. Reading the watermark/manifests and the hot rows in a
+        read-only transaction can therefore observe either side of that commit on a
+        concurrent read, but never a consistent mix. A bounded retry closes that window
+        instead of taking a row lock that made every follower and ``status`` call queue
+        behind the running agent (and, on SQLite, behind the global write lock).
+        """
+        def operation(conn: Connection) -> tuple[list[JSON], list[JSON], int, int] | None:
+            conversation = conn.execute(select(s.conversations).where(
+                s.conversations.c.id == cid)).mappings().first()
             if not conversation:
-                return [], [], 0, -1
+                return None
             watermark = conversation["archived_until" if stream == "messages" else "events_archived_until"]
             stop = min(end if end is not None else conversation["next_message_id" if stream == "messages" else "next_event_id"] - 1,
                        start + limit - 1 if limit is not None else 2**63 - 1)
@@ -488,14 +499,53 @@ class Store:
             hot = [dict(r) for r in conn.execute(select(table).where(table.c.conversation_id == cid,
                 table.c.id >= start, table.c.id <= stop).order_by(table.c.id)).mappings()]
             return manifests, hot, watermark, stop
-        manifests, hot, watermark, stop = await self.call(operation)
-        cold: list[JSON] = []
-        if start <= min(watermark, stop):
-            if self.archive_reader is None:
-                from .errors import ArchiveUnavailable
-                raise ArchiveUnavailable("History archive is not configured")
-            cold = await self.archive_reader.rows(manifests, cid, stream, start, min(watermark, stop))
-        return cold + hot
+        for _ in range(3):
+            snapshot = await self.call(operation, write=False)
+            if snapshot is None:
+                return []
+            manifests, hot, watermark, stop = snapshot
+            cold: list[JSON] = []
+            if start <= min(watermark, stop):
+                if self.archive_reader is None:
+                    from .errors import ArchiveUnavailable
+                    raise ArchiveUnavailable("History archive is not configured")
+                cold = await self.archive_reader.rows(manifests, cid, stream, start, min(watermark, stop))
+            rows = cold + hot
+            if [row["id"] for row in rows] == list(range(start, stop + 1)):
+                return rows
+        from .errors import ArchiveUnavailable
+        raise ArchiveUnavailable(
+            "History read raced an archive commit; the range is not contiguous")
+
+    async def list_conversations(self, owner_id: str, limit: int = 100,
+                                 after: str | None = None) -> list[JSON]:
+        """The owner's conversations, newest first, without internal or prompt fields."""
+        columns = (s.conversations.c.id, s.conversations.c.status,
+                   s.conversations.c.created_at, s.conversations.c.summary_until,
+                   s.conversations.c.history_search, s.conversations.c.active_run_id)
+
+        def operation(conn: Connection) -> list[JSON]:
+            statement = select(*columns).where(
+                s.conversations.c.owner_id == owner_id)
+            if after is not None:
+                cursor = conn.execute(select(
+                    s.conversations.c.created_at, s.conversations.c.id,
+                ).where(
+                    s.conversations.c.id == after,
+                    s.conversations.c.owner_id == owner_id,
+                )).mappings().first()
+                if cursor is None:
+                    raise UnknownConversation(after)
+                statement = statement.where(tuple_(
+                    s.conversations.c.created_at, s.conversations.c.id
+                ) < tuple_(cursor["created_at"], cursor["id"]))
+            return [dict(row) for row in conn.execute(
+                statement.order_by(
+                    s.conversations.c.created_at.desc(), s.conversations.c.id.desc()
+                ).limit(max(1, min(limit, 500)))
+            ).mappings()]
+
+        return await self.call(operation, write=False)
 
     async def read_messages(self, conversation_id: str, start_id: int = 1, end_id: int | None = None) -> list[Message]:
         return [Message(**row) for row in await self._history_rows(conversation_id, "messages", max(1, start_id), end_id)]
