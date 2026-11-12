@@ -91,8 +91,9 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
   `before_tool` / `after_tool` / `on_tool_error` hooks with durable allow / deny / **defer**
   authorization; trusted execution identity passed to executors; lifecycle hooks; a durable
   external **signal** inbox with deduplication; a versioned, cursor-replayable event log
-  (transactional outbox); structured per-attempt **usage records**; and an optional,
-  dependency-free **OpenAI-compatible Responses** endpoint.
+  (transactional outbox); structured per-attempt **usage records**; and an optional
+  **OpenAI-compatible Responses** endpoint (plain ASGI, no bundled server; only the
+  `/v1/files` upload route needs the `responses` extra's multipart parser).
 - Push-assisted event watching: PostgreSQL notifications wake followers across
   processes, while the durable cursor query remains authoritative.
 - Optional OpenTelemetry spans and metrics, and operator commands for stuck runs,
@@ -123,8 +124,11 @@ Optional features add their own requirements only when enabled:
 | Admission queues | `admission` | Redis |
 | Telemetry export | `otel` | your OpenTelemetry exporter |
 | Serving the Responses endpoint | `responses` | none |
+| S3/MinIO file storage | `s3` | S3 or MinIO |
 
-The `admission` extra depends on `essential-rate-limiter` 0.3 or later; install that
+`responses` adds the multipart parser the `/v1/files` upload route needs. `s3` is only
+required when `CONTINUUM_ATTACHMENTS_BACKEND=s3`; the default `local` backend needs no
+extra. The `admission` extra depends on `essential-rate-limiter` 0.3 or later; install that
 package from its repository when your package index does not provide it. Cold
 archival needs no extra: its built-in store writes to a local directory.
 

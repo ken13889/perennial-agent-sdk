@@ -274,8 +274,9 @@ budget is reported as `outbox_backlog_remaining` rather than silently deferred.
   `python -m continuum_agent.manage orchestration prune --older-than-seconds N [--dry-run]` removes
   only closed bookkeeping (see [events](events.md#retention)). The permanent transcript and event
   log are untouched.
-* **Schema:** this build has no upgrade path. Version 10 adds the orchestration tables; an older
-  database is rejected with an instruction to drop and recreate it.
+* **Schema:** this build has no upgrade path; the current `SCHEMA_VERSION` is pinned in
+  `continuum_agent/schema.py` and asserted by `tests/test_orch_persistence.py`. A database
+  from any other version is rejected with an instruction to drop and recreate it.
 
 ### Retention, backup and upgrade policy for persistent use
 
@@ -530,6 +531,12 @@ no link references, then blobs no file row references. A file never linked to an
 conversation is untouched. Shared archive blobs stay until the final manifest is removed.
 Durable garbage-collection intents close the crash window between removing SQL references
 and deleting files. Deleting an already removed ID raises the ordinary not-found error.
+
+The same maintenance cycle collects an upload left `pending` by a crash once it is older
+than `AttachmentConfig.pending_grace_seconds` (default 6 h). Its blob is removed only when
+no other file row, ready or pending, uses that key. A `ready` file that was uploaded but
+never used in a conversation is not expired automatically; remove such files through your
+own retention job.
 
 
 ## Find and resolve stuck runs

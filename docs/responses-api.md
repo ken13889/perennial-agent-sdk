@@ -7,8 +7,10 @@ System creation requires `owner_id=`. Host callbacks receive the stored `owner_i
 
 
 An **optional inbound adapter** around Continuum: `continuum_agent.responses`. It is a plain
-ASGI application — no new dependency, no bundled server — and importing `AgentSDK` never loads
-it. It does not replace the Chat Completions client the SDK uses to reach the model.
+ASGI application — no bundled server, and importing `AgentSDK` never loads it. The adapter
+itself needs no extra dependency; `POST /v1/files` uses the multipart parser from the
+`responses` extra, imported only when an upload arrives. It does not replace the Chat
+Completions client the SDK uses to reach the model.
 
 ```python
 service = ResponsesService(sdk, ResponsesConfig(models=frozenset({"continuum-local"})))

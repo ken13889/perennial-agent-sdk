@@ -369,6 +369,14 @@ ordered file-ID list. Deleting a conversation removes its links, then file rows 
 references, then blobs no file row references. File bytes never enter SQL, events, hooks
 or the search index. See [attachments](attachments.md).
 
+A file row is inserted `pending`, its blob is written with no transaction open and no
+database worker held, and a second short transaction marks it `ready`. Only a `ready` row
+is visible to the API, `FileRef` resolution and rendering; a `pending` row still counts
+as a reference so cleanup cannot remove the blob an in-flight transfer is about to use,
+and one left by a crash is collected after a grace period. This is why a 100 MiB upload
+to a remote store cannot stall unrelated database work: no blob read or write ever runs
+inside a database transaction.
+
 ## Shared-history branching
 
 A branch is a conversation with `parent_id` and `parent_until`; it stores none of its

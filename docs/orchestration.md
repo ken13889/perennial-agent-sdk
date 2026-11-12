@@ -211,8 +211,10 @@ conversation methods remain. Tool and generation callbacks receive the stored ow
 | Usage records and structured events | Implemented, tested |
 | Signals | Implemented, tested |
 | Discovery API (`list_runnable`, `pending_work`) | Implemented, tested |
-| Responses: create / retrieve / cancel / background / lineage / idempotency | Implemented, tested with the official client, in-process and over a real socket |
+| Responses: create / retrieve / cancel / background / branching / idempotency | Implemented, tested with the official client, in-process and over a real socket |
+| Responses: file input (`input_image` / `input_file`) and `/v1/files` | Implemented, tested with the official client |
+| Conversations API (`/v1/conversations`, items, pagination) | Implemented; `GET /v1/conversations` is a documented extension |
 | Responses: streaming | **Deferred**, returns 400 |
-| Responses: tools, instructions, non-text input, forks, `DELETE`, `input_items` | **Unsupported by design** |
+| Responses: tools, instructions, `DELETE`, `input_items`, conversation deletion over HTTP | **Unsupported by design** |
 | Automatic wake-up of `waiting_tool` / `waiting_authorization` runs | **Out of scope** (the scheduler's job) |
 | Retention of events | **Host-controlled** (no automatic deletion) |
