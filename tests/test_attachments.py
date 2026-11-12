@@ -631,3 +631,169 @@ async def test_a_refused_request_leaves_no_file_row_or_blob(config, tmp_path):
         assert len(blob_files(tmp_path)) == 1
 
 
+
+
+async def test_a_slow_blob_write_does_not_stall_the_database(config, tmp_path):
+    """A blob write runs with no transaction open and no worker slot held."""
+    import asyncio
+    import threading
+
+    model = ScriptedModel([Completion("done")])
+    cfg = attached_config(config, tmp_path)
+    async with sdk_for(cfg, model) as sdk:
+        original = sdk.attachment_store.blobs.put_file
+        entered = threading.Event()
+        release = threading.Event()
+        slow_key: dict[str, str] = {}
+
+        def slow_for_first(key, path):
+            if not slow_key:
+                slow_key["key"] = key
+            if key == slow_key["key"]:
+                entered.set()
+                # Never released until the assertions below have passed.
+                assert release.wait(30), "the slow write was never released"
+            original(key, path)
+
+        sdk.attachment_store.blobs.put_file = slow_for_first
+        slow = asyncio.create_task(sdk.as_owner("alice").upload_file(
+            b"first payload", filename="a.bin", media_type="application/octet-stream"))
+        # The write has started: the pending row is committed and no transaction is open.
+        assert await asyncio.to_thread(entered.wait, 10)
+        # An unrelated owner's run must not queue behind the transfer.
+        result = await asyncio.wait_for(sdk.as_owner("bob").run("other", "hello"), 10)
+        assert result.status == "completed"
+        # Another upload of different bytes must also complete while the first is stuck.
+        other = await asyncio.wait_for(sdk.as_owner("alice").upload_file(
+            b"second payload", filename="b.bin", media_type="application/octet-stream"), 10)
+        assert (await sdk.as_owner("alice").get_file(other["id"]))["filename"] == "b.bin"
+        # The first upload is still invisible while pending.
+        files = await sdk.as_owner("alice").list_files()
+        assert sorted(file["filename"] for file in files) == ["b.bin"]
+        release.set()
+        first = await asyncio.wait_for(slow, 10)
+        assert (await sdk.as_owner("alice").get_file(first["id"]))["filename"] == "a.bin"
+
+
+async def test_two_concurrent_uploads_of_identical_bytes_both_succeed(config, tmp_path):
+    """Neither upload holds a lock across the transfer, so neither can time out."""
+    import asyncio
+    import threading
+
+    model = ScriptedModel([])
+    cfg = attached_config(config, tmp_path)
+    payload = b"identical payload"
+    async with sdk_for(cfg, model) as sdk, sdk_for(cfg, ScriptedModel([])) as other:
+        both_entered = threading.Event()
+        seen = {"count": 0}
+        guard = threading.Lock()
+
+        def blocking_factory(store):
+            original = store.blobs.put_file
+
+            def put(key, path):
+                with guard:
+                    seen["count"] += 1
+                    if seen["count"] == 2:
+                        both_entered.set()
+                # If either upload held a database lock across its transfer, the other
+                # could not have inserted its pending row and this barrier would never
+                # open; the assertion below would then fail rather than hang.
+                assert both_entered.wait(30), "the uploads did not both reach the write"
+                original(key, path)
+            return put
+
+        sdk.attachment_store.blobs.put_file = blocking_factory(sdk.attachment_store)
+        other.attachment_store.blobs.put_file = blocking_factory(other.attachment_store)
+        results = await asyncio.wait_for(asyncio.gather(
+            sdk.as_owner("owner").upload_file(
+                payload, filename="a.bin", media_type="application/octet-stream"),
+            other.as_owner("owner").upload_file(
+                payload, filename="b.bin", media_type="application/octet-stream")), 30)
+        assert sorted(row["filename"] for row in results) == ["a.bin", "b.bin"]
+        key = (await sdk.store.get_file(results[0]["id"], "owner"))["key"]
+        assert sdk.attachment_store.blobs.get(key) == payload
+
+
+async def test_cleanup_racing_a_pending_upload_keeps_the_blob(config, tmp_path):
+    import asyncio
+    import threading
+
+    from continuum_agent import schema as s
+
+    model = ScriptedModel([])
+    cfg = attached_config(config, tmp_path)
+    payload = b"racing payload"
+    async with sdk_for(cfg, model) as sdk:
+        original = sdk.attachment_store.blobs.put_file
+        entered = threading.Event()
+        release = threading.Event()
+        deleted: list[str] = []
+        sdk.attachment_store.blobs.delete = deleted.append
+
+        def slow(key, path):
+            entered.set()
+            assert release.wait(30)
+            original(key, path)
+
+        sdk.attachment_store.blobs.put_file = slow
+        task = asyncio.create_task(sdk.as_owner("owner").upload_file(
+            payload, filename="a.bin", media_type="application/octet-stream"))
+        assert await asyncio.to_thread(entered.wait, 10)
+        row = await sdk.store.call(lambda conn: dict(conn.execute(
+            s.files.select().where(s.files.c.state == "pending")).mappings().one()),
+            write=False)
+        key = row["key"]
+        # A pending row is invisible everywhere a client can see.
+        assert await sdk.as_owner("owner").list_files() == []
+        with pytest.raises(ValueError, match="Unknown file"):
+            await sdk.as_owner("owner").get_file(row["id"])
+        # Cleanup sees the pending row as a reference and must not delete the blob.
+        assert await sdk._remove_blob_if_unreferenced(key) is False
+        assert deleted == []
+        release.set()
+        uploaded = await asyncio.wait_for(task, 10)
+        assert (await sdk.as_owner("owner").get_file(uploaded["id"]))["filename"] == "a.bin"
+        assert await sdk.store.key_referenced(key) is True
+
+
+async def test_a_crashed_pending_upload_is_collected_after_the_grace_period(config, tmp_path):
+    from sqlalchemy import update
+
+    from continuum_agent import schema as s
+    from continuum_agent.attachments import blob_key
+
+    model = ScriptedModel([])
+    cfg = attached_config(config, tmp_path, pending_grace_seconds=60)
+    async with sdk_for(cfg, model) as sdk:
+        sha = "a" * 64
+        key = blob_key("owner", sha)
+        crashed = await sdk.store.create_pending_file(
+            owner_id="owner", kind="other", media_type="application/zip",
+            filename="crashed.bin", purpose="user_data", sha256=sha, key=key,
+            byte_size=7)
+        sdk.attachment_store.blobs.put(key, b"content")
+        await sdk.store.call(lambda conn: conn.execute(
+            update(s.files).where(s.files.c.id == crashed["id"]).values(created_at=1)))
+        # The grace period has passed, so the crashed row is collected.
+        assert await sdk._sweep_stale_uploads() == 1
+        assert blob_files(tmp_path) == []
+        assert await sdk.store.get_file(crashed["id"], "owner") is None
+        assert await sdk.store.key_referenced(key) is False
+
+        # A pending row whose bytes a ready row also uses is collected without the blob.
+        ready = await sdk.store.call(lambda conn: sdk.store.create_file_row(
+            conn, owner_id="owner", kind="other", media_type="application/zip",
+            filename="ready.bin", purpose="user_data", sha256=sha, key=key,
+            byte_size=7, state="ready"))
+        stale = await sdk.store.create_pending_file(
+            owner_id="owner", kind="other", media_type="application/zip",
+            filename="stale.bin", purpose="user_data", sha256=sha, key=key,
+            byte_size=7)
+        sdk.attachment_store.blobs.put(key, b"content")
+        await sdk.store.call(lambda conn: conn.execute(
+            update(s.files).where(s.files.c.id == stale["id"]).values(created_at=1)))
+        assert await sdk._sweep_stale_uploads() == 1
+        assert await sdk.store.key_referenced(key) is True
+        assert sdk.attachment_store.blobs.get(key) == b"content"
+        assert (await sdk.store.get_file(ready["id"], "owner"))["filename"] == "ready.bin"

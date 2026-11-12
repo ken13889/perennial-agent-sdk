@@ -360,6 +360,10 @@ class AttachmentConfig(FrozenConfig):
     handler_timeout_seconds: float = Field(default=30, gt=0)
     handler_max_attempts: int = Field(default=3, ge=1)
     note_max_chars: int = Field(default=2000, ge=1)
+    # A ``pending`` upload row left behind by a crash is collected by the maintenance
+    # cycle once it is older than this. It must comfortably exceed the time a legal
+    # maximum-size upload takes against a slow object store.
+    pending_grace_seconds: float = Field(default=6 * 3600, gt=0)
 
 
 class SDKConfig(FrozenConfig):
@@ -414,6 +418,8 @@ class SDKConfig(FrozenConfig):
                 max_total_bytes_per_owner=_optional_env_int(
                     "ATTACHMENTS_MAX_TOTAL_BYTES_PER_OWNER"),
                 note_max_chars=_env_int("ATTACHMENTS_NOTE_MAX_CHARS", 2000),
+                pending_grace_seconds=float(
+                    os.getenv("ATTACHMENTS_PENDING_GRACE_SECONDS", str(6 * 3600))),
                 handler_timeout_seconds=float(
                     os.getenv("ATTACHMENTS_HANDLER_TIMEOUT_SECONDS", "30")),
                 handler_max_attempts=_env_int("ATTACHMENTS_HANDLER_MAX_ATTEMPTS", 3),

@@ -216,7 +216,8 @@
     "max_files_per_message": "<class 'int'>",
     "max_text_chars": "<class 'int'>",
     "max_total_bytes_per_owner": "int | None",
-    "note_max_chars": "<class 'int'>"
+    "note_max_chars": "<class 'int'>",
+    "pending_grace_seconds": "<class 'float'>"
    },
    "kind": "class"
   },

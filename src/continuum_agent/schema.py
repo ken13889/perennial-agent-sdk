@@ -25,7 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 metadata = MetaData()
 versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
 conversations = Table(
@@ -74,10 +74,18 @@ files = Table(
     Column("filename", String(200)),
     Column("kind", String(16), nullable=False),
     Column("purpose", String(32), nullable=False),
+    # A row is inserted `pending` in a short transaction, its blob is written outside
+    # any transaction, and a second short transaction marks it `ready`. Only a ready row
+    # is visible to the Files API, FileRef resolution and rendering. A pending row still
+    # counts as a blob reference, so cleanup cannot remove a blob an in-flight upload is
+    # about to use; a pending row left behind by a crash is collected after a grace
+    # period.
+    Column("state", String(10), nullable=False),
     Column("created_at", Float, nullable=False),
 )
 Index("ix_files_owner_created", files.c.owner_id, files.c.created_at, files.c.id)
 Index("ix_files_key", files.c.key)
+Index("ix_files_state_created", files.c.state, files.c.created_at)
 leases = Table(
     "leases", metadata,
     Column("resource", String(180), primary_key=True),

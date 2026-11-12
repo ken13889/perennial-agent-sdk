@@ -45,9 +45,10 @@ anything is written.
 | `handler_timeout_seconds` | 30 | attachment handler bound |
 | `handler_max_attempts` | 3 | handler retry budget across runs |
 | `note_max_chars` | 2 000 | stored handler note ceiling |
+| `pending_grace_seconds` | 6 h | collect a crashed `pending` upload after this |
 
 Environment: `ATTACHMENTS_ENABLED`, `ATTACHMENTS_DIRECTORY`, `ATTACHMENTS_MAX_*`,
-`ATTACHMENTS_HANDLER_*`, `ATTACHMENTS_NOTE_MAX_CHARS`.
+`ATTACHMENTS_HANDLER_*`, `ATTACHMENTS_NOTE_MAX_CHARS`, `ATTACHMENTS_PENDING_GRACE_SECONDS`.
 
 ## Classification and rendering
 
@@ -122,31 +123,42 @@ valid for both a single PUT and a multipart upload; a precomputed whole-object
 `ChecksumSHA256` is rejected by `CreateMultipartUpload` above the threshold. The selected
 backend is logged once at startup (`attachment_backend`, no credentials).
 
-An upload is spooled, classified and hashed off the event loop. The write-blob-then-
-insert-row sequence and the check-rows-then-delete-blob sequence each run inside one
-database transaction that first takes a PostgreSQL transaction-scoped advisory lock on
-the blob key (`Store.blob_guard`). The lock is held by the database, so it serializes
-those sequences **across server processes**, not only inside one. SQLite is
-single-process and serializes writes itself.
+An upload is spooled, classified and hashed off the event loop, and its three database
+steps are short. The blob is never written or read inside a transaction, and no database
+worker slot is held during the transfer (a file may be 100 MiB and the store may be
+remote):
 
-That matters because blob deletion is not an operator-only path: a refused or replayed
-request deletes the rows and then the blob it created, and conversation deletion collects
-unreferenced blobs. All three take the same guard, so a concurrent upload of the same
-bytes cannot insert a row whose blob was just removed.
+1. insert a `pending` row (the owner quota is checked here, under a per-owner advisory
+   lock);
+2. write the content-addressed blob outside any transaction (writing it twice is
+   harmless);
+3. mark the row `ready` in a second short transaction.
+
+Only a `ready` row is visible to `/v1/files`, to `FileRef` resolution, to rendering and
+to the listed quota. The blob-key cleanup sequence (check for rows, then delete one
+object) is the only thing that takes the per-key advisory lock; it runs in a short
+transaction and never transfers bytes. Cleanup counts `pending` rows as references, so
+it cannot remove a blob an in-flight upload is about to use, and a failed upload deletes
+its row first and then removes the blob only when no row references it.
+
+A `pending` row left behind by a crash is collected by the maintenance cycle once it is
+older than `AttachmentConfig.pending_grace_seconds` (default 6 hours), which must exceed
+the time a legal maximum-size upload can take. Its blob is removed only when no other
+row (ready or pending) uses the key.
 
 The filesystem store additionally serializes writers of one key with a thread lock,
 because `os.replace` to one destination is not concurrent-safe on Windows. That lock
 table is refcounted and empty again once the work drains, so a long-lived process does
-not accumulate one entry per key ever written. The same holds for the archive writer.
-
-The owner quota is checked before the blob is written and enforced again under a
-per-owner database lock when the row is inserted, so concurrent uploads cannot both
-take the last slot.
+not accumulate one entry per key ever written. Two processes can still write the same
+content-addressed key at once; a replace that fails because another handle holds the
+destination is accepted when the existing object already holds the same bytes. The same
+holds for the archive writer.
 
 ## Data model
 
 `files(id, owner_id, sha256, key, byte_size, media_type, filename, kind, purpose,
-created_at)` is the owner-scoped registry. `attachments(conversation_id, file_id, note,
+state, created_at)` is the owner-scoped registry; `state` is `pending` or `ready`.
+`attachments(conversation_id, file_id, note,
 note_attempts, created_at)` is the per-conversation link; `messages.attachments` is an
 ordered list of file IDs.
 

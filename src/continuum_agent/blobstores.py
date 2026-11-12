@@ -142,7 +142,13 @@ class FilesystemBlobStore:
                     write(output)
                     output.flush()
                     os.fsync(output.fileno())
-                os.replace(temporary, destination)
+                try:
+                    os.replace(temporary, destination)
+                except PermissionError:
+                    # Another process holds the destination open (Windows). The key is
+                    # content-addressed, so the existing object is the same bytes.
+                    if not self._accept_existing(destination, temporary):
+                        raise
                 if os.name != "nt":
                     directory = os.open(destination.parent, os.O_RDONLY)
                     try:
@@ -153,6 +159,24 @@ class FilesystemBlobStore:
                 if fd >= 0:
                     os.close(fd)
                 Path(temporary).unlink(missing_ok=True)
+
+    @staticmethod
+    def _accept_existing(destination: Path, temporary: str) -> bool:
+        """Whether a failed replace already left the correct object in place.
+
+        Writers of one key are serialized inside one store, but not across processes.
+        On Windows ``os.replace`` fails while another handle has the destination open.
+        The key is content-addressed, so the file already there holds the same bytes:
+        compare the size (and the digest, when it differs) before accepting it.
+        """
+        try:
+            if destination.stat().st_size != os.path.getsize(temporary):
+                return False
+            if destination.read_bytes() == Path(temporary).read_bytes():
+                return True
+        except OSError:
+            return False
+        return False
 
     def put(self, key: str, data: bytes) -> None:
         self._write_atomic(key, lambda output: output.write(data))

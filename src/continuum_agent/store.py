@@ -696,24 +696,27 @@ class Store:
         return [Message(**row) for row in await self._history_rows(conversation_id, "messages", max(1, start_id), end_id)]
 
     async def owner_total_bytes(self, owner_id: str) -> int:
-        """The summed byte size of every file row this owner currently has."""
+        """The summed byte size of every file row this owner holds.
+
+        Pending uploads count: the quota must not be exceeded by transfers already in
+        flight. The Files API listing excludes pending rows separately.
+        """
         def operation(conn: Connection) -> int:
             return int(conn.scalar(select(func.coalesce(func.sum(s.files.c.byte_size), 0)).where(
                 s.files.c.owner_id == owner_id)) or 0)
         return await self.call(operation, write=False)
 
     async def blob_guard(self, key: str, operation: Callable[[Connection], T]) -> T:
-        """Run a blob write/delete and its row bookkeeping under one key lock.
+        """Serialize a short check-then-delete sequence for one blob key.
 
-        An upload writes the blob before its row exists; a deletion removes a blob
-        after observing no rows. Interleaved across processes, those sequences can
-        leave a row whose blob was just removed. Both therefore run inside a single
-        database transaction that first takes a PostgreSQL transaction-scoped advisory
-        lock on the blob key, so the sequence is serialized across processes as well as
-        within one. SQLite is single-process (writes are serialized by BEGIN IMMEDIATE).
+        Only used by cleanup, and only for a transaction that checks the row count and
+        deletes one object: it never streams or writes a blob. Taking a PostgreSQL
+        transaction-scoped advisory lock makes that sequence atomic across processes,
+        so a concurrent upload cannot insert its row between the check and the delete.
+        SQLite is single-process and serializes writers itself.
 
-        ``operation`` is synchronous and runs on a database worker thread, so it may
-        perform the small, bounded blob write or delete itself.
+        Uploads do not use this: a blob write must never run inside a database
+        transaction (see ``AgentSDK._store_upload``).
         """
         def run(conn: Connection) -> T:
             if not self.sqlite:
@@ -724,13 +727,17 @@ class Store:
 
     def create_file_row(self, conn: Connection, *, owner_id: str, kind: str,
                         media_type: str, filename: str | None, purpose: str,
-                        sha256: str, key: str, byte_size: int,
+                        sha256: str, key: str, byte_size: int, state: str = "pending",
                         max_total_bytes: int | None = None) -> JSON:
-        """Insert one file row inside the caller's transaction (and blob guard)."""
+        """Insert one file row inside the caller's transaction.
+
+        The quota is checked under a per-owner advisory lock, so concurrent uploads
+        cannot both observe room for the last slot. Pending rows count towards it.
+        """
         if max_total_bytes is not None:
             if not self.sqlite:
-                # A second lock keeps the quota check serialized per owner; it is
-                # taken after the blob lock, so the lock order is always the same.
+                # Taken after the blob lock (cleanup path) is released, so the lock
+                # order is always blob-then-quota; uploads take only this one.
                 conn.exec_driver_sql("SELECT pg_advisory_xact_lock(hashtext(%s))",
                                      ("files-quota:" + owner_id,))
             total = conn.scalar(select(func.coalesce(func.sum(s.files.c.byte_size), 0)).where(
@@ -741,37 +748,61 @@ class Store:
         row: JSON = dict(
             id=identifier, owner_id=owner_id, sha256=sha256, key=key,
             byte_size=int(byte_size), media_type=media_type, filename=filename,
-            kind=kind, purpose=purpose, created_at=self._now(conn))
+            kind=kind, purpose=purpose, state=state, created_at=self._now(conn))
         conn.execute(insert(s.files).values(**row))
         return row
 
-    async def create_file(self, *, owner_id: str, kind: str, media_type: str,
-                          filename: str | None, purpose: str, sha256: str, key: str,
-                          byte_size: int, max_total_bytes: int | None = None) -> JSON:
-        """Insert a file row for one upload. Identical bytes stay one blob, many rows.
-
-        A configured owner quota is checked and enforced under a per-owner advisory
-        lock, so two concurrent uploads cannot both observe room for the last slot.
-        """
+    async def create_pending_file(self, *, owner_id: str, kind: str, media_type: str,
+                                  filename: str | None, purpose: str, sha256: str,
+                                  key: str, byte_size: int,
+                                  max_total_bytes: int | None = None) -> JSON:
+        """Insert a ``pending`` file row. Its blob is written after this commits."""
         return await self.call(lambda conn: self.create_file_row(
             conn, owner_id=owner_id, kind=kind, media_type=media_type, filename=filename,
             purpose=purpose, sha256=sha256, key=key, byte_size=byte_size,
-            max_total_bytes=max_total_bytes))
+            state="pending", max_total_bytes=max_total_bytes))
+
+    async def mark_file_ready(self, file_id: str) -> bool:
+        """Mark a pending row ready. ``False`` means the row no longer exists."""
+        def operation(conn: Connection) -> bool:
+            return bool(conn.execute(update(s.files).where(
+                s.files.c.id == file_id, s.files.c.state == "pending",
+            ).values(state="ready")).rowcount)
+        return await self.call(operation)
+
+    async def delete_file_row(self, file_id: str) -> None:
+        await self.call(lambda conn: conn.execute(
+            delete(s.files).where(s.files.c.id == file_id)))
+
+    async def stale_pending_files(self, older_than_seconds: float,
+                                  limit: int = 100) -> list[JSON]:
+        """Pending uploads older than the grace period (left behind by a crash)."""
+        def operation(conn: Connection) -> list[JSON]:
+            cutoff = self._now(conn) - older_than_seconds
+            return [dict(row) for row in conn.execute(
+                select(s.files.c.id, s.files.c.key).where(
+                    s.files.c.state == "pending", s.files.c.created_at <= cutoff,
+                ).order_by(s.files.c.created_at).limit(limit)).mappings()]
+        return await self.call(operation, write=False)
 
     async def get_file(self, file_id: str, owner_id: str) -> JSON | None:
+        """A ready file row. A pending upload is indistinguishable from a missing one."""
         def operation(conn: Connection) -> JSON | None:
             row = conn.execute(select(s.files).where(
-                s.files.c.id == file_id, s.files.c.owner_id == owner_id)).mappings().first()
+                s.files.c.id == file_id, s.files.c.owner_id == owner_id,
+                s.files.c.state == "ready")).mappings().first()
             return dict(row) if row else None
         return await self.call(operation, write=False)
 
     async def list_files(self, owner_id: str, *, limit: int = 20, after: str | None = None,
                          order: str = "desc") -> list[JSON]:
         def operation(conn: Connection) -> list[JSON]:
-            statement = select(s.files).where(s.files.c.owner_id == owner_id)
+            statement = select(s.files).where(
+                s.files.c.owner_id == owner_id, s.files.c.state == "ready")
             if after is not None:
                 cursor = conn.execute(select(s.files).where(
-                    s.files.c.id == after, s.files.c.owner_id == owner_id)).mappings().first()
+                    s.files.c.id == after, s.files.c.owner_id == owner_id,
+                    s.files.c.state == "ready")).mappings().first()
                 if cursor is None:
                     raise KeyError(after)
                 comparison = (s.files.c.created_at < cursor["created_at"]) if order == "desc" \
@@ -803,7 +834,11 @@ class Store:
         return await self.call(lambda conn: self.file_key_referenced(conn, key), write=False)
 
     def file_key_referenced(self, conn: Connection, key: str) -> bool:
-        """The same check inside the caller's transaction (and blob guard)."""
+        """The same check inside the caller's transaction.
+
+        Pending rows count: an in-flight upload has written (or is about to write) the
+        blob for this key, so cleanup must not remove it.
+        """
         return bool(conn.scalar(select(func.count()).select_from(s.files).where(
             s.files.c.key == key)))
 
@@ -827,7 +862,7 @@ class Store:
             notes = {row["file_id"]: (row["note"], int(row["note_attempts"] or 0))
                      for row in links}
             rows = conn.execute(select(s.files).where(
-                s.files.c.id.in_(identifiers))).mappings()
+                s.files.c.id.in_(identifiers), s.files.c.state == "ready")).mappings()
             found = {row["id"]: dict(row) for row in rows}
             result = []
             for identifier in identifiers:

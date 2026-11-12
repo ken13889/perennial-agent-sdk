@@ -166,17 +166,6 @@ class FileStore:
         self.blobs = blobs
         self.config = config
 
-    async def store(self, owner_id: str, sha256: str, temporary: str) -> str:
-        """Store spooled bytes. Returns the blob key. Integrity is verified on read.
-
-        Serialization against a concurrent upload or deletion of the same key is the
-        caller's responsibility (``Store.blob_guard``); it is a database lock, so it
-        holds across processes rather than only inside this one.
-        """
-        key = blob_key(owner_id, sha256)
-        await asyncio.to_thread(self.blobs.put_file, key, temporary)
-        return key
-
     async def read(self, key: str, sha256: str) -> bytes:
         try:
             data = await asyncio.to_thread(self.blobs.get, key)

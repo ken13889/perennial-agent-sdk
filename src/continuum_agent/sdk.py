@@ -13,9 +13,6 @@ from dataclasses import dataclass
 from typing import Any, Literal, cast
 from uuid import uuid4
 
-from sqlalchemy import delete
-
-from . import schema as schema
 from . import telemetry
 from .admission import (
     AdmissionGate,
@@ -692,7 +689,18 @@ class AgentSDK:
                             path: str | None = None,
                             sha256: str | None = None,
                             byte_size: int | None = None) -> JSON:
-        """Spool, classify, store and register one uploaded file."""
+        """Spool, classify, store and register one uploaded file.
+
+        Each step is a short database transaction, and the blob itself is written
+        between them with no transaction open and no database worker slot held: a file
+        may be 100 MiB and the store may be a remote object store.
+
+        1. Insert a ``pending`` row (the quota check happens here, under a per-owner
+           lock) so cleanup already sees a reference for this key.
+        2. Write the content-addressed blob outside any transaction. Writing it twice
+           is harmless.
+        3. Mark the row ``ready``. A pending row is invisible to the Files API.
+        """
         from pathlib import Path
 
         config = self.config.attachments
@@ -710,41 +718,75 @@ class AgentSDK:
                 raise ValueError(
                     f"A file may be at most {config.max_bytes_per_file} bytes")
             if config.max_total_bytes_per_owner is not None:
-                # Checked before the blob is written; the final check inside
-                # ``create_file`` is serialized per owner.
+                # A cheap rejection before any work; the authoritative check runs in
+                # the insert transaction below.
                 existing = await self.store.owner_total_bytes(owner_id)
                 if existing + int(byte_size) > config.max_total_bytes_per_owner:
                     raise ValueError("The owner's total upload quota would be exceeded")
             kind = await asyncio.to_thread(classify, media_type, source, config)
             key = blob_key(owner_id, sha256)
-            clean = clean_name(filename)
-            assert source is not None
-            origin = source
-
-            def write(conn: Any, key: str = key, source: str = origin,
-                      kind: str = kind, clean: str | None = clean) -> JSON:
-                # The blob write, the row insert and the failure cleanup run inside one
-                # transaction that holds a database-level lock on the key, so a
-                # concurrent upload or deletion of the same bytes in another process
-                # cannot interleave and leave a row without its blob.
-                self.attachment_store.blobs.put_file(key, source)
-                try:
-                    return self.store.create_file_row(
+            row = await self.store.create_pending_file(
+                owner_id=owner_id, kind=kind, media_type=media_type,
+                filename=clean_name(filename), purpose=purpose, sha256=sha256, key=key,
+                byte_size=int(byte_size),
+                max_total_bytes=config.max_total_bytes_per_owner)
+            try:
+                # No transaction and no worker slot is held here.
+                await asyncio.to_thread(self.attachment_store.blobs.put_file, key, source)
+                if not await self.store.mark_file_ready(row["id"]):
+                    # The pending row was collected by the grace sweep while a very slow
+                    # upload was in flight. The blob is written, so register it again.
+                    row = await self.store.call(lambda conn: self.store.create_file_row(
                         conn, owner_id=owner_id, kind=kind, media_type=media_type,
-                        filename=clean, purpose=purpose, sha256=sha256, key=key,
-                        byte_size=int(byte_size),
-                        max_total_bytes=config.max_total_bytes_per_owner)
-                except BaseException:
-                    # The row was not created (for example the owner quota was
-                    # crossed). Keep the blob only if another row already shares it.
-                    if not self.store.file_key_referenced(conn, key):
-                        self.attachment_store.blobs.delete(key)
-                    raise
-
-            return await self.store.blob_guard(key, write)
+                        filename=clean_name(filename), purpose=purpose, sha256=sha256,
+                        key=key, byte_size=int(byte_size), state="ready",
+                        max_total_bytes=config.max_total_bytes_per_owner))
+            except BaseException:
+                # Nothing references this upload. Remove its row first, then the blob
+                # only when no other row (including a concurrent pending one) needs it.
+                await self.store.delete_file_row(row["id"])
+                await self._remove_blob_if_unreferenced(key)
+                raise
+            return {**row, "state": "ready"}
         finally:
             if temporary is not None:
                 await asyncio.to_thread(Path(temporary).unlink, missing_ok=True)
+
+    async def _remove_blob_if_unreferenced(self, key: str) -> bool:
+        """Delete one blob when no file row references it, atomically per key.
+
+        Called only from cleanup paths. The delete is a single object removal inside a
+        short transaction; no bytes are read or written through it.
+        """
+        def remove(conn: Any) -> bool:
+            if self.store.file_key_referenced(conn, key):
+                return False
+            self.attachment_store.blobs.delete(key)
+            return True
+        try:
+            return await self.store.blob_guard(key, remove)
+        except Exception as exc:
+            logger.warning("file_blob_cleanup_failed",
+                           extra={"error_type": type(exc).__name__})
+            return False
+
+    async def _sweep_stale_uploads(self, limit: int = 100) -> int:
+        """Collect pending rows left behind by a crash, after the configured grace.
+
+        Runs with the maintenance cycle. Each row's blob is removed only when no other
+        row (pending or ready) references the key, so an in-flight upload of the same
+        bytes is unaffected.
+        """
+        grace = self.config.attachments.pending_grace_seconds
+        rows = await self.store.stale_pending_files(grace, limit=limit)
+        removed = 0
+        for row in rows:
+            await self.store.delete_file_row(row["id"])
+            await self._remove_blob_if_unreferenced(row["key"])
+            removed += 1
+        if removed:
+            logger.info("stale_uploads_collected", extra={"count": removed})
+        return removed
 
     async def _upload_file(self, owner_id: str, data: bytes | None, path: str | None, *,
                            filename: str | None, media_type: str, purpose: str) -> JSON:
@@ -775,25 +817,17 @@ class AgentSDK:
     async def _delete_uploaded_files(self, file_ids: list[str]) -> None:
         """Remove file rows created by a refused request and any now-unreferenced blob.
 
-        Every key is handled inside the same database-level blob guard an upload uses,
-        so a concurrent upload of the same bytes cannot end up with a row whose blob
-        was just deleted. This runs for ordinary refused and replayed requests, not
-        only for an operator action.
+        The rows go in one short transaction; each blob is then removed under the
+        per-key cleanup guard only when no row (pending or ready) references it. This
+        runs for ordinary refused and replayed requests, not only for an operator
+        action, and never touches the blob store while a transaction holds a worker.
         """
         if not file_ids:
             return
         keys = await self.store.file_blob_keys(file_ids)
+        await self.store.delete_file_rows(file_ids)
         for key in keys:
-            def remove(conn: Any, key: str = key) -> None:
-                conn.execute(delete(schema.files).where(
-                    schema.files.c.id.in_(file_ids), schema.files.c.key == key))
-                if not self.store.file_key_referenced(conn, key):
-                    self.attachment_store.blobs.delete(key)
-            try:
-                await self.store.blob_guard(key, remove)
-            except Exception as exc:
-                logger.warning("file_blob_cleanup_failed",
-                               extra={"error_type": type(exc).__name__})
+            await self._remove_blob_if_unreferenced(key)
 
     async def _resolve_attachments(self, owner_id: str,
                                    attachments: list[Attachment | FileRef] | None,
@@ -3204,6 +3238,7 @@ class AgentSDK:
                     if self.admission_gate is not None and telemetry.enabled():
                         await self.queue_stats()
                     await self.conversations.retry_deletions()
+                    await self._sweep_stale_uploads()
                     await self._reconcile_pending_tools()
                     if background:
                         await self.supervisor.reconcile_expired()

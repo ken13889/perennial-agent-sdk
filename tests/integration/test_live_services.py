@@ -14,7 +14,14 @@ import pytest
 import pytest_asyncio
 from sqlalchemy import delete, select
 
-from continuum_agent import AgentSDK, DatabaseConfig, EmbeddingConfig, MemoryConfig, SDKConfig
+from continuum_agent import (
+    AgentSDK,
+    AttachmentConfig,
+    DatabaseConfig,
+    EmbeddingConfig,
+    MemoryConfig,
+    SDKConfig,
+)
 from continuum_agent import schema as schema
 from continuum_agent.events import EventBus
 from continuum_agent.memory import Memory
@@ -244,3 +251,88 @@ async def test_operator_query_and_cli_on_postgres(live, monkeypatch):
     result, output_json = await manage.operator_command(config, ['runs', '--owner', owner, '--json'])
     assert output_json and result[0]['conversation_id'] == cid
     assert 'PRIVATE_' not in manage.format_operator_result(result, json_output=True)
+
+
+async def test_a_slow_blob_write_holds_no_connection(live, tmp_path):
+    """One worker: if the upload held its connection, the unrelated run could not run."""
+    import threading
+
+    config, store, memory, index = live
+    cfg = config.model_copy(update={
+        "attachments": AttachmentConfig(directory=str(tmp_path / "att")),
+        "database": DatabaseConfig(url=config.database.url, workers=1,
+                                   statement_timeout_seconds=10),
+    })
+    async with AgentSDK(cfg, model=ScriptedModel([Completion("done")]),
+                        embedder=FakeEmbedder(), index=index,
+                        token_counter=TestCounter()) as sdk:
+        original = sdk.attachment_store.blobs.put_file
+        entered = threading.Event()
+        release = threading.Event()
+        first_key: dict[str, str] = {}
+
+        def slow(key, path):
+            if not first_key:
+                first_key["key"] = key
+            if key == first_key["key"]:
+                entered.set()
+                # Held until the assertions below have passed.
+                assert release.wait(30), "the slow write was never released"
+            original(key, path)
+
+        sdk.attachment_store.blobs.put_file = slow
+        upload = asyncio.create_task(sdk.as_owner("alice").upload_file(
+            b"payload", filename="a.bin", media_type="application/octet-stream"))
+        assert await asyncio.to_thread(entered.wait, 15)
+        result = await asyncio.wait_for(sdk.as_owner("bob").run("other", "hello"), 15)
+        assert result.status == "completed"
+        other = await asyncio.wait_for(sdk.as_owner("alice").upload_file(
+            b"second", filename="b.bin", media_type="application/octet-stream"), 15)
+        assert (await sdk.as_owner("alice").get_file(other["id"]))["filename"] == "b.bin"
+        release.set()
+        first = await asyncio.wait_for(upload, 15)
+        assert (await sdk.as_owner("alice").get_file(first["id"]))["filename"] == "a.bin"
+
+
+async def test_concurrent_identical_uploads_never_hit_lock_timeout(live, tmp_path):
+    """Two processes, the same bytes, both writes blocked past the lock timeout."""
+    import threading
+
+    config, store, memory, index = live
+    database = DatabaseConfig(url=config.database.url, workers=2,
+                              statement_timeout_seconds=0.5)
+    cfg = config.model_copy(update={
+        "attachments": AttachmentConfig(directory=str(tmp_path / "att")),
+        "database": database,
+    })
+    payload = b"identical over the wire"
+    both = threading.Event()
+    seen = {"count": 0}
+    guard = threading.Lock()
+
+    def slow(original):
+        def put(key, path):
+            with guard:
+                seen["count"] += 1
+                if seen["count"] == 2:
+                    both.set()
+            # Longer than lock_timeout (0.5 s). Any lock held across the transfer would
+            # make the other writer fail rather than reach this barrier.
+            assert both.wait(30), "the second upload never reached the write"
+            original(key, path)
+        return put
+
+    async with AgentSDK(cfg, model=ScriptedModel([]), embedder=FakeEmbedder(),
+                        index=index, token_counter=TestCounter()) as a, \
+            AgentSDK(cfg, model=ScriptedModel([]), embedder=FakeEmbedder(),
+                     index=index, token_counter=TestCounter()) as b:
+        a.attachment_store.blobs.put_file = slow(a.attachment_store.blobs.put_file)
+        b.attachment_store.blobs.put_file = slow(b.attachment_store.blobs.put_file)
+        results = await asyncio.wait_for(asyncio.gather(
+            a.as_owner("owner").upload_file(
+                payload, filename="a.bin", media_type="application/octet-stream"),
+            b.as_owner("owner").upload_file(
+                payload, filename="b.bin", media_type="application/octet-stream")), 30)
+        assert sorted(row["filename"] for row in results) == ["a.bin", "b.bin"]
+        key = (await a.store.get_file(results[0]["id"], "owner"))["key"]
+        assert a.attachment_store.blobs.get(key) == payload

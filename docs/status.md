@@ -86,9 +86,13 @@ loading (an unviewable file causes zero reads and a missing blob for one does no
 token accounting that never sees base64, history notices, owner scoping, deletion of
 unreferenced files, the per-owner quota (refused before the blob is written), local/S3
 backend selection with fail-closed configuration, concurrent `put_file` of one key, a
-refcounted lock table that is empty after many distinct uploads, and the database-level
-blob guard that serializes upload and deletion of one key (proved by a barrier, not by
-timing). `tests/test_multipart.py` covers the upload parser:
+refcounted lock table that is empty after many distinct uploads, the pending→ready
+upload protocol (a slow blob write stalls neither an unrelated run nor another upload;
+both writers block past the lock timeout and still succeed; a pending row is invisible
+to listing, retrieval and `FileRef`, and cleanup racing it keeps the blob; a crashed
+pending row is collected and its blob removed only when unreferenced), and the
+per-key cleanup guard (proved by a barrier, not by timing). `tests/test_multipart.py`
+covers the upload parser:
 UTF-8 and `filename*`, exactly one bounded file part, bounded fields and headers,
 incremental 413, and cleanup on cancellation. `tests/test_files_api.py` exercises the
 Files API with the official client: round trip, cross-owner, oversize, non-ASCII names,
@@ -147,7 +151,10 @@ that a refused continuation leaves no empty conversation;
 `tests/test_conversations_api.py` covers the Conversations API, a 250-message walk in
 both directions, pages spanning hot/cold/inherited history, exact-last-page `has_more`,
 and concurrent appends. Live tests verify Qdrant deletion by conversation filter
-preserves branched and unrelated points.
+preserves branched and unrelated points; PostgreSQL integration additionally proves
+that a blocked blob write holds neither the only pooled connection nor a lock that a
+concurrent upload of the same bytes needs, with both writers blocked past
+`lock_timeout`.
 
 
 Telemetry tests with an in-memory OpenTelemetry SDK verify the run/generation/tool
