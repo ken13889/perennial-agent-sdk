@@ -125,6 +125,8 @@ from the transcript. The defaults are deliberately conservative:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
+| `max_running_jobs_per_conversation` | 16 | live executions per conversation; a call beyond the free slots waits inside its round rather than being refused. There is no process-wide or database-wide running cap. |
+| `max_queued_jobs` | 128 | queued execution rows across the database; refused past this |
 | `max_retained_jobs_per_conversation` | 10 000 | admission is refused past this; the count is physical (active **and** archived rows until purge), never silently truncated |
 | `max_retained_result_bytes` | 256 MB | physical payload budget; admission is refused past this |
 | `max_result_bytes` | 1 MB | larger output fails with ResultTooLarge; use a durable manifest |
@@ -303,7 +305,13 @@ for integrators.
 The 1,000-chunk cap bounds the current search index **per conversation**, not the
 full archive. Messages, summaries, raw local-model reasoning, tool results, and
 events are retained indefinitely by this SDK. Plan disk capacity and implement
-explicit application-level deletion/retention policies where required. Original
+explicit application-level deletion/retention policies where required.
+
+User-turn attachments are stored as blobs under
+`SDKConfig.attachments.directory` (default `./attachments`). They are not encrypted at
+rest, so protect that directory with the same controls as the database and archive, and
+include it in every backup. Restoring SQL without the blob directory makes those runs
+pause with `attachment_unavailable` until the files are restored. Original
 reasoning may contain sensitive data and unverified statements.
 
 Default SDK logs include identifiers, phases, counts, timings, and numeric token

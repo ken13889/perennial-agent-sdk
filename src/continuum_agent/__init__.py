@@ -12,12 +12,13 @@ from .admission import (
     QueueStats,
 )
 from .admission_redis import RedisAdmissionGate
-from .archive import ArchiveReader, ArchiveStore, FilesystemArchiveStore
+from .archive import ArchiveReader, BlobStore, FilesystemArchiveStore
 from .config import (
     AdmissionConfig,
     AgentConfig,
     ArchiveConfig,
     AsyncToolConfig,
+    AttachmentConfig,
     DatabaseConfig,
     EmbeddingConfig,
     EndpointConfig,
@@ -106,6 +107,7 @@ from .types import (
     EVENT_SCHEMA_VERSION,
     AdapterStatus,
     AsyncJobController,
+    Attachment,
     CancellableExecutionAdapter,
     Completion,
     Event,
@@ -126,7 +128,8 @@ from .types import (
 )
 
 __all__ = [
-    "ArchiveConfig", "ArchiveReader", "ArchiveStore", "ArchiveUnavailable", "FilesystemArchiveStore",
+    "ArchiveConfig", "ArchiveReader", "BlobStore", "ArchiveUnavailable", "FilesystemArchiveStore",
+    "Attachment", "AttachmentConfig",
     "AdmissionConfig", "AdmissionGate", "AdmissionLease", "AdmissionRequest", "AdmissionEstimate",
     "AdmissionOutcome", "AdmissionBusy", "AdmissionUnavailable", "AdmissionMisconfigured",
     "QueueStats", "QueueObserver",

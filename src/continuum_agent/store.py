@@ -453,7 +453,8 @@ class Store:
         return await self.call(operation, write=False)
 
     def _append(self, conn: Connection, conversation_id: str, *, role: str, content: str = "", reasoning: str = "", tool_calls: list[JSON] | None = None,
-                tool_call_id: str | None = None, name: str | None = None, raw: JSON | None = None, run_id: str | None = None, finish_reason: str | None = None) -> Message:
+                tool_call_id: str | None = None, name: str | None = None, raw: JSON | None = None, run_id: str | None = None, finish_reason: str | None = None,
+                attachments: list[str] | None = None) -> Message:
         next_id = conn.scalar(update(s.conversations).where(s.conversations.c.id == conversation_id).values(
             next_message_id=s.conversations.c.next_message_id + 1,
         ).returning(s.conversations.c.next_message_id))
@@ -461,9 +462,34 @@ class Store:
             raise KeyError("Unknown conversation")
         values: JSON = dict(conversation_id=conversation_id, id=int(next_id) - 1, role=role, content=content,
                       reasoning=reasoning, tool_calls=tool_calls or [], tool_call_id=tool_call_id,
-                      name=name, raw=raw or {}, created_at=self._now(conn), run_id=run_id, finish_reason=finish_reason)
+                      name=name, raw=raw or {}, created_at=self._now(conn), run_id=run_id, finish_reason=finish_reason,
+                      attachments=list(attachments or []))
         conn.execute(insert(s.messages).values(**values))
         return Message(**values)
+
+    def _insert_attachments(self, conn: Connection, conversation_id: str,
+                            rows: list[JSON] | None) -> list[str]:
+        """Insert attachment rows idempotently and return their IDs in message order.
+
+        The ID is the content digest, so the same file sent twice in one conversation is
+        one row and one blob. An existing row is reused rather than duplicated.
+        """
+        identifiers: list[str] = []
+        for row in rows or []:
+            identifier = str(row["id"])
+            if identifier not in identifiers:
+                identifiers.append(identifier)
+            exists = conn.scalar(select(func.count()).select_from(s.attachments).where(
+                s.attachments.c.conversation_id == conversation_id,
+                s.attachments.c.id == identifier))
+            if exists:
+                continue
+            conn.execute(insert(s.attachments).values(
+                conversation_id=conversation_id, id=identifier, kind=row["kind"],
+                media_type=row["media_type"], name=row.get("name"),
+                byte_size=int(row["byte_size"]), sha256=row["sha256"], key=row["key"],
+                created_at=self._now(conn)))
+        return identifiers
 
     async def append_message(self, lease: Lease, conversation_id: str, **fields: Any) -> Message:
         def operation(conn: Connection) -> Message:
@@ -571,6 +597,23 @@ class Store:
     async def read_messages(self, conversation_id: str, start_id: int = 1, end_id: int | None = None) -> list[Message]:
         return [Message(**row) for row in await self._history_rows(conversation_id, "messages", max(1, start_id), end_id)]
 
+    async def attachments_for(self, conversation_id: str,
+                              identifiers: list[str]) -> list[JSON]:
+        """Attachment rows for one conversation, in the requested order.
+
+        Scoping by conversation is an authorization boundary: an attachment ID from
+        another conversation must never resolve here.
+        """
+        if not identifiers:
+            return []
+        def operation(conn: Connection) -> list[JSON]:
+            rows = conn.execute(select(s.attachments).where(
+                s.attachments.c.conversation_id == conversation_id,
+                s.attachments.c.id.in_(identifiers))).mappings()
+            found = {row["id"]: dict(row) for row in rows}
+            return [found[identifier] for identifier in identifiers if identifier in found]
+        return await self.call(operation, write=False)
+
     async def get_summary(self, summary_id: str | None) -> JSON | None:
         if summary_id is None:
             return None
@@ -631,7 +674,8 @@ class Store:
 
     async def start_run(self, lease: Lease, conversation_id: str, text: str, request_id: str, *,
                         status: str = "running", correlation_id: str | None = None,
-                        events: list[EventSpec] | None = None) -> JSON:
+                        events: list[EventSpec] | None = None,
+                        attachments: list[JSON] | None = None) -> JSON:
         """Create the run and its input message, or return the run this request ID made.
 
         ``_created`` in the result says which happened. A queued run is durable and
@@ -641,7 +685,11 @@ class Store:
             raise ValueError("request_id must contain 1..128 characters")
         if correlation_id is not None and not 1 <= len(correlation_id) <= 128:
             raise ValueError("correlation_id must contain 1..128 characters")
-        input_hash = hashlib.sha256(text.encode()).hexdigest()
+        # The request identity covers the ordered attachment digests as well as the
+        # text, so the same request_id with different files is a conflict, exactly like
+        # different text is today.
+        identity = text + "\0" + "\0".join(row["sha256"] for row in attachments or [])
+        input_hash = hashlib.sha256(identity.encode()).hexdigest()
         def operation(conn: Connection) -> JSON:
             self._assert_scope(conn, lease, conversation_id)
             previous = conn.execute(select(s.runs).where(s.runs.c.conversation_id == conversation_id, s.runs.c.request_id == request_id)).mappings().first()
@@ -660,7 +708,9 @@ class Store:
                           input_hash=input_hash, status=status, steps=0, created_at=now,
                           correlation_id=correlation_id or run_id, updated_at=now)
             conn.execute(insert(s.runs).values(**values))
-            message = self._append(conn, conversation_id, role="user", content=text, run_id=run_id)
+            attachment_ids = self._insert_attachments(conn, conversation_id, attachments)
+            message = self._append(conn, conversation_id, role="user", content=text,
+                                   run_id=run_id, attachments=attachment_ids)
             conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(input_message_id=message.id))
             conn.execute(update(s.conversations).where(s.conversations.c.id == conversation_id).values(active_run_id=run_id, status=status))
             emitted = self._emit_specs(conn, conversation_id, run_id, events)
@@ -1370,12 +1420,13 @@ class Store:
                 if not self.sqlite:
                     conn.exec_driver_sql("SELECT pg_advisory_xact_lock(478614838)")
                 active = s.async_jobs.c.state.in_(["queued", "running", "awaiting_external"])
-                total = conn.scalar(select(func.count()).select_from(s.async_jobs).where(active)) or 0
                 local = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                     active, s.async_jobs.c.conversation_id == conversation_id)) or 0
                 queued = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                     s.async_jobs.c.state == "queued")) or 0
-                if total >= limits.max_running_jobs or local >= limits.max_running_jobs_per_conversation or queued >= limits.max_queued_jobs:
+                # Capacity is per conversation. A database-wide running cap would let one
+                # owner's work refuse another owner's call, so none is enforced here.
+                if local >= limits.max_running_jobs_per_conversation or queued >= limits.max_queued_jobs:
                     raise ValueError("Capacity: execution reservations are exhausted; retry later.")
                 retained = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                     s.async_jobs.c.conversation_id == conversation_id)) or 0
@@ -1833,16 +1884,18 @@ class Store:
         return await self.call(operation, write=False)
 
     async def running_job_counts(self, conversation_id: str) -> JSON:
+        """Live counts for one conversation.
+
+        Deliberately no database-wide running count: capacity is per conversation, and a
+        global count would tempt a caller to reintroduce a cross-owner refusal.
+        """
         def operation(conn: Connection) -> JSON:
-            global_running = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
-                s.async_jobs.c.state.in_(["running", "awaiting_external"]))) or 0
             conversation_running = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                 s.async_jobs.c.conversation_id == conversation_id,
                 s.async_jobs.c.state.in_(["running", "awaiting_external"]))) or 0
             queued = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                 s.async_jobs.c.state == "queued")) or 0
-            return {"running": int(global_running),
-                    "conversation_running": int(conversation_running),
+            return {"conversation_running": int(conversation_running),
                     "queued": int(queued)}
         return await self.call(operation, write=False)
 

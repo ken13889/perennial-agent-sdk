@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hashlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -31,6 +32,19 @@ def normalized_endpoint(url: str) -> str:
     return urlunsplit((parsed.scheme.lower(), host.lower(), parsed.path.rstrip("/"), "", ""))
 
 
+def owner_tenant(namespace: str, owner_id: str | None) -> str | None:
+    """A stable, non-secret tenant key for fair queueing.
+
+    The raw owner ID must never reach Redis: queue keys are operational state, and an
+    owner identifier is authentication-adjacent data. The namespace separates two
+    deployments that happen to share a Redis instance.
+    """
+    if not owner_id:
+        return None
+    digest = hashlib.sha256((namespace + "\0" + owner_id).encode()).hexdigest()
+    return digest[:32]
+
+
 def queue_key_for(endpoint: EndpointConfig) -> str:
     if endpoint.queue_key is None:
         return normalized_endpoint(endpoint.base_url) + "|" + endpoint.model
@@ -46,6 +60,8 @@ class AdmissionRequest:
     estimated_tokens: int
     priority: bool
     job_id: str
+    # Fair ordering key. ``None`` means the shared default tenant (plain FIFO).
+    tenant: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

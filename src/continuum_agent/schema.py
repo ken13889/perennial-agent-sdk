@@ -25,7 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
 )
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 metadata = MetaData()
 versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
 conversations = Table(
@@ -103,8 +103,24 @@ messages = Table(
     Column("tool_call_id", String(256)),
     Column("name", String(256)),
     Column("raw", JSON, nullable=False),
+    # Ordered attachment IDs. Blob bytes live outside SQL; an ID is a stable reference
+    # that survives forking and cold storage.
+    Column("attachments", JSON, nullable=False),
     Column("created_at", Float, nullable=False),
 )
+attachments = Table(
+    "attachments", metadata,
+    Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
+    Column("id", String(64), primary_key=True),
+    Column("kind", String(16), nullable=False),
+    Column("media_type", String(128), nullable=False),
+    Column("name", String(200)),
+    Column("byte_size", BigInteger, nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("key", String(256), nullable=False),
+    Column("created_at", Float, nullable=False),
+)
+Index("ix_attachments_key", attachments.c.key)
 events = Table(
     "events", metadata,
     Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
@@ -498,6 +514,9 @@ Index("ix_archive_key", archive_segments.c.key)
 archive_gc = Table(
     "archive_gc", metadata,
     Column("key", String(256), primary_key=True),
+    # "archive" for cold segments, "attachments" for user-turn blobs. One mechanism,
+    # two blob namespaces.
+    Column("store", String(16), primary_key=True, nullable=False, default="archive"),
     Column("conversation_id", ForeignKey("conversations.id"), nullable=False),
     Column("created_at", Float, nullable=False),
 )

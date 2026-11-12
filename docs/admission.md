@@ -19,9 +19,25 @@ config = SDKConfig(admission=AdmissionConfig(
 ```
 
 For local development of the bundled plan's limiter changes, install the sibling
-repository with `pip install -e "C:\git projects\rate_limiter"` (version 0.2).
+repository with `pip install -e "C:\git projects\rate_limiter"` (version 0.3).
 Redis is required once enabled: an unavailable coordinator defers generation and
 never allows an ungated request through.
+
+## Fair ordering between owners
+
+Admission is fair by owner by default (`AdmissionConfig.fair_by_owner=True`). The
+limiter serves owners round-robin and keeps first-in-first-out within one owner, so an
+owner with ten queued generations does not put a new owner eleventh. The SDK derives a
+tenant from the conversation's owner as `sha256(namespace + "\0" + owner_id)[:32]`; the
+raw owner ID never reaches Redis. Embedding requests carry no tenant and share the
+default embedding queue.
+
+Set `fair_by_owner=False` (or `ADMISSION_FAIR_BY_OWNER=false`) to pass no tenant and
+restore plain first-in-first-out. This is a behavior switch, not a legacy path.
+Fairness is by request count; token or plan weighting is out of scope. **Position**
+under fair ordering means the number of jobs that would be admitted before this one,
+not the number that arrived earlier, so every position and ETA surface reflects the
+fair order.
 
 Each endpoint has its own `rpm`, `tpm`, `rpd` and optional `queue_key`. Unset limits
 select adaptive mode. The default key combines the normalized URL and model. An

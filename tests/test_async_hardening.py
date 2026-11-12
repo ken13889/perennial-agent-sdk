@@ -659,7 +659,7 @@ async def test_notice_links_only_the_jobs_it_names(config):
     model = ScriptedModel([*calls, Completion("note"), Completion("final"),
                            Completion("final"), Completion("final")])
     tuned = async_config(config, default_delivery="notifications",
-                         max_running_jobs=12, max_running_jobs_per_conversation=12)
+                         max_running_jobs_per_conversation=12)
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
         result = await sdk.as_owner("test-owner").run("c", "task")
         jobs = (await required_jobs(sdk, result.run_id))

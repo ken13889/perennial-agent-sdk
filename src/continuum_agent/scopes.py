@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hmac
 import unicodedata
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from .errors import UnknownConversation
@@ -19,7 +19,15 @@ from .lifecycle import (
     ToolResultReceipt,
 )
 from .signals import ExternalSignal, SignalReceipt
-from .types import JSON, Event, ExecutionIdentity, PendingToolRecord, RunResult, ToolResult
+from .types import (
+    JSON,
+    Attachment,
+    Event,
+    ExecutionIdentity,
+    PendingToolRecord,
+    RunResult,
+    ToolResult,
+)
 
 if TYPE_CHECKING:
     from .sdk import AgentSDK
@@ -79,6 +87,7 @@ class _Scope:
         history_search: bool | None = None,
         correlation_id: str | None = None,
         identity: ExecutionIdentity | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> RunResult:
         """Start a run and drive it until it completes or must wait.
 
@@ -95,6 +104,11 @@ class _Scope:
 
         ``identity`` is the trusted execution context (agent, project, sandbox). It is
         stored with the conversation; pass it from authenticated application state.
+
+        ``attachments`` are user-turn images, text documents and PDFs. The SDK never
+        fetches a URL: download the bytes in the host and pass them here. The model sees
+        an attachment only when the selected endpoint declares the matching
+        ``input_modalities``; otherwise a text placeholder is sent.
         """
         owner_id = await self._authorize(conversation_id, creating=True)
         if owner_id is None:
@@ -107,6 +121,7 @@ class _Scope:
             correlation_id=correlation_id,
             identity=identity,
             owner_id=owner_id,
+            attachments=list(attachments),
         )
 
     async def enqueue(
@@ -118,6 +133,7 @@ class _Scope:
         history_search: bool | None = None,
         correlation_id: str | None = None,
         identity: ExecutionIdentity | None = None,
+        attachments: Sequence[Attachment] = (),
     ) -> RunResult:
         """Durably accept a run without executing it (``status == "queued"``).
 
@@ -136,6 +152,7 @@ class _Scope:
             correlation_id=correlation_id,
             identity=identity,
             owner_id=owner_id,
+            attachments=list(attachments),
         )
 
     async def reconfigure_history_search(self, conversation_id: str, enabled: bool) -> JSON:

@@ -65,6 +65,9 @@ class EndpointConfig(FrozenConfig):
     # full completion for work the first request may have finished, so the chat default
     # refuses it. Embeddings are idempotent and cheap, so their subclass default is True.
     retry_ambiguous_transport: bool = False
+    # Content kinds this endpoint accepts. "text" is always present in practice; a
+    # vision endpoint adds "image" and a PDF-capable endpoint adds "document".
+    input_modalities: frozenset[str] = frozenset({"text"})
 
     @model_validator(mode="after")
     def validate_endpoint(self) -> EndpointConfig:
@@ -144,8 +147,11 @@ class AsyncToolConfig(FrozenConfig):
     foreground_yield_after_seconds: float = Field(default=30, gt=0)
     default_delivery: Literal["automatic", "notifications", "manual"] = "automatic"
     execution_timeout_seconds: float = Field(default=3600, gt=0)
-    max_running_jobs: int = Field(default=16, ge=1)
-    max_running_jobs_per_conversation: int = Field(default=4, ge=1)
+    # Bounds concurrent executions for one conversation. There is deliberately no
+    # process-wide or database-wide cap: the number of calls in one model response
+    # (``AgentConfig.max_tool_calls_per_response``) is the parallelism bound for a round,
+    # and a host that must protect a backend limits it in its executor.
+    max_running_jobs_per_conversation: int = Field(default=16, ge=1)
     max_queued_jobs: int = Field(default=128, ge=1)
     wait_default_seconds: float = Field(default=30, gt=0)
     wait_max_seconds: float = Field(default=60, gt=0)
@@ -187,8 +193,6 @@ class AsyncToolConfig(FrozenConfig):
             raise ValueError("max_result_bytes cannot exceed max_retained_result_bytes")
         if self.wait_default_seconds > self.wait_max_seconds:
             raise ValueError("wait_default_seconds cannot exceed wait_max_seconds")
-        if self.max_running_jobs_per_conversation > self.max_running_jobs:
-            raise ValueError("max_running_jobs_per_conversation cannot exceed max_running_jobs")
         if self.heartbeat_seconds >= self.execution_timeout_seconds:
             raise ValueError("heartbeat_seconds must be shorter than execution_timeout_seconds")
         if self.foreground_yield_after_seconds >= self.execution_timeout_seconds:
@@ -297,6 +301,9 @@ class AdmissionConfig(FrozenConfig):
     namespace: str = "continuum:admission"
     busy_threshold_seconds: float = Field(default=120, gt=0)
     rate_limit_requeues: int = Field(default=3, ge=0, le=100)
+    # When true, generation admissions are fair between owners. False restores plain
+    # first-in-first-out ordering; it is a behavior switch, not a legacy path.
+    fair_by_owner: bool = True
 
 
 def _optional_env_int(name: str) -> int | None:
@@ -319,8 +326,28 @@ class ArchiveConfig(FrozenConfig):
     sweep_budget_seconds: float = Field(default=60, gt=0)
 
 
+class AttachmentConfig(FrozenConfig):
+    """Limits and storage for user-turn attachments.
+
+    Disabled by default: a deployment that has not thought about blob storage, backups
+    and retention must not silently start writing files.
+    """
+
+    enabled: bool = False
+    directory: str = "./attachments"
+    max_bytes_per_file: int = Field(default=20 * 1024 * 1024, ge=1)
+    max_files_per_message: int = Field(default=8, ge=1)
+    max_bytes_per_message: int = Field(default=40 * 1024 * 1024, ge=1)
+    max_text_chars: int = Field(default=200_000, ge=1)
+    image_tokens: int = Field(default=1600, ge=1)
+    document_tokens_max: int = Field(default=50_000, ge=1)
+    cache_max_bytes: int = Field(default=64 * 1024 * 1024, ge=0)
+    summary_max_images: int = Field(default=8, ge=0)
+
+
 class SDKConfig(FrozenConfig):
     archive: ArchiveConfig = Field(default_factory=ArchiveConfig)
+    attachments: AttachmentConfig = Field(default_factory=AttachmentConfig)
     model_fallbacks: tuple[EndpointConfig, ...] = ()
     admission: AdmissionConfig = Field(default_factory=AdmissionConfig)
     database: DatabaseConfig = Field(default_factory=DatabaseConfig)
@@ -329,6 +356,17 @@ class SDKConfig(FrozenConfig):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
     async_tools: AsyncToolConfig = Field(default_factory=AsyncToolConfig)
+
+    @model_validator(mode="after")
+    def validate_cross_section(self) -> SDKConfig:
+        # A full round of parallel-safe calls must always fit the per-conversation
+        # capacity, otherwise a legitimate response would be refused mid-round.
+        if (self.async_tools.max_running_jobs_per_conversation
+                < self.agent.max_tool_calls_per_response):
+            raise ValueError(
+                "async_tools.max_running_jobs_per_conversation must be at least "
+                "agent.max_tool_calls_per_response so one round can run")
+        return self
 
     @classmethod
     def from_env(cls) -> SDKConfig:
@@ -342,10 +380,21 @@ class SDKConfig(FrozenConfig):
                 redis_url=SecretStr(os.environ["ADMISSION_REDIS_URL"]) if os.getenv("ADMISSION_REDIS_URL") else None,
                 namespace=os.getenv("ADMISSION_NAMESPACE", "continuum:admission"),
                 busy_threshold_seconds=float(os.getenv("ADMISSION_BUSY_THRESHOLD_SECONDS", "120")),
-                rate_limit_requeues=int(os.getenv("ADMISSION_RATE_LIMIT_REQUEUES", "3"))),
+                rate_limit_requeues=int(os.getenv("ADMISSION_RATE_LIMIT_REQUEUES", "3")),
+                fair_by_owner=(
+                    os.getenv("ADMISSION_FAIR_BY_OWNER", "true").lower() == "true")),
             archive=ArchiveConfig(enabled=os.getenv("ARCHIVE_ENABLED", "false").lower() == "true",
                                   directory=os.getenv("ARCHIVE_DIRECTORY", "./archive"),
                                   cold_after_days=float(os.getenv("ARCHIVE_COLD_AFTER_DAYS", "30"))),
+            attachments=AttachmentConfig(
+                enabled=os.getenv("ATTACHMENTS_ENABLED", "false").lower() == "true",
+                directory=os.getenv("ATTACHMENTS_DIRECTORY", "./attachments"),
+                max_bytes_per_file=_env_int("ATTACHMENTS_MAX_BYTES_PER_FILE", 20 * 1024 * 1024),
+                max_files_per_message=_env_int("ATTACHMENTS_MAX_FILES_PER_MESSAGE", 8),
+                max_bytes_per_message=_env_int(
+                    "ATTACHMENTS_MAX_BYTES_PER_MESSAGE", 40 * 1024 * 1024),
+                max_text_chars=_env_int("ATTACHMENTS_MAX_TEXT_CHARS", 200_000),
+            ),
             database=DatabaseConfig(
                 url=os.getenv("DATABASE_URL", DatabaseConfig().url),
                 workers=int(os.getenv("DATABASE_WORKERS", "8")),
@@ -361,6 +410,10 @@ class SDKConfig(FrozenConfig):
                 base_url=os.getenv("MODEL_BASE_URL", "http://127.0.0.1:8000/v1"),
                 model=os.getenv("MODEL_NAME", "local-model"),
                 api_key=SecretStr(key) if key else None,
+                input_modalities=frozenset(
+                    value.strip() for value in
+                    os.getenv("MODEL_INPUT_MODALITIES", "text").split(",")
+                    if value.strip()),
             ),
             embedding=EmbeddingConfig(
                 queue_key=os.getenv("EMBEDDING_QUEUE_KEY") or None,
@@ -419,9 +472,8 @@ class SDKConfig(FrozenConfig):
                     os.getenv("ASYNC_FOREGROUND_YIELD_SECONDS", "30")),
                 default_delivery=os.getenv("ASYNC_DEFAULT_DELIVERY", "automatic"),  # type: ignore[arg-type]
                 execution_timeout_seconds=float(os.getenv("ASYNC_EXECUTION_TIMEOUT_SECONDS", "3600")),
-                max_running_jobs=int(os.getenv("ASYNC_MAX_RUNNING_JOBS", "16")),
                 max_running_jobs_per_conversation=int(
-                    os.getenv("ASYNC_MAX_RUNNING_PER_CONVERSATION", "4")),
+                    os.getenv("ASYNC_MAX_RUNNING_PER_CONVERSATION", "16")),
                 wait_default_seconds=float(os.getenv("ASYNC_WAIT_DEFAULT_SECONDS", "30")),
                 wait_max_seconds=float(os.getenv("ASYNC_WAIT_MAX_SECONDS", "60")),
                 # Retention policy must be visible to every process, including the

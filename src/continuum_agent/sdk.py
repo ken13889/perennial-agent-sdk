@@ -21,8 +21,15 @@ from .admission import (
     normalized_endpoint,
     queue_key_for,
 )
-from .archive import ArchiveReader, ArchiveRepository, ArchiveStore, FilesystemArchiveStore
+from .archive import ArchiveReader, ArchiveRepository, BlobStore, FilesystemArchiveStore
 from .async_utils import bounded
+from .attachments import (
+    AttachmentUnavailable,
+    LoadedAttachment,
+    PreparedAttachment,
+    counting_view,
+    token_estimate,
+)
 from .compaction import Compactor, render_context, select_boundary
 from .config import SDKConfig
 from .context import ContextBudgetPolicy, Projection, RequestProfile
@@ -109,6 +116,7 @@ from .tools import (
 from .types import (
     JSON,
     TERMINAL_JOB_STATES,
+    Attachment,
     ChatModel,
     Embedder,
     Event,
@@ -213,6 +221,32 @@ class _Blocked:
     decision: ToolDecision | None = None
 
 
+@dataclass(slots=True)
+class _Call:
+    """One prepared call inside a batch: arguments, authorization and its outcome.
+
+    A refused, invalid or blocked call carries an immediate ``outcome``/``blocked``
+    instead of being dispatched. A dispatched call carries ``result`` or ``error``.
+    Holding outcomes here is what lets dispatch run concurrently while replies are still
+    committed strictly in call order.
+    """
+
+    tool: JSON
+    name: str
+    internal: bool = False
+    job_tool: bool = False
+    external: bool = False
+    arguments: JSON | None = None
+    mode: str = "foreground"
+    context: ToolContext | None = None
+    request: ToolRequest | None = None
+    outcome: ToolResult | None = None
+    blocked: _Blocked | None = None
+    started: float = 0.0
+    result: ToolResult | PendingToolRecord | None = None
+    error: BaseException | None = None
+
+
 class AgentSDK:
     """Importable async SDK. One instance can run many independent conversations.
 
@@ -227,10 +261,12 @@ class AgentSDK:
         run_command: ToolCallback | None = None,
         execute_skill: ToolCallback | None = None,
         idempotent_executors: frozenset[str] = frozenset(),
+        parallel_safe_callbacks: frozenset[str] = frozenset(),
         on_event: EventCallback | None = None,
         generation_hooks: GenerationHooks | None = None,
         admission_gate: AdmissionGate | None = None,
-        archive_store: ArchiveStore | None = None,
+        archive_store: BlobStore | None = None,
+        attachment_store: BlobStore | None = None,
         on_queue_update: QueueObserver | None = None,
         tool_hooks: ToolHooks | None = None,
         lifecycle_hooks: LifecycleHooks | None = None,
@@ -243,12 +279,20 @@ class AgentSDK:
     ) -> None:
         if not idempotent_executors <= {"run_command", "execute_skill"}:
             raise ValueError("Only external executors can be declared idempotent")
+        if not parallel_safe_callbacks <= {"run_command", "execute_skill"}:
+            raise ValueError("Only external executors can be declared parallel safe")
+        self.parallel_safe_callbacks = frozenset(parallel_safe_callbacks)
         self.config = config
         self.store = Store(config.database)
         self.archive = ArchiveRepository(self.store, ArchiveReader(
             archive_store if archive_store is not None else FilesystemArchiveStore(config.archive.directory),
             config.archive.cache_max_bytes), config.archive, config.agent.lease_ttl)
         self.store.archive_reader = self.archive.reader
+        from .attachments import AttachmentStore
+        self.attachment_store = AttachmentStore(
+            attachment_store if attachment_store is not None
+            else FilesystemArchiveStore(config.attachments.directory),
+            config.attachments)
         self.conversations = ConversationOperations(self)
         self.events_bus = EventBus(self.store, on_event, config.agent.event_callback_timeout)
         self.admission_gate = admission_gate
@@ -280,7 +324,9 @@ class AgentSDK:
             generation_hooks, model_is_injected=model is not None,
             usage_sink=self._record_usage, admission=self.queue_coordinator,
             rate_limit_requeues=config.admission.rate_limit_requeues,
-            gate_retry_max_seconds=config.agent.gate_retry_max_seconds, router=self.router)
+            gate_retry_max_seconds=config.agent.gate_retry_max_seconds, router=self.router,
+            fair_by_owner=config.admission.fair_by_owner,
+            admission_namespace=config.admission.namespace)
         self.memory = Memory(self.store, self.index, self.embedder, config.memory, config.embedding,
                              self.events_bus, config.agent.lease_ttl, admission_gate=self.admission_gate)
         self.callbacks = {"run_command": run_command, "execute_skill": execute_skill}
@@ -627,6 +673,21 @@ class AgentSDK:
             + history_sentence
         )
 
+    async def _prepare_attachments(self, conversation_id: str,
+                                   attachments: list[Attachment] | None,
+                                   ) -> list[PreparedAttachment] | None:
+        """Validate and store blobs before the run row exists.
+
+        Blob writes are not transactional; a crash before ``start_run`` leaves only an
+        unreferenced blob at a deterministic key that the retry overwrites. The rows and
+        the user message are inserted in one transaction inside ``start_run``.
+        """
+        if not attachments:
+            return None
+        conversation = await self.store.conversation(conversation_id)
+        return await self.attachment_store.prepare(
+            conversation_id, str(conversation["archive_namespace"]), list(attachments))
+
     async def _ensure_conversation(self, conversation_id: str, history_search: bool | None,
                                    identity: ExecutionIdentity | None, owner_id: str) -> None:
         enabled = self.config.memory.history_search if history_search is None else bool(history_search)
@@ -673,7 +734,8 @@ class AgentSDK:
 
     async def _run(self, conversation_id: str, user_message: str, *, request_id: str | None = None,
                   history_search: bool | None = None, correlation_id: str | None = None,
-                  identity: ExecutionIdentity | None = None, owner_id: str) -> RunResult:
+                  identity: ExecutionIdentity | None = None, owner_id: str,
+                  attachments: list[Attachment] | None = None) -> RunResult:
         """Start a run and drive it until it completes or must wait.
 
         The result's ``status`` is ``completed`` or says what the run is waiting for
@@ -697,10 +759,12 @@ class AgentSDK:
         await self.hooks.gate("before_run", await self._lifecycle_context(
             "before_run", conversation_id, correlation_id=correlation_id, identity=identity, owner_id=owner_id))
         await self._ensure_conversation(conversation_id, history_search, identity, owner_id)
+        prepared = await self._prepare_attachments(conversation_id, attachments)
         try:
             result = await self._with_runner(conversation_id, user_message,
                                              request_id or str(uuid4()),
-                                             correlation_id=correlation_id)
+                                             correlation_id=correlation_id,
+                                             attachments=prepared)
         except Exception as exc:
             await self._observe_lifecycle("on_run_error", conversation_id,
                                           correlation_id=correlation_id,
@@ -712,7 +776,8 @@ class AgentSDK:
     async def _enqueue(self, conversation_id: str, user_message: str, *,
                       request_id: str | None = None, history_search: bool | None = None,
                       correlation_id: str | None = None,
-                      identity: ExecutionIdentity | None = None, owner_id: str) -> RunResult:
+                      identity: ExecutionIdentity | None = None, owner_id: str,
+                      attachments: list[Attachment] | None = None) -> RunResult:
         """Durably accept a run without executing it (``status == "queued"``).
 
         A scheduler uses this to separate *accepting* work from *running* it: the run is
@@ -726,11 +791,16 @@ class AgentSDK:
             "before_run", conversation_id, correlation_id=correlation_id, identity=identity, owner_id=owner_id))
         await self._ensure_conversation(conversation_id, history_search, identity, owner_id)
         rid = request_id or str(uuid4())
+        prepared = await self._prepare_attachments(conversation_id, attachments)
+        attachment_rows = None if prepared is None else [
+            {"id": item.id, "kind": item.kind, "media_type": item.media_type,
+             "name": item.name, "byte_size": item.byte_size, "sha256": item.sha256,
+             "key": item.key} for item in prepared]
 
         async def operation(lease: Lease) -> RunResult:
             run = await self.store.start_run(
                 lease, conversation_id, user_message, rid, status="queued",
-                correlation_id=correlation_id,
+                correlation_id=correlation_id, attachments=attachment_rows,
                 events=[EventSpec("agent.run.queued", {"reason": "enqueued"})])
             await self.events_bus.publish(run["_events"])
             return await self._result(run)
@@ -776,7 +846,8 @@ class AgentSDK:
                            request_id: str | None, *, automatic: bool = False,
                            join_scheduler: bool = False,
                            expected_run_id: str | None = None,
-                           correlation_id: str | None = None) -> RunResult:
+                           correlation_id: str | None = None,
+                           attachments: list[PreparedAttachment] | None = None) -> RunResult:
         # A host call must not fail merely because this SDK's own scheduler is already
         # driving that conversation: the collision is internal, so reporting
         # ConversationBusy would push an implementation detail onto the caller. Waiting
@@ -800,7 +871,8 @@ class AgentSDK:
             async def operation(lease: Lease) -> RunResult:
                 return await self._owned_run(lease, conversation_id, user_message, request_id,
                                              automatic=automatic, expected_run_id=expected_run_id,
-                                             correlation_id=correlation_id)
+                                             correlation_id=correlation_id,
+                                             attachments=attachments)
             result = await run_leased(self.store, "run:" + conversation_id,
                                       self.config.agent.lease_ttl, operation)
             if tracked is not None and not tracked.done():
@@ -820,13 +892,19 @@ class AgentSDK:
     async def _owned_run(self, lease: Lease, conversation_id: str, user_message: str | None,
                          request_id: str | None, *, automatic: bool = False,
                          expected_run_id: str | None = None,
-                         correlation_id: str | None = None) -> RunResult:
+                         correlation_id: str | None = None,
+                         attachments: list[PreparedAttachment] | None = None) -> RunResult:
         run: JSON | None = None
         try:
             if user_message is not None:
+                attachment_rows = None if not attachments else [
+                    {"id": item.id, "kind": item.kind, "media_type": item.media_type,
+                     "name": item.name, "byte_size": item.byte_size,
+                     "sha256": item.sha256, "key": item.key} for item in attachments]
                 run = await self.store.start_run(lease, conversation_id, user_message,
                                                  request_id or str(uuid4()),
-                                                 correlation_id=correlation_id)
+                                                 correlation_id=correlation_id,
+                                                 attachments=attachment_rows)
             else:
                 conversation = await self._conversation(conversation_id)
                 if not conversation["active_run_id"]:
@@ -1330,11 +1408,23 @@ class AgentSDK:
                     projection = budget.projection("agent")
                     ceiling = projection.input_budget(self.config.agent.safety_tokens)
                     summary = await self.store.get_summary(conversation["summary_id"])
+                    try:
+                        loaded = await self._load_attachments(conversation_id, active)
+                    except AttachmentUnavailable:
+                        return await self._pause_attachment(
+                            lease, conversation_id, run["id"])
+                    endpoint_config = self.router.endpoints[self.router.index]
                     prompt = render_context(conversation["system_prompt"],
                                             summary["text"] if summary else None, active,
                                             self.config.agent, history_search=history_search,
-                                            max_tool_chars=projection.max_tool_context_chars)
-                    count = self.counter.count(prompt, schemas)
+                                            max_tool_chars=projection.max_tool_context_chars,
+                                            attachments=loaded,
+                                            input_modalities=endpoint_config.input_modalities)
+                    # Base64 bytes must never reach a token counter. The counting view
+                    # replaces image/document parts with placeholders, and the bounded
+                    # per-part estimate is added on top.
+                    count = (self.counter.count(counting_view(prompt), schemas)
+                             + token_estimate(prompt, self.config.attachments))
                     boundary = select_boundary(active)
                     needs_smaller = (overflow is not None
                                      and count + projection.max_output_tokens >= rejected_size)
@@ -1393,6 +1483,11 @@ class AgentSDK:
                         attempt=projection.attempt + 1,
                         correlation_id=run.get("correlation_id"),
                         estimated_input_tokens=count,
+                        hook_messages=counting_view(prompt),
+                        attachments=[{"id": item.id, "kind": item.kind,
+                                      "media_type": item.media_type,
+                                      "byte_size": item.byte_size}
+                                     for item in loaded.values()],
                         details={"automatic": automatic, "projection": projection.as_event(),
                                  "reply_to_message_id": active[-1].id if active else 0})
                 except ProviderContextOverflow as exc:
@@ -1695,6 +1790,34 @@ class AgentSDK:
             "recovery_state": budget.describe(),
         }
 
+    async def _load_attachments(self, conversation_id: str,
+                                messages: list[Message]) -> dict[str, LoadedAttachment]:
+        identifiers: list[str] = []
+        for message in messages:
+            for identifier in message.attachments:
+                if identifier not in identifiers:
+                    identifiers.append(identifier)
+        if not identifiers:
+            return {}
+        conversation = await self.store.conversation(conversation_id)
+        rows = await self.store.attachments_for(conversation_id, identifiers)
+        return await self.attachment_store.load(
+            conversation_id, str(conversation["archive_namespace"]), rows)
+
+    async def _pause_attachment(self, lease: Lease, conversation_id: str,
+                                run_id: str) -> RunResult:
+        """Pause instead of silently sending a turn without its file."""
+        reason = "attachment_unavailable"
+        state = await self.store.run_async_state(run_id)
+        await self.store.set_run_waiting(
+            lease, run_id, reason=reason,
+            required_jobs=list((state or {}).get("required_jobs") or []))
+        events = await self.store.set_run_status(
+            lease, run_id, "paused", reason=reason,
+            events=[EventSpec("agent.run.paused", {"reason": reason})])
+        await self.events_bus.publish(events)
+        return await self._result(await self.store.get_run(run_id), reason=reason)
+
     async def _pause_context(self, lease: Lease, conversation_id: str, run_id: str, *,
                              detail: JSON) -> RunResult:
         """Pause for the host when no smaller projection can fit the request.
@@ -1907,8 +2030,13 @@ class AgentSDK:
 
         Returns a :class:`RunResult` when the run must stop here (waiting on an external
         result or authorization, suspended, or cancelled) and ``None`` once every call has
-        its reply. Calls are strictly ordered: a call that waits holds back the ones after
-        it, because replies are appended to the transcript in call order.
+        its reply.
+
+        Consecutive calls whose tools declared ``parallel_safe`` form one concurrent
+        batch; every other call is a batch of one. Batches execute in order, and replies
+        are committed in the model's call order regardless of completion order. A call
+        that is already owned by an external job (a resumed run) is settled before the
+        next batch, exactly as a sequential run would.
         """
         allowed = self._exposed if exposed is None else exposed
         pending = await self.store.pending_tools(run_id)
@@ -1918,120 +2046,291 @@ class AgentSDK:
         run = await self.store.get_run(run_id)
         identity = self._identity_of(conversation)
         correlation_id = run.get("correlation_id")
-        processed = 0
-        for tool in pending:
+        processed = False
+        index = 0
+        while index < len(pending):
+            tool = pending[index]
             name = tool["name"]
             internal = name in HISTORY_TOOL_NAMES
-            job_tool = name in JOB_TOOL_NAMES
             # Schema exposure is not an allowlist. A model can emit any name, so
             # membership is validated against the effective registry before a tool is
             # marked running or any capability (read, archive, cancel) is exercised.
-            # `allowed` is per conversation: history tools are absent when the
-            # conversation has history search disabled.
             if name not in allowed:
                 await self._finish(lease, tool, ToolResult(
                     f"Tool {name!r} is not available in this configuration.", True), name)
+                processed = True
+                index += 1
                 continue
-            if processed and tool["status"] == "prepared":
-                # Between two calls of one round is a safe boundary for suspend/cancel.
+            if processed:
+                # A batch boundary is a safe place to apply suspend/cancel. No control
+                # check runs between the calls of one concurrent batch: they are already
+                # in flight and cannot be individually interrupted without losing work.
                 stop = await self._control_boundary(lease, conversation_id, run_id)
                 if stop is not None:
                     return stop
-            processed += 1
             if tool["status"] == "waiting" and not internal:
                 stop = await self._continue_waiting(lease, conversation_id, run_id, tool)
                 if stop is not None:
                     return stop
+                processed = True
+                index += 1
                 continue
             if tool["status"] in {"running", "uncertain", "background"} and not internal:
                 # A background job now owns the outcome: never re-dispatch its callback.
-                job = await self.store.get_job_by_execution_key(conversation_id, tool["key"])
-                if job is None:
-                    raise RecoveryRequired(tool["key"])
-                if not (job["state"] == "queued" and job["started_at"] is None
-                        and not job["background_visible"]):
-                    if job["state"] == "uncertain" and name in self.idempotent_executors:
-                        # This executor contract says replaying the same idempotency key
-                        # is safe. Re-open the durable job so the one lifecycle can run
-                        # it again instead of requiring host resolution.
-                        await self.store.reopen_job(
-                            job["id"], expected_generation=int(job["claim_generation"] or 0))
-                        job = await self.store.get_job(conversation_id, job["id"]) or job
-                    if job["state"] == "pending":
-                        stop = await self._continue_waiting(lease, conversation_id, run_id, tool)
-                        if stop is not None:
-                            return stop
-                        continue
-                    if job["state"] != "queued":
-                        await self._resolve_from_job(lease, conversation_id, run_id, tool, job)
-                        continue
-            try:
-                arguments, mode = self._validated_arguments(name, tool["arguments"])
-            except (ValueError, TypeError) as exc:
-                await self._finish(lease, tool, ToolResult(str(exc), True), name)
-                continue
-            context = ToolContext(conversation_id, run_id, tool["assistant_message_id"],
-                                  tool["call_id"], tool["key"], identity=identity, owner_id=conversation["owner_id"],
-                                  correlation_id=correlation_id)
-            external = not internal and not job_tool
-            request: ToolRequest | None = None
-            if external:
-                request = self._tool_request(tool, arguments, mode, identity, correlation_id, conversation["owner_id"])
-                gate = await self._authorize(lease, conversation_id, run, tool, request)
-                if isinstance(gate, RunResult):
-                    return gate
-                if isinstance(gate, _Blocked):
-                    message = await self._finish(lease, tool, gate.result, name,
-                                                 extra={"blocked": gate.category})
-                    await self._report_tool(request, tool, gate.result, message.id, None,
-                                            "immediate", category=gate.category,
-                                            error_type=gate.error_type, decision=gate.decision)
+                stop, resolved = await self._settle_existing_call(
+                    lease, conversation_id, run_id, tool, name)
+                if stop is not None:
+                    return stop
+                if not resolved:
+                    # The job was queued and never started, so this call is dispatchable
+                    # again through the normal prepare/dispatch path below.
+                    pass
+                else:
+                    processed = True
+                    index += 1
                     continue
+            # Group a maximal run of consecutive prepared, parallel-safe calls. A call
+            # whose tool is not parallel safe, or that is not prepared, becomes a batch
+            # of one so it keeps today's sequential semantics.
+            batch_end = index + 1
+            if tool["status"] == "prepared" and self._is_parallel_safe(name, tool["arguments"]):
+                while batch_end < len(pending):
+                    candidate = pending[batch_end]
+                    if (candidate["status"] != "prepared"
+                            or candidate["name"] not in allowed
+                            or not self._is_parallel_safe(candidate["name"],
+                                                          candidate["arguments"])):
+                        break
+                    batch_end += 1
+            stop = await self._run_prepared_batch(
+                lease, conversation_id, run_id, run, conversation, identity, correlation_id,
+                pending[index:batch_end], allowed)
+            if stop is not None:
+                return stop
+            processed = True
+            index = batch_end
+        return None
+
+    async def _settle_existing_call(self, lease: Lease, conversation_id: str, run_id: str,
+                                    tool: JSON, name: str) -> tuple[RunResult | None, bool]:
+        """Settle a call whose tool journal says an external path already owns it.
+
+        Returns ``(stop, resolved)``. ``resolved`` is false only when the durable job is
+        still queued and was never started, in which case the caller dispatches it.
+        """
+        job = await self.store.get_job_by_execution_key(conversation_id, tool["key"])
+        if job is None:
+            raise RecoveryRequired(tool["key"])
+        if (job["state"] == "queued" and job["started_at"] is None
+                and not job["background_visible"]):
+            return None, False
+        if job["state"] == "uncertain" and name in self.idempotent_executors:
+            # This executor contract says replaying the same idempotency key is safe.
+            # Re-open the durable job so the one lifecycle can run it again instead of
+            # requiring host resolution.
+            await self.store.reopen_job(
+                job["id"], expected_generation=int(job["claim_generation"] or 0))
+            job = await self.store.get_job(conversation_id, job["id"]) or job
+        if job["state"] == "pending":
+            stop = await self._continue_waiting(lease, conversation_id, run_id, tool)
+            return stop, True
+        if job["state"] != "queued":
+            await self._resolve_from_job(lease, conversation_id, run_id, tool, job)
+            return None, True
+        return None, False
+
+    def _is_parallel_safe(self, name: str, raw: str | None = None) -> bool:
+        """Whether concurrent calls of this specific call are non-interfering."""
+        if name in HISTORY_TOOL_NAMES:
+            return True
+        if name in JOB_TOOL_NAMES:
+            return False
+        if name == "run_command":
+            return "run_command" in self.parallel_safe_callbacks
+        if name == "execute_skill":
+            if "execute_skill" in self.parallel_safe_callbacks:
+                return True
+            if raw is None:
+                return False
+            try:
+                decoded = decode_arguments(raw)
+                skill = str(decoded.get("skill") or "")
+            except (ValueError, TypeError):
+                return False
+            skill_spec = self._skill_index.get(skill)
+            return bool(skill_spec is not None and skill_spec.parallel_safe)
+        tool_spec = self._tool_index.get(name)
+        return bool(tool_spec is not None and tool_spec.parallel_safe)
+
+    async def _run_prepared_batch(
+        self, lease: Lease, conversation_id: str, run_id: str, run: JSON,
+        conversation: JSON, identity: ExecutionIdentity | None, correlation_id: str | None,
+        calls: list[JSON], allowed: frozenset[str],
+    ) -> RunResult | None:
+        """Prepare, dispatch concurrently and commit one ordered batch.
+
+        Prepare is sequential in call order because validation and authorization are
+        decisions about one call at a time. Dispatch is concurrent. Commit is sequential
+        in call order because the transcript is ordered. A stop result (deferred
+        authorization, cancellation) cuts the batch before the call that produced it:
+        the calls before it are still prepared and committed, and the calls after it are
+        left untouched for the resume path.
+        """
+        prepared: list[_Call] = []
+        stop_after: RunResult | None = None
+        for tool in calls:
+            name = tool["name"]
+            internal = name in HISTORY_TOOL_NAMES
+            job_tool = name in JOB_TOOL_NAMES
+            call = _Call(tool=tool, name=name, internal=internal, job_tool=job_tool)
+            if name not in allowed:
+                call.outcome = ToolResult(
+                    f"Tool {name!r} is not available in this configuration.", True)
+                prepared.append(call)
+                continue
+            try:
+                call.arguments, call.mode = self._validated_arguments(name, tool["arguments"])
+            except (ValueError, TypeError) as exc:
+                call.outcome = ToolResult(str(exc), True)
+                prepared.append(call)
+                continue
+            call.context = ToolContext(
+                conversation_id, run_id, tool["assistant_message_id"], tool["call_id"],
+                tool["key"], identity=identity, owner_id=conversation["owner_id"],
+                correlation_id=correlation_id)
+            call.external = not internal and not job_tool
+            if call.external:
+                call.request = self._tool_request(
+                    tool, call.arguments, call.mode, identity, correlation_id,
+                    conversation["owner_id"])
+                gate = await self._authorize(lease, conversation_id, run, tool, call.request)
+                if isinstance(gate, RunResult):
+                    # Cut the batch just before this call. Everything dispatched before it
+                    # is still committed below, in order.
+                    stop_after = gate
+                    break
+                if isinstance(gate, _Blocked):
+                    call.blocked = gate
+                    prepared.append(call)
+                    continue
+            prepared.append(call)
+        if not prepared and stop_after is None:
+            return None
+        batch_size = len(prepared)
+        telemetry.observe("tool_batch_size", batch_size)
+        dispatchable = [call for call in prepared
+                        if call.outcome is None and call.blocked is None]
+        # Journal every in-flight call before any is dispatched, so a crash mid-batch
+        # leaves each one recorded rather than silently replayed.
+        for call in dispatchable:
             await self.events_bus.publish(await self.store.mark_tool_running(
-                lease, tool["key"], events=[EventSpec("tool.dispatched", {
-                    "name": name, "execution_key": tool["key"], "external": external,
-                    "attempt": int(tool.get("attempts") or 0) + 1})]))
-            started = time.monotonic()
-            result: ToolResult | PendingToolRecord
-            if internal:
+                lease, call.tool["key"], events=[EventSpec("tool.dispatched", {
+                    "name": call.name, "execution_key": call.tool["key"],
+                    "external": call.external,
+                    "attempt": int(call.tool.get("attempts") or 0) + 1,
+                    "batch_size": batch_size})]))
+        if dispatchable:
+            counts = await self.store.running_job_counts(conversation_id)
+            free = max(1, self.config.async_tools.max_running_jobs_per_conversation
+                       - counts["conversation_running"])
+            semaphore = asyncio.Semaphore(free)
+
+            async def dispatch_call(call: _Call) -> None:
+                call.started = time.monotonic()
                 try:
-                    value = await self._history_result(conversation_id, name, arguments)
-                    result = ToolResult(json_text(value))
+                    if call.internal:
+                        try:
+                            value = await self._history_result(
+                                conversation_id, call.name, call.arguments or {})
+                            call.result = ToolResult(json_text(value))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            call.result = ToolResult(json_text({
+                                "error": type(exc).__name__,
+                                "message": ("History operation failed; no external action "
+                                            "was taken.")}), True)
+                    elif call.job_tool:
+                        call.result = await self._job_tool(
+                            lease, conversation_id, run_id, call.name,
+                            call.arguments or {}, call.tool)
+                    else:
+                        async with semaphore:
+                            call.result = await self._dispatch_external(
+                                lease, conversation_id, run_id, call.name,
+                                call.arguments or {}, call.mode, call.tool,
+                                cast(ToolContext, call.context))
+                except RecoveryRequired as exc:
+                    call.error = exc
                 except asyncio.CancelledError:
                     raise
-                except Exception as exc:
-                    result = ToolResult(json_text({"error": type(exc).__name__, "message": "History operation failed; no external action was taken."}), True)
-            elif job_tool:
-                result = await self._job_tool(lease, conversation_id, run_id, name, arguments, tool)
-            else:
-                try:
-                    result = await self._dispatch_external(lease, conversation_id, run_id, name,
-                                                           arguments, mode, tool, context)
-                except RecoveryRequired:
+                except BaseException as exc:  # noqa: BLE001 - re-raised in commit order
+                    call.error = exc
+
+            tasks = [asyncio.create_task(dispatch_call(call)) for call in dispatchable]
+            try:
+                await asyncio.gather(*tasks)
+            except asyncio.CancelledError:
+                # The run itself was cancelled. Cancel every in-flight call and wait for
+                # their bounded cleanup; they settle as uncertain through the existing
+                # cancellation handling rather than being silently abandoned.
+                for task in tasks:
+                    task.cancel()
+                with suppress(Exception):
+                    await bounded(asyncio.gather(*tasks, return_exceptions=True),
+                                  self.config.async_tools.cancel_confirm_seconds)
+                raise
+        # Commit in call order. A call that cannot be committed stops the round; later
+        # calls that already finished are not lost, because their external results are
+        # durable in their job rows and the resume path commits them. Running them again
+        # is never required: a history tool re-read is safe, and an external call is
+        # resolved from its job.
+        for call in prepared:
+            if call.outcome is not None:
+                # A refused or invalid call: its reply is applied here in call order.
+                await self._finish(lease, call.tool, call.outcome, call.name)
+                continue
+            if call.blocked is not None:
+                gate = call.blocked
+                message = await self._finish(lease, call.tool, gate.result, call.name,
+                                             extra={"blocked": gate.category})
+                await self._report_tool(
+                    call.request, call.tool, gate.result, message.id, None, "immediate",
+                    category=gate.category, error_type=gate.error_type,
+                    decision=gate.decision)
+                continue
+            if call.error is not None:
+                if isinstance(call.error, RecoveryRequired):
                     # The effect may have happened; the run pauses and nothing is retried.
-                    job = await self.store.get_job_by_execution_key(conversation_id, tool["key"])
+                    job = await self.store.get_job_by_execution_key(
+                        conversation_id, call.tool["key"])
                     await self._report_tool(
-                        request, tool, ToolResult("Outcome unknown.", True), None,
-                        time.monotonic() - started, "immediate",
+                        call.request, call.tool, ToolResult("Outcome unknown.", True), None,
+                        time.monotonic() - call.started, "immediate",
                         category=(self._category_for_job(job) if job else None)
                         or "outcome_uncertain",
                         error_type=(job or {}).get("error_type") or "RecoveryRequired")
-                    raise
+                    raise call.error
+                raise call.error
+            result = call.result
             if isinstance(result, PendingToolRecord):
-                stop = await self._continue_waiting(lease, conversation_id, run_id, tool,
-                                                    request=request,
-                                                    duration=time.monotonic() - started)
+                stop = await self._continue_waiting(
+                    lease, conversation_id, run_id, call.tool,
+                    request=call.request, duration=time.monotonic() - call.started)
                 if stop is not None:
                     return stop
                 continue
-            message = await self._finish(lease, tool, result, name)
-            anchor_job_id = tool.get("_job_id")
+            assert result is not None
+            message = await self._finish(lease, call.tool, result, call.name)
+            anchor_job_id = call.tool.get("_job_id")
             if anchor_job_id:
                 await self.store.anchor_job_archive(anchor_job_id, message.id)
             await self._report_tool(
-                request, tool, result, message.id, time.monotonic() - started, "immediate",
-                category=tool.get("_category"), error_type=tool.get("_error_type"))
-        return None
+                call.request, call.tool, result, message.id,
+                time.monotonic() - call.started, "immediate",
+                category=call.tool.get("_category"),
+                error_type=call.tool.get("_error_type"))
+        return stop_after
 
 
     def _is_exposed(self, name: str, history_search: bool = True) -> bool:

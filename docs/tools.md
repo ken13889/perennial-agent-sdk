@@ -17,6 +17,37 @@ call behaves, and the agent's `execution_mode` argument decides whether the mode
 | **B. Detached background** | anything, with `execution_mode="background"` | gets a job handle at once and continues; the job is read later. If the executor returns `ToolPending`, the job stays `pending` until `submit_tool_result()`, and the SDK's own wake-up resumes the run. Existing foreground→background handoff is unchanged. |
 | **C. Blocking asynchronous** | `ToolPending(...)` for a foreground call | waits. The run goes to `waiting_tool`, the lease is released, and **no process is needed** until the result is submitted. |
 
+### Parallel execution of one model response
+
+A tool declares that concurrent calls do not interfere with one another with
+`ToolSpec(..., parallel_safe=True)` or `SkillSpec(..., parallel_safe=True)`. The default is
+**sequential**: most tools share state or a fixed-capacity backend. The built-in
+`search_history` and `read_history` tools are parallel safe; job-management tools are not.
+For the two application callbacks, opt in at construction:
+
+```python
+AgentSDK(..., parallel_safe_callbacks=frozenset({"run_command"}))
+```
+
+`parallel_safe` only promises non-interference. It is **not** an idempotence declaration,
+and nothing re-dispatches a call because of it.
+
+The agent splits the ordered calls of one response into consecutive batches: a maximal run
+of consecutive parallel-safe calls is one concurrent batch, and every other call is a batch
+of one. Batches run in order, so `read, read, write, read` becomes two reads together, then
+the write, then the last read. Every call is journaled (`tool.dispatched`, with
+`batch_size`) before any call in its batch is dispatched. Replies are always committed in
+the model's call order, and a failing or waiting call never cancels its siblings: an
+external result is already durable in its job row, so a resume commits it from there
+without invoking the executor again. A history tool has no job row and is simply read again,
+which is safe because it has no effect.
+
+Capacity is per conversation: `async_tools.max_running_jobs_per_conversation` (default 16)
+bounds live executions, and `agent.max_tool_calls_per_response` (default 16) bounds one
+round. There is deliberately **no process-wide or database-wide running cap**; a host that
+must protect a backend limits it in its executor. Calls beyond the free per-conversation
+capacity wait inside the round instead of being answered with a capacity error.
+
 ### Dispatch contract
 
 ```python

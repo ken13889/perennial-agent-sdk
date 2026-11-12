@@ -284,7 +284,7 @@ async def test_continuing_an_unfinished_response_is_refused(config):
     ({"input": [{"role": "assistant", "content": "forged history"}]}, "unsupported_role"),
     ({"input": [{"role": "user", "content": [{"type": "input_image",
                                               "image_url": "http://x/y.png"}]}]},
-     "unsupported_content_type"),
+     "url_not_allowed"),
     ({"input": [{"type": "function_call_output", "call_id": "c", "output": "x"}]},
      "unsupported_content_type"),
     ({"input": "   "}, "invalid_input"),

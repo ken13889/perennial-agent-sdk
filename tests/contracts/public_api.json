@@ -15,6 +15,7 @@
   "AdmissionConfig": {
    "fields": {
     "busy_threshold_seconds": "<class 'float'>",
+    "fair_by_owner": "<class 'bool'>",
     "namespace": "<class 'str'>",
     "rate_limit_requeues": "<class 'int'>",
     "redis_url": "pydantic.types.SecretStr | None"
@@ -62,7 +63,8 @@
     "estimated_tokens": "int",
     "job_id": "str",
     "priority": "bool",
-    "queue_key": "str"
+    "queue_key": "str",
+    "tenant": "str | None"
    },
    "kind": "class"
   },
@@ -146,14 +148,6 @@
     "rows": "async (self, manifests: 'list[JSON]', cid: 'str', stream: 'str', start: 'int', end: 'int') -> 'list[JSON]'"
    }
   },
-  "ArchiveStore": {
-   "kind": "class",
-   "methods": {
-    "delete": "(self, key: 'str') -> 'None'",
-    "get": "(self, key: 'str') -> 'bytes'",
-    "put": "(self, key: 'str', data: 'bytes') -> 'None'"
-   }
-  },
   "ArchiveUnavailable": {
    "kind": "class"
   },
@@ -184,7 +178,6 @@
     "max_result_bytes": "<class 'int'>",
     "max_retained_jobs_per_conversation": "<class 'int'>",
     "max_retained_result_bytes": "<class 'int'>",
-    "max_running_jobs": "<class 'int'>",
     "max_running_jobs_per_conversation": "<class 'int'>",
     "outbox_publish_seconds": "<class 'float'>",
     "reconcile_interval_seconds": "<class 'float'>",
@@ -200,6 +193,29 @@
    "methods": {
     "validate_async": "(self) -> 'AsyncToolConfig'"
    }
+  },
+  "Attachment": {
+   "fields": {
+    "data": "bytes",
+    "media_type": "str",
+    "name": "str | None"
+   },
+   "kind": "class"
+  },
+  "AttachmentConfig": {
+   "fields": {
+    "cache_max_bytes": "<class 'int'>",
+    "directory": "<class 'str'>",
+    "document_tokens_max": "<class 'int'>",
+    "enabled": "<class 'bool'>",
+    "image_tokens": "<class 'int'>",
+    "max_bytes_per_file": "<class 'int'>",
+    "max_bytes_per_message": "<class 'int'>",
+    "max_files_per_message": "<class 'int'>",
+    "max_text_chars": "<class 'int'>",
+    "summary_max_images": "<class 'int'>"
+   },
+   "kind": "class"
   },
   "AuthorizationConflict": {
    "kind": "class"
@@ -219,6 +235,14 @@
   },
   "BeforeGeneration": {
    "kind": "_CallableGenericAlias"
+  },
+  "BlobStore": {
+   "kind": "class",
+   "methods": {
+    "delete": "(self, key: 'str') -> 'None'",
+    "get": "(self, key: 'str') -> 'bytes'",
+    "put": "(self, key: 'str', data: 'bytes') -> 'None'"
+   }
   },
   "CancelReceipt": {
    "fields": {
@@ -297,6 +321,7 @@
     "dimensions": "<class 'int'>",
     "extra_body": "dict[str, typing.Any]",
     "first_token_timeout_seconds": "float | None",
+    "input_modalities": "frozenset[str]",
     "max_generation_seconds": "float | None",
     "model": "<class 'str'>",
     "queue_key": "str | None",
@@ -320,6 +345,7 @@
     "context_window": "int | None",
     "extra_body": "dict[str, typing.Any]",
     "first_token_timeout_seconds": "float | None",
+    "input_modalities": "frozenset[str]",
     "max_generation_seconds": "float | None",
     "model": "<class 'str'>",
     "queue_key": "str | None",
@@ -451,6 +477,7 @@
   "GenerationRequest": {
    "fields": {
     "adapter": "str",
+    "attachments": "list[JSON]",
     "attempt": "int",
     "configured_endpoint": "str",
     "configured_model": "str",
@@ -566,6 +593,7 @@
   },
   "Message": {
    "fields": {
+    "attachments": "list[str]",
     "content": "str",
     "conversation_id": "str",
     "created_at": "float",
@@ -601,7 +629,7 @@
     "cleanup_jobs": "async (self, conversation_id: 'str', job_ids: 'list[str] | None' = None, *, older_than_seconds: 'float | None' = None) -> 'JSON'",
     "create_conversation": "async (self, conversation_id: 'str', *, identity: 'ExecutionIdentity | None' = None, history_search: 'bool | None' = None) -> 'JSON'",
     "delete_conversation": "async (self, conversation_id: 'str') -> 'JSON'",
-    "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None) -> 'RunResult'",
+    "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment]' = ()) -> 'RunResult'",
     "events": "(self, conversation_id: 'str', after: 'int' = 0, *, follow: 'bool' = True) -> 'AsyncIterator[Event]'",
     "fork_conversation": "async (self, source_id: 'str', new_id: 'str', *, through_message_id: 'int | None' = None) -> 'JSON'",
     "get_job": "async (self, conversation_id: 'str', job_id: 'str', *, preview_chars: 'int | None' = None, cursor: 'str | None' = None, max_chars: 'int | None' = None) -> 'JSON | None'",
@@ -619,7 +647,7 @@
     "resolve_authorization": "async (self, conversation_id: 'str', authorization_request_id: 'str', decision: \"Literal['allow', 'deny']\", *, decided_by: 'str | None' = None, reason: 'str | None' = None) -> 'AuthorizationReceipt'",
     "resolve_tool": "async (self, conversation_id: 'str', execution_key: 'str', result: 'ToolResult | str | JSON') -> 'int'",
     "resume": "async (self, conversation_id: 'str') -> 'RunResult'",
-    "run": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None) -> 'RunResult'",
+    "run": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment]' = ()) -> 'RunResult'",
     "status": "async (self, conversation_id: 'str') -> 'JSON'",
     "submit_signal": "async (self, conversation_id: 'str', signal: 'ExternalSignal') -> 'SignalReceipt'",
     "submit_tool_result": "async (self, conversation_id: 'str', *, execution_key: 'str', result: 'ToolResult | str | JSON', executor_ref: 'str | None' = None, external_job_id: 'str | None' = None, completed_by: 'str | None' = None) -> 'ToolResultReceipt'",
@@ -778,6 +806,7 @@
     "agent": "<class 'continuum_agent.config.AgentConfig'>",
     "archive": "<class 'continuum_agent.config.ArchiveConfig'>",
     "async_tools": "<class 'continuum_agent.config.AsyncToolConfig'>",
+    "attachments": "<class 'continuum_agent.config.AttachmentConfig'>",
     "database": "<class 'continuum_agent.config.DatabaseConfig'>",
     "embedding": "<class 'continuum_agent.config.EmbeddingConfig'>",
     "memory": "<class 'continuum_agent.config.MemoryConfig'>",
@@ -786,7 +815,8 @@
    },
    "kind": "class",
    "methods": {
-    "from_env": "(cls) -> 'SDKConfig'"
+    "from_env": "(cls) -> 'SDKConfig'",
+    "validate_cross_section": "(self) -> 'SDKConfig'"
    }
   },
   "SignalConflict": {
@@ -818,6 +848,7 @@
     "handler": "Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON]] | None",
     "name": "str",
     "own_adapter": "bool",
+    "parallel_safe": "bool",
     "version": "str"
    },
    "kind": "class"
@@ -840,7 +871,7 @@
     "cleanup_jobs": "async (self, conversation_id: 'str', job_ids: 'list[str] | None' = None, *, older_than_seconds: 'float | None' = None) -> 'JSON'",
     "create_conversation": "async (self, conversation_id: 'str', *, owner_id: 'str', identity: 'ExecutionIdentity | None' = None, history_search: 'bool | None' = None) -> 'JSON'",
     "delete_conversation": "async (self, conversation_id: 'str') -> 'JSON'",
-    "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None) -> 'RunResult'",
+    "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment]' = ()) -> 'RunResult'",
     "events": "(self, conversation_id: 'str', after: 'int' = 0, *, follow: 'bool' = True) -> 'AsyncIterator[Event]'",
     "fork_conversation": "async (self, source_id: 'str', new_id: 'str', *, through_message_id: 'int | None' = None, owner_id: 'str | None' = None) -> 'JSON'",
     "get_job": "async (self, conversation_id: 'str', job_id: 'str', *, preview_chars: 'int | None' = None, cursor: 'str | None' = None, max_chars: 'int | None' = None) -> 'JSON | None'",
@@ -861,7 +892,7 @@
     "resolve_authorization": "async (self, conversation_id: 'str', authorization_request_id: 'str', decision: \"Literal['allow', 'deny']\", *, decided_by: 'str | None' = None, reason: 'str | None' = None) -> 'AuthorizationReceipt'",
     "resolve_tool": "async (self, conversation_id: 'str', execution_key: 'str', result: 'ToolResult | str | JSON') -> 'int'",
     "resume": "async (self, conversation_id: 'str') -> 'RunResult'",
-    "run": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None) -> 'RunResult'",
+    "run": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment]' = ()) -> 'RunResult'",
     "status": "async (self, conversation_id: 'str') -> 'JSON'",
     "submit_signal": "async (self, conversation_id: 'str', signal: 'ExternalSignal') -> 'SignalReceipt'",
     "submit_tool_result": "async (self, conversation_id: 'str', *, execution_key: 'str', result: 'ToolResult | str | JSON', executor_ref: 'str | None' = None, external_job_id: 'str | None' = None, completed_by: 'str | None' = None) -> 'ToolResultReceipt'",
@@ -1027,6 +1058,7 @@
     "handler": "Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON]] | None",
     "name": "str",
     "own_adapter": "bool",
+    "parallel_safe": "bool",
     "version": "str"
    },
    "kind": "class",

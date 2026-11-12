@@ -372,6 +372,28 @@ handed off; a foreground-only capability returns a normal validation error with 
 side effects. `TOOL_SCHEMAS` and `tool-schemas.json` are the single current surface;
 `sdk.tool_schemas` is the registry actually used for inference and token counting.
 
+**Capacity.** `async_tools.max_running_jobs_per_conversation` (default 16) bounds live
+executions for one conversation, and `agent.max_tool_calls_per_response` (default 16)
+bounds one model response. The per-conversation bound is validated to be at least the
+per-response bound so a full round can always run. There is **no** process-wide or
+database-wide running cap; the former `AsyncToolConfig.max_running_jobs` and
+`ASYNC_MAX_RUNNING_JOBS` are gone. Calls beyond the free per-conversation capacity wait
+inside their round rather than being refused. `max_queued_jobs` and the retained-storage
+refusals are unchanged.
+
+**Parallel tool rounds.** `ToolSpec(parallel_safe=True)`, `SkillSpec(parallel_safe=True)`
+and `AgentSDK(..., parallel_safe_callbacks=frozenset({"run_command"}))` opt a tool into
+concurrent execution with its neighbours in the same response. Consecutive parallel-safe
+calls form one batch; everything else runs alone. Durability, call order, authorization
+and per-call lifecycle are unchanged. See `docs/tools.md`.
+
+**Attachments.** `SDKConfig.attachments: AttachmentConfig` (disabled by default) controls
+user-turn images, text documents and PDFs. `run()` and `enqueue()` accept
+`attachments: Sequence[Attachment]`. `EndpointConfig.input_modalities` declares which
+parts an endpoint accepts; unsupported parts become placeholders. The SDK never fetches
+a URL, and image bytes never reach the token counter. See
+[attachments](attachments.md).
+
 ```python
 from continuum_agent import AgentSDK, ToolSpec, SkillSpec
 from continuum_agent.tools import Arguments

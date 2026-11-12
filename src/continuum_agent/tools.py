@@ -116,6 +116,10 @@ DESCRIPTIONS = {
 }
 # Only these can be handed off: they are the application-owned external executors.
 EXECUTOR_NAMES = frozenset({"run_command", "execute_skill"})
+# Built-in checks that may run concurrently: they read the durable transcript and
+# index and have no external effect. Job-management tools are deliberately excluded
+# because they mutate job state (cancel, cleanup, retrieval marks).
+PARALLEL_SAFE_BUILTINS = frozenset({"search_history", "read_history"})
 
 JOB_TOOL_MODELS: dict[str, type[Arguments]] = {
     "list_background_jobs": ListJobsArgs,
@@ -212,6 +216,10 @@ class ToolSpec:
     # closing a shared backend would invalidate another SDK's operations. Kept after
     # `version` so existing positional registrations keep their meaning.
     own_adapter: bool = False
+    # Concurrent calls of this tool do not interfere with each other. It is not a
+    # promise of idempotence, and nothing re-dispatches a call because of it. Sequential
+    # is the default because most tools share state or a backend with a fixed capacity.
+    parallel_safe: bool = False
 
     def __post_init__(self) -> None:
         # Provider-facing names are restricted: a Unicode or overlong identifier is
@@ -284,6 +292,8 @@ class SkillSpec:
     version: str = "1"
     # See ToolSpec.own_adapter: caller-owned unless ownership is explicitly transferred.
     own_adapter: bool = False
+    # See ToolSpec.parallel_safe. Sequential is the default.
+    parallel_safe: bool = False
 
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():

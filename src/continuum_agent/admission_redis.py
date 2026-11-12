@@ -79,7 +79,8 @@ class RedisAdmissionGate:
             lease = await self._limiter.acquire(model=request.queue_key,
                 limits=self._limits[request.queue_key], estimated_tokens=request.estimated_tokens,
                 priority=request.priority, retry_to_front=request.priority,
-                busy_threshold_seconds=self._threshold, job_id=request.job_id, on_wait=update)
+                busy_threshold_seconds=self._threshold, job_id=request.job_id, on_wait=update,
+                tenant=request.tenant)
             return _RedisAdmissionLease(lease, self._feedback, self._statuses)
         except self._busy as exc:
             raise AdmissionBusy(exc.eta_seconds, exc.queue_position) from None

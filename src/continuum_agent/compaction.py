@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import time
 from importlib.resources import files
+from typing import Any
 
 from . import telemetry
 from .config import AgentConfig
@@ -176,6 +177,14 @@ def summary_source(message: Message, *, max_chars: int) -> str:
     without letting one archived result dominate the request. The permanent archive row
     is never modified or removed to achieve this.
     """
+    if message.attachments:
+        # A summarizer must know a file existed without receiving its bytes. The
+        # placeholder names the metadata only; the permanent blob is not copied into
+        # the summary request.
+        message = message.__class__(**{
+            **{field: getattr(message, field) for field in message.__dataclass_fields__},
+            "content": message.content + "\n" + "\n".join(
+                f"[attachment {identifier}]" for identifier in message.attachments)})
     if message.raw.get("context_hidden"):
         digest = message.raw.get("digest")
         if not isinstance(digest, str) or not digest:
@@ -193,17 +202,30 @@ def summary_source(message: Message, *, max_chars: int) -> str:
 
 def render_context(system_prompt: str, summary: str | None, messages: list[Message],
                    config: AgentConfig, *, history_search: bool = True,
-                   max_tool_chars: int | None = None) -> list[JSON]:
+                   max_tool_chars: int | None = None,
+                   attachments: dict[str, Any] | None = None,
+                   input_modalities: frozenset[str] = frozenset({"text"}),
+                   ) -> list[JSON]:
+    """Pure prompt rendering; attachment blobs are supplied, never loaded here."""
+    from .attachments import message_parts
+
     validate_tool_pairs(messages)
     limit = config.max_tool_context_chars if max_tool_chars is None else max_tool_chars
     result: list[JSON] = [{"role": "system", "content": system_prompt}]
     if summary:
         # Upstream renders the handoff as a user/history message, not system policy.
         result.append({"role": "user", "content": "<conversation-summary>\n" + summary + "\n</conversation-summary>"})
-    result.extend(message.wire(max_tool_chars=limit,
-                               reasoning_field=config.replay_reasoning_field,
-                               history_search=history_search)
-                  for message in messages if not message.raw.get("context_hidden"))
+    for message in messages:
+        if message.raw.get("context_hidden"):
+            continue
+        wire = message.wire(max_tool_chars=limit,
+                            reasoning_field=config.replay_reasoning_field,
+                            history_search=history_search)
+        if message.attachments and attachments:
+            parts = message_parts(message, attachments, input_modalities)
+            if parts is not None:
+                wire["content"] = parts
+        result.append(wire)
     return result
 
 

@@ -42,7 +42,7 @@ input and an ID; the server restored the history, context policy and memory itse
 | --- | --- |
 | `model` | **Supported.** Must be in `ResponsesConfig.models` (and the principal's list). Selects nothing: the SDK's configured model serves the request. Unknown/unauthorized → 404 `model_not_found`. |
 | `input` (string) | **Supported.** |
-| `input` (item list) | **Supported for user text only:** `{"role":"user","content": str \| [{"type":"input_text","text":...}]}`. System / developer / assistant roles → 400 `unsupported_role`; images, files, tool outputs → 400 `unsupported_content_type`. |
+| `input` (item list) | **Supported for user content:** `{"role":"user","content": str \| [{"type":"input_text","text":...}]}`. When attachments are enabled, `input_image` (`image_url` must be a base64 `data:` URL) and `input_file` (`file_data` must be a base64 `data:` URL) are accepted. Remote URLs → 400 `url_not_allowed`; `file_id` → 400 `unsupported_file_reference`; invalid base64 → 400 `invalid_base64`. System / developer / assistant roles → 400 `unsupported_role`; other parts → 400 `unsupported_content_type`. |
 | `previous_response_id` | **Supported**, linear only. See lineage below. |
 | `background` | **Supported.** Returns `queued`; the run continues without the connection. |
 | `metadata` | **Supported** (≤16 string pairs; keys ≤64, values ≤512), stored and echoed. |

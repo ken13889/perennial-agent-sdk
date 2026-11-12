@@ -32,7 +32,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger("continuum_agent")
 
 
-class ArchiveStore(Protocol):
+class BlobStore(Protocol):
+    """Opaque byte storage shared by cold archive segments and attachments.
+
+    A store must reject keys that escape its root and must be safe to call from the
+    event loop's worker threads (the filesystem implementation fsyncs before replace).
+    """
+
     def put(self, key: str, data: bytes) -> None: ...
     def get(self, key: str) -> bytes: ...
     def delete(self, key: str) -> None: ...
@@ -133,7 +139,7 @@ def encode_segment(cid: str, stream: str, rows: list[JSON], tools: list[JSON]) -
 
 
 class ArchiveReader:
-    def __init__(self, blobs: ArchiveStore, cache_max_bytes: int = 64 * 1024 * 1024) -> None:
+    def __init__(self, blobs: BlobStore, cache_max_bytes: int = 64 * 1024 * 1024) -> None:
         self.blobs = blobs
         self.capacity = cache_max_bytes
         # Cached records are immutable: callers copy the rows they return instead of

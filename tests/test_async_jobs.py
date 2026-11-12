@@ -830,7 +830,7 @@ async def test_automatic_batch_is_bounded_and_reports_the_remainder(config):
     model = ScriptedModel([*calls, Completion("note"), Completion("final"),
                            Completion("final"), Completion("final"), Completion("final")])
     # Six concurrent executions need capacity well above the per-conversation default.
-    tuned = async_config(config, max_running_jobs=8, max_running_jobs_per_conversation=8)
+    tuned = async_config(config, max_running_jobs_per_conversation=8)
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
         run_task = asyncio.create_task(sdk.as_owner("test-owner").run("c", "task"))
         await asyncio.wait_for(started.wait(), timeout=3)

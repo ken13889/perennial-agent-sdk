@@ -20,6 +20,15 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
   by application callbacks. Opt-in supervised execution adds registered tools/skills,
   agent-selected foreground/background calls, job management, and automatic handoff
   after a configurable 30 seconds. See [the execution API](docs/api.md#supervised-execution-foreground-and-background).
+- Parallel tool rounds: tools declared `parallel_safe` run concurrently with their
+  neighbours in one model response while replies are still committed in call order.
+  Every call is journaled before dispatch, a failure never cancels a sibling, and a
+  resumed run commits finished external results from their durable job rows. Capacity
+  is per conversation; there is no database-wide running cap.
+- User-turn attachments: images, text documents and PDFs stored as blobs and rendered
+  per endpoint capability. Image bytes never reach the token counter; an endpoint
+  without vision degrades to a text placeholder. The SDK never fetches URLs. See
+  [attachments](docs/attachments.md).
 - Automatic **pause -> index -> summarize -> commit -> continue** compaction.
   Original system instructions and the latest complete tool round are retained;
   full summarization falls back to upstream-style simplified history.
@@ -106,7 +115,7 @@ Optional features add their own requirements only when enabled:
 | Telemetry export | `otel` | your OpenTelemetry exporter |
 | Serving the Responses endpoint | `responses` | none |
 
-The `admission` extra depends on `essential-rate-limiter` 0.2 or later; install that
+The `admission` extra depends on `essential-rate-limiter` 0.3 or later; install that
 package from its repository when your package index does not provide it. Cold
 archival needs no extra: its built-in store writes to a local directory.
 
@@ -314,6 +323,10 @@ provider's limits from its responses, or set them when you know the limits.
   rate for every queue, from any process.
 - A wait longer than `busy_threshold_seconds` becomes a durable deferral, so a long
   queue never holds a worker.
+- Queues are **fair between owners** by default: round-robin across owners and FIFO
+  within one, so an owner with ten queued generations does not put a new owner
+  eleventh. Owner IDs are hashed before they reach Redis. Set
+  `AdmissionConfig(fair_by_owner=False)` for plain arrival order.
 
 Redis is a required service while admission is enabled: if it is unreachable,
 generations wait rather than reach the provider ungated. See
@@ -561,7 +574,8 @@ supported release interface.
 | [Orchestration](docs/orchestration.md), [lifecycle](docs/lifecycle.md) | External schedulers and run states |
 | [Tools, hooks and usage](docs/tools.md) | Tool execution, authorization, usage records |
 | [Events and signals](docs/events.md) | The event log and the external signal inbox |
-| [Admission](docs/admission.md) | Queues, rate limits, sizing guidance |
+| [Admission](docs/admission.md) | Queues, rate limits, fair ordering, sizing guidance |
+| [Attachments](docs/attachments.md) | Images, text and PDF input, storage, token estimates |
 | [Observability](docs/observability.md) | Span and metric catalog |
 | [Responses endpoint](docs/responses-api.md) | The OpenAI-compatible HTTP surface |
 | [Upstream provenance](docs/upstream.md) | How the implementation maps to Copilot |

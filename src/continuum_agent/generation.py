@@ -41,6 +41,7 @@ from .admission import (
     AdmissionUnavailable,
     QueueCoordinator,
     normalized_endpoint,
+    owner_tenant,
     queue_key_for,
 )
 from .async_utils import bounded
@@ -83,6 +84,8 @@ class GenerationRequest:
     metadata: JSON = field(default_factory=dict)
     correlation_id: str | None = None
     owner_id: str | None = None
+    # Metadata only: id, kind, media_type, byte_size. Never bytes or base64.
+    attachments: list[JSON] = field(default_factory=list)
 
 
 def _count(value: object) -> int | None:
@@ -270,7 +273,8 @@ class GenerationLifecycle:
                  hooks: GenerationHooks | None, *, model_is_injected: bool,
                  usage_sink: UsageSink | None = None, admission: QueueCoordinator | None = None,
                  rate_limit_requeues: int = 3, gate_retry_max_seconds: float = 300,
-                 router: EndpointRouter) -> None:
+                 router: EndpointRouter, fair_by_owner: bool = True,
+                 admission_namespace: str = "continuum:admission") -> None:
         self.model, self.counter, self.endpoint = model, counter, endpoint
         self.hooks, self.model_is_injected = hooks, model_is_injected
         self.usage_sink = usage_sink
@@ -278,6 +282,8 @@ class GenerationLifecycle:
         self.router = router
         self.rate_limit_requeues = rate_limit_requeues
         self.gate_retry_max_seconds = gate_retry_max_seconds
+        self.fair_by_owner = fair_by_owner
+        self.admission_namespace = admission_namespace
 
     @telemetry.traced('agent.generation', fields=('conversation_id', 'run_id', 'request_id', 'generation_id', 'correlation_id', 'kind', 'attempt'))
     async def complete(self, messages: list[JSON], *, tools: list[JSON] | None,
@@ -286,7 +292,9 @@ class GenerationLifecycle:
                        generation_id: str | None = None, step: int | None = None,
                        attempt: int = 1, details: JSON | None = None,
                        correlation_id: str | None = None,
-                       estimated_input_tokens: int | None = None, owner_id: str | None = None) -> Completion:
+                       estimated_input_tokens: int | None = None, owner_id: str | None = None,
+                       hook_messages: list[JSON] | None = None,
+                       attachments: list[JSON] | None = None) -> Completion:
         hooks = self.hooks
         sink = self.usage_sink
         endpoint_config = self.router.endpoints[self.router.index]
@@ -301,7 +309,8 @@ class GenerationLifecycle:
             normalized_endpoint(endpoint_config.base_url),
             f"{type(model).__module__}.{type(model).__qualname__}",
             self.model_is_injected and self.router.index == 0,
-            copy.deepcopy(messages) if hooks is not None else [],
+            copy.deepcopy(hook_messages if hook_messages is not None else messages)
+            if hooks is not None else [],
             copy.deepcopy(tools) if hooks is not None else None,
             max_output_tokens,
             estimated_input_tokens if estimated_input_tokens is not None
@@ -311,7 +320,8 @@ class GenerationLifecycle:
              "transport_retries": endpoint_config.retries,
              "retry_ambiguous_transport": endpoint_config.retry_ambiguous_transport},
             copy.deepcopy(details or {}),
-            copy.deepcopy(hooks.metadata) if hooks is not None else {}, correlation_id, owner_id=owner_id)
+            copy.deepcopy(hooks.metadata) if hooks is not None else {}, correlation_id, owner_id=owner_id,
+            attachments=copy.deepcopy(attachments or []))
         phase: Literal["before_generation", "model"] = "before_generation"
         model_started: float | None = None
         try:
@@ -335,9 +345,11 @@ class GenerationLifecycle:
                 lease: AdmissionLease | None = None
                 try:
                     if self.admission is not None:
+                        tenant = (owner_tenant(self.admission_namespace, owner_id)
+                                  if self.fair_by_owner else None)
                         lease = await self.admission.acquire(AdmissionRequest(
                             queue_key_for(endpoint_config), request.estimated_input_tokens + max_output_tokens,
-                            requeue > 0, request.generation_id), request)
+                            requeue > 0, request.generation_id, tenant=tenant), request)
                     phase = "model"
                     model_started = time.monotonic()
                     response = await model.complete(messages, tools=tools,

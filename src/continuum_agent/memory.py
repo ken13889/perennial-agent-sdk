@@ -51,6 +51,12 @@ def transcript_text(messages: list[Message], include_reasoning: bool) -> str:
     sections = []
     for message in messages:
         section = f"[message {message.id}; role={message.role}; name={message.name or '-'}]\n{message.content}"
+        if message.attachments:
+            # The model cannot re-open an old image through a text tool reply. The
+            # placeholder records that an attachment existed and its identity; bytes
+            # and base64 never enter chunks, Qdrant, or the transcript text.
+            section += "\n" + "\n".join(
+                f"[attachment {identifier}]" for identifier in message.attachments)
         if message.tool_calls:
             section += "\n[tool calls]\n" + json_text(message.tool_calls)
         if include_reasoning and message.reasoning:

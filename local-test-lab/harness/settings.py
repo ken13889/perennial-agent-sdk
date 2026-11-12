@@ -313,8 +313,9 @@ def build_sdk_config(settings: LabSettings) -> SDKConfig:
             foreground_yield_after_seconds=float(_env("LAB_FOREGROUND_YIELD_SECONDS", "30")),
             execution_timeout_seconds=float(_env("LAB_EXECUTION_TIMEOUT_SECONDS", "900")),
             default_delivery=_env("LAB_DELIVERY_MODE", "automatic"),  # type: ignore[arg-type]
-            max_running_jobs=int(_env("LAB_MAX_RUNNING_JOBS", "8")),
-            max_running_jobs_per_conversation=int(_env("LAB_MAX_RUNNING_PER_CONVERSATION", "3")),
+            # At least LAB_MAX_TOOL_CALLS so one full round can always run.
+            max_running_jobs_per_conversation=int(
+                _env("LAB_MAX_RUNNING_PER_CONVERSATION", "16")),
             wait_default_seconds=float(_env("LAB_WAIT_DEFAULT_SECONDS", "30")),
             wait_max_seconds=float(_env("LAB_WAIT_MAX_SECONDS", "60")),
             scheduler_poll_seconds=float(_env("LAB_SCHEDULER_POLL_SECONDS", "0.5")),

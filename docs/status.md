@@ -59,8 +59,23 @@ rejection, connection closure on first-token/idle deadlines, and phase-aware ret
 
 Admission tests verify FIFO handoff, transition-only queue events, live status,
 observer throttling, busy/unavailable deferral, 429 feedback/requeueing, and lease
-settlement on success, error and cancellation. The optional adapter has a real-Redis
-integration test for callbacks, token feedback, shared backoff and cumulative counts.
+settlement on success, error and cancellation. Owner fairness is covered offline by
+`tests/test_admission_fair.py` (a new owner is admitted second, the switch restores
+FIFO, tenants are stable per owner, embedding requests carry none) and against real
+Redis by `tests/integration/test_admission_fair_redis.py`. The optional adapter has a
+real-Redis integration test for callbacks, token feedback, shared backoff and
+cumulative counts.
+
+Parallel tool rounds are covered by `tests/test_parallel_tools.py`: overlap and
+sequential default, batch order, in-order commits, a full round with capacity waits,
+two conversations with no global cap, over-limit rejection, pending and recovery
+siblings, deferred authorization, cancellation, crash journaling, history tools and
+unknown callback rejection.
+
+Attachment tests (`tests/test_attachments.py`) cover validation, blob deduplication,
+rendering with and without vision, placeholders, token accounting that never sees
+base64, history placeholders, missing-blob pause, conversation isolation, fork/delete
+reference counting, and Responses data-URL parsing with URL/file_id refusal.
 
 Failover tests cover connection refusal, exclusion of ambiguous/protocol/overflow
 failures, circuit opening and recovery, all-down deferral, summary failover,

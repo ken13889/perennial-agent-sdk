@@ -359,3 +359,12 @@ corrupt blob raises `ArchiveUnavailable` instead of returning partial history.
 Blob names include a hashed conversation incarnation, so deleting and recreating an
 ID cannot overwrite immutable files still used by a fork. Only authorized conversation
 manifests address blobs; neither the model nor the public API accepts a blob key.
+
+User-turn attachments use the same `BlobStore` protocol but a separate rooted instance
+and namespace. `attachments` rows carry the media type, size, digest and blob key;
+`messages.attachments` is an ordered ID list. A content-addressed ID makes the same
+file twice in one conversation one row and one blob. Forking copies rows and shares the
+key; deletion goes through the same deletion-intent table with
+`store="attachments"`, and a blob is removed only when no conversation references its
+key. Attachment bytes never enter SQL, events, hooks or the search index. See
+[attachments](attachments.md).

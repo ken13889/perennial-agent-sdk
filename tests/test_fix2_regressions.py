@@ -241,7 +241,7 @@ async def test_concurrent_admission_reserves_capacity(config):
                 self.seen.add(task)
                 return tool_completion("job", {"execution_mode": "background"})
             return Completion("draft")
-    tuned = async_config(config, max_running_jobs=1, max_running_jobs_per_conversation=1)
+    tuned = async_config(config, max_running_jobs_per_conversation=1)
     async with sdk_for(tuned, Model(), tools=[ToolSpec("job", "d", Args, handler, True)]) as sdk:
         await stop_scheduler(sdk)
         original = sdk.supervisor.admission_error
@@ -257,7 +257,10 @@ async def test_concurrent_admission_reserves_capacity(config):
             return result
         sdk.supervisor.admission_error = barrier
         await asyncio.gather(sdk.as_owner("test-owner").run("a", "A"), sdk.as_owner("test-owner").run("b", "B"))
-        assert (await sdk.store.running_job_counts("a"))["running"] == 1
+        # There is no database-wide cap: one conversation's running job never refuses
+        # another conversation's legitimate call.
+        assert (await sdk.store.running_job_counts("a"))["conversation_running"] == 1
+        assert (await sdk.store.running_job_counts("b"))["conversation_running"] == 1
         release.set()
 
 

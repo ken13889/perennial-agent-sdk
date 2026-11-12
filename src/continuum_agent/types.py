@@ -11,6 +11,27 @@ JSON = dict[str, Any]
 Role = Literal["user", "assistant", "tool"]
 
 
+@dataclass(frozen=True, slots=True)
+class Attachment:
+    """Bytes supplied by the host for one user turn.
+
+    The SDK never fetches a URL. A host that has a URL downloads it itself and passes
+    the bytes here; that is the server-side request-forgery boundary.
+    """
+
+    data: bytes
+    media_type: str
+    name: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.data, bytes):
+            raise TypeError("Attachment.data must be bytes")
+        if not isinstance(self.media_type, str) or not self.media_type.strip():
+            raise ValueError("Attachment.media_type must be a non-empty string")
+        if self.name is not None and not isinstance(self.name, str):
+            raise TypeError("Attachment.name must be a string or None")
+
+
 def json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
@@ -47,6 +68,10 @@ class Message:
     created_at: float = 0.0
     run_id: str | None = None
     finish_reason: str | None = None
+    # Ordered attachment IDs for this message. Blobs live outside SQL, so an ID is a
+    # stable reference that survives forking and cold storage; the bytes never enter
+    # the transcript, events, hooks or logs.
+    attachments: list[str] = field(default_factory=list)
 
     def wire(self, *, max_tool_chars: int | None = None, reasoning_field: str | None = None,
              history_search: bool = True) -> JSON:

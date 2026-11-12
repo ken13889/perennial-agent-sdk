@@ -109,6 +109,21 @@ class ConversationOperations:
                                 s.archive_gc,
                                 {
                                     "key": key,
+                                    "store": "archive",
+                                    "conversation_id": cid,
+                                    "created_at": self.store._now(conn),
+                                },
+                            )
+                        )
+                    attachment_keys = list(conn.scalars(
+                        select(s.attachments.c.key).where(s.attachments.c.conversation_id == cid)))
+                    for key in attachment_keys:
+                        conn.execute(
+                            self.store._insert_ignore(
+                                s.archive_gc,
+                                {
+                                    "key": key,
+                                    "store": "attachments",
                                     "conversation_id": cid,
                                     "created_at": self.store._now(conn),
                                 },
@@ -161,40 +176,54 @@ class ConversationOperations:
         )
 
     async def _collect(self, cid: str) -> int:
-        keys = await self.store.call(
-            lambda c: list(
-                c.scalars(select(s.archive_gc.c.key).where(s.archive_gc.c.conversation_id == cid))
-            ),
+        entries = await self.store.call(
+            lambda c: [dict(row) for row in c.execute(
+                select(s.archive_gc.c.key, s.archive_gc.c.store).where(
+                    s.archive_gc.c.conversation_id == cid)).mappings()],
             write=False,
         )
         removed = 0
-        for key in keys:
+        for entry in entries:
+            key, store = entry["key"], entry["store"]
 
-            def inspect(conn: Connection, key: str = key) -> bool:
+            def inspect(conn: Connection, key: str = key, store: str = store) -> bool:
                 row = conn.execute(
-                    select(s.archive_gc).where(s.archive_gc.c.key == key).with_for_update()
+                    select(s.archive_gc).where(
+                        s.archive_gc.c.key == key, s.archive_gc.c.store == store
+                    ).with_for_update()
                 ).first()
                 if row is None:
                     return False
-                references = conn.scalar(
-                    select(func.count())
-                    .select_from(s.archive_segments)
-                    .where(s.archive_segments.c.key == key)
-                )
+                if store == "attachments":
+                    references = conn.scalar(
+                        select(func.count())
+                        .select_from(s.attachments)
+                        .where(s.attachments.c.key == key)
+                    )
+                else:
+                    references = conn.scalar(
+                        select(func.count())
+                        .select_from(s.archive_segments)
+                        .where(s.archive_segments.c.key == key)
+                    )
                 if references:
                     # Removing the intent in this transaction lets a concurrent final
-                    # owner insert its own intent after removing the last manifest.
-                    conn.execute(delete(s.archive_gc).where(s.archive_gc.c.key == key))
+                    # owner insert its own intent after removing the last reference.
+                    conn.execute(delete(s.archive_gc).where(
+                        s.archive_gc.c.key == key, s.archive_gc.c.store == store))
                     return False
                 return True
 
             if await self.store.call(inspect):
+                blobs = (self.sdk.attachment_store.blobs if store == "attachments"
+                         else self.sdk.archive.reader.blobs)
                 try:
-                    await asyncio.to_thread(self.sdk.archive.reader.blobs.delete, key)
+                    await asyncio.to_thread(blobs.delete, key)
                 except Exception:
                     raise ArchiveUnavailable("Archive cleanup is pending") from None
-                def forget(conn: Connection, key: str = key) -> None:
-                    conn.execute(delete(s.archive_gc).where(s.archive_gc.c.key == key))
+                def forget(conn: Connection, key: str = key, store: str = store) -> None:
+                    conn.execute(delete(s.archive_gc).where(
+                        s.archive_gc.c.key == key, s.archive_gc.c.store == store))
                 await self.store.call(forget)
                 removed += 1
         return removed
@@ -337,6 +366,14 @@ class ConversationOperations:
                                 **{**asdict(message), "conversation_id": target, "run_id": None}
                             )
                         )
+                # Attachment rows point at their blob key, so a fork reuses the source
+                # blob and deletion only removes it when no row in any conversation
+                # references that key.
+                for attachment in conn.execute(select(s.attachments).where(
+                        s.attachments.c.conversation_id == source)).mappings():
+                    clone = dict(attachment)
+                    clone["conversation_id"] = target
+                    conn.execute(insert(s.attachments).values(**clone))
                 summary_map: dict[str, str] = {}
                 latest = None
                 summary_until = 0

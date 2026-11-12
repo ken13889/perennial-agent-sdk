@@ -21,6 +21,8 @@ Layers:
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -33,10 +35,10 @@ from typing import Any, Literal
 from urllib.parse import parse_qs
 from uuid import uuid4
 
-from .errors import AgentError, ConversationBusy, PendingRun
+from .errors import AgentError, ConfigurationError, ConversationBusy, PendingRun
 from .responses_store import TERMINAL_RESPONSE_STATES
 from .sdk import AgentSDK
-from .types import JSON, ExecutionIdentity, json_text
+from .types import JSON, Attachment, ExecutionIdentity, json_text
 
 logger = logging.getLogger("continuum_agent")
 
@@ -158,6 +160,7 @@ class _Parsed:
     background: bool
     metadata: JSON
     request_hash: str
+    attachments: tuple[Attachment, ...] = ()
 
 
 class ResponsesService:
@@ -242,13 +245,17 @@ class ResponsesService:
                 400, "invalid_metadata",
                 f"'metadata' must hold at most {self.config.max_metadata_items} string pairs "
                 "(keys up to 64 characters, values up to 512).", param="metadata")
-        text = self._input_text(body.get("input"))
+        text, attachments = self._input_text(body.get("input"))
         request_hash = hashlib.sha256(json_text({
             "model": model, "input": text, "previous": previous,
-            "background": background, "metadata": metadata}).encode()).hexdigest()
-        return _Parsed(model, text, previous, background, metadata, request_hash)
+            "background": background, "metadata": metadata,
+            "attachments": [hashlib.sha256(item.data).hexdigest()
+                            for item in attachments]}).encode()).hexdigest()
+        return _Parsed(model, text, previous, background, metadata, request_hash,
+                       tuple(attachments))
 
-    def _input_text(self, value: Any) -> str:
+    def _input_text(self, value: Any) -> tuple[str, list[Attachment]]:
+        attachments: list[Attachment] = []
         if isinstance(value, str):
             parts = [value]
         elif isinstance(value, list) and value:
@@ -273,13 +280,41 @@ class ResponsesService:
                     parts.append(content)
                 elif isinstance(content, list):
                     for part in content:
-                        if not isinstance(part, dict) or part.get("type") != "input_text" \
-                                or not isinstance(part.get("text"), str):
-                            raise ResponsesError(
-                                400, "unsupported_content_type",
-                                "Only text input is supported (content type 'input_text').",
-                                param=param + ".content")
-                        parts.append(part["text"])
+                        if not isinstance(part, dict):
+                            raise ResponsesError(400, "invalid_input",
+                                                 "Content parts must be objects",
+                                                 param=param + ".content")
+                        kind = part.get("type")
+                        if kind == "input_text" and isinstance(part.get("text"), str):
+                            parts.append(part["text"])
+                            continue
+                        if kind == "input_image" and isinstance(part.get("image_url"), str):
+                            media_type, data = self._decode_data_url(
+                                part["image_url"], param + ".content")
+                            attachments.append(Attachment(data, media_type))
+                            continue
+                        if kind == "input_file":
+                            if part.get("file_id") is not None:
+                                raise ResponsesError(
+                                    400, "unsupported_file_reference",
+                                    "file_id references are not supported; send file_data.",
+                                    param=param + ".content")
+                            file_data = part.get("file_data")
+                            if not isinstance(file_data, str):
+                                raise ResponsesError(
+                                    400, "invalid_input", "input_file requires file_data",
+                                    param=param + ".content")
+                            media_type, data = self._decode_data_url(
+                                file_data, param + ".content")
+                            attachments.append(Attachment(
+                                data, media_type,
+                                part.get("filename") if isinstance(part.get("filename"), str)
+                                else None))
+                            continue
+                        raise ResponsesError(
+                            400, "unsupported_content_type",
+                            "Only input_text, input_image and input_file are supported.",
+                            param=param + ".content")
                 else:
                     raise ResponsesError(400, "invalid_input", "Message content is required",
                                          param=param + ".content")
@@ -293,7 +328,34 @@ class ResponsesService:
             raise ResponsesError(
                 413, "input_too_large",
                 f"Input exceeds {self.config.max_input_chars} characters", param="input")
-        return text
+        return text, attachments
+
+    @staticmethod
+    def _decode_data_url(value: str, param: str) -> tuple[str, bytes]:
+        """Decode a strict ``data:<type>;base64,<payload>`` URL.
+
+        The server never fetches a URL: a remote reference would make the endpoint an
+        SSRF primitive. Invalid padding and characters are rejected rather than ignored.
+        """
+        if not value.startswith("data:"):
+            raise ResponsesError(
+                400, "url_not_allowed",
+                "This server does not fetch URLs; send a base64 data URL.", param=param)
+        header, _, payload = value.partition(",")
+        if ";base64" not in header or not header.startswith("data:"):
+            raise ResponsesError(400, "invalid_data_url",
+                                 "A base64 data URL is required.", param=param)
+        media_type = header[len("data:"):].split(";", 1)[0].strip().lower()
+        if not media_type:
+            raise ResponsesError(400, "invalid_data_url",
+                                 "A data URL must declare a media type.", param=param)
+        try:
+            data = base64.b64decode(payload, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ResponsesError(400, "invalid_base64",
+                                 "The data URL payload is not valid base64.",
+                                 param=param) from exc
+        return media_type, data
 
     # -- operations ------------------------------------------------------------- #
     async def create(self, principal: Principal, body: Any, *,
@@ -339,14 +401,19 @@ class ResponsesService:
             raise ResponsesError(400, "invalid_request", "The request could not be created")
         row = created["row"]
         try:
-            run = await self.sdk.as_owner(principal.id).enqueue(conversation_id, parsed.input_text,
-                                         request_id=row["id"], correlation_id=row["id"])
+            run = await self.sdk.as_owner(principal.id).enqueue(
+                conversation_id, parsed.input_text, request_id=row["id"],
+                correlation_id=row["id"], attachments=parsed.attachments)
         except PendingRun:
             # Nothing ran: release the response's place in the lineage so a retry works.
             await repo.discard(row["id"])
             raise ResponsesError(
                 409, "conversation_busy",
                 "The conversation has an unfinished run; retry after it completes.") from None
+        except (ValueError, ConfigurationError) as exc:
+            await repo.discard(row["id"])
+            raise ResponsesError(400, "invalid_attachment", str(exc),
+                                 param="input") from None
         await repo.update(row["id"], run_id=run.run_id)
         task = self._launch(row["id"])
         if parsed.background:

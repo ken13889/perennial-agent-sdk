@@ -217,13 +217,13 @@ class ExecutionSupervisor:
 
     async def admission_error(self, conversation_id: str,
                               timeout: float | None = None) -> str | None:  # noqa: ASYNC109 -- bounded public wait API
-        """Return a capacity refusal message, or ``None`` when admission is allowed."""
+        """Return a capacity refusal message, or ``None`` when admission is allowed.
+
+        Capacity is per conversation. A database-wide cap would let one owner's work
+        refuse another owner's legitimate call, so none exists: the model response's own
+        call-count bound is the parallelism limit for a round.
+        """
         counts = await self.store.running_job_counts(conversation_id)
-        if counts["running"] >= self.config.max_running_jobs:
-            return (
-                f"Capacity: {counts['running']} executions are already running "
-                f"(limit {self.config.max_running_jobs}). Retry after a job finishes."
-            )
         if counts["conversation_running"] >= self.config.max_running_jobs_per_conversation:
             return (
                 f"Capacity: this conversation already has "
