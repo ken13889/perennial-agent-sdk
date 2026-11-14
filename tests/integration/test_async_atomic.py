@@ -11,6 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from continuum_agent import schema as s
 from continuum_agent.config import DatabaseConfig
 from continuum_agent.errors import ExecutionIdentityError, ProtocolError
+from continuum_agent.migrations import HEAD
 from continuum_agent.store import MAX_REMOTE_OPERATION_ID, Store
 from continuum_agent.types import Completion
 from tests.integration.test_live_services import live as live
@@ -28,16 +29,16 @@ async def test_postgres_stale_schema_is_rejected_and_handle_column_is_lossless(l
     await store.release(lease)
 
     def rewind(conn):
-        conn.execute(delete(s.versions))
-        conn.execute(s.versions.insert().values(version=7))
+        conn.execute(delete(s.schema_revision))
+        conn.execute(s.schema_revision.insert().values(id=1, revision=7))
 
     await store.call(rewind)
-    with pytest.raises(ConfigurationError, match="no upgrade path"):
+    with pytest.raises(ConfigurationError, match="revision|schema|Unsupported"):
         await store.migrate()
     # Restore the current stamp so the shared live fixture stays usable.
     await store.call(lambda conn: (
-        conn.execute(delete(s.versions)),
-        conn.execute(s.versions.insert().values(version=s.SCHEMA_VERSION))))
+        conn.execute(delete(s.schema_revision)),
+        conn.execute(s.schema_revision.insert().values(id=1, revision=HEAD))))
     await store.check_schema()
     claim = await store.claim_job(job["id"], "owner", 30)
     handle = "opaque-" + "é" * 400
@@ -170,18 +171,18 @@ async def test_postgres_stale_v3_schema_preserves_job_without_mutation(live):
     await store.release(lease)
 
     def snapshot(conn):
-        conn.execute(delete(s.versions))
-        conn.execute(s.versions.insert().values(version=3))
+        conn.execute(delete(s.schema_revision))
+        conn.execute(s.schema_revision.insert().values(id=1, revision=3))
 
     await store.call(snapshot)
-    with pytest.raises(ConfigurationError, match="no upgrade path"):
+    with pytest.raises(ConfigurationError, match="revision|schema|Unsupported"):
         await store.migrate()
     current = await store.get_job(conversation, job["id"])
     assert current["result"] == "payload"
     # Restore the shared live fixture.
     await store.call(lambda conn: (
-        conn.execute(delete(s.versions)),
-        conn.execute(s.versions.insert().values(version=s.SCHEMA_VERSION))))
+        conn.execute(delete(s.schema_revision)),
+        conn.execute(s.schema_revision.insert().values(id=1, revision=HEAD))))
 
 
 async def test_postgres_remote_handle_round_trips_exactly(live):

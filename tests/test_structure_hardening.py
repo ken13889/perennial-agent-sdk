@@ -444,18 +444,18 @@ async def test_stale_schema_version_is_rejected_without_mutation(tmp_path):
     await store.migrate()
 
     def downgrade(conn):
-        conn.execute(delete(schema_module.versions))
-        conn.execute(schema_module.versions.insert().values(version=7))
+        conn.execute(delete(schema_module.schema_revision))
+        conn.execute(schema_module.schema_revision.insert().values(id=1, revision=7))
 
     await store.call(downgrade)
-    with pytest.raises(ConfigurationError, match="no upgrade path"):
+    with pytest.raises(ConfigurationError, match="revision|schema|Unsupported"):
         await store.migrate()
-    with pytest.raises(ConfigurationError, match="no upgrade path"):
+    with pytest.raises(ConfigurationError, match="revision|schema|Unsupported"):
         await store.check_schema()
     # The rejection must not have rewritten the stamp or added columns.
     version = await store.call(
-        lambda conn: conn.scalar(schema_module.versions.select().with_only_columns(
-            schema_module.versions.c.version)), write=False)
+        lambda conn: conn.scalar(schema_module.schema_revision.select().with_only_columns(
+            schema_module.schema_revision.c.revision)), write=False)
     assert version == 7
     await store.close()
 

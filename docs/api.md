@@ -616,16 +616,15 @@ not falsely confirm termination or prevent cleanup forever.
 
 ### Schema initialization
 
-This development build has no upgrade path. `migrate` creates the current schema on
-an empty database and stamps its version; any other version is rejected with a reset
-instruction:
+The packaged head is revision 20. `manage migrate` initializes an empty database or
+upgrades a complete schema-19 database without resetting transcripts. Stop workers
+first. Unsupported/incomplete/newer revisions are rejected without destructive repair.
 
-```bash
-python -m continuum_agent.manage migrate
-```
-
-To move an existing development database, drop it and recreate it. Historical
-transcripts are not upgraded in place by this build.
+After a schema-19 upgrade, run `manage bootstrap-events` to import archived/hot events,
+then explicitly adopt each old conversation through its correctly registered target
+SDK before resuming it. The feed remains unready until bootstrap completes. See
+[sdk-upgrades.md](sdk-upgrades.md) for commands, explicit limited-coverage bootstrap,
+profile adoption, queued turns, contextual tools, partitioning and cursor contracts.
 
 ## Memory and transcript administration
 
@@ -799,3 +798,13 @@ attached to a conversation that is being deleted. Depth is bounded by
 `AgentConfig.max_branch_depth` (default 256). A branch always belongs to its parent's
 owner; `SystemScope.fork_conversation` accepts no owner override. Creating a branch from
 an inherited message attaches it to the ancestor that owns that message.
+
+
+## Multi-profile and queued-turn contracts
+
+See [Durable multi-profile SDK upgrades](sdk-upgrades.md) for the new public surface,
+maintenance sequence and breaking changes. Tool/skill context uses explicit
+`pass_context=True`; forks accept an atomic identity; queued requests are accepted
+without taking a live runner's lease; control retries can pin `run_id`; and the global
+feed survives conversation archival/deletion. Partitions isolate execution profiles,
+while the host remains responsible for agent-level resource authorisation.

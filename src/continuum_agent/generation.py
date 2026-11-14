@@ -295,6 +295,7 @@ class GenerationLifecycle:
                        estimated_input_tokens: int | None = None, owner_id: str | None = None,
                        hook_messages: list[JSON] | None = None,
                        attachments: list[JSON] | None = None) -> Completion:
+        messages, tools = copy.deepcopy(messages), copy.deepcopy(tools)
         hooks = self.hooks
         sink = self.usage_sink
         endpoint_config = self.router.endpoints[self.router.index]
@@ -314,7 +315,7 @@ class GenerationLifecycle:
             copy.deepcopy(tools) if hooks is not None else None,
             max_output_tokens,
             estimated_input_tokens if estimated_input_tokens is not None
-            else self.counter.count(messages, tools), step, attempt,
+            else self.counter.count(copy.deepcopy(messages), copy.deepcopy(tools)), step, attempt,
             {"extra_body": copy.deepcopy(endpoint_config.extra_body),
              "timeout_seconds": endpoint_config.timeout_seconds,
              "transport_retries": endpoint_config.retries,

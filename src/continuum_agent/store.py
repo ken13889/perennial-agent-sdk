@@ -20,7 +20,6 @@ from sqlalchemy import (
     event,
     func,
     insert,
-    inspect,
     or_,
     select,
     true,
@@ -31,6 +30,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection
 
+from . import isolation, migrations
 from . import schema as s
 from .async_utils import bounded
 from .config import AsyncToolConfig, DatabaseConfig
@@ -66,7 +66,6 @@ logger = logging.getLogger("continuum_agent")
 T = TypeVar("T")
 # Single source of truth. Two copies of this constant drifted once already, which made a
 # freshly created database report the previous version to `check_schema`.
-SCHEMA_VERSION = s.SCHEMA_VERSION
 # Distinguishes "the caller did not supply a CAS target" from an explicit ``None``, which
 # is a meaningful target (the first summary in a conversation).
 _UNSET: Any = object()
@@ -126,6 +125,9 @@ class Store:
     """
 
     def __init__(self, config: DatabaseConfig) -> None:
+        self.scope_bound = False
+        self.partition: str | None = None
+        self.profile_fingerprint: str | None = None
         self.archive_reader: ArchiveReader | None = None
         self.config = config
         self.sqlite = config.url.startswith("sqlite:")
@@ -153,7 +155,17 @@ class Store:
                 cursor = dbapi_connection.cursor()
                 cursor.execute("PRAGMA foreign_keys=ON")
                 cursor.execute("PRAGMA busy_timeout=30000")
-                cursor.execute("PRAGMA journal_mode=WAL")
+                import sqlite3
+                deadline = time.monotonic() + 30
+                while True:
+                    try:
+                        cursor.execute("PRAGMA journal_mode=WAL")
+                        break
+                    except sqlite3.OperationalError as exc:
+                        code = getattr(exc, "sqlite_errorcode", 0) & 255
+                        if code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} or time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.01)  # database thread, never the event loop
                 cursor.execute("PRAGMA synchronous=FULL")
                 cursor.close()
         # Tool callbacks use the loop's default executor. Keep database work on
@@ -176,6 +188,10 @@ class Store:
         self.control = ControlRepository(self)
         self.signals = SignalRepository(self)
         self.responses = ResponseRepository(self)
+        from .requests import RequestRepository
+        self.requests = RequestRepository(self)
+        from .feed import FeedRepository
+        self.feed = FeedRepository(self)
 
     async def call(self, fn: Callable[[Connection], T], *, write: bool = True) -> T:
         """Run one short transaction on a database thread.
@@ -257,44 +273,11 @@ class Store:
         return _with_remaining(job, self._now(conn), observed_at)
 
     async def migrate(self) -> None:
-        """Initialize the current schema on a fresh database.
-
-        This build has no upgrade path. A development database that was created by an
-        older schema must be dropped and recreated; guessing at additive column changes
-        is how the execution policy drifted in the first place.
-        """
-        def operation(conn: Connection) -> None:
-            if not self.sqlite:
-                conn.exec_driver_sql("SELECT pg_advisory_xact_lock(478614837)")
-            tables = set(inspect(conn).get_table_names())
-            if "schema_versions" in tables:
-                current = conn.scalar(select(func.max(s.versions.c.version)))
-                if current == SCHEMA_VERSION:
-                    return
-                raise ConfigurationError(
-                    f"Database schema version {current} is not current ({SCHEMA_VERSION}). "
-                    "This development build has no upgrade path: drop the database and "
-                    "run migrate to recreate it.")
-            if tables:
-                raise ConfigurationError(
-                    "Database contains tables but no schema version stamp. This is an "
-                    "unsupported legacy schema: drop the database and run migrate to "
-                    "recreate it.")
-            s.metadata.create_all(conn)
-            conn.execute(insert(s.versions).values(version=SCHEMA_VERSION))
-        await self.call(operation)
+        """Upgrade a supported database transactionally. Stop workers before migration."""
+        await self.call(migrations.migrate)
 
     async def check_schema(self) -> None:
-        try:
-            version = await self.call(lambda c: c.scalar(select(func.max(s.versions.c.version))), write=False)
-        except Exception as exc:
-            raise ConfigurationError(
-                "Database is not initialized. Run python -m continuum_agent.manage migrate") from exc
-        if version != SCHEMA_VERSION:
-            raise ConfigurationError(
-                f"Database schema version {version} is not current ({SCHEMA_VERSION}). "
-                "This development build has no upgrade path: drop the database and run "
-                "migrate to recreate it.")
+        await self.call(migrations.check, write=False)
 
     async def close(self) -> None:
         self._closing = True
@@ -336,6 +319,8 @@ class Store:
                 where=s.leases.c.expires_at <= now,
             ).returning(s.leases.c.fence)
             fence = conn.scalar(stmt)
+            if fence is not None and self.scope_bound and resource.startswith("run:"):
+                isolation.require(self, conn, resource.split(":", 1)[1])
             return Lease(resource, owner, int(fence), ttl) if fence is not None else None
         return await self.call(operation)
 
@@ -343,6 +328,8 @@ class Store:
         row = conn.execute(select(s.leases).where(s.leases.c.resource == lease.resource).with_for_update()).mappings().first()
         if row is None or row["owner"] != lease.owner or row["fence"] != lease.fence or row["expires_at"] <= self._now(conn):
             raise LeaseLost("Lease expired or was replaced by another owner")
+        if self.scope_bound and lease.resource.startswith("run:"):
+            isolation.require(self, conn, lease.resource.split(":", 1)[1])
 
     def _assert_scope(self, conn: Connection, lease: Lease, conversation_id: str, kind: str = "run") -> None:
         self._assert_lease(conn, lease)
@@ -391,6 +378,7 @@ class Store:
         def operation(conn: Connection) -> None:
             conn.execute(self._insert_ignore(s.conversations, {
                 "id": conversation_id, "owner_id": owner_id, "system_prompt": system_prompt,
+                "partition": self.partition, "profile_fingerprint": self.profile_fingerprint,
                 "next_message_id": 1,
                 "next_event_id": 1, "summary_until": 0, "status": "idle",
                 "history_search": history_search, "context": context or None,
@@ -405,6 +393,7 @@ class Store:
                 raise KeyError("Unknown conversation")
             if not hmac.compare_digest(existing["owner_id"].encode(), owner_id.encode()):
                 raise UnknownConversation(conversation_id)
+            isolation.require(self, conn, conversation_id)
             if conn.scalar(select(s.conversations.c.status).where(s.conversations.c.id == conversation_id)) == "deleting":
                 raise PendingRun("Conversation deletion is in progress")
             if existing["system_prompt"] != system_prompt:
@@ -424,16 +413,15 @@ class Store:
     async def reconfigure_identity(self, conversation_id: str, context: JSON | None) -> JSON:
         """Explicitly replace the trusted execution context of an idle conversation."""
         def operation(conn: Connection) -> JSON:
-            row = conn.execute(select(s.conversations).where(
-                s.conversations.c.id == conversation_id).with_for_update()).mappings().first()
-            if row is None:
-                raise KeyError("Unknown conversation")
-            if row["active_run_id"]:
-                raise PendingRun("The execution identity cannot change while a run is unfinished")
+            isolation.require_idle(self, conn, conversation_id)
             conn.execute(update(s.conversations).where(
                 s.conversations.c.id == conversation_id).values(context=context or None))
-            return dict(conn.execute(select(s.conversations).where(
+            event = self._event(conn, conversation_id, "conversation.identity_changed",
+                {"identity": (context or {}).get("identity")}, None)
+            result = dict(conn.execute(select(s.conversations).where(
                 s.conversations.c.id == conversation_id)).mappings().one())
+            result["_events"] = [event]
+            return result
         return await self.call(operation)
 
     async def reconfigure_history_search(self, conversation_id: str, *, history_search: bool,
@@ -442,6 +430,7 @@ class Store:
         if not isinstance(history_search, bool):
             raise TypeError("history_search must be a boolean")
         def operation(conn: Connection) -> JSON:
+            isolation.require_idle(self, conn, conversation_id)
             updated = conn.execute(update(s.conversations).where(
                 s.conversations.c.id == conversation_id,
             ).values(history_search=history_search, system_prompt=system_prompt))
@@ -453,10 +442,7 @@ class Store:
 
     async def conversation(self, conversation_id: str) -> JSON:
         def operation(conn: Connection) -> JSON:
-            row = conn.execute(select(s.conversations).where(s.conversations.c.id == conversation_id)).mappings().first()
-            if row is None:
-                raise KeyError("Unknown conversation")
-            return dict(row)
+            return dict(isolation.require(self, conn, conversation_id, lock=False))
         return await self.call(operation, write=False)
 
     async def set_conversation_metadata(self, conversation_id: str, metadata: JSON | None) -> JSON:
@@ -772,7 +758,8 @@ class Store:
 
     async def delete_file_row(self, file_id: str) -> None:
         await self.call(lambda conn: conn.execute(
-            delete(s.files).where(s.files.c.id == file_id)))
+            delete(s.files).where(s.files.c.id == file_id,
+                ~select(s.run_request_files.c.file_id).where(s.run_request_files.c.file_id == s.files.c.id).exists())))
 
     async def stale_pending_files(self, older_than_seconds: float,
                                   limit: int = 100) -> list[JSON]:
@@ -821,7 +808,8 @@ class Store:
         if not file_ids:
             return
         await self.call(lambda conn: conn.execute(
-            delete(s.files).where(s.files.c.id.in_(file_ids))))
+            delete(s.files).where(s.files.c.id.in_(file_ids),
+                ~select(s.run_request_files.c.file_id).where(s.run_request_files.c.file_id == s.files.c.id).exists())))
 
     async def file_blob_keys(self, file_ids: list[str]) -> list[str]:
         if not file_ids:
@@ -943,7 +931,7 @@ class Store:
     def create_branch(self, conn: Connection, *, source_id: str, target_id: str,
                       boundary: int | None = None,
                       expected_owner: str | None = None,
-                      require_clean: bool = True) -> JSON:
+                      require_clean: bool = True, context: JSON | None = None) -> JSON:
         """Insert a shared-history branch inside the caller's transaction.
 
         The single implementation behind both `fork_conversation` and continuations
@@ -956,6 +944,7 @@ class Store:
             s.conversations.c.id == source_id).with_for_update()).mappings().first()
         if source is None:
             raise UnknownConversation(source_id)
+        isolation.require(self, conn, source_id)
         if expected_owner is not None and source["owner_id"] != expected_owner:
             raise UnknownConversation(source_id)
         if source["status"] == "deleting":
@@ -1015,7 +1004,8 @@ class Store:
             summary_until=summary_until, summary_id=summary_id,
             archived_until=point, events_archived_until=0,
             archive_namespace=uuid4().hex, status="idle",
-            history_search=source["history_search"], context=source["context"],
+            history_search=source["history_search"], context=context if context is not None else source["context"], partition=source["partition"],
+            profile_fingerprint=source["profile_fingerprint"],
             next_signal_id=1, created_at=self._now(conn),
         ))
         # Small metadata may be copied; messages, manifests, chunks and summary text
@@ -1034,8 +1024,11 @@ class Store:
             {"source_id": source_id, "through_message_id": point,
              "parent_id": owner["id"]},
             None)
+        identity_event = (self._event(conn, target_id, "conversation.identity_changed",
+            {"identity": context.get("identity")}, None)
+            if context is not None and context != source["context"] else None)
         return {"conversation_id": target_id, "through_message_id": point,
-                "parent_id": owner["id"], "event": event}
+                "parent_id": owner["id"], "event": event, "_identity_event": identity_event}
 
     async def delete_conversation_if_empty(self, conversation_id: str,
                                            owner_id: str | None = None) -> bool:
@@ -1154,6 +1147,7 @@ class Store:
                       uid="evt_" + uuid4().hex, correlation_id=correlation_id,
                       causation_id=causation_id, actor_id=actor_id)
         conn.execute(insert(s.events).values(**values))
+        self.feed.append(conn, values)
         if not self.sqlite:
             conn.execute(select(func.pg_notify("continuum_events", conversation_id)))
         return Event(**values)
@@ -1189,41 +1183,50 @@ class Store:
             raise ValueError("request_id must contain 1..128 characters")
         if correlation_id is not None and not 1 <= len(correlation_id) <= 128:
             raise ValueError("correlation_id must contain 1..128 characters")
-        # The request identity covers the ordered attachment digests as well as the
-        # text, so the same request_id with different files is a conflict, exactly like
-        # different text is today.
-        identity = text + "\0" + "\0".join(row["sha256"] for row in attachments or [])
-        input_hash = hashlib.sha256(identity.encode()).hexdigest()
         def operation(conn: Connection) -> JSON:
             self._assert_scope(conn, lease, conversation_id)
-            previous = conn.execute(select(s.runs).where(s.runs.c.conversation_id == conversation_id, s.runs.c.request_id == request_id)).mappings().first()
-            if previous:
-                if previous["input_hash"] != input_hash:
-                    raise ProtocolError("request_id was already used for different input")
-                return {**dict(previous), "_created": False, "_events": []}
-            conversation = conn.execute(select(s.conversations).where(s.conversations.c.id == conversation_id)).mappings().one()
-            if conversation["status"] == "deleting":
-                raise PendingRun("Conversation deletion is in progress")
-            if conversation["active_run_id"]:
-                raise PendingRun("An unfinished run exists; call resume() before submitting another request")
-            run_id = str(uuid4())
-            now = self._now(conn)
-            values = dict(id=run_id, conversation_id=conversation_id, request_id=request_id,
-                          input_hash=input_hash, status=status, steps=0, created_at=now,
-                          correlation_id=correlation_id or run_id, updated_at=now)
-            conn.execute(insert(s.runs).values(**values))
-            attachment_ids = self._link_files(conn, conversation_id, attachments)
-            message = self._append(conn, conversation_id, role="user", content=text,
-                                   run_id=run_id, attachments=attachment_ids)
-            conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(input_message_id=message.id))
-            conn.execute(update(s.conversations).where(s.conversations.c.id == conversation_id).values(active_run_id=run_id, status=status))
-            emitted = self._emit_specs(conn, conversation_id, run_id, events)
-            return {**values, "input_message_id": message.id, "final_message_id": None,
-                    "reason": None, "started_at": None, "suspend_requested_at": None,
-                    "suspend_reason": None, "cancel_requested_at": None,
-                    "cancel_acknowledged_at": None, "cancel_reason": None,
-                    "_created": True, "_events": emitted}
+            return self._start_run_conn(conn, conversation_id, text, request_id, status=status,
+                correlation_id=correlation_id, events=events, attachments=attachments)
         return await self.call(operation)
+
+    def _start_run_conn(self, conn: Connection, conversation_id: str, text: str, request_id: str, *,
+                        status: str, correlation_id: str | None = None,
+                        events: list[EventSpec] | None = None,
+                        attachments: list[JSON] | None = None, promoting: bool = False) -> JSON:
+        from .requests import input_hash as hash_input
+        input_hash = hash_input(text, attachments or [])
+        previous = conn.execute(select(s.runs).where(s.runs.c.conversation_id == conversation_id, s.runs.c.request_id == request_id)).mappings().first()
+        if previous:
+            if previous["input_hash"] != input_hash:
+                raise ProtocolError("request_id was already used for different input")
+            return {**dict(previous), "_created": False, "_events": []}
+        pending = self.requests._request(conn, conversation_id, request_id)
+        if pending and not promoting:
+            if pending["input_hash"] != input_hash:
+                raise ProtocolError("request_id was already used for different input")
+            raise PendingRun("Request already accepted by the durable queue; use when_busy='queue'")
+        conversation = isolation.require(self, conn, conversation_id)
+        if conversation["status"] == "deleting":
+            raise PendingRun("Conversation deletion is in progress")
+        if conversation["active_run_id"]:
+            raise PendingRun("An unfinished run exists; call resume() before submitting another request")
+        run_id = str(uuid4())
+        now = self._now(conn)
+        values = dict(id=run_id, conversation_id=conversation_id, request_id=request_id,
+                      input_hash=input_hash, status=status, steps=0, created_at=now,
+                      correlation_id=correlation_id or run_id, updated_at=now)
+        conn.execute(insert(s.runs).values(**values))
+        attachment_ids = self._link_files(conn, conversation_id, attachments)
+        message = self._append(conn, conversation_id, role="user", content=text,
+                               run_id=run_id, attachments=attachment_ids)
+        conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(input_message_id=message.id))
+        conn.execute(update(s.conversations).where(s.conversations.c.id == conversation_id).values(active_run_id=run_id, status=status))
+        emitted = self._emit_specs(conn, conversation_id, run_id, events)
+        return {**values, "input_message_id": message.id, "final_message_id": None,
+                "reason": None, "started_at": None, "suspend_requested_at": None,
+                "suspend_reason": None, "cancel_requested_at": None,
+                "cancel_acknowledged_at": None, "cancel_reason": None,
+                "_created": True, "_events": emitted}
 
     async def find_run(self, conversation_id: str, run_id: str) -> JSON | None:
         def operation(conn: Connection) -> JSON | None:
@@ -1581,7 +1584,10 @@ class Store:
             if status in {"completed", "cancelled"}:
                 changes["active_run_id"] = None
             conn.execute(update(s.conversations).where(s.conversations.c.id == run["conversation_id"]).values(**changes))
-            return self._emit_specs(conn, run["conversation_id"], run_id, events)
+            emitted = self._emit_specs(conn, run["conversation_id"], run_id, events)
+            if status in {"completed", "cancelled"}:
+                emitted.extend(self.requests.promote(conn, run["conversation_id"]))
+            return emitted
         return await self.call(operation)
 
     async def record_summary_attempt(self, lease: Lease, conversation_id: str, run_id: str, through_id: int,
@@ -2301,6 +2307,10 @@ class Store:
     async def request_job_cancel(self, job_id: str, reason: str | None) -> JSON:
         """Durable cancellation request; also revokes dispatch for a queued job."""
         def operation(conn: Connection) -> JSON:
+            if self.scope_bound:
+                cid = conn.scalar(select(s.async_jobs.c.conversation_id).where(s.async_jobs.c.id == job_id))
+                if cid is not None:
+                    isolation.require(self, conn, cid)
             now = self._now(conn)
             job = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id).with_for_update()).mappings().one()
             if job["state"] in TERMINAL_JOB_STATES or job["state"] == "uncertain":
@@ -2342,6 +2352,8 @@ class Store:
                                     result: str, is_error: bool) -> JSON | None:
         """Host-supplied authoritative outcome for work whose effects were unknown."""
         def operation(conn: Connection) -> JSON | None:
+            if self.scope_bound:
+                isolation.require(self, conn, conversation_id)
             now = self._now(conn)
             job = conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.id == job_id,
@@ -2367,6 +2379,8 @@ class Store:
 
     async def get_job(self, conversation_id: str, job_id: str) -> JSON | None:
         def operation(conn: Connection) -> JSON | None:
+            if self.scope_bound:
+                isolation.require(self, conn, conversation_id)
             row = conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.id == job_id,
                 s.async_jobs.c.conversation_id == conversation_id,
@@ -2378,6 +2392,8 @@ class Store:
 
     async def get_job_by_execution_key(self, conversation_id: str, execution_key: str) -> JSON | None:
         def operation(conn: Connection) -> JSON | None:
+            if self.scope_bound:
+                isolation.require(self, conn, conversation_id)
             row = conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.conversation_id == conversation_id,
                 s.async_jobs.c.execution_key == execution_key,
@@ -2551,6 +2567,8 @@ class Store:
                            kind: str = "host", request_id: str | None = None,
                            expected_revision: int | None = None) -> JSON | None:
         now = self._now(conn)
+        if self.scope_bound:
+            isolation.require(self, conn, conversation_id)
         job = conn.execute(select(s.async_jobs).where(
             s.async_jobs.c.id == job_id,
             s.async_jobs.c.conversation_id == conversation_id,
@@ -2764,6 +2782,7 @@ class Store:
         now_expr = ((func.julianday("now") - 2440587.5) * 86400
                     if self.sqlite else func.extract("epoch", func.clock_timestamp()))
         query = select(s.conversation_work).where(
+            isolation.clause(self, column=s.conversation_work.c.conversation_id),
             s.conversation_work.c.pending_revision > s.conversation_work.c.handled_revision,
             s.conversation_work.c.retry_at <= now_expr)
         if gate_only:
@@ -3242,12 +3261,18 @@ class Store:
         """
         def operation(conn: Connection) -> JSON | None:
             now = self._now(conn)
-            query = select(s.async_jobs).where(s.async_jobs.c.state == "queued")
+            query = select(s.async_jobs).where(s.async_jobs.c.state == "queued",
+                isolation.clause(self, column=s.async_jobs.c.conversation_id))
             if conversation_id:
                 query = query.where(s.async_jobs.c.conversation_id == conversation_id)
             if job_id:
                 query = query.where(s.async_jobs.c.id == job_id)
-            row = conn.execute(query.order_by(s.async_jobs.c.created_at).limit(1).with_for_update(skip_locked=True)).mappings().first()
+            row = conn.execute(query.order_by(s.async_jobs.c.created_at).limit(1)).mappings().first()
+            if row is None:
+                return None
+            isolation.require(self, conn, row["conversation_id"])
+            row = conn.execute(query.where(s.async_jobs.c.id == row["id"])
+                .with_for_update(skip_locked=True)).mappings().first()
             if row is None:
                 return None
             budget = row["timeout_seconds"]
@@ -3277,6 +3302,7 @@ class Store:
         def operation(conn: Connection) -> list[JSON]:
             now = self._now(conn)
             return [dict(r) for r in conn.execute(select(s.async_jobs).where(
+                isolation.clause(self, column=s.async_jobs.c.conversation_id),
                 s.async_jobs.c.conversation_id == conversation_id if conversation_id else true(),
                 or_(
                     and_(s.async_jobs.c.state.in_(["running", "awaiting_external"]),

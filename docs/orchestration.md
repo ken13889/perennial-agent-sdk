@@ -218,3 +218,12 @@ conversation methods remain. Tool and generation callbacks receive the stored ow
 | Responses: tools, instructions, `DELETE`, `input_items`, conversation deletion over HTTP | **Unsupported by design** |
 | Automatic wake-up of `waiting_tool` / `waiting_authorization` runs | **Out of scope** (the scheduler's job) |
 | Retention of events | **Host-controlled** (no automatic deletion) |
+
+
+## Multi-role execution and durable ingress
+
+See [sdk-upgrades.md](sdk-upgrades.md) for partitions/fingerprints, contextual handlers,
+atomic fork identity, richer runnable items, filtered/paginated pending lookups,
+lease-independent queued turns, pinned cancellation/suspension and retained global
+replay. The executable `i_profiles_and_queue.py` example combines these primitives.
+Keep each role's registration immutable; use new partition revisions for changes.

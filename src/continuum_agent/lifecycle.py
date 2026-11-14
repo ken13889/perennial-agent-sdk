@@ -153,6 +153,8 @@ class RunnableConversation:
     run_id: str | None
     reason: Literal["queued", "runner_lost", "interrupted", "cancel_pending",
                     "signals_pending"]
+    partition: str | None = None
+    agent_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,3 +167,40 @@ class EventPage:
 
     def envelopes(self) -> list[JSON]:
         return [event.envelope() for event in self.events]
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedRequestReceipt:
+    conversation_id: str
+    request_id: str
+    position: int | None
+    status: str
+    run_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class QueuedRequestPage:
+    requests: list[JSON]
+    next_cursor: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class QueueCancellationReceipt:
+    conversation_id: str
+    request_id: str
+    status: str
+    run_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GlobalEventPage:
+    events: list[Event]
+    next_cursor: str | None
+    coverage: Literal["complete", "from_now"] = "complete"
+    blocked_event_age_seconds: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PendingToolPage:
+    records: list[PendingToolRecord]
+    next_cursor: str | None

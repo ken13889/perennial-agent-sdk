@@ -36,7 +36,7 @@ dev = ["ruff>=0.11,<1", "mypy>=1.15,<2", "build>=1.2,<2", "types-jsonschema"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-continuum_agent = ["py.typed", "prompts/*.txt"]
+continuum_agent = ["py.typed", "prompts/*.txt", "migrations/*.json"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -327,11 +327,11 @@ async def test_legacy_schema_is_rejected_without_rewriting_jobs(store):
     await store.release(lease)
 
     def legacy_stamp(conn):
-        conn.execute(delete(s.versions))
-        conn.execute(s.versions.insert().values(version=3))
+        conn.execute(delete(s.schema_revision))
+        conn.execute(s.schema_revision.insert().values(id=1, revision=3))
 
     await store.call(legacy_stamp)
-    with pytest.raises(ConfigurationError, match="no upgrade path"):
+    with pytest.raises(ConfigurationError, match="revision|schema|Unsupported"):
         await store.migrate()
     current = await store.get_job("c", job["id"])
     assert current["state"] == "completed"

@@ -9,12 +9,13 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.engine import Connection
 
+from . import isolation
 from . import schema as s
 from .errors import ArchiveUnavailable, ConversationHasBranches, PendingRun, UnknownConversation
 from .leases import run_leased
 from .lifecycle import TERMINAL_RUN_STATES
 from .scopes import validate_owner_id
-from .types import JSON, TERMINAL_JOB_STATES, Lease
+from .types import JSON, TERMINAL_JOB_STATES, ExecutionIdentity, Lease
 
 if TYPE_CHECKING:
     from .sdk import AgentSDK
@@ -83,7 +84,9 @@ class ConversationOperations:
                             s.async_jobs.c.state.not_in(TERMINAL_JOB_STATES),
                         )
                     )
-                    if unfinished or jobs:
+                    queued = conn.scalar(select(func.count()).select_from(s.run_requests).where(
+                        s.run_requests.c.conversation_id == cid, s.run_requests.c.state == "queued"))
+                    if unfinished or jobs or queued:
                         raise PendingRun("Cancel unfinished runs and jobs before deletion")
                     conn.execute(
                         update(s.conversations)
@@ -127,7 +130,7 @@ class ConversationOperations:
                             s.attachments.c.conversation_id == cid)))
                     counts = {}
                     for table in reversed(s.metadata.sorted_tables):
-                        if table in (s.conversations, s.archive_gc):
+                        if table in (s.conversations, s.archive_gc, s.event_feed):
                             continue
                         predicate = scoped_predicate(table, cid)
                         if predicate is not None:
@@ -139,7 +142,9 @@ class ConversationOperations:
                         still_linked = conn.scalar(
                             select(func.count()).select_from(s.attachments).where(
                                 s.attachments.c.file_id == file_id))
-                        if still_linked:
+                        reserved = conn.scalar(select(func.count()).select_from(s.run_request_files).where(
+                            s.run_request_files.c.file_id == file_id))
+                        if still_linked or reserved:
                             continue
                         orphan_ids.append(file_id)
                     for file_id in orphan_ids:
@@ -250,7 +255,7 @@ class ConversationOperations:
             lambda c: list(
                 c.scalars(
                     select(s.conversations.c.id)
-                    .where(s.conversations.c.status == "deleting")
+                    .where(s.conversations.c.status == "deleting", isolation.clause(self.store))
                     .limit(_DELETE_RETRY_BATCH)
                 )
             ),
@@ -270,6 +275,7 @@ class ConversationOperations:
         target: str,
         through: int | None,
         expected_owner: str | None = None,
+        identity: ExecutionIdentity | None = None,
     ) -> JSON:
         """Create a branch. Despite the historical name, no history is copied.
 
@@ -285,8 +291,11 @@ class ConversationOperations:
         def commit(conn: Connection) -> JSON:
             return self.store.create_branch(
                 conn, source_id=source, target_id=target, boundary=through,
-                expected_owner=expected_owner, require_clean=True)
+                expected_owner=expected_owner, require_clean=True,
+                context={"identity": identity.to_json()} if identity is not None else None)
 
         result = await self.store.call(commit)
-        await self.sdk.events_bus.notify(result.pop("event"))
+        event = result.pop("event")
+        identity_event = result.pop("_identity_event", None)
+        await self.sdk.events_bus.publish([event] + ([identity_event] if identity_event else []))
         return result

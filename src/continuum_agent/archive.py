@@ -10,14 +10,14 @@ import json
 import logging
 import time
 from collections import OrderedDict
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import delete, func, insert, or_, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import NoResultFound
 
+from . import isolation, telemetry
 from . import schema as s
-from . import telemetry
 from .blobstores import BlobStore
 from .config import ArchiveConfig
 from .errors import ArchiveUnavailable, ConversationBusy
@@ -376,7 +376,7 @@ class ArchiveRepository:
 
     @staticmethod
     def eligible_candidates(conn: Connection, cutoff: float,
-                            after: str | None = None) -> list[str]:
+                            after: str | None = None, *, predicate: Any = None) -> list[str]:
         """Conversations with at least one potentially eligible row.
 
         Selection happens without a lease: taking the run lease merely to discover that
@@ -400,6 +400,8 @@ class ArchiveRepository:
             s.conversations.c.status != "deleting",
             or_(message_ready, event_ready),
         )
+        if predicate is not None:
+            statement = statement.where(predicate)
         if after:
             statement = statement.where(s.conversations.c.id > after)
         return list(conn.scalars(statement.order_by(s.conversations.c.id)))
@@ -422,7 +424,7 @@ class ArchiveRepository:
         if conversation_id is None:
             def query(conn: Connection, after: str | None) -> list[str]:
                 cutoff = self.store._now(conn) - self.config.cold_after_days * 86400
-                return self.eligible_candidates(conn, cutoff, after)
+                return self.eligible_candidates(conn, cutoff, after, predicate=isolation.clause(self.store))
             # Resume after the last conversation processed previously, then wrap around
             # to the ones before the cursor in the same sweep. Without the wrap-around a
             # conversation that became eligible at a lower ID waited a full interval.

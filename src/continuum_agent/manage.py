@@ -24,7 +24,7 @@ HELP = (
     "Usage: python -m continuum_agent.manage "
     "{runs [--state S] [--reason R] [--older-than SECONDS] [--owner ID] [--limit N] [--json] "
     "|queues [--json]|archive [--conversation ID] [--dry-run] [--json]|delete-conversation ID --yes [--json] "
-    "|migrate|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
+    "|migrate|bootstrap-events [--from-now]|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
     "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]}"
 )
 
@@ -243,7 +243,7 @@ async def operator_command(config: SDKConfig, arguments: list[str]) -> tuple[Any
         index += 1
     if command == "delete-conversation" and not options.yes:
         invalid("delete-conversation requires --yes")
-    async with AgentSDK(config) as sdk:
+    async with AgentSDK(config, operator_only=True) as sdk:
         system = sdk.as_system()
         result: Any
         if options.command == "runs":
@@ -291,6 +291,23 @@ async def main(arguments: list[str] | None = None) -> int:
     if command in {"runs", "queues", "archive", "delete-conversation"}:
         result, json_output = await operator_command(SDKConfig.from_env(), arguments)
         print(format_operator_result(result, json_output=json_output))
+        return 0
+    if command in {"bootstrap-events", "rotate-event-epoch"}:
+        if arguments[1:] not in ([], ["--from-now"]) or (command == "rotate-event-epoch" and len(arguments) != 1):
+            raise ValueError("Invalid feed-maintenance arguments")
+        from .archive import ArchiveReader
+        from .blobstores import FilesystemBlobStore
+        config = SDKConfig.from_env()
+        store = Store(config.database)
+        store.archive_reader = ArchiveReader(FilesystemBlobStore(config.archive.directory), config.archive.cache_max_bytes)
+        try:
+            await store.check_schema()
+            if command == "bootstrap-events":
+                await store.feed.bootstrap(from_now="--from-now" in arguments)
+            else:
+                print(await store.feed.rotate_epoch())
+        finally:
+            await store.close()
         return 0
     if command == "jobs":
         config = SDKConfig.from_env()

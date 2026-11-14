@@ -52,7 +52,7 @@ async def test_a_result_that_arrived_before_a_scheduler_crash_is_still_discovera
                                        executor_ref="docker-gw")
         # ...the platform crashes here, before anyone schedules the agent...
 
-    async with make_sdk(shared, ScriptedModel([Completion("deployed")])) as restarted:
+    async with make_sdk(shared, ScriptedModel([Completion("deployed")]), run_command=executor) as restarted:
         found = await restarted.as_system().list_runnable()           # periodic reconciliation
         assert reasons(found) == {"c": "queued"}
         assert (await restarted.as_system().list_runnable()) == found, "listing is read-only and repeatable"
@@ -124,7 +124,7 @@ async def test_two_independent_scheduler_processes_continue_a_run_exactly_once(t
     assert len(model_calls) == 1, f"the model was asked {len(model_calls)} times: {model_calls}"
     assert not (tmp_path / "executor-calls").exists(), "the tool was never dispatched again"
 
-    async with make_sdk(shared, ScriptedModel([])) as check:
+    async with make_sdk(shared, ScriptedModel([]), operator_only=True) as check:
         status = await check.as_owner("test-owner").status("c")
         assert status["active_run_id"] is None and status["run_state"] is None
         names = [e.kind for e in await events_of(check, "c")]

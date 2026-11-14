@@ -226,6 +226,8 @@ class AgentConfig(FrozenConfig):
     safety_tokens: int = Field(default=1024, ge=0)
     compaction_ratio: float = Field(default=0.75, gt=0, lt=1)
     max_steps: int = Field(default=100, ge=1)
+    max_queued_requests: int = Field(default=100, ge=1, le=10000)
+    max_queued_request_bytes: int = Field(default=16 * 1024 * 1024, ge=1)
     # Shared-history branching depth is bounded at creation so a lineage read stays a
     # bounded walk.
     max_branch_depth: int = Field(default=256, ge=1, le=10_000)

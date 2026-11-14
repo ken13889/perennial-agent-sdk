@@ -4,35 +4,52 @@ The immutable transcript is the source of truth. Operational tables cover superv
 execution (jobs, delivery ranges, a durable outbox, per-conversation work), the
 per-conversation `history_search` toggle, learned context capacity, and the immutable
 execution identity (tool/skill, backend, handler version, argument contract) that a
-job was authorized with. There is no upgrade path in this development build: `migrate`
-creates this schema on an empty database and rejects any other version with a reset
-instruction.
+job was authorized with. Schema upgrades use explicit ordered revisions from version 19 onward.
 """
 from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     Column,
     Float,
     ForeignKey,
     ForeignKeyConstraint,
+    Identity,
     Index,
     Integer,
     MetaData,
+    Numeric,
     String,
     Table,
     Text,
     UniqueConstraint,
+    text,
 )
 
-SCHEMA_VERSION = 19
 metadata = MetaData()
-versions = Table("schema_versions", metadata, Column("version", Integer, primary_key=True))
+schema_revision = Table("sdk_schema_revision", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("revision", Integer, nullable=False),
+    CheckConstraint("id = 1", name="ck_schema_revision_singleton"))
+sdk_state = Table("sdk_state", metadata,
+    Column("id", Integer, primary_key=True),
+    Column("feed_epoch", String(36), nullable=False),
+    Column("feed_ready", Boolean, nullable=False),
+    Column("feed_origin", String(16), nullable=False),
+    Column("infrastructure", String(64)),
+    CheckConstraint("id = 1", name="ck_sdk_state_singleton"))
+partition_profiles = Table("partition_profiles", metadata,
+    Column("partition_key", String(134), primary_key=True),
+    Column("fingerprint", String(64), nullable=False))
 conversations = Table(
     "conversations", metadata,
     Column("id", String(128), primary_key=True),
     Column("owner_id", String(128), nullable=False),
     Column("system_prompt", Text, nullable=False),
+    Column("partition", String(128)),
+    Column("profile_fingerprint", String(64)),
+    Column("next_request_seq", BigInteger, nullable=False, default=1, server_default=text("1")),
     # Shared-history branching. A child conversation points at the ancestor that owns
     # message `parent_until`; it stores none of that history itself.
     Column("parent_id", ForeignKey("conversations.id")),
@@ -62,6 +79,7 @@ conversations = Table(
     Column("next_signal_id", BigInteger, nullable=False, default=1),
     Column("created_at", Float, nullable=False),
 )
+Index("ix_conversations_partition", conversations.c.partition, conversations.c.profile_fingerprint)
 Index("ix_conversations_owner_created", conversations.c.owner_id, conversations.c.created_at)
 files = Table(
     "files", metadata,
@@ -551,3 +569,39 @@ archive_gc = Table(
     Column("conversation_id", ForeignKey("conversations.id"), nullable=False),
     Column("created_at", Float, nullable=False),
 )
+
+
+# Independent replay projection: deliberately no foreign key to conversation history.
+event_feed = Table("event_feed", metadata,
+    Column("seq", BigInteger().with_variant(Integer, "sqlite"), Identity(), primary_key=True),
+    Column("tx_id", Numeric(20, 0), nullable=False, default=0),
+    Column("event_id", String(40), nullable=False, unique=True),
+    Column("conversation_id", String(128), nullable=False),
+    Column("owner_id", String(128), nullable=False),
+    Column("partition", String(128)),
+    Column("profile_fingerprint", String(64)),
+    Column("kind", String(60), nullable=False),
+    Column("record", JSON, nullable=False),
+    sqlite_autoincrement=True)
+Index("ix_event_feed_order", event_feed.c.tx_id, event_feed.c.seq)
+Index("ix_event_feed_partition_order", event_feed.c.partition, event_feed.c.tx_id, event_feed.c.seq)
+run_requests = Table("run_requests", metadata,
+    Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
+    Column("request_id", String(128), primary_key=True),
+    Column("seq", BigInteger, nullable=False),
+    Column("input_hash", String(64), nullable=False),
+    Column("text", Text, nullable=False),
+    Column("correlation_id", String(128)),
+    Column("file_ids", JSON, nullable=False),
+    Column("state", String(16), nullable=False),
+    Column("run_id", String(36)),
+    Column("created_at", Float, nullable=False),
+    UniqueConstraint("conversation_id", "seq"))
+run_request_files = Table("run_request_files", metadata,
+    Column("conversation_id", String(128), primary_key=True),
+    Column("request_id", String(128), primary_key=True),
+    Column("file_id", ForeignKey("files.id"), primary_key=True),
+    ForeignKeyConstraint(["conversation_id", "request_id"],
+                         ["run_requests.conversation_id", "run_requests.request_id"]))
+Index("ix_run_request_files_file", run_request_files.c.file_id)
+Index("ix_pending_external_job", tool_continuations.c.external_job_id)

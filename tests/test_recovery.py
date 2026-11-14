@@ -123,7 +123,7 @@ async def test_schema_migration_version_guard(config):
         with pytest.raises(ConfigurationError):
             await store.check_schema()
         await store.migrate()
-        await store.call(lambda conn: conn.execute(update(s.versions).values(version=999)))
+        await store.call(lambda conn: conn.execute(update(s.schema_revision).values(revision=999)))
         with pytest.raises(ConfigurationError):
             await store.check_schema()
         with pytest.raises(ConfigurationError):

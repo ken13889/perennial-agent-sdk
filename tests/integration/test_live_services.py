@@ -35,8 +35,8 @@ pytestmark = pytest.mark.integration
 
 
 @pytest_asyncio.fixture
-async def live():
-    database_url, qdrant_url = os.getenv("TEST_DATABASE_URL"), os.getenv("TEST_QDRANT_URL")
+async def live(isolated_database_url):
+    database_url, qdrant_url = isolated_database_url, os.getenv("TEST_QDRANT_URL")
     if not database_url or not qdrant_url:
         if os.getenv("REQUIRE_INTEGRATION") == "1":
             pytest.fail("REQUIRE_INTEGRATION=1 but TEST_DATABASE_URL/TEST_QDRANT_URL missing")
@@ -239,9 +239,9 @@ async def test_operator_query_and_cli_on_postgres(live, monkeypatch):
     config, store, memory, index = live
     owner = 'operator-' + uuid4().hex
     cid = config.memory.collection + '-operator'
-    def factory(cfg):
+    def factory(cfg, **kwargs):
         return AgentSDK(cfg, model=ScriptedModel([]), embedder=FakeEmbedder(), index=index,
-                        token_counter=TestCounter())
+                        token_counter=TestCounter(), **kwargs)
     monkeypatch.setattr(manage, 'AgentSDK', factory)
     async with factory(config) as sdk:
         await quiet_scheduler(sdk)

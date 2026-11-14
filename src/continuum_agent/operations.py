@@ -6,9 +6,10 @@ import json
 import math
 from typing import TYPE_CHECKING
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, true
 from sqlalchemy.engine import Connection
 
+from . import isolation
 from . import schema as s
 from .lifecycle import RUN_STATES
 from .scopes import validate_owner_id
@@ -39,6 +40,7 @@ class OperatorRepository:
         older_than_seconds: float | None = None,
         owner_id: str | None = None,
         limit: int = 100,
+        all_partitions: bool = False,
     ) -> list[JSON]:
         if state is not None and state not in RUN_STATES:
             raise ValueError("Unknown run state")
@@ -101,6 +103,7 @@ class OperatorRepository:
                 .where(
                     s.runs.c.status.in_([state] if state else ATTENTION_STATES),
                     s.conversations.c.status != "deleting",
+                    isolation.clause(self.store) if not all_partitions else true(),
                 )
             )
             if reason is not None:

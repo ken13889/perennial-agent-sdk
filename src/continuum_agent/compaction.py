@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import time
 from dataclasses import replace
@@ -240,7 +241,7 @@ class Compactor:
         # enabled the prompt carries ~10 schemas, and counting against four would
         # under-report the post-compaction size and could finalize a summary that still
         # overflows the input budget.
-        self.tool_schemas = list(tool_schemas or TOOL_SCHEMAS)
+        self.tool_schemas = copy.deepcopy(TOOL_SCHEMAS if tool_schemas is None else tool_schemas)
         # A summary that drops an unresolved job id destroys the run's only record of
         # work it still owes, so the constraint is injected into the summarizer.
         self.preserve_jobs = preserve_jobs
@@ -467,7 +468,9 @@ class Compactor:
         # The conversation's own registry, because a conversation with history search off
         # has a smaller tool surface and counting against the SDK-wide list would
         # over-report the post-compaction size.
-        schemas = self.tool_schemas if tool_schemas is None else list(tool_schemas)
+        schemas = copy.deepcopy(self.tool_schemas if tool_schemas is None else tool_schemas)
+        exposed = {x["function"]["name"] for x in schemas}
+        can_retrieve = history_search and {"search_history", "read_history"} <= exposed
         before = self.counter.count(
             render_context(conversation["system_prompt"], previous["text"] if previous else None,
                            messages, config, history_search=history_search,
@@ -499,7 +502,7 @@ class Compactor:
                 attempt_id = None
                 try:
                     prompt = self._summary_prompt(mode, prefix, previous_text,
-                                                 history_search=history_search, budget=budget,
+                                                 history_search=can_retrieve, budget=budget,
                                                  ceiling=summary_ceiling, schemas=schemas)
                     tools = schemas if mode == "full" else None
                     if self.counter.count(prompt, tools) > summary_ceiling:
@@ -526,7 +529,7 @@ class Compactor:
                                            "finish_reason": response.finish_reason, "usage": response.usage}
                     if response.tool_calls:
                         raise CompactionError("Summarizer attempted to call a tool")
-                    summary = append_transcript_hint(extract_summary(response.content, response.finish_reason), through_id, history_search=history_search)
+                    summary = append_transcript_hint(extract_summary(response.content, response.finish_reason), through_id, history_search=can_retrieve)
                     after = self.counter.count(
                         render_context(conversation["system_prompt"], summary, tail, config,
                                        history_search=history_search,

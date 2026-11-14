@@ -542,6 +542,17 @@ class ExecutionAdapter(Protocol):
 
 
 
+class ContextAwareExecutionAdapter(Protocol):
+    """Adapter explicitly requesting trusted per-call context at start."""
+
+    name: str
+
+    async def start(self, arguments: JSON, controller: AsyncJobController, *,
+                    context: ToolContext) -> RemoteOperation: ...
+
+    async def status(self, operation: RemoteOperation) -> AdapterStatus: ...
+
+
 class CancellableExecutionAdapter(ExecutionAdapter, Protocol):
     async def cancel(self, operation: RemoteOperation) -> AdapterStatus | None: ...
 

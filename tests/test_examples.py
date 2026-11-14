@@ -80,3 +80,11 @@ async def test_example_h_admission_queue():
     facts = await load("h_admission_queue").main()
     assert facts["positions"] == [1] and facts["final"] == "done"
     assert facts["queues"][0]["admitted_total"] == 1
+
+
+async def test_example_i_profiles_and_queue():
+    facts = await load("i_profiles_and_queue").main()
+    assert facts["promoted"] and facts["queued"] == "queued_behind_run"
+    assert facts["callers"] == ["worker-1"]
+    assert facts["feed_conversations"] == ["planner", "worker"]
+    assert facts["first"] == "task finished" and facts["second"] == "follow-up finished"

@@ -51,7 +51,7 @@ iterator, and `on_event=` still receives each event after it commits (best effor
 | Property | Guarantee |
 | --- | --- |
 | Durable | Committed with the state change; a crash can neither lose the event nor leave one for a rolled-back change. |
-| Ordered | Gap-free and strictly increasing **per conversation**. There is no global order across conversations. |
+| Ordered | Gap-free and strictly increasing **per conversation**. Global replay additionally uses an opaque commit-safe ordering cursor; see [sdk-upgrades.md](sdk-upgrades.md). |
 | Replayable | Immutable rows; reading is repeatable and side-effect free; any cursor works. |
 | Delivery to you | **At least once** — if you crash after publishing and before saving your cursor, you re-read some events. Consume idempotently by `event_id`. |
 | Observers | `on_event` is bounded by `event_callback_timeout`; a hanging or failing observer is logged and skipped and never blocks or undoes the agent. It is a convenience, not a substitute for the log. |
@@ -62,13 +62,13 @@ Families that are part of the contract (names are stable within schema `1.0`):
 
 | Family | Kinds |
 | --- | --- |
-| Run lifecycle | `agent.run.queued`, `.started`, `.resumed`, `.suspend_requested`, `.suspended`, `.waiting_tool`, `.waiting_authorization`, `.paused`, `.cancel_requested`, `.cancel_acknowledged`, `.cancelled`, `.completed`, `.failed`, `.needs_recovery`, `.interrupted` |
+| Run lifecycle | `agent.run.request_queued`, `.request_cancelled`, `.queued`, `.started`, `.resumed`, `.suspend_requested`, `.suspended`, `.waiting_tool`, `.waiting_authorization`, `.paused`, `.cancel_requested`, `.cancel_acknowledged`, `.cancelled`, `.completed`, `.failed`, `.needs_recovery`, `.interrupted` |
 | Tools | `tool.requested`, `.authorized`, `.denied`, `.deferred`, `.authorization_failed`, `.authorization_resolved`, `.authorization_conflict`, `.authorization_late`, `.dispatched`, `.awaiting_completion`, `.result_submitted`, `.result_conflict`, `.result_rejected`, `.result_late`, `.completed`, `.failed`, `.cancelled`, `.requires_recovery`, `.resolved_by_host`, `.hook_failed` |
 | Endpoint routing | `model.endpoint.failover` |
 | Admission queues | `model.queue.entered`, `.admitted` |
 | Models | `model.generation.deferred`, `model.generation.started`, `.completed`, `.failed`, `model.usage.recorded` |
 | Signals | `signal.received`, `.deduplicated`, `.queued`, `.consumed`, `.conflict` |
-| Conversation | `conversation.identity_changed` |
+| Conversation | `conversation.identity_changed`, `.partition_changed` |
 | Fork | `conversation.forked` | Shared-history branch created; nothing is copied. |
 | Attachments | `attachment.handled`, `attachment.handler_failed` | Handler note length or error type only; never text or bytes. |
 | History | `history.archived` | Verified immutable history segment committed. |

@@ -1,3 +1,3 @@
 We are in dev mode, avoid legacy code or fallbacks to legacy behavior for compatibility. Get rid of any legacy code that is not needed for the current implementation. 
 
-Eventual db migrations are useless, you can just drop the old db and start fresh.
+Database schema changes use ordered, tested migrations from schema 19 onward. Preserve durable project data; reject unsupported or incomplete schemas without mutation. User-approved SDK upgrade plan supersedes the former drop-and-recreate policy.

@@ -201,3 +201,11 @@ class AuthorizationConflict(AuthorizationError):
 
 class ArchiveUnavailable(AgentError):
     """An immutable history segment could not be read or verified."""
+
+
+class RequestQueueFull(AgentError):
+    """The bounded durable user-turn queue has no capacity."""
+
+
+class EventCursorExpired(AgentError):
+    """Replay epoch changed or the cursor predates retained coverage."""

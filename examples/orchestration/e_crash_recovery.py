@@ -43,14 +43,18 @@ def source_root() -> Path:
     return Path(sys.modules["continuum_agent"].__file__ or "").resolve().parent.parent
 
 
-async def worker_process(directory: Path, scenario: str) -> None:
-    """Runs in a child process and dies abruptly — no cleanup, no shutdown hooks."""
+def make_executor(directory: Path, scenario: str, *, inject_crash: bool = True):
     async def run_command(arguments: dict, context) -> ToolPending:
         record_execution(directory, f"{scenario}:{context.idempotency_key[:8]}")
-        if scenario == "crash-in-flight":
-            os._exit(17)  # the process vanishes with the command in flight
+        if inject_crash and scenario == "crash-in-flight":
+            os._exit(17)
         return ToolPending(external_job_id="job-42", executor_ref="gateway")
+    return run_command
 
+
+async def worker_process(directory: Path, scenario: str) -> None:
+    """Dies abruptly, with the same logical executor registered by its successor."""
+    run_command = make_executor(directory, scenario)
     model = ScriptedModel([tool_call("run_command", {"command": "deploy"})])
     sdk = make_worker(make_config(directory), model, run_command=run_command)
     await sdk.__aenter__()
@@ -91,7 +95,8 @@ async def main() -> dict:
     # ---- scenario 1: died after the executor accepted the job -----------------------
     facts["exit_1"] = await spawn(directory, "crash-after-accept")
     async with make_worker(make_config(directory),
-                           ScriptedModel([Completion("Deployed successfully.")])) as sdk:
+                           ScriptedModel([Completion("Deployed successfully.")]),
+                           run_command=make_executor(directory, "crash-after-accept", inject_crash=False)) as sdk:
         pending = (await sdk.as_owner("example-user").list_pending_tools("crash-after-accept"))[0]
         await sdk.as_owner("example-user").submit_tool_result("crash-after-accept", execution_key=pending.execution_key,
                                      result="deployed v2", executor_ref="gateway")
@@ -102,7 +107,8 @@ async def main() -> dict:
     # ---- scenario 2: died with the command in flight ----------------------------------
     facts["exit_2"] = await spawn(directory, "crash-in-flight")
     model = ScriptedModel([Completion("Understood: the deploy ran.")])
-    async with make_worker(make_config(directory), model) as sdk:
+    async with make_worker(make_config(directory), model,
+                           run_command=make_executor(directory, "crash-in-flight", inject_crash=False)) as sdk:
         await let_dead_leases_expire(sdk)
         try:
             await sdk.as_owner("example-user").resume("crash-in-flight")

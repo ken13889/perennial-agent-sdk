@@ -1,0 +1,22 @@
+# Changelog
+
+## Unreleased
+
+- Add ordered, transactional migrations from complete schema 19 to revision 20.
+  Existing databases require stopped workers, event bootstrap and explicit profile
+  adoption; see [deployment instructions](docs/sdk-upgrades.md#migration-and-deployment).
+- Bind conversations and recovery discovery to immutable execution profiles and
+  partitions. `partition=None` addresses only the NULL pool. Different registrations
+  cannot reuse one partition. Public configuration/schema access returns snapshots;
+  callbacks must be registered at construction. Operator-only instances do not execute.
+- Add explicit `pass_context` for registered tools/skills and contextual adapter start.
+- Add atomic fork identity, enriched runnable records and filtered/paginated pending tools.
+- Add retained global event replay with opaque scoped cursors, commit-safe PostgreSQL
+  ordering, archive bootstrap, explicit coverage and restore epochs. Feed maintenance
+  uses renewable fenced ownership. The initial feed has no pruning.
+- Add bounded FIFO turn ingress during a live run, attachment reservations, durable
+  cancellation/deduplication and atomic terminal promotion. Optional run IDs pin
+  cancel/suspend retries to their original run. Reject NUL user text consistently on
+  SQLite and PostgreSQL so it cannot imitate request-hash field boundaries.
+- Replace the public schema-version constant/table with `sdk_schema_revision` as the
+  single migration authority. Extend public APIs and their frozen contract snapshot.

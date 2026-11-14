@@ -357,7 +357,7 @@ async def test_job_tools_are_exposed_only_when_enabled(config):
         assert "execution_mode" in json.dumps(
             [s for s in sdk.tool_schemas if s["function"]["name"] == "run_command"])
     model2 = ScriptedModel([Completion("done")])
-    async with sdk_for(async_config(config, expose_job_tools=False), model2) as sdk:
+    async with sdk_for(async_config(config, expose_job_tools=False), model2, partition="no-job-tools") as sdk:
         names = [schema["function"]["name"] for schema in sdk.tool_schemas]
         assert "list_background_jobs" not in names
 

@@ -201,7 +201,7 @@ async def test_signals_for_suspended_and_recovering_runs_are_queued(config):
         await holder["sdk"].as_owner("test-owner").suspend("d")
         return tool_completion("run_command", {"command": "x"}, "x")
     model = ScriptedModel([first, Completion("end")])
-    async with make_sdk(config, model, run_command=run_command) as sdk:
+    async with make_sdk(config, model, run_command=run_command, partition="recovering") as sdk:
         holder["sdk"] = sdk
         assert (await sdk.as_owner("test-owner").run("d", "go")).status == "suspended"
         receipt = await sdk.as_owner("test-owner").submit_signal("d", commit_signal("while-suspended"))

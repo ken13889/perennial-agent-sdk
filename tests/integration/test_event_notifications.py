@@ -45,7 +45,7 @@ async def test_cross_process_wake_and_listener_recovery(pg_config, monkeypatch):
                 "        await store.close()",
                 "asyncio.run(main())",
             ])
-            env = {**os.environ, "CONTINUUM_EVENT_CID": cid}
+            env = {**os.environ, "CONTINUUM_EVENT_CID": cid, "TEST_DATABASE_URL": pg_config.database.url}
             process = await asyncio.create_subprocess_exec(sys.executable, "-c", code, env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             stdout, stderr = await asyncio.wait_for(process.communicate(), 10)

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import func, select, update
 from sqlalchemy.engine import Connection
 
+from . import isolation
 from . import schema as s
 from .errors import InvalidSignal, SignalInboxFull, UnknownConversation
 from .types import JSON, Event, Lease, Message, json_text
@@ -187,6 +188,7 @@ class SignalRepository:
                 s.conversations.c.id == conversation_id).with_for_update()).mappings().first()
             if conv is None:
                 raise UnknownConversation(conversation_id)
+            isolation.require(self.store, conn, conversation_id)
             agent_id = ((conv["context"] or {}).get("identity") or {}).get("agent_id")
             if signal.target_agent and agent_id and signal.target_agent != agent_id:
                 raise InvalidSignal("target_agent does not match this conversation's agent")

@@ -13,9 +13,9 @@ from continuum_agent import (
     AdapterStatus,
     AgentSDK,
     Completion,
+    ConfigurationError,
     DatabaseConfig,
     EndpointConfig,
-    ExecutionIdentityError,
     LeaseLost,
     RemoteOperation,
     ToolSpec,
@@ -167,19 +167,16 @@ async def test_restoring_original_registry_resumes_the_original_foreground_job(c
         tool = (await sdk.store.pending_tools(run["id"]))[0]
         await sdk.store.mark_tool_running(lease, tool["key"])
         target = sdk._static_target("job", v1)
-        job = await sdk.store.register_execution(lease, "c", run_id=run["id"],
+        await sdk.store.register_execution(lease, "c", run_id=run["id"],
             execution_key=tool["key"], tool_name="job", arguments={"label": "x"},
             requested_mode="foreground", backend=target.backend, handler_version="1",
             identity_hash=target.identity_hash, timeout_seconds=3)
         await sdk.store.release(lease)
-    async with sdk_for(config, ScriptedModel([]), tools=[v2]) as sdk:
-        await stop_scheduler(sdk)
-        with pytest.raises(ExecutionIdentityError):
-            await sdk.as_owner("test-owner").resume("c")
-        assert calls == []
-        assert (await sdk.store.get_run(run["id"]))["status"] == "needs_recovery"
-        assert len(await sdk.store.pending_tools(run["id"])) == 1
-        assert (await sdk.store.get_job("c", job["id"]))["state"] == "queued"
+    # Profile mismatch is now refused before recovery can mutate the old run.
+    with pytest.raises(ConfigurationError, match="different profile"):
+        async with sdk_for(config, ScriptedModel([]), tools=[v2]):
+            pass
+    assert calls == []
     async with sdk_for(config, ScriptedModel([Completion("done")]), tools=[v1]) as sdk:
         await stop_scheduler(sdk)
         assert (await sdk.as_owner("test-owner").resume("c")).status == "completed"

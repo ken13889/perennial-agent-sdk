@@ -154,9 +154,11 @@ It does not contact either model endpoint. Services use persistent named volumes
 and bind database ports to localhost. Do not use the development password or
 expose these unauthenticated development services to other machines.
 
-This development build has no database upgrade path. An incompatible schema is
-rejected; recreate the development database and initialize it again. The command
-named `migrate` initializes a fresh database rather than upgrading an old schema.
+`migrate` initializes empty databases and upgrades complete schema-19 databases to
+revision 20 without discarding durable data. Stop workers and follow the
+[migration and adoption procedure](docs/sdk-upgrades.md#migration-and-deployment),
+including event bootstrap, before restarting upgraded services. Unsupported or
+incomplete schemas are rejected without mutation.
 
 Install the SDK in your application environment:
 

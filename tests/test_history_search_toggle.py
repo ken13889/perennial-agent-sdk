@@ -19,6 +19,7 @@ from continuum_agent import schema as s
 from continuum_agent.compaction import Compactor
 from continuum_agent.errors import ConfigurationError
 from continuum_agent.events import EventBus
+from continuum_agent.migrations import HEAD
 from continuum_agent.store import Store
 from continuum_agent.tools import Arguments
 from tests.helpers import (
@@ -69,8 +70,8 @@ async def test_system_prompt_does_not_promise_retrieval_when_disabled(config):
         # The disabled one names them only to state they do not exist. Instructing the
         # model to call a tool it was not given is what this guards against.
         assert "search_history then read_history" not in disabled
-        assert "no search_history or read_history tool" in disabled
-        assert "disabled for this conversation" in disabled
+        assert "History retrieval tools are unavailable" in disabled
+        assert "preserve necessary details" in disabled
         # And the exposed-tool list itself no longer contains them.
         names = tool_names(sdk._schemas_for(False))
         assert "search_history" not in names and "read_history" not in names
@@ -101,7 +102,7 @@ async def test_reconfigure_updates_prompt_and_flag_together(config):
         updated = await sdk.as_owner("test-owner").reconfigure_history_search("c", False)
         assert bool(updated["history_search"]) is False
         assert "search_history then read_history" not in updated["system_prompt"]
-        assert "disabled for this conversation" in updated["system_prompt"]
+        assert "History retrieval tools are unavailable" in updated["system_prompt"]
         # A fresh run now agrees with the stored configuration.
         await sdk.as_owner("test-owner").run("c", "continue", history_search=False)
 
@@ -229,9 +230,9 @@ async def test_new_conversations_default_to_the_configured_history_search(tmp_pa
         assert bool(row["history_search"]) is True
         # A stale stamp is rejected instead of being upgraded in place.
         await store.call(lambda conn: (
-            conn.exec_driver_sql("DELETE FROM schema_versions"),
-            conn.exec_driver_sql("INSERT INTO schema_versions (version) VALUES (4)")))
-        with pytest.raises(ConfigurationError, match="no upgrade path"):
+            conn.exec_driver_sql("DELETE FROM sdk_schema_revision"),
+            conn.exec_driver_sql("INSERT INTO sdk_schema_revision (id, revision) VALUES (1, 4)")))
+        with pytest.raises(ConfigurationError, match="revision|schema|Unsupported"):
             await store.migrate()
     finally:
         await store.close()
@@ -246,8 +247,8 @@ async def test_new_database_starts_at_the_current_version(tmp_path):
         await store.migrate()
         from sqlalchemy import func
         version = await store.call(
-            lambda c: c.scalar(select(func.max(s.versions.c.version))), write=False)
-        assert int(version) == s.SCHEMA_VERSION
+            lambda c: c.scalar(select(func.max(s.schema_revision.c.revision))), write=False)
+        assert int(version) == HEAD
         await store.check_schema()
     finally:
         await store.close()

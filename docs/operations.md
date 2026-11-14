@@ -11,9 +11,10 @@ SQL databases with overlapping conversation IDs at the same collection.
 
 Run `python -m continuum_agent.manage initialize` as a deployment step. PostgreSQL
 schema initialization uses an advisory transaction lock. Normal startup defaults
-to `auto_migrate=False` and checks version compatibility. This development build has a
-single current schema and no upgrade path: a database created by any other version is
-rejected with a reset instruction instead of being altered in place.
+to `auto_migrate=False` and checks version compatibility. Ordered migrations support
+complete schema-19 databases; older, newer or incomplete baselines are rejected. Stop
+workers before migrating. An upgraded event feed must be bootstrapped and old
+conversations explicitly adopted; see [sdk-upgrades.md](sdk-upgrades.md).
 
 For local SQLite use `DatabaseConfig(url="sqlite:////absolute/path/agent.db",
 auto_migrate=True)`. Do not use SQLite on a shared/network filesystem, or a shared
@@ -274,9 +275,9 @@ budget is reported as `outbox_backlog_remaining` rather than silently deferred.
   `python -m continuum_agent.manage orchestration prune --older-than-seconds N [--dry-run]` removes
   only closed bookkeeping (see [events](events.md#retention)). The permanent transcript and event
   log are untouched.
-* **Schema:** this build has no upgrade path; the current `SCHEMA_VERSION` is pinned in
-  `continuum_agent/schema.py` and asserted by `tests/test_orch_persistence.py`. A database
-  from any other version is rejected with an instruction to drop and recreate it.
+* **Schema:** revision 20 is packaged in `continuum_agent.migrations`. Upgrade schema
+  19 transactionally, bootstrap retained events, and explicitly adopt original
+  registrations. No automatic database reset or downgrade is performed.
 
 ### Retention, backup and upgrade policy for persistent use
 
@@ -295,18 +296,18 @@ the restored database does not know about. `submit_tool_result` is idempotent, s
 results; consumers must deduplicate events by `event_id` because sequences after the restore
 point are re-issued.
 
-This development build requires a fresh database when `SCHEMA_VERSION` changes.
-Older schemas are rejected with a reset instruction; no upgrade code is maintained.
-Drain or recreate state through the orchestrator when resetting. Pin the public
-contract with `tests/test_contracts.py`; deliberate API changes are breaking changes
-for integrators.
+After restoring an older SQL backup, stop workers and rotate the global event-feed
+epoch with `manage rotate-event-epoch`; downstream consumers must reconcile/rebootstrap
+and still deduplicate stable event IDs. Keep the SDK revision and public API pinned;
+see the maintenance and restore sequence in [sdk-upgrades.md](sdk-upgrades.md).
 
 ## Data retention and confidentiality
 
 The 1,000-chunk cap bounds the current search index **per conversation**, not the
 full archive. Messages, summaries, raw local-model reasoning, tool results, and
-events are retained indefinitely by this SDK. Plan disk capacity and implement
-explicit application-level deletion/retention policies where required.
+events are retained indefinitely by this SDK. The global event feed also retains
+content after conversation deletion and currently has no pruning. Plan disk capacity
+and implement explicit application-level deletion/retention policies where required.
 
 Uploaded files are stored under `SDKConfig.attachments.directory`
 (default `./attachments`) for the `local` backend, or in the configured S3 bucket. The
@@ -366,8 +367,8 @@ exact commands from hundreds of messages ago.
 ## Backups and upgrades
 
 Back up PostgreSQL regularly and keep encrypted copies appropriate to the content.
-The full transcript and summaries are recoverable from SQL alone; Qdrant is a
-bounded derived index. Qdrant snapshots accelerate restoration but are not a
+Recovering the full transcript requires SQL and its cold-history archive; preserve
+uploaded attachment blobs too. Qdrant is a bounded derived index. Qdrant snapshots accelerate restoration but are not a
 substitute for SQL backups. Reconcile any independently restored data before use.
 
 Changing embedding model or revision is a new vector identity, even at the same
@@ -382,17 +383,20 @@ then run the test suite. Docker base images use explicit major/minor tags, not
 immutable digests. No claim of offline-reproducible image builds is made.
 
 
-## Schema initialization and reset
+## Schema upgrades and recovery
 
-This development build has one current schema and no upgrade path. On an empty database,
-`python -m continuum_agent.manage migrate` creates it and stamps the version. On any
-other version, `migrate` and `check_schema` raise `ConfigurationError` with an explicit
-reset instruction; no column is added, no row is rewritten, and no historical transcript
-is upgraded in place.
+`manage migrate` initializes fresh databases and upgrades complete schema-19 databases
+in place. It rejects unsupported or incomplete schemas. Use a stopped-worker maintenance
+window; concurrent migrators serialize. `manage bootstrap-events` imports retained
+hot/archive events before an upgraded feed becomes readable. Missing archives fail
+closed unless an operator explicitly chooses `--from-now` limited coverage. The
+ordered revision and baseline manifest ship in the wheel.
 
-To move a development database, stop the workers, drop the database (or delete the
-SQLite file), and run `migrate` again. Back up anything you need first. The same rule
-applies to PostgreSQL and SQLite: a version mismatch is a reset, not an in-place step.
+Execution profiles are immutable registrations: a different profile under the same
+partition name fails at startup, before a recovery attempt. Restore the original
+registration or explicitly reassign idle conversations to a new partition revision.
+An active run, queued turn or nonterminal job blocks reassignment. Operator-only SDK
+instances run no scheduler and cannot create/execute turns or supply profile changes.
 
 Recovery refuses a job whose current registry no longer matches its immutable identity
 digest and leaves it unstarted. A never-started mismatch stays `queued` with

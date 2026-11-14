@@ -132,8 +132,8 @@ async def test_operator_query_rejects_invalid_filters(config, options):
 async def test_cli_thin_dispatch_json_tables_and_required_confirmation(config, monkeypatch):
     import continuum_agent.manage as manage
 
-    def factory(cfg):
-        return make_sdk(cfg, ScriptedModel([]))
+    def factory(cfg, **kwargs):
+        return make_sdk(cfg, ScriptedModel([]), **kwargs)
 
     monkeypatch.setattr(manage, "AgentSDK", factory)
     async with factory(config) as sdk:
@@ -160,7 +160,7 @@ async def test_cli_thin_dispatch_json_tables_and_required_confirmation(config, m
 async def test_cli_archive_dry_run_and_delete_counts(config, monkeypatch):
     import continuum_agent.manage as manage
 
-    monkeypatch.setattr(manage, "AgentSDK", lambda cfg: make_sdk(cfg, ScriptedModel([])))
+    monkeypatch.setattr(manage, "AgentSDK", lambda cfg, **kwargs: make_sdk(cfg, ScriptedModel([]), **kwargs))
     config = config.model_copy(
         update={
             "archive": config.archive.model_copy(

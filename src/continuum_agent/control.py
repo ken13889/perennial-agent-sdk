@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.engine import Connection
 
+from . import isolation
 from . import schema as s
 from .errors import ProtocolError
 from .lifecycle import check_transition
@@ -99,6 +100,9 @@ class ControlRepository:
             raise ValueError(kind)
 
         def operation(conn: Connection) -> JSON:
+            cid = conn.scalar(select(s.runs.c.conversation_id).where(s.runs.c.id == run_id))
+            if cid is not None:
+                isolation.require(self.store, conn, cid)
             run = conn.execute(select(s.runs).where(
                 s.runs.c.id == run_id).with_for_update()).mappings().first()
             if run is None:
@@ -229,10 +233,17 @@ class ControlRepository:
     async def list_continuations(self, *, owner_id: str | None = None, conversation_id: str | None = None,
                                  run_id: str | None = None,
                                  states: tuple[str, ...] = ("waiting",),
-                                 limit: int = 100) -> list[PendingToolRecord]:
+                                 limit: int = 100, external_job_id: str | None = None,
+                                 metadata_equals: dict[str, str] | None = None,
+                                 after: tuple[float, str] | None = None) -> list[PendingToolRecord]:
+        if metadata_equals is not None and (not isinstance(metadata_equals, dict) or len(metadata_equals) > 16
+                or any(not isinstance(k, str) or not isinstance(v, str) or len(k) > 128 or len(v) > 1024
+                       for k, v in metadata_equals.items())):
+            raise ValueError("metadata_equals must contain at most 16 bounded string pairs")
         def operation(conn: Connection) -> list[PendingToolRecord]:
             query = select(s.tool_continuations).where(
-                s.tool_continuations.c.state.in_(states))
+                s.tool_continuations.c.state.in_(states),
+                isolation.clause(self.store, column=s.tool_continuations.c.conversation_id))
             if owner_id is not None:
                 query = query.where(s.tool_continuations.c.conversation_id.in_(
                     select(s.conversations.c.id).where(s.conversations.c.owner_id == owner_id)))
@@ -240,6 +251,22 @@ class ControlRepository:
                 query = query.where(s.tool_continuations.c.conversation_id == conversation_id)
             if run_id:
                 query = query.where(s.tool_continuations.c.run_id == run_id)
+            if external_job_id is not None:
+                query = query.where(s.tool_continuations.c.external_job_id == external_job_id)
+            if after is not None:
+                from sqlalchemy import literal, tuple_
+                query = query.where(tuple_(s.tool_continuations.c.dispatched_at,
+                    s.tool_continuations.c.execution_key) > tuple_(literal(after[0]), literal(after[1])))
+            for key, value in (metadata_equals or {}).items():
+                if self.store.sqlite:
+                    entries = func.json_each(s.tool_continuations.c.metadata).table_valued("key", "value", "type")
+                    query = query.where(select(entries.c.key).where(entries.c.key == key,
+                        entries.c.value == value, entries.c.type == "text").exists())
+                else:
+                    from sqlalchemy import cast
+                    from sqlalchemy.dialects.postgresql import JSONB
+                    item = cast(s.tool_continuations.c.metadata, JSONB)[key]
+                    query = query.where(func.jsonb_typeof(item) == "string", item.astext == value)
             rows = conn.execute(query.order_by(s.tool_continuations.c.dispatched_at,
                                                s.tool_continuations.c.execution_key)
                                 .limit(limit)).mappings()
@@ -289,6 +316,7 @@ class ControlRepository:
         digest = _digest(content)
 
         def operation(conn: Connection) -> JSON:
+            isolation.require(self.store, conn, conversation_id)
             cont = conn.execute(select(s.tool_continuations).where(
                 s.tool_continuations.c.execution_key == execution_key,
             ).with_for_update()).mappings().first()
@@ -528,7 +556,8 @@ class ControlRepository:
                                   limit: int = 100) -> list[JSON]:
         def operation(conn: Connection) -> list[JSON]:
             query = select(s.tool_authorizations).where(
-                s.tool_authorizations.c.state.in_(states))
+                s.tool_authorizations.c.state.in_(states),
+                isolation.clause(self.store, column=s.tool_authorizations.c.conversation_id))
             if owner_id is not None:
                 query = query.where(s.tool_authorizations.c.conversation_id.in_(
                     select(s.conversations.c.id).where(s.conversations.c.owner_id == owner_id)))
@@ -623,6 +652,7 @@ class ControlRepository:
         target = "allowed" if decision == "allow" else "denied"
 
         def operation(conn: Connection) -> JSON:
+            isolation.require(self.store, conn, conversation_id)
             row = conn.execute(select(s.tool_authorizations).where(
                 s.tool_authorizations.c.request_id == request_id,
             ).with_for_update()).mappings().first()
@@ -753,16 +783,16 @@ class ControlRepository:
                 s.leases.c.expires_at > now).exists()
             rows = conn.execute(select(
                 s.conversations.c.id, s.runs.c.id, s.runs.c.status,
-                s.runs.c.cancel_requested_at,
+                s.runs.c.cancel_requested_at, s.conversations.c.partition, s.conversations.c.context,
             ).select_from(s.conversations.join(
                 s.runs, s.runs.c.id == s.conversations.c.active_run_id)).where(
-                s.conversations.c.status != "deleting",
+                s.conversations.c.status != "deleting", isolation.clause(self.store),
                 or_(s.runs.c.status == "queued",
                     and_(s.runs.c.status.in_(["running", "interrupted"]), no_runner),
                     and_(s.runs.c.cancel_requested_at.is_not(None), no_runner)),
             ).order_by(s.runs.c.updated_at).limit(limit)).all()
             found: list[JSON] = []
-            for conversation_id, run_id, status, cancel_at in rows:
+            for conversation_id, run_id, status, cancel_at, partition, context in rows:
                 if cancel_at is not None:
                     reason = "cancel_pending"
                 elif status == "queued":
@@ -772,18 +802,19 @@ class ControlRepository:
                 else:
                     reason = "runner_lost"
                 found.append({"conversation_id": conversation_id, "run_id": run_id,
-                              "reason": reason})
+                              "reason": reason, "partition": partition,
+                              "agent_id": ((context or {}).get("identity") or {}).get("agent_id")})
             room = limit - len(found)
             if room > 0:
-                signalled = conn.execute(select(s.signals.c.conversation_id).select_from(
-                    s.signals.join(s.conversations,
-                                   s.conversations.c.id == s.signals.c.conversation_id)).where(
-                    s.signals.c.status == "pending",
-                    s.conversations.c.status != "deleting",
-                    s.conversations.c.active_run_id.is_(None),
-                ).group_by(s.signals.c.conversation_id).order_by(
-                    func.min(s.signals.c.received_at)).limit(room)).all()
-                found.extend({"conversation_id": row[0], "run_id": None,
-                              "reason": "signals_pending"} for row in signalled)
+                oldest = select(func.min(s.signals.c.received_at)).where(
+                    s.signals.c.conversation_id == s.conversations.c.id,
+                    s.signals.c.status == "pending").correlate(s.conversations).scalar_subquery()
+                signalled = conn.execute(select(s.conversations.c.id, s.conversations.c.partition,
+                    s.conversations.c.context).where(isolation.clause(self.store),
+                    s.conversations.c.status != "deleting", s.conversations.c.active_run_id.is_(None),
+                    oldest.is_not(None)).order_by(oldest).limit(room)).all()
+                found.extend({"conversation_id": cid, "run_id": None, "reason": "signals_pending",
+                    "partition": partition, "agent_id": ((context or {}).get("identity") or {}).get("agent_id")}
+                    for cid, partition, context in signalled)
             return found
         return await self.store.call(operation, write=False)

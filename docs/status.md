@@ -7,6 +7,28 @@ This page is the pointer for what has actually been verified in the current chec
 Historical review and audit documents remain scoped to their own revisions; they are
 not refreshed by changing dates.
 
+## SDK upgrade implementation
+
+The current work adds ordered revision-20 migration from schema 19, partition/profile
+binding, defensive schema snapshots, explicit registered tool/skill context, atomic
+fork identity, paginated pending lookup, a retained global feed, and queued-turn
+ingress/promotion. See [sdk-upgrades.md](sdk-upgrades.md) for exact contracts and
+maintenance commands. Host sandbox/Git/MCP isolation remains outside the SDK.
+
+Regression tests live in `test_sdk_upgrades.py`, `test_upgrade_migrations.py` and
+`integration/test_sdk_upgrades_postgres.py`, alongside the existing suites. Validation
+results belong to the current working tree; the release manifest has not been rebuilt
+or published by this implementation task.
+
+Validation on 2026-11-14: the complete non-integration suite passed 832 tests with
+87% coverage; 35 live PostgreSQL/Qdrant/MinIO tests and installed-wheel smoke
+validation passed. Lint, type checking and the frozen public API contract also passed. The two
+optional Redis admission integration modules were excluded because their optional
+rate-limiter service/dependency was not part of this validation stack. Targeted
+PostgreSQL regressions include commit inversion, transaction/savepoint rollback,
+50-conversation replay, duplicate live ingress and the first-runner/reconfiguration
+lock race. These checks do not execute the harness's Linux sandbox release gate.
+
 ## Verified in this checkout
 
 - Unit and integration-marked suites: run `python -m pytest -q -m 'not integration'`

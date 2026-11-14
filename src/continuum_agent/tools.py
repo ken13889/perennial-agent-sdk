@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import re
@@ -9,7 +10,13 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from .types import JSON, AsyncJobController, ExecutionAdapter, ToolResult
+from .types import (
+    JSON,
+    ContextAwareExecutionAdapter,
+    ExecutionAdapter,
+    ToolDispatchResult,
+    ToolResult,
+)
 
 # Provider-compatible tool identifier. Anything outside this set is rejected by model
 # endpoints, so it must fail at registration rather than at call time.
@@ -206,10 +213,10 @@ class ToolSpec:
     name: str
     description: str
     arguments: type[BaseModel] | JSON
-    handler: Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON]] | None
+    handler: Callable[..., Awaitable[ToolResult | ToolDispatchResult | str | JSON] | ToolResult | ToolDispatchResult | str | JSON] | None
     background_supported: bool = False
     execution_timeout_seconds: float | None = None
-    adapter: ExecutionAdapter | None = None
+    adapter: ExecutionAdapter | ContextAwareExecutionAdapter | None = None
     version: str = "1"
     # Injected adapters are caller-owned by default, consistent with injected model,
     # embedder, and index clients. Set this only when the SDK should close it on exit;
@@ -220,8 +227,10 @@ class ToolSpec:
     # promise of idempotence, and nothing re-dispatches a call because of it. Sequential
     # is the default because most tools share state or a backend with a fixed capacity.
     parallel_safe: bool = False
+    pass_context: bool = False
 
     def __post_init__(self) -> None:
+        _validate_context_handler(self.handler, self.pass_context)
         # Provider-facing names are restricted: a Unicode or overlong identifier is
         # rejected by model endpoints, so it must fail at registration instead of
         # producing a tool the model can never reliably call.
@@ -284,8 +293,8 @@ class SkillSpec:
     """
 
     name: str
-    handler: Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON]] | None = None
-    adapter: ExecutionAdapter | None = None
+    handler: Callable[..., Awaitable[ToolResult | ToolDispatchResult | str | JSON] | ToolResult | ToolDispatchResult | str | JSON] | None = None
+    adapter: ExecutionAdapter | ContextAwareExecutionAdapter | None = None
     background_supported: bool = False
     execution_timeout_seconds: float | None = None
     foreground_only_reason: str = "this skill has no executable handler"
@@ -294,8 +303,10 @@ class SkillSpec:
     own_adapter: bool = False
     # See ToolSpec.parallel_safe. Sequential is the default.
     parallel_safe: bool = False
+    pass_context: bool = False
 
     def __post_init__(self) -> None:
+        _validate_context_handler(self.handler, self.pass_context)
         if not self.name or not self.name.strip():
             raise ValueError("SkillSpec.name must be non-empty")
         if self.adapter is not None:
@@ -437,9 +448,30 @@ def validate_arguments(name: str, decoded: JSON, *, extra_models: dict[str, type
         raise ValueError("Invalid tool arguments: " + detail) from exc
 
 
-def _validate_adapter(adapter: ExecutionAdapter) -> None:
+def _validate_adapter(adapter: ExecutionAdapter | ContextAwareExecutionAdapter) -> None:
     name = getattr(adapter, "name", None)
     if not isinstance(name, str) or not name or len(name) > 100:
         raise ValueError("Adapter name must be a nonempty string of at most 100 characters")
     if not callable(getattr(adapter, "start", None)) or not callable(getattr(adapter, "status", None)):
         raise ValueError("Adapter must implement start and status")
+    try:
+        signature = inspect.signature(adapter.start)
+        parameters = signature.parameters
+        wants_context = ("context" in parameters and parameters["context"].kind in {
+            inspect.Parameter.KEYWORD_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}) or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+        signature.bind({}, None, **({"context": None} if wants_context else {}))
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Adapter.start must accept arguments/controller and an optional context keyword") from exc
+
+
+def _validate_context_handler(handler: Callable[..., Any] | None, pass_context: bool) -> None:
+    if not isinstance(pass_context, bool):
+        raise TypeError("pass_context must be boolean")
+    if pass_context:
+        if handler is None:
+            raise ValueError("pass_context requires a handler; adapters declare context explicitly")
+        try:
+            inspect.signature(handler).bind({}, None, None)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Context handlers must accept (arguments, controller, context)") from exc

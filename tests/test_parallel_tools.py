@@ -124,7 +124,7 @@ async def test_parallel_safe_calls_overlap_and_default_calls_do_not(config):
     sequential = Recorder()
     model = ScriptedModel([multi(("seq", "a", "c1"), ("seq", "b", "c2")),
                            Completion("finished")])
-    async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=[
+    async with sdk_for(async_config(config, **BLOCKED_ROUND), model, partition="sequential", tools=[
             __import__("continuum_agent").ToolSpec("seq", "d", LabelArgs,
                                                    sequential.handler())]) as sdk:
         assert (await sdk.as_owner("test-owner").run("c2", "go")).status == "completed"

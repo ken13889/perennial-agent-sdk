@@ -47,6 +47,7 @@ from .types import (
     PendingToolRecord,
     RemoteOperation,
     ToolCompleted,
+    ToolDispatchResult,
     ToolPending,
     ToolRejected,
     ToolResult,
@@ -55,7 +56,7 @@ from .types import (
 
 logger = logging.getLogger("continuum_agent")
 
-Handler = Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | str | JSON] | ToolResult | str | JSON]
+Handler = Callable[[JSON, AsyncJobController | None], Awaitable[ToolResult | ToolDispatchResult | str | JSON] | ToolResult | ToolDispatchResult | str | JSON]
 
 # An adapter may report any of these; every one must survive persistence unchanged.
 OUTCOME_STATES = frozenset({"completed", "failed", "cancelled", "uncertain"})

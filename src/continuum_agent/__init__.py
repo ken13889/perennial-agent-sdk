@@ -119,6 +119,7 @@ from .types import (
     Attachment,
     CancellableExecutionAdapter,
     Completion,
+    ContextAwareExecutionAdapter,
     Event,
     ExecutionAdapter,
     ExecutionIdentity,
@@ -148,7 +149,7 @@ __all__ = [
     "CancellableExecutionAdapter", "ReconnectableExecutionAdapter",
     "AgentSDK", "OwnerScope", "SystemScope", "SDKConfig", "AgentConfig", "AsyncToolConfig", "DatabaseConfig",
     "EndpointConfig", "EmbeddingConfig", "MemoryConfig", "ToolContext", "ToolResult",
-    "RunResult", "Event", "EVENT_SCHEMA_VERSION", "Message", "Completion", "TOOL_SCHEMAS",
+    "ContextAwareExecutionAdapter", "RunResult", "Event", "EVENT_SCHEMA_VERSION", "Message", "Completion", "TOOL_SCHEMAS",
     "JOB_TOOL_SCHEMAS", "ToolSpec", "SkillSpec",
     "AsyncJobController", "JobCancelled", "ExecutionAdapter", "RemoteOperation",
     "AdapterStatus", "OpenAICompatible", "OpenAIResponses", "build_chat_model",
@@ -173,3 +174,16 @@ __all__ = [
     "ToolCompletionRejected", "ToolNotAwaiting", "ToolResultConflict",
     "UnknownAuthorization", "UnknownConversation", "UnknownExecution",
 ]
+
+from .errors import EventCursorExpired, RequestQueueFull
+from .isolation import ALL_PARTITIONS
+from .lifecycle import (
+    GlobalEventPage,
+    PendingToolPage,
+    QueueCancellationReceipt,
+    QueuedRequestPage,
+    QueuedRequestReceipt,
+)
+
+__all__ += ["ALL_PARTITIONS", "GlobalEventPage", "PendingToolPage", "QueueCancellationReceipt",
+            "QueuedRequestPage", "QueuedRequestReceipt", "EventCursorExpired", "RequestQueueFull"]

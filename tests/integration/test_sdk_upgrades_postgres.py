@@ -1,0 +1,243 @@
+"""Real PostgreSQL commit order, migration, role isolation and live queue ingress."""
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import threading
+import warnings
+from contextlib import closing
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import MetaData, create_engine, insert, select
+from sqlalchemy.engine import make_url
+
+from continuum_agent import Completion, DatabaseConfig, ExecutionIdentity, ToolPending, ToolSpec
+from continuum_agent import schema as s
+from continuum_agent.store import Store
+from tests.helpers import ScriptedModel, tool_completion
+from tests.integration.guards import require_env, require_module
+from tests.orch import make_sdk
+from tests.test_sdk_upgrades import Empty, role
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def pg_config(config):
+    require_module("psycopg")
+    base = make_url(require_env("TEST_DATABASE_URL"))
+    admin = create_engine(base, isolation_level="AUTOCOMMIT")
+    name = "sdk_upgrade_" + uuid4().hex
+    with admin.connect() as conn:
+        conn.exec_driver_sql('CREATE DATABASE "' + name + '"')
+    try:
+        yield config.model_copy(update={"database": DatabaseConfig(
+            url=base.set(database=name).render_as_string(hide_password=False), auto_migrate=True)})
+    finally:
+        with admin.connect() as conn:
+            conn.exec_driver_sql('DROP DATABASE "' + name + '" WITH (FORCE)')
+        admin.dispose()
+
+
+async def test_commit_inversion_never_advances_past_an_uncommitted_event(pg_config):
+    store = Store(pg_config.database)
+    inserted, release = threading.Event(), threading.Event()
+    try:
+        await store.migrate()
+        for cid in ["a", "b"]:
+            await store.create_conversation(cid, "p", owner_id="owner")
+        def slow(conn):
+            store._event(conn, "a", "tool.completed", {"case": "slow"}, None)
+            inserted.set()
+            if not release.wait(10):
+                raise RuntimeError("test release missing")
+        task = asyncio.create_task(store.call(slow))
+        assert await asyncio.to_thread(inserted.wait, 5)
+        try:
+            await store.emit("b", "tool.completed", {"case": "fast"})
+            between = await store.feed.read(after=None, kinds=None, limit=10, all_partitions=True)
+            assert between.events == [] and between.next_cursor is None
+            assert between.blocked_event_age_seconds is not None
+            assert between.blocked_event_age_seconds >= 0
+        finally:
+            release.set()
+            await task
+        first = await store.feed.read(after=None, kinds=None, limit=1, all_partitions=True)
+        second = await store.feed.read(after=first.next_cursor, kinds=None, limit=1, all_partitions=True)
+        assert [first.events[0].data["case"], second.events[0].data["case"]] == ["slow", "fast"]
+        assert first.events[0].uid != second.events[0].uid
+        assert second.blocked_event_age_seconds is None
+    finally:
+        release.set()
+        await store.close()
+
+
+async def test_feed_rollbacks_savepoints_and_many_conversations_replay_without_gaps(pg_config):
+    store = Store(pg_config.database)
+    try:
+        await store.migrate()
+        for n in range(50):
+            await store.create_conversation(str(n), "p", owner_id="owner")
+        def aborted(conn):
+            store._event(conn, "0", "test.aborted", {}, None)
+            raise RuntimeError("rollback")
+        with pytest.raises(RuntimeError, match="rollback"):
+            await store.call(aborted)
+        def committed(conn):
+            store._event(conn, "0", "test.first", {}, None)
+            nested = conn.begin_nested()
+            store._event(conn, "0", "test.savepoint_rollback", {}, None)
+            nested.rollback()
+            for n in range(50):
+                with conn.begin_nested():
+                    store._event(conn, str(n), "test.committed", {"n": n}, None)
+        await store.call(committed)
+        cursor, events = None, []
+        while True:
+            page = await store.feed.read(after=cursor, kinds=None, limit=7, all_partitions=True)
+            if not page.events:
+                break
+            events.extend(page.events)
+            cursor = page.next_cursor
+        assert len(events) == len({event.uid for event in events}) == 51
+        assert events[0].kind == "test.first"
+        assert [event.data["n"] for event in events[1:]] == list(range(50))
+        assert [event.id for event in events if event.conversation_id == "0"] == [1, 2]
+    finally:
+        await store.close()
+
+
+async def test_reconfiguration_cannot_miss_an_uncommitted_first_runner_lease(pg_config):
+    from sqlalchemy import text
+
+    from continuum_agent import PendingRun
+
+    inserted, release = threading.Event(), threading.Event()
+    async with make_sdk(pg_config, ScriptedModel([]), partition="a") as source, \
+            make_sdk(role(pg_config, "other"), ScriptedModel([]), partition="b") as target:
+        await source.as_owner("owner").create_conversation("new")
+        def acquiring(conn):
+            conn.execute(insert(s.leases).values(resource="run:new", owner="runner", fence=1,
+                                               expires_at=source.store._now(conn) + 30))
+            conn.execute(select(s.conversations).where(s.conversations.c.id == "new").with_for_update()).one()
+            inserted.set()
+            if not release.wait(10):
+                raise RuntimeError("test release missing")
+        runner = asyncio.create_task(source.store.call(acquiring))
+        moving = None
+        try:
+            assert await asyncio.to_thread(inserted.wait, 5)
+            moving = asyncio.create_task(target.as_system().reconfigure_partition(
+                "new", expected_partition="a", expected_fingerprint=source.profile_fingerprint))
+            # Wait until the competing transaction is actually blocked by the runner,
+            # not merely scheduled. No timing guess about thread dispatch is needed.
+            async def wait_until_blocked():
+                for _ in range(500):
+                    if await source.store.call(lambda conn: conn.scalar(text(
+                        "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
+                        "AND wait_event_type='Lock' AND pid<>pg_backend_pid()")), write=False):
+                        return
+                    await asyncio.sleep(0.01)
+                raise AssertionError("Competing reconfiguration never waited for a lock")
+            await asyncio.wait_for(wait_until_blocked(), 5)
+            release.set()
+            await runner
+            with pytest.raises(PendingRun, match="live runner"):
+                await moving
+            assert (await source.store.conversation("new"))["partition"] == "a"
+        finally:
+            release.set()
+            await runner
+            if moving is not None:
+                await asyncio.gather(moving, return_exceptions=True)
+
+
+async def test_live_runner_accepts_duplicate_concurrent_ingress_once(pg_config):
+    entered, release = asyncio.Event(), asyncio.Event()
+    class Model:
+        async def complete(self, messages, **kwargs):
+            entered.set()
+            await release.wait()
+            return Completion("done")
+    async with make_sdk(pg_config, Model()) as sdk:
+        scope = sdk.as_owner("owner")
+        runner = asyncio.create_task(scope.run("c", "active"))
+        await asyncio.wait_for(entered.wait(), 5)
+        try:
+            receipts = await asyncio.wait_for(asyncio.gather(*[
+                scope.enqueue("c", "next", request_id="same", when_busy="queue") for _ in range(8)]), 10)
+            assert len([r for r in receipts if r.status == "queued_behind_run"]) == 1
+        finally:
+            release.set()
+        original = await runner
+        row = await scope.get_queued_request("c", "same")
+        assert row["state"] == "promoted" and row["run_id"] != original.run_id
+        assert len((await scope.list_queued_requests("c")).requests) == 1
+
+
+async def test_partition_queries_filter_before_limit_and_preserve_identity(pg_config):
+    async with make_sdk(role(pg_config, "A"), ScriptedModel([]), partition="a") as a, \
+            make_sdk(role(pg_config, "B"), ScriptedModel([]), partition="b") as b:
+        for i in range(8):
+            await b.as_owner("owner").enqueue("b" + str(i), "private B")
+        await a.as_owner("owner").enqueue("a", "private A", identity=ExecutionIdentity(agent_id="agent-a"))
+        runnable = await a.as_system().list_runnable(limit=1)
+        assert len(runnable) == 1 and runnable[0].agent_id == "agent-a"
+        own = await a.as_system().read_all_events(limit=100)
+        assert own.events and all(e.conversation_id == "a" for e in own.events)
+
+
+async def test_postgres_string_metadata_filters_and_keyset_pages(pg_config):
+    async def pending(arguments, controller, context):
+        return ToolPending("shared-external", executor_ref="private-reference",
+                           metadata={'odd."key': "value", "typed": "1" if context.agent_id != "numeric" else 1})
+    async with make_sdk(pg_config, ScriptedModel([tool_completion("pending", {}) for _ in range(3)]),
+            tools=[ToolSpec("pending", "pending", Empty, pending, pass_context=True)]) as sdk:
+        scope = sdk.as_owner("owner")
+        for cid in ["first", "second", "numeric"]:
+            await scope.run(cid, "go", identity=ExecutionIdentity(agent_id=cid))
+        first = await scope.page_pending_tools(external_job_id="shared-external", metadata_equals={"typed": "1"}, limit=1)
+        second = await scope.page_pending_tools(external_job_id="shared-external", metadata_equals={"typed": "1"}, after=first.next_cursor, limit=1)
+        assert len(first.records) == len(second.records) == 1
+        assert first.records[0].conversation_id != second.records[0].conversation_id
+        assert len(await scope.list_pending_tools(metadata_equals={'odd."key': "value"})) == 3
+        events = await sdk.as_system().read_all_events()
+        assert "private-reference" not in str(events)
+
+
+async def test_schema19_adoption_and_concurrent_migration_on_postgres(pg_config, tmp_path):
+    sqlite = tmp_path / "old.db"
+    with closing(sqlite3.connect(sqlite)) as conn:
+        conn.executescript(Path(__file__).parents[1].joinpath("fixtures/schema19.sql").read_text())
+    legacy = create_engine("sqlite:///" + str(sqlite))
+    metadata = MetaData()
+    target = create_engine(pg_config.database.url)
+    try:
+        # Schema 19 declared both a plain and cascading FK for some run_id columns.
+        # SQLite reflection warns about the duplicate endpoint; data/keys are preserved.
+        with warnings.catch_warnings():
+            from sqlalchemy.exc import SAWarning
+            warnings.filterwarnings("ignore", message="WARNING: SQL-parsed foreign key constraint.*", category=SAWarning)
+            metadata.reflect(legacy)
+        metadata.create_all(target)
+        with legacy.connect() as source, target.begin() as dest:
+            for table in metadata.sorted_tables:
+                rows = [dict(r) for r in source.execute(select(table)).mappings()]
+                if rows:
+                    dest.execute(insert(table), rows)
+    finally:
+        legacy.dispose()
+        target.dispose()
+    a, b = Store(pg_config.database), Store(pg_config.database)
+    try:
+        await asyncio.gather(a.migrate(), b.migrate())
+        await a.check_schema()
+        assert await a.call(lambda c: c.scalar(select(s.runs.c.status).where(s.runs.c.conversation_id == "legacy"))) == "waiting_tool"
+        await a.feed.bootstrap()
+        events = await a.feed.read(after=None, kinds=None, limit=1000, all_partitions=True)
+        assert events.events and all(e.uid for e in events.events)
+    finally:
+        await a.close()
+        await b.close()

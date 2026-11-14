@@ -29,8 +29,8 @@ pytestmark = pytest.mark.integration
 
 
 @pytest_asyncio.fixture
-async def pg_config():
-    database_url = os.getenv("TEST_DATABASE_URL")
+async def pg_config(isolated_database_url):
+    database_url = isolated_database_url
     if not database_url:
         if os.getenv("REQUIRE_INTEGRATION") == "1":
             pytest.fail("REQUIRE_INTEGRATION=1 but TEST_DATABASE_URL is missing")
@@ -43,6 +43,7 @@ async def pg_config():
 
 
 def worker(config, model, **kwargs) -> AgentSDK:
+    kwargs.setdefault("run_command", accept)
     return AgentSDK(config, model=model, embedder=FakeEmbedder(), index=FakeIndex(),
                     token_counter=TestCounter(), **kwargs)
 

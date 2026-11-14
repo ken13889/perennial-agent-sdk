@@ -604,8 +604,7 @@ async def test_tool_context_stays_json_serializable_for_callbacks(config, tmp_pa
 
     model = ScriptedModel([tool_completion("run_command", {"command": "x"}, "c1"),
                            Completion("done")])
-    async with sdk_for(async_config(config), model) as sdk:
-        sdk.callbacks["run_command"] = executor
+    async with sdk_for(async_config(config), model, run_command=executor) as sdk:
         result = await sdk.as_owner("test-owner").run("c", "task")
         assert result.status == "completed"
         replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
@@ -624,8 +623,7 @@ async def test_callback_that_declares_three_parameters_receives_the_controller(c
 
     model = ScriptedModel([tool_completion("run_command", {"command": "x"}, "c1"),
                            Completion("done")])
-    async with sdk_for(async_config(config), model) as sdk:
-        sdk.callbacks["run_command"] = executor
+    async with sdk_for(async_config(config), model, run_command=executor) as sdk:
         await sdk.as_owner("test-owner").run("c", "task")
         assert observed["job_id"], "the declared third parameter must be the controller"
         assert observed["context_json"]

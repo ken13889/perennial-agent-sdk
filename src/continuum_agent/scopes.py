@@ -8,12 +8,18 @@ from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from .errors import UnknownConversation
+from .isolation import ALL_PARTITIONS
 from .lifecycle import (
     AuthorizationReceipt,
     CancelReceipt,
     EventPage,
+    GlobalEventPage,
     PendingAuthorization,
+    PendingToolPage,
     PendingWork,
+    QueueCancellationReceipt,
+    QueuedRequestPage,
+    QueuedRequestReceipt,
     RunnableConversation,
     SuspendReceipt,
     ToolResultReceipt,
@@ -52,7 +58,13 @@ class _Scope:
     async def _authorize(self, conversation_id: str, *, creating: bool = False) -> str | None:
         self._sdk._require_started()
         try:
-            row = await self._sdk.store.conversation(conversation_id)
+            from sqlalchemy import select
+
+            from . import schema as s
+            row = await self._sdk.store.call(lambda conn: conn.execute(select(s.conversations).where(
+                s.conversations.c.id == conversation_id)).mappings().first(), write=False)
+            if row is None:
+                raise KeyError(conversation_id)
         except KeyError:
             if creating:
                 return self._owner_id
@@ -61,17 +73,20 @@ class _Scope:
             row["owner_id"].encode(), self._owner_id.encode()
         ):
             raise UnknownConversation(conversation_id)
+        # Check the owner before revealing a partition mismatch, preserving nonenumeration.
+        await self._sdk.store.conversation(conversation_id)
         return str(row["owner_id"])
 
     async def delete_conversation(self, conversation_id: str) -> JSON:
         await self._authorize(conversation_id)
         return await self._sdk.conversations.delete(conversation_id, self._owner_id)
 
-    async def fork_conversation(self, source_id: str, new_id: str, *, through_message_id: int | None = None) -> JSON:
+    async def fork_conversation(self, source_id: str, new_id: str, *, through_message_id: int | None = None,
+                                identity: ExecutionIdentity | None = None) -> JSON:
         owner_id = await self._authorize(source_id)
         assert owner_id is not None
         return await self._sdk.conversations.fork(
-            source_id, new_id, through_message_id, expected_owner=self._owner_id)
+            source_id, new_id, through_message_id, expected_owner=self._owner_id, identity=identity)
 
     async def reconfigure_identity(
         self, conversation_id: str, identity: ExecutionIdentity | None
@@ -132,11 +147,12 @@ class _Scope:
         user_message: str,
         *,
         request_id: str | None = None,
+        when_busy: Literal["raise", "queue"] = "raise",
         history_search: bool | None = None,
         correlation_id: str | None = None,
         identity: ExecutionIdentity | None = None,
         attachments: Sequence[Attachment | FileRef] = (),
-    ) -> RunResult:
+    ) -> RunResult | QueuedRequestReceipt:
         """Durably accept a run without executing it (``status == "queued"``).
 
         A scheduler uses this to separate *accepting* work from *running* it: the run is
@@ -149,13 +165,28 @@ class _Scope:
         return await self._sdk._enqueue(
             conversation_id,
             user_message,
-            request_id=request_id,
+            request_id=request_id, when_busy=when_busy,
             history_search=history_search,
             correlation_id=correlation_id,
             identity=identity,
             owner_id=owner_id,
             attachments=list(attachments),
         )
+
+    async def get_queued_request(self, conversation_id: str, request_id: str) -> JSON:
+        await self._authorize(conversation_id)
+        return await self._sdk.store.requests.get(conversation_id, request_id)
+
+    async def list_queued_requests(self, conversation_id: str, *, after: str | None = None,
+                                   limit: int = 100) -> QueuedRequestPage:
+        await self._authorize(conversation_id)
+        return await self._sdk.store.requests.page(conversation_id, after=after, limit=limit)
+
+    async def cancel_queued_request(self, conversation_id: str, request_id: str) -> QueueCancellationReceipt:
+        await self._authorize(conversation_id)
+        receipt, events = await self._sdk.store.requests.cancel(conversation_id, request_id)
+        await self._sdk.events_bus.publish(events)
+        return receipt
 
     async def reconfigure_history_search(self, conversation_id: str, enabled: bool) -> JSON:
         """Turn history search on or off for an existing conversation.
@@ -186,7 +217,8 @@ class _Scope:
         await self._authorize(conversation_id)
         return await self._sdk._resolve_tool(conversation_id, execution_key, result)
 
-    async def suspend(self, conversation_id: str, *, reason: str | None = None) -> SuspendReceipt:
+    async def suspend(self, conversation_id: str, *, reason: str | None = None,
+                      run_id: str | None = None) -> SuspendReceipt:
         """Ask the active run to pause at its next safe boundary, durably.
 
         The request is persisted first. A run that is not executing (queued, waiting,
@@ -196,9 +228,10 @@ class _Scope:
         position.
         """
         await self._authorize(conversation_id)
-        return await self._sdk._suspend(conversation_id, reason=reason)
+        return await self._sdk._suspend(conversation_id, reason=reason, run_id=run_id)
 
-    async def cancel(self, conversation_id: str, *, reason: str | None = None) -> CancelReceipt:
+    async def cancel(self, conversation_id: str, *, reason: str | None = None,
+                      run_id: str | None = None) -> CancelReceipt:
         """Cooperatively cancel the active run.
 
         Cancellation has three durable stages: *requested* (recorded), *acknowledged* (a
@@ -209,7 +242,7 @@ class _Scope:
         late and never applied.
         """
         await self._authorize(conversation_id)
-        return await self._sdk._cancel(conversation_id, reason=reason)
+        return await self._sdk._cancel(conversation_id, reason=reason, run_id=run_id)
 
     async def submit_tool_result(
         self,
@@ -293,14 +326,38 @@ class _Scope:
         return await self._sdk._pending_work(conversation_id)
 
     async def list_pending_tools(
-        self, conversation_id: str | None = None, *, limit: int = 100
+        self, conversation_id: str | None = None, *, limit: int = 100,
+        external_job_id: str | None = None, metadata_equals: dict[str, str] | None = None
     ) -> list[PendingToolRecord]:
         """Executions an external executor accepted and has not completed."""
         if conversation_id is not None:
             await self._authorize(conversation_id)
         return await self._sdk._list_pending_tools(
-            conversation_id, limit=limit, owner_id=self._owner_id
+            conversation_id, limit=limit, owner_id=self._owner_id,
+            external_job_id=external_job_id, metadata_equals=metadata_equals
         )
+
+    async def page_pending_tools(self, conversation_id: str | None = None, *,
+                                  external_job_id: str | None = None,
+                                  metadata_equals: dict[str, str] | None = None,
+                                  after: str | None = None, limit: int = 100) -> PendingToolPage:
+        from . import cursors, isolation
+        if not 1 <= limit <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        self._sdk._require_started()
+        if conversation_id is not None:
+            await self._authorize(conversation_id)
+        scope = isolation.digest(["pending", self._owner_id, self._sdk.partition,
+                                  conversation_id, external_job_id, metadata_equals])
+        key = cursors.decode(after, scope) if after else None
+        if key is not None and (len(key) != 2 or not isinstance(key[0], (int, float))
+                                or not isinstance(key[1], str)):
+            raise ValueError("Invalid pending-tool cursor")
+        records = await self._sdk.store.control.list_continuations(owner_id=self._owner_id,
+            conversation_id=conversation_id, external_job_id=external_job_id,
+            metadata_equals=metadata_equals, after=tuple(key) if key else None, limit=limit)
+        return PendingToolPage(records, cursors.encode(scope, [records[-1].dispatched_at,
+            records[-1].execution_key]) if records else after)
 
     async def list_pending_authorizations(
         self, conversation_id: str | None = None, *, limit: int = 100
@@ -502,17 +559,46 @@ class SystemScope(_Scope):
         )
 
     async def fork_conversation(self, source_id: str, new_id: str, *,
-                                through_message_id: int | None = None) -> JSON:
+                                through_message_id: int | None = None,
+                                identity: ExecutionIdentity | None = None) -> JSON:
         """Create a branch. It always belongs to the parent's owner."""
         await self._authorize(source_id)
-        return await self._sdk.conversations.fork(source_id, new_id, through_message_id)
+        return await self._sdk.conversations.fork(source_id, new_id, through_message_id, identity=identity)
+
+    async def reconfigure_partition(self, conversation_id: str, *, expected_partition: str | None,
+                                     expected_fingerprint: str) -> JSON:
+        """Move idle work to this instance's target partition/profile atomically."""
+        self._sdk._require_started()
+        from .profiles import reconfigure
+        return await reconfigure(self._sdk, conversation_id, expected_partition=expected_partition,
+                                 expected_fingerprint=expected_fingerprint)
+
+    async def adopt_conversation(self, conversation_id: str, *, expected_partition: str | None = None) -> JSON:
+        """Explicitly attest the registration of a schema-19 conversation before resuming it."""
+        self._sdk._require_started()
+        from .profiles import reconfigure
+        return await reconfigure(self._sdk, conversation_id, expected_partition=expected_partition,
+                                 expected_fingerprint=None, adopt=True)
+
+    async def read_all_events(self, *, after: str | None = None,
+                              kinds: Sequence[str] | None = None, limit: int = 500,
+                              partition=None) -> GlobalEventPage:
+        """Instance partition by default; ALL_PARTITIONS is trusted operator access."""
+        self._sdk._require_started()
+        if partition is not None and partition is not ALL_PARTITIONS:
+            raise ValueError("Only ALL_PARTITIONS can widen an operator feed read")
+        return await self._sdk.store.feed.read(after=after, kinds=kinds, limit=limit,
+                                               all_partitions=partition is ALL_PARTITIONS)
 
     async def list_runs(self, *, state: str | None = None, reason: str | None = None,
                         older_than_seconds: float | None = None, owner_id: str | None = None,
-                        limit: int = 100) -> list[JSON]:
+                        limit: int = 100, partition=None) -> list[JSON]:
         self._sdk._require_started()
+        if partition is not None and partition is not ALL_PARTITIONS:
+            raise ValueError("Only ALL_PARTITIONS can widen an operator listing")
         return await self._sdk.store.operations.runs(state=state, reason=reason,
-            older_than_seconds=older_than_seconds, owner_id=owner_id, limit=limit)
+            older_than_seconds=older_than_seconds, owner_id=owner_id, limit=limit,
+            all_partitions=partition is ALL_PARTITIONS)
 
     async def archive(self, conversation_id: str | None = None, *, dry_run: bool = False) -> list[JSON]:
         self._sdk._require_started()

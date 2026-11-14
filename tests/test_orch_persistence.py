@@ -17,6 +17,7 @@ from continuum_agent import (
     ToolResult,
 )
 from continuum_agent import schema as s
+from continuum_agent.migrations import HEAD
 from continuum_agent.store import Store
 from continuum_agent.types import EventSpec
 from tests.helpers import ScriptedModel, tool_completion
@@ -43,19 +44,19 @@ async def test_fresh_schema_has_the_orchestration_tables_and_constraints(store):
         assert {"correlation_id", "suspend_requested_at", "cancel_requested_at",
                 "cancel_acknowledged_at", "started_at"} <= run_columns
     await store.call(inspect_schema, write=False)
-    assert s.SCHEMA_VERSION == 19
+    assert HEAD == 20
 
 
 async def test_an_older_schema_is_rejected_with_a_reset_instruction(config):
     first = Store(config.database)
     await first.migrate()
-    await first.call(lambda conn: conn.execute(update(s.versions).values(version=9)))
+    await first.call(lambda conn: conn.execute(update(s.schema_revision).values(revision=9)))
     await first.close()
     second = Store(config.database)
     try:
-        with pytest.raises(ConfigurationError, match="drop the database"):
+        with pytest.raises(ConfigurationError, match="Unsupported"):
             await second.migrate()
-        with pytest.raises(ConfigurationError, match="no upgrade path"):
+        with pytest.raises(ConfigurationError, match="revision|schema|Unsupported"):
             await second.check_schema()
     finally:
         await second.close()
@@ -202,7 +203,8 @@ async def test_state_survives_closing_and_reopening_the_database(config):
         waiting = await first.as_owner("test-owner").run("c", "go", identity=ExecutionIdentity(agent_id="a-1"))
         assert waiting.status == "waiting_authorization"
         await first.as_owner("test-owner").submit_signal("c", _signal())
-    async with make_sdk(config, ScriptedModel([])) as reopened:
+    async with make_sdk(config, ScriptedModel([]), run_command=PendingExecutor(),
+                        tool_hooks=ToolHooks(before_tool=_defer)) as reopened:
         work = await reopened.as_owner("test-owner").pending_work("c")
         assert work.run_state == "waiting_authorization" and work.pending_signals == 1
         assert work.pending_authorizations[0].authorization_request_id == waiting.waiting_on[0]

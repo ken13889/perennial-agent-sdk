@@ -123,7 +123,7 @@ async def test_killed_server_mid_model_call_recovers_after_restart(servers, tmp_
         {"Idempotency-Key": "k-1"})
     assert status == 200 and again["id"] == response_id and again["status"] == "completed"
 
-    async with make_sdk(build_config(tmp_path), None) as sdk:       # inspect durable state
+    async with make_sdk(build_config(tmp_path), None, operator_only=True) as sdk:       # inspect durable state
         row = await sdk.store.responses.get(response_id)
         events = [e.kind async for e in sdk.as_owner(row["principal_id"]).events(row["conversation_id"], follow=False)]
         assert events.count("agent.run.completed") == 1
@@ -141,7 +141,7 @@ async def test_killed_server_waiting_on_a_tool_result_resumes_once(servers, tmp_
     await eventually(lambda: (tmp_path / "tool-accepted").exists())
     ledger = (tmp_path / "tool-accepted").read_text()
 
-    async with make_sdk(build_config(tmp_path), None) as sdk:
+    async with make_sdk(build_config(tmp_path), None, operator_only=True) as sdk:
         row = await eventually_async(lambda: sdk.store.responses.get(response_id))
         conversation_id = row["conversation_id"]
         pending = await eventually_async(lambda: sdk.as_owner(row["principal_id"]).list_pending_tools(conversation_id))
