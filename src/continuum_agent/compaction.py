@@ -116,7 +116,8 @@ def extract_summary(response_text: str, finish_reason: str = "stop") -> str:
     return result
 
 
-def append_transcript_hint(summary: str, through_id: int, *, history_search: bool = True) -> str:
+def append_transcript_hint(summary: str, through_id: int, *, history_search: bool = True,
+                           can_search: bool = True) -> str:
     """Adapt upstream's stable transcript pointer to conversation-bound retrieval tools.
 
     When history search is disabled the conversation has no retrieval tools, so the hint
@@ -129,18 +130,17 @@ def append_transcript_hint(summary: str, through_id: int, *, history_search: boo
     if not history_search:
         return summary + (
             f"\n\n[Permanent transcript: messages 1 through {through_id} were covered by "
-            "this summary. History search is disabled for this conversation, so the "
-            "summarized detail is all that remains and earlier messages cannot be read "
-            "back. Before continuing, re-establish what you need from the workspace "
-            "itself: list the directory, read the files you will edit, and re-run the "
-            "tests. Treat anything this summary does not state as unknown rather than "
-            "recalling it. Reasoning records are model-generated hypotheses, not verified "
-            "facts.]"
+            "this summary. Full-transcript retrieval is unavailable to this model. "
+            "The originals remain retained by the host. Preserve the details needed to "
+            "continue, ask the host for missing evidence, or verify it using available tools. "
+            "Treat unstated details as unknown. Reasoning records are model-generated "
+            "hypotheses, not verified facts.]"
         )
+    guidance = ("Use search_history for exact historical code, decisions, errors, or tool results; then "
+                if can_search else "Use ")
     return summary + (
         f"\n\n[Permanent transcript: messages 1 through {through_id} were covered by this summary. "
-        "Use search_history for exact historical code, decisions, errors, or tool results; "
-        "then read_history with an inclusive start_id/end_id range. "
+        + guidance + "read_history with an inclusive start_id/end_id range. "
         "All original messages remain readable even after search-index eviction. "
         "Reasoning records are model-generated hypotheses, not verified facts.]"
     )
@@ -263,7 +263,7 @@ class Compactor:
             # A terse handoff here left the live lab's model with nothing to act on, and
             # it stopped producing usable turns right after compaction.
             constraints += (
-                " Earlier transcript rows remain retained, but this model has no history tools. "
+                " Earlier transcript rows remain retained, but this model has no full-transcript retrieval tool. "
                 "Preserve the details needed to continue without model-side retrieval. Therefore include, concretely and "
                 "without hedging: the exact file paths already created or modified; what is "
                 "still unimplemented or known broken; the exact commands that were run and "
@@ -470,10 +470,10 @@ class Compactor:
         # over-report the post-compaction size.
         schemas = copy.deepcopy(self.tool_schemas if tool_schemas is None else tool_schemas)
         exposed = {x["function"]["name"] for x in schemas}
-        can_retrieve = history_search and {"search_history", "read_history"} <= exposed
+        can_retrieve = history_search and "read_history" in exposed
         before = self.counter.count(
             render_context(conversation["system_prompt"], previous["text"] if previous else None,
-                           messages, config, history_search=history_search,
+                           messages, config, history_search=can_retrieve,
                            max_tool_chars=agent_budget.max_tool_context_chars), schemas)
         await self.events.emit(conversation["id"], "compaction_started", {
             "through_id": through_id, "retained_from_id": tail[0].id if tail else through_id,
@@ -529,10 +529,11 @@ class Compactor:
                                            "finish_reason": response.finish_reason, "usage": response.usage}
                     if response.tool_calls:
                         raise CompactionError("Summarizer attempted to call a tool")
-                    summary = append_transcript_hint(extract_summary(response.content, response.finish_reason), through_id, history_search=can_retrieve)
+                    summary = append_transcript_hint(extract_summary(response.content, response.finish_reason), through_id, history_search=can_retrieve,
+                                                     can_search=history_search and "search_history" in exposed)
                     after = self.counter.count(
                         render_context(conversation["system_prompt"], summary, tail, config,
-                                       history_search=history_search,
+                                       history_search=can_retrieve,
                                        max_tool_chars=agent_budget.max_tool_context_chars), schemas)
                     # A refinement must shrink, not merely differ: committing a summary
                     # that is bigger than the one it replaces would turn recovery into a

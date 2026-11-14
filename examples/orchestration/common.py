@@ -53,11 +53,13 @@ class ScriptedModel:
 
 
 class NullEmbedder:
+    infrastructure_identity = "example.offline.embedding.v1"
     async def embed(self, texts: list[str]) -> list[list[float]]:
         return [[0.0] * 4 for _ in texts]
 
 
 class NullIndex:
+    infrastructure_identity = "example.offline.index.v1"
     """History search is disabled in the examples, so no method here is ever used."""
 
     async def initialize(self) -> None: ...

@@ -2,9 +2,17 @@
 
 ## Unreleased
 
-- Add ordered, transactional migrations from complete schema 19 to revision 20.
-  Existing databases require stopped workers, event bootstrap and explicit profile
-  adoption; see [deployment instructions](docs/sdk-upgrades.md#migration-and-deployment).
+- Close audit F1–F8: pin owner/profile/conversation generation through scoped data
+  transactions; scope maintenance and retention; serialize completion/expiry locks;
+  preserve promoted runs on terminal replay; validate head schema invariants and
+  effective storage namespaces; render only available history-tool guidance.
+- Add schema 20 to 21 migration to re-attest shared infrastructure without resetting
+  project data or event cursors. Injected shared services require a stable namespace
+  identity. Convert audit reproductions into normal safe-behavior regression tests.
+
+- Add ordered, transactional migrations from complete schemas 19/20 to revision 21.
+  Schema 19 needs event bootstrap and profile adoption; schema 20 preserves its existing
+  adoption and feed. Stop workers and follow the [deployment instructions](docs/sdk-upgrades.md#migration-and-deployment).
 - Bind conversations and recovery discovery to immutable execution profiles and
   partitions. `partition=None` addresses only the NULL pool. Different registrations
   cannot reuse one partition. Public configuration/schema access returns snapshots;

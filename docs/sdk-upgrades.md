@@ -7,16 +7,16 @@ control. Never expose an SDK `SystemScope` or service credentials to a model.
 
 ## Migration and deployment
 
-The packaged schema head is revision 20. Ordered migrations live in
+The packaged schema head is revision 21. Ordered migrations live in
 `continuum_agent.migrations`; there is one revision authority, `sdk_schema_revision`.
 There is no automatic destructive reset and no compatibility version mirror.
 
 1. Stop all workers, archive sweepers and embedding services. Back up SQL and archives.
 2. Run `python -m continuum_agent.manage migrate`. Empty databases are initialized;
-   complete schema-19 databases upgrade in place. Unknown, incomplete, newer and
+   complete schema-19 and schema-20 databases upgrade in place. Unknown, incomplete, newer and
    unrelated schemas are rejected. PostgreSQL migrators serialize on an advisory
    transaction lock; SQLite writes use `BEGIN IMMEDIATE`.
-3. For an upgraded database, run `python -m continuum_agent.manage bootstrap-events`.
+3. For a schema-19 database whose feed is unready, run `python -m continuum_agent.manage bootstrap-events`.
    This verifies and imports archived and hot events. Missing/corrupt archives fail
    bootstrap and leave replay unready. If full history is unavailable and intentionally
    abandoned, `bootstrap-events --from-now` establishes explicitly limited coverage;
@@ -28,6 +28,12 @@ There is no automatic destructive reset and no compatibility version mirror.
    with an arbitrary replacement registration. Unadopted rows are not scheduled.
 5. Resume normal operation after adoption. A pending tool/authorization and its
    transcript survive. Existing uncertain effects still require reconciliation.
+
+Schema 20 to 21 preserves conversation/profile records, replay coverage and the feed
+cursor epoch. It clears only the old infrastructure fingerprint so the first worker
+can attest the effective shared service descriptors. Existing schema-20 conversations
+do not need re-adoption or a second feed bootstrap. Verify the shared namespace before
+starting the first worker; all subsequent workers must match it.
 
 Migrations are maintenance operations, not rolling upgrades with old live workers.
 Downgrades are unsupported; restore a coordinated backup. After a rollback restore,
@@ -187,3 +193,42 @@ owner stay inherited, but concurrent fork operating-system accounts must be sepa
 in the harness.
 
 See `examples/orchestration/i_profiles_and_queue.py` for an executable offline example.
+
+## Audit hardening: access, maintenance and shared services
+
+Every conversation-scoped public operation carries its authenticated owner and the
+conversation's immutable generation across awaits. Each short data transaction
+rechecks them and the execution profile. PostgreSQL readers hold a shared row lock
+through the data query; writers use lease-row then conversation-row order. Reassignment
+and deletion therefore either precede authorization or wait for the authorized data
+snapshot. Reusing a deleted conversation ID does not transfer an in-flight request.
+Buffered events from an already-authorized page remain that page's snapshot.
+
+Role workers scope outbox publication, deadline expiry, retention, closed-bookkeeping
+pruning and embedding claims before limits. Mutation boundaries recheck the profile;
+foreign and unadopted work is excluded. Explicit operator-only maintenance retains its
+trusted global authority. Deadline expiry and tool completion lock conversations
+before their dependent records. Terminal-state reassertion preserves the committed
+result and the currently promoted run; it does not promote another request.
+
+Infrastructure registration describes the actual local root or S3 endpoint/bucket/
+prefix, the index namespace, and the embedding service. Equivalent local path spellings
+resolve to one location. Matching absolute paths on different machines still need a
+correctly shared mount: the host must supply that deployment guarantee.
+
+Injected shared archive/index/embedder services must expose a stable non-secret
+`infrastructure_identity` string, or the host must pass `infrastructure_identity=` to
+AgentSDK to attest the shared service bundle. Use the same identity only for the same
+shared namespace and semantics. Different object instances can be replicas of one
+namespace; object identity is not a persistent service identity. Built-in filesystem,
+S3, Qdrant and OpenAI-compatible embedding clients derive their effective descriptors;
+injected S3 clients without endpoint metadata need an explicit namespace attestation.
+Credentials are excluded to allow rotation. A routing or tenancy change needs a new
+namespace, not just another credential for the old label.
+
+Current-schema checks verify column types/nullability/defaults, keys, indexes, foreign
+key actions, check constraints, and the feed allocator before execution. They reject
+structural drift without resetting the database. Prompt truncation and summary hints
+follow the actual read/search tool subset independently of history-indexing policy.
+
+See [audit fixes and validation](audits/2026-11-15-sdk-audit-fixes.md).

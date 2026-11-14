@@ -8,7 +8,7 @@ from collections.abc import AsyncIterator, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from .errors import UnknownConversation
-from .isolation import ALL_PARTITIONS
+from .isolation import ALL_PARTITIONS, scoped
 from .lifecycle import (
     AuthorizationReceipt,
     CancelReceipt,
@@ -65,6 +65,8 @@ class _Scope:
                 s.conversations.c.id == conversation_id)).mappings().first(), write=False)
             if row is None:
                 raise KeyError(conversation_id)
+        except UnknownConversation:
+            raise
         except KeyError:
             if creating:
                 return self._owner_id
@@ -77,10 +79,12 @@ class _Scope:
         await self._sdk.store.conversation(conversation_id)
         return str(row["owner_id"])
 
+    @scoped
     async def delete_conversation(self, conversation_id: str) -> JSON:
         await self._authorize(conversation_id)
         return await self._sdk.conversations.delete(conversation_id, self._owner_id)
 
+    @scoped
     async def fork_conversation(self, source_id: str, new_id: str, *, through_message_id: int | None = None,
                                 identity: ExecutionIdentity | None = None) -> JSON:
         owner_id = await self._authorize(source_id)
@@ -88,6 +92,7 @@ class _Scope:
         return await self._sdk.conversations.fork(
             source_id, new_id, through_message_id, expected_owner=self._owner_id, identity=identity)
 
+    @scoped
     async def reconfigure_identity(
         self, conversation_id: str, identity: ExecutionIdentity | None
     ) -> JSON:
@@ -95,6 +100,7 @@ class _Scope:
         await self._authorize(conversation_id)
         return await self._sdk._reconfigure_identity(conversation_id, identity)
 
+    @scoped
     async def run(
         self,
         conversation_id: str,
@@ -141,6 +147,7 @@ class _Scope:
             attachments=list(attachments),
         )
 
+    @scoped
     async def enqueue(
         self,
         conversation_id: str,
@@ -173,21 +180,25 @@ class _Scope:
             attachments=list(attachments),
         )
 
+    @scoped
     async def get_queued_request(self, conversation_id: str, request_id: str) -> JSON:
         await self._authorize(conversation_id)
         return await self._sdk.store.requests.get(conversation_id, request_id)
 
+    @scoped
     async def list_queued_requests(self, conversation_id: str, *, after: str | None = None,
                                    limit: int = 100) -> QueuedRequestPage:
         await self._authorize(conversation_id)
         return await self._sdk.store.requests.page(conversation_id, after=after, limit=limit)
 
+    @scoped
     async def cancel_queued_request(self, conversation_id: str, request_id: str) -> QueueCancellationReceipt:
         await self._authorize(conversation_id)
         receipt, events = await self._sdk.store.requests.cancel(conversation_id, request_id)
         await self._sdk.events_bus.publish(events)
         return receipt
 
+    @scoped
     async def reconfigure_history_search(self, conversation_id: str, enabled: bool) -> JSON:
         """Turn history search on or off for an existing conversation.
 
@@ -198,6 +209,7 @@ class _Scope:
         await self._authorize(conversation_id)
         return await self._sdk._reconfigure_history_search(conversation_id, enabled)
 
+    @scoped
     async def resume(self, conversation_id: str) -> RunResult:
         """Continue the conversation's unfinished run from its exact stored position.
 
@@ -210,6 +222,7 @@ class _Scope:
         await self._authorize(conversation_id)
         return await self._sdk._resume(conversation_id)
 
+    @scoped
     async def resolve_tool(
         self, conversation_id: str, execution_key: str, result: ToolResult | str | JSON
     ) -> int:
@@ -217,6 +230,7 @@ class _Scope:
         await self._authorize(conversation_id)
         return await self._sdk._resolve_tool(conversation_id, execution_key, result)
 
+    @scoped
     async def suspend(self, conversation_id: str, *, reason: str | None = None,
                       run_id: str | None = None) -> SuspendReceipt:
         """Ask the active run to pause at its next safe boundary, durably.
@@ -230,6 +244,7 @@ class _Scope:
         await self._authorize(conversation_id)
         return await self._sdk._suspend(conversation_id, reason=reason, run_id=run_id)
 
+    @scoped
     async def cancel(self, conversation_id: str, *, reason: str | None = None,
                       run_id: str | None = None) -> CancelReceipt:
         """Cooperatively cancel the active run.
@@ -244,6 +259,7 @@ class _Scope:
         await self._authorize(conversation_id)
         return await self._sdk._cancel(conversation_id, reason=reason, run_id=run_id)
 
+    @scoped
     async def submit_tool_result(
         self,
         conversation_id: str,
@@ -279,6 +295,7 @@ class _Scope:
             completed_by=completed_by,
         )
 
+    @scoped
     async def resolve_authorization(
         self,
         conversation_id: str,
@@ -304,6 +321,7 @@ class _Scope:
             reason=reason,
         )
 
+    @scoped
     async def submit_signal(self, conversation_id: str, signal: ExternalSignal) -> SignalReceipt:
         """Persist an external event for the conversation. Never starts or interrupts a run.
 
@@ -315,16 +333,19 @@ class _Scope:
         await self._authorize(conversation_id)
         return await self._sdk._submit_signal(conversation_id, signal)
 
+    @scoped
     async def pending_signals(self, conversation_id: str, *, limit: int = 100) -> list[JSON]:
         """Signals persisted for this conversation that the agent has not seen yet."""
         await self._authorize(conversation_id)
         return await self._sdk._pending_signals(conversation_id, limit=limit)
 
+    @scoped
     async def pending_work(self, conversation_id: str) -> PendingWork:
         """What an external scheduler needs to know: runnable? waiting on what? signals?"""
         await self._authorize(conversation_id)
         return await self._sdk._pending_work(conversation_id)
 
+    @scoped
     async def list_pending_tools(
         self, conversation_id: str | None = None, *, limit: int = 100,
         external_job_id: str | None = None, metadata_equals: dict[str, str] | None = None
@@ -337,6 +358,7 @@ class _Scope:
             external_job_id=external_job_id, metadata_equals=metadata_equals
         )
 
+    @scoped
     async def page_pending_tools(self, conversation_id: str | None = None, *,
                                   external_job_id: str | None = None,
                                   metadata_equals: dict[str, str] | None = None,
@@ -359,6 +381,7 @@ class _Scope:
         return PendingToolPage(records, cursors.encode(scope, [records[-1].dispatched_at,
             records[-1].execution_key]) if records else after)
 
+    @scoped
     async def list_pending_authorizations(
         self, conversation_id: str | None = None, *, limit: int = 100
     ) -> list[PendingAuthorization]:
@@ -369,11 +392,13 @@ class _Scope:
             conversation_id, limit=limit, owner_id=self._owner_id
         )
 
+    @scoped
     async def get_run_result(self, conversation_id: str, run_id: str) -> RunResult:
         """The stored result of any run of this conversation (completed answer included)."""
         await self._authorize(conversation_id)
         return await self._sdk._get_run_result(conversation_id, run_id)
 
+    @scoped
     async def read_events(
         self, conversation_id: str, after: int = 0, *, limit: int = 200
     ) -> EventPage:
@@ -385,10 +410,12 @@ class _Scope:
         await self._authorize(conversation_id)
         return await self._sdk._read_events(conversation_id, after, limit=limit)
 
+    @scoped
     async def status(self, conversation_id: str) -> JSON:
         await self._authorize(conversation_id)
         return await self._sdk._status(conversation_id)
 
+    @scoped
     async def jobs(
         self,
         conversation_id: str,
@@ -401,6 +428,7 @@ class _Scope:
         await self._authorize(conversation_id)
         return await self._sdk._jobs(conversation_id, view=view, cursor=cursor, limit=limit)
 
+    @scoped
     async def get_job(
         self,
         conversation_id: str,
@@ -420,18 +448,21 @@ class _Scope:
             conversation_id, job_id, preview_chars=preview_chars, cursor=cursor, max_chars=max_chars
         )
 
+    @scoped
     async def wait_for_job(
         self, conversation_id: str, job_id: str, timeout_seconds: float | None = None
     ) -> JSON | None:
         await self._authorize(conversation_id)
         return await self._sdk._wait_for_job(conversation_id, job_id, timeout_seconds)
 
+    @scoped
     async def cancel_job(
         self, conversation_id: str, job_id: str, reason: str | None = None
     ) -> JSON | None:
         await self._authorize(conversation_id)
         return await self._sdk._cancel_job(conversation_id, job_id, reason)
 
+    @scoped
     async def cleanup_jobs(
         self,
         conversation_id: str,
@@ -444,11 +475,13 @@ class _Scope:
             conversation_id, job_ids, older_than_seconds=older_than_seconds
         )
 
+    @scoped
     async def acknowledge_job_result(self, conversation_id: str, job_id: str) -> JSON | None:
         """Explicit host-consumer acknowledgement; preserve permanent history first."""
         await self._authorize(conversation_id)
         return await self._sdk._acknowledge_job_result(conversation_id, job_id)
 
+    @scoped
     async def resolve_async_job(
         self, conversation_id: str, job_id: str, result: ToolResult | str | JSON
     ) -> JSON | None:
@@ -456,6 +489,7 @@ class _Scope:
         await self._authorize(conversation_id)
         return await self._sdk._resolve_async_job(conversation_id, job_id, result)
 
+    @scoped
     async def events(
         self, conversation_id: str, after: int = 0, *, follow: bool = True
     ) -> AsyncIterator[Event]:
@@ -477,6 +511,7 @@ class OwnerScope(_Scope):
     def __init__(self, sdk: AgentSDK, owner_id: str) -> None:
         super().__init__(sdk, validate_owner_id(owner_id))
 
+    @scoped
     async def create_conversation(
         self,
         conversation_id: str,
@@ -544,6 +579,7 @@ class SystemScope(_Scope):
     def __init__(self, sdk: AgentSDK) -> None:
         super().__init__(sdk, None)
 
+    @scoped
     async def create_conversation(
         self,
         conversation_id: str,
@@ -558,6 +594,7 @@ class SystemScope(_Scope):
             conversation_id, owner_id=owner_id, identity=identity, history_search=history_search
         )
 
+    @scoped
     async def fork_conversation(self, source_id: str, new_id: str, *,
                                 through_message_id: int | None = None,
                                 identity: ExecutionIdentity | None = None) -> JSON:
@@ -600,6 +637,7 @@ class SystemScope(_Scope):
             older_than_seconds=older_than_seconds, owner_id=owner_id, limit=limit,
             all_partitions=partition is ALL_PARTITIONS)
 
+    @scoped
     async def archive(self, conversation_id: str | None = None, *, dry_run: bool = False) -> list[JSON]:
         self._sdk._require_started()
         if conversation_id is not None:

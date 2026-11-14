@@ -126,6 +126,7 @@
    "kind": "class"
   },
   "AgentSDK": {
+   "constructor": "(config: 'SDKConfig', *, operator_only: 'bool' = False, partition: 'str | None' = None, profile_revision: 'str' = '1', default_tools: 'frozenset[str] | None' = None, run_command: 'ToolCallback | None' = None, execute_skill: 'ToolCallback | None' = None, idempotent_executors: 'frozenset[str]' = frozenset(), parallel_safe_callbacks: 'frozenset[str]' = frozenset(), on_event: 'EventCallback | None' = None, generation_hooks: 'GenerationHooks | None' = None, admission_gate: 'AdmissionGate | None' = None, archive_store: 'BlobStore | None' = None, infrastructure_identity: 'str | None' = None, attachment_handler: 'AttachmentHandler | None' = None, on_queue_update: 'QueueObserver | None' = None, tool_hooks: 'ToolHooks | None' = None, lifecycle_hooks: 'LifecycleHooks | None' = None, token_counter: 'TokenCounter | None' = None, model: 'ChatModel | None' = None, embedder: 'Embedder | None' = None, index: 'HistoryIndex | None' = None, tools: 'list[ToolSpec] | None' = None, skills: 'list[SkillSpec] | None' = None) -> 'None'",
    "kind": "class",
    "methods": {
     "as_owner": "(self, owner_id: 'str') -> 'OwnerScope'",

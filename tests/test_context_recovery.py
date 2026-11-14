@@ -331,7 +331,7 @@ async def test_oversized_latest_tool_result_uses_a_smaller_preview(config):
         accepted = [item for item in model.accepted if not item["summarizing"]]
         rendered = json_text(accepted[-1]["messages"])
         assert "Context preview truncated" in rendered
-        assert "read_history" in rendered or "history tools are disabled" in rendered
+        assert "read_history" in rendered or "full transcript retrieval is unavailable" in rendered
 
 
 async def test_irreducible_system_prompt_pauses_and_names_the_component(config):
@@ -421,7 +421,7 @@ def test_truncation_hint_matches_the_available_tools():
     without_history = hidden.wire(max_tool_chars=100, history_search=False)["content"]
     assert "read_history" in with_history
     assert "read_history" not in without_history
-    assert "history tools are disabled" in without_history
+    assert "full transcript retrieval is unavailable" in without_history
     # Both name the permanent row: retention and retrieval are different guarantees.
     assert "7" in with_history and "7" in without_history
 

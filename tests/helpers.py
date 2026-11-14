@@ -76,6 +76,7 @@ class EchoModel:
 
 
 class FakeEmbedder:
+    infrastructure_identity = "test.shared.FakeEmbedder"
     def __init__(self, dimensions: int = 4) -> None:
         self.dimensions = dimensions
         self.calls: list[list[str]] = []
@@ -104,6 +105,7 @@ class FakeEmbedder:
 
 
 class FakeIndex:
+    infrastructure_identity = "test.shared.FakeIndex"
     """Test double only. It is never imported by the production package."""
     def __init__(self) -> None:
         self.points: dict[str, JSON] = {}

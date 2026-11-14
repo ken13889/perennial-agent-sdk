@@ -12,7 +12,7 @@ SQL databases with overlapping conversation IDs at the same collection.
 Run `python -m continuum_agent.manage initialize` as a deployment step. PostgreSQL
 schema initialization uses an advisory transaction lock. Normal startup defaults
 to `auto_migrate=False` and checks version compatibility. Ordered migrations support
-complete schema-19 databases; older, newer or incomplete baselines are rejected. Stop
+complete schema-19/20 databases; older, newer or incomplete baselines are rejected. Stop
 workers before migrating. An upgraded event feed must be bootstrapped and old
 conversations explicitly adopted; see [sdk-upgrades.md](sdk-upgrades.md).
 
@@ -275,8 +275,8 @@ budget is reported as `outbox_backlog_remaining` rather than silently deferred.
   `python -m continuum_agent.manage orchestration prune --older-than-seconds N [--dry-run]` removes
   only closed bookkeeping (see [events](events.md#retention)). The permanent transcript and event
   log are untouched.
-* **Schema:** revision 20 is packaged in `continuum_agent.migrations`. Upgrade schema
-  19 transactionally, bootstrap retained events, and explicitly adopt original
+* **Schema:** revision 21 is packaged in `continuum_agent.migrations`. Upgrade schema
+  19/20 transactionally, bootstrap retained events, and explicitly adopt original
   registrations. No automatic database reset or downgrade is performed.
 
 ### Retention, backup and upgrade policy for persistent use
@@ -385,7 +385,7 @@ immutable digests. No claim of offline-reproducible image builds is made.
 
 ## Schema upgrades and recovery
 
-`manage migrate` initializes fresh databases and upgrades complete schema-19 databases
+`manage migrate` initializes fresh databases and upgrades complete schema-19/20 databases
 in place. It rejects unsupported or incomplete schemas. Use a stopped-worker maintenance
 window; concurrent migrators serialize. `manage bootstrap-events` imports retained
 hot/archive events before an upgraded feed becomes readable. Missing archives fail

@@ -65,8 +65,8 @@ def retrieval_hint(message_id: int, *, history_search: bool) -> str:
         return (f"[Context preview truncated. Full result is permanent message {message_id}; "
                 f"use read_history(start_id={message_id}, end_id={message_id}, offset=0).]")
     return (f"[Context preview truncated. Full result is permanent message {message_id}, "
-            "retained by the host; history tools are disabled for this conversation. Re-run "
-            "the command or read the file again if you need the complete output.]")
+            "retained by the host; full transcript retrieval is unavailable to this model. Use available tools "
+            "or ask the host if you need the complete output.]")
 
 
 @dataclass(frozen=True, slots=True)

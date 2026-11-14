@@ -5,6 +5,11 @@ from its authenticated session; ownership is immutable and checked on every call
 `SystemScope` is for trusted schedulers and operators and bypasses owner checks.
 System creation requires `owner_id=`. Host callbacks receive the stored `owner_id`.
 
+Conversation-scoped calls also pin the conversation generation and recheck it with
+the owner/profile in each data transaction. See the [audit hardening contracts](sdk-upgrades.md#audit-hardening-access-maintenance-and-shared-services).
+Injected shared services need a stable `infrastructure_identity` declaration, either
+on the service or through the `AgentSDK(..., infrastructure_identity=...)` argument.
+
 
 ## Generation hooks
 
@@ -616,7 +621,7 @@ not falsely confirm termination or prevent cleanup forever.
 
 ### Schema initialization
 
-The packaged head is revision 20. `manage migrate` initializes an empty database or
+The packaged head is revision 21. `manage migrate` initializes an empty database or
 upgrades a complete schema-19 database without resetting transcripts. Stop workers
 first. Unsupported/incomplete/newer revisions are rejected without destructive repair.
 

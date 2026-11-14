@@ -2,7 +2,12 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import inspect
 import json
+from contextvars import ContextVar
+from dataclasses import dataclass
+from functools import wraps
 from typing import Any
 
 from sqlalchemy import select, true
@@ -17,6 +22,91 @@ class _AllPartitions:
 
 
 ALL_PARTITIONS = _AllPartitions()
+
+
+@dataclass
+class Access:
+    store: Any
+    cid: str
+    owner: str | None
+    creating: bool = False
+    generation: str | None = None
+
+
+access: ContextVar[Access | None] = ContextVar("continuum_access", default=None)
+
+
+def scoped(method):
+    """Carry authenticated scope across awaits, including database worker threads."""
+    signature = inspect.signature(method)
+    def expectation(self, args, kwargs):
+        bound = signature.bind(self, *args, **kwargs)
+        cid = bound.arguments.get("conversation_id", bound.arguments.get("source_id"))
+        if cid is None:
+            return None
+        return Access(self._sdk.store, cid, self._owner_id,
+                      method.__name__ in {"run", "enqueue", "create_conversation"})
+    if inspect.isasyncgenfunction(method):
+        @wraps(method)
+        async def stream(self, *args, **kwargs):
+            guard = expectation(self, args, kwargs)
+            iterator = method(self, *args, **kwargs)
+            try:
+                while True:
+                    token = access.set(guard)
+                    try:
+                        item = await anext(iterator)
+                    except StopAsyncIteration:
+                        return
+                    finally:
+                        access.reset(token)
+                    yield item
+            finally:
+                token = access.set(guard)
+                try:
+                    await iterator.aclose()
+                finally:
+                    access.reset(token)
+        return stream
+    @wraps(method)
+    async def call(self, *args, **kwargs):
+        token = access.set(expectation(self, args, kwargs))
+        try:
+            return await method(self, *args, **kwargs)
+        finally:
+            access.reset(token)
+    return call
+
+
+def check_access(store, row):
+    guard = access.get()
+    if guard is None or guard.store is not store or row["id"] != guard.cid:
+        return
+    if guard.owner is not None and not hmac.compare_digest(row["owner_id"].encode(), guard.owner.encode()):
+        raise UnknownConversation(guard.cid)
+    if guard.generation is not None and row["archive_namespace"] != guard.generation:
+        raise UnknownConversation(guard.cid)
+    guard.generation = row["archive_namespace"]
+
+
+def guard_transaction(store, conn, *, write):
+    guard = access.get()
+    if guard is None or guard.store is not store:
+        return
+    if write:
+        # Match runner/reconfiguration lock order even when the lease key is new.
+        conn.execute(store._insert_ignore(s.leases, {"resource": "run:" + guard.cid,
+            "owner": "access-guard", "fence": 0, "expires_at": 0.0}))
+        conn.execute(select(s.leases).where(s.leases.c.resource == "run:" + guard.cid).with_for_update()).first()
+    query = select(s.conversations).where(s.conversations.c.id == guard.cid).with_for_update(read=not write)
+    row = conn.execute(query).mappings().first()
+    if row is None:
+        if guard.creating and guard.generation is None:
+            return
+        raise UnknownConversation(guard.cid)
+    check_access(store, row)
+    if store.scope_bound and (row["partition"] != store.partition or row["profile_fingerprint"] != store.profile_fingerprint):
+        raise ConfigurationError("Conversation belongs to a different or unadopted execution profile")
 
 
 def digest(value: Any) -> str:
@@ -35,6 +125,9 @@ def clause(store, *, fingerprint: bool = True, column=None):
         return column.in_(select(s.conversations.c.id).where(clause(store)))
     partition = (s.conversations.c.partition.is_(None) if store.partition is None
                  else s.conversations.c.partition == store.partition)
+    guard = access.get()
+    if guard is not None and guard.store is store:
+        partition = partition & (s.conversations.c.id == guard.cid)
     return (partition & (s.conversations.c.profile_fingerprint == store.profile_fingerprint)
             if fingerprint else partition)
 
@@ -46,6 +139,7 @@ def require(store, conn, cid: str, *, lock: bool = True):
     row = conn.execute(query).mappings().first()
     if row is None:
         raise UnknownConversation(cid)
+    check_access(store, row)
     if store.scope_bound and (row["partition"] != store.partition
                               or row["profile_fingerprint"] != store.profile_fingerprint):
         raise ConfigurationError("Conversation belongs to a different or unadopted execution profile")

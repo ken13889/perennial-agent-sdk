@@ -442,13 +442,23 @@ class ControlRepository:
         def operation(conn: Connection) -> list[Event]:
             now = self.store._now(conn)
             rows = [dict(r) for r in conn.execute(select(s.tool_continuations).where(
+                isolation.clause(self.store, column=s.tool_continuations.c.conversation_id),
                 s.tool_continuations.c.state == "waiting",
                 s.tool_continuations.c.deadline_at.is_not(None),
                 s.tool_continuations.c.deadline_at <= now,
             ).order_by(s.tool_continuations.c.deadline_at).limit(limit)
-                .with_for_update(skip_locked=True)).mappings()]
+                ).mappings()]
             events: list[Event] = []
-            for cont in rows:
+            for cid in sorted({r["conversation_id"] for r in rows}):
+                isolation.require(self.store, conn, cid)
+            for candidate in rows:
+                cont = conn.execute(select(s.tool_continuations).where(
+                    s.tool_continuations.c.execution_key == candidate["execution_key"],
+                    s.tool_continuations.c.state == "waiting",
+                    s.tool_continuations.c.deadline_at <= self.store._now(conn),
+                ).with_for_update()).mappings().first()
+                if cont is None:
+                    continue
                 key = cont["execution_key"]
                 changed = conn.execute(update(s.tool_continuations).where(
                     s.tool_continuations.c.execution_key == key,
@@ -718,7 +728,8 @@ class ControlRepository:
             cont_keys = [r[0] for r in conn.execute(select(
                 s.tool_continuations.c.execution_key).where(
                 s.tool_continuations.c.state.in_(["applied", "cancelled"]),
-                s.tool_continuations.c.updated_at < cutoff).limit(limit))]
+                s.tool_continuations.c.updated_at < cutoff,
+                isolation.clause(self.store, column=s.tool_continuations.c.conversation_id)).limit(limit))]
             auth_keys = [r[0] for r in conn.execute(select(
                 s.tool_authorizations.c.execution_key).select_from(
                 s.tool_authorizations.join(
@@ -726,12 +737,21 @@ class ControlRepository:
                     s.tool_executions.c.key == s.tool_authorizations.c.execution_key)).where(
                 s.tool_authorizations.c.state.in_(["allowed", "denied", "failed", "cancelled"]),
                 s.tool_executions.c.status == "completed",
-                s.tool_authorizations.c.decided_at < cutoff).limit(limit))]
+                s.tool_authorizations.c.decided_at < cutoff,
+                isolation.clause(self.store, column=s.tool_authorizations.c.conversation_id)).limit(limit))]
             signal_keys = [(r[0], r[1]) for r in conn.execute(select(
                 s.signals.c.conversation_id, s.signals.c.seq).where(
                 s.signals.c.status == "consumed",
-                s.signals.c.consumed_at < cutoff).limit(limit))]
+                s.signals.c.consumed_at < cutoff,
+                isolation.clause(self.store, column=s.signals.c.conversation_id)).limit(limit))]
             if not dry_run:
+                cids = {cid for cid, _ in signal_keys}
+                if cont_keys:
+                    cids.update(conn.scalars(select(s.tool_continuations.c.conversation_id).where(s.tool_continuations.c.execution_key.in_(cont_keys))))
+                if auth_keys:
+                    cids.update(conn.scalars(select(s.tool_authorizations.c.conversation_id).where(s.tool_authorizations.c.execution_key.in_(auth_keys))))
+                for cid in sorted(cids):
+                    isolation.require(self.store, conn, cid)
                 if cont_keys:
                     conn.execute(s.tool_continuations.delete().where(
                         s.tool_continuations.c.execution_key.in_(cont_keys)))

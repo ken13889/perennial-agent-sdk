@@ -243,7 +243,13 @@ class Store:
             else:
                 conn.begin()
             try:
+                isolation.guard_transaction(self, conn, write=write)
                 result = fn(conn)
+                guard = isolation.access.get()
+                if guard is not None and guard.store is self and guard.generation is None and guard.creating:
+                    row = conn.execute(select(s.conversations).where(s.conversations.c.id == guard.cid)).mappings().first()
+                    if row is not None:
+                        isolation.check_access(self, row)
                 conn.commit()
                 return result
             except BaseException:
@@ -347,10 +353,14 @@ class Store:
 
     async def release(self, lease: Lease) -> None:
         # Keep the fencing counter: deleting this row would allow ABA token reuse.
-        await self.call(lambda c: c.execute(update(s.leases).where(
-            s.leases.c.resource == lease.resource, s.leases.c.owner == lease.owner,
-            s.leases.c.fence == lease.fence,
-        ).values(expires_at=0)))
+        token = isolation.access.set(None)
+        try:
+            await self.call(lambda c: c.execute(update(s.leases).where(
+                s.leases.c.resource == lease.resource, s.leases.c.owner == lease.owner,
+                s.leases.c.fence == lease.fence,
+            ).values(expires_at=0)))
+        finally:
+            isolation.access.reset(token)
 
     async def lease_status(self, resource: str) -> JSON:
         def operation(conn: Connection) -> JSON:
@@ -1164,6 +1174,7 @@ class Store:
                 self._assert_lease(conn, lease)
             if status and (lease is None or lease.resource != "run:" + conversation_id):
                 raise LeaseLost("Only the owning runner may change conversation status")
+            isolation.require(self, conn, conversation_id)
             return self._event(conn, conversation_id, kind, data or {}, run_id, status)
         return await self.call(operation)
 
@@ -1570,6 +1581,11 @@ class Store:
             run = conn.execute(select(s.runs).where(s.runs.c.id == run_id).with_for_update()).mappings().one()
             self._assert_scope(conn, lease, run["conversation_id"])
             check_transition(run["status"], status)
+            if run["status"] in {"completed", "cancelled"}:
+                return []
+            conversation = isolation.require(self, conn, run["conversation_id"])
+            if conversation["active_run_id"] != run_id:
+                raise ProtocolError("Run no longer owns the active slot")
             now = self._now(conn)
             values: JSON = dict(status=status, reason=reason, final_message_id=final_message_id,
                                 updated_at=now)
@@ -1744,6 +1760,7 @@ class Store:
         def operation(conn: Connection) -> list[JSON]:
             now = self._now(conn)
             query = select(s.embedding_jobs).join(s.chunks, s.chunks.c.id == s.embedding_jobs.c.chunk_id).where(
+                isolation.clause(self, column=s.chunks.c.conversation_id),
                 s.chunks.c.active.is_(True), s.chunks.c.lexical_ready.is_(True),
                 s.embedding_jobs.c.attempts < max_attempts,
                 or_(and_(s.embedding_jobs.c.state == "pending", s.embedding_jobs.c.retry_at <= now),
@@ -1758,7 +1775,9 @@ class Store:
                 chunk = conn.execute(select(s.chunks).where(s.chunks.c.id == job["chunk_id"])).mappings().one()
                 job.update(conversation_id=chunk["conversation_id"], text=chunk["text"])
             # Expired final attempts become visible dead letters instead of remaining stuck.
-            conn.execute(update(s.embedding_jobs).where(s.embedding_jobs.c.state == "running",
+            conn.execute(update(s.embedding_jobs).where(
+                s.embedding_jobs.c.chunk_id.in_(select(s.chunks.c.id).where(isolation.clause(self, column=s.chunks.c.conversation_id))),
+                s.embedding_jobs.c.state == "running",
                 s.embedding_jobs.c.lease_until <= now, s.embedding_jobs.c.attempts >= max_attempts).values(state="failed", last_error="WorkerLeaseExpired"))
             return jobs
         return await self.call(operation)
@@ -2693,12 +2712,16 @@ class Store:
                 tool.c.key == s.async_jobs.c.execution_key,
             ).scalar_subquery()
             conditions = (
+                isolation.clause(self, column=s.async_jobs.c.conversation_id),
                 s.async_jobs.c.archived_at.is_(None),
                 s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)),
                 s.async_jobs.c.background_visible.is_(False),
                 s.async_jobs.c.transcript_message_id.is_(None),
                 pointer.is_not(None),
             )
+            cids = sorted(set(conn.scalars(select(s.async_jobs.c.conversation_id).where(*conditions))))
+            for cid in cids:
+                isolation.require(self, conn, cid)
             candidates = int(conn.scalar(
                 select(func.count()).select_from(s.async_jobs).where(*conditions)) or 0)
             if not candidates:
@@ -2712,6 +2735,7 @@ class Store:
     async def archive_jobs(self, conversation_id: str, job_ids: list[str],
                            *, batch_size: int = 100) -> JSON:
         def operation(conn: Connection) -> JSON:
+            isolation.require(self, conn, conversation_id)
             now = self._now(conn)
             archived: list[str] = []
             skipped: list[JSON] = []
@@ -2737,6 +2761,7 @@ class Store:
     async def archive_eligible_jobs(self, conversation_id: str, *, older_than_seconds: float,
                                     batch_size: int = 100) -> JSON:
         def operation(conn: Connection) -> JSON:
+            isolation.require(self, conn, conversation_id)
             now = self._now(conn)
             cutoff = now - older_than_seconds
             rows = [dict(r) for r in conn.execute(select(s.async_jobs).where(
@@ -2979,6 +3004,7 @@ class Store:
             cutoff = now - older_than_seconds
             query = select(s.async_jobs.c.conversation_id,
                            func.min(s.async_jobs.c.retrieved_at).label("seen_at")).where(
+                isolation.clause(self, column=s.async_jobs.c.conversation_id),
                 s.async_jobs.c.archived_at.is_(None),
                 s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)),
                 s.async_jobs.c.retrieved_at.is_not(None),
@@ -3008,6 +3034,7 @@ class Store:
         """Conversations that still hold unarchived terminal job records."""
         return await self.call(lambda c: list(c.scalars(
             select(s.async_jobs.c.conversation_id).where(
+                isolation.clause(self, column=s.async_jobs.c.conversation_id),
                 s.async_jobs.c.archived_at.is_(None),
                 s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)),
             ).distinct().limit(limit)
@@ -3022,6 +3049,7 @@ class Store:
         """
         return await self.call(lambda c: list(c.scalars(
             select(s.async_jobs.c.conversation_id).where(
+                isolation.clause(self, column=s.async_jobs.c.conversation_id),
                 s.async_jobs.c.archived_at.is_(None),
                 s.async_jobs.c.conversation_id > after if after is not None else true(),
             ).distinct().order_by(s.async_jobs.c.conversation_id).limit(limit)
@@ -3104,6 +3132,7 @@ class Store:
             cutoff = now - older_than_seconds
             rows = [dict(r) for r in conn.execute(select(
                 s.async_jobs.c.id, s.async_jobs.c.conversation_id).where(
+                isolation.clause(self, column=s.async_jobs.c.conversation_id),
                 s.async_jobs.c.archived_at.is_not(None),
                 s.async_jobs.c.archived_at <= cutoff,
                 s.async_jobs.c.archive_revision == s.async_jobs.c.result_revision,
@@ -3118,6 +3147,8 @@ class Store:
             ).order_by(s.async_jobs.c.archived_at).limit(batch_size)).mappings()]
             if not rows:
                 return {"purged": [], "count": 0, "by_conversation": {}}
+            for cid in sorted({row["conversation_id"] for row in rows}):
+                isolation.require(self, conn, cid)
             ids = [row["id"] for row in rows]
             by_conversation: dict[str, int] = {}
             for row in rows:
@@ -3140,11 +3171,14 @@ class Store:
         def operation(conn: Connection) -> list[JSON]:
             now = self._now(conn)
             rows = [dict(r) for r in conn.execute(select(s.async_job_outbox).where(
+                isolation.clause(self, column=s.async_job_outbox.c.conversation_id),
                 s.async_job_outbox.c.published_at.is_(None),
                 s.async_job_outbox.c.retry_at <= now,
             ).order_by(s.async_job_outbox.c.created_at).limit(limit)
-             .with_for_update(skip_locked=True)).mappings()]
+             ).mappings()]
             claimed = []
+            for cid in sorted({row["conversation_id"] for row in rows}):
+                isolation.require(self, conn, cid)
             for row in rows:
                 generation = int(row["claim_generation"]) + 1
                 result = conn.execute(update(s.async_job_outbox).where(
@@ -3160,6 +3194,7 @@ class Store:
 
     async def publish_outbox_event(self, row: JSON) -> Event | None:
         def operation(conn: Connection) -> Event | None:
+            isolation.require(self, conn, row["conversation_id"])
             now = self._now(conn)
             current = conn.execute(select(s.async_job_outbox).where(
                 s.async_job_outbox.c.id == row["id"],

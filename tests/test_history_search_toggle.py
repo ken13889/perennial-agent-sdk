@@ -165,7 +165,7 @@ async def test_compaction_skips_indexing_and_does_not_promise_search(store, memo
     # The handoff must not instruct the model to call tools this conversation lacks.
     assert "search_history" not in summary["text"]
     assert "read_history" not in summary["text"]
-    assert "History search is disabled" in summary["text"]
+    assert "Full-transcript retrieval is unavailable" in summary["text"]
     assert (await store.memory_stats("c"))["chunks"] == 0
     assert (await memory.search("c", "zircon", mode="bm25"))["hits"] == []
 
@@ -184,10 +184,10 @@ async def test_disabled_handoff_names_a_recovery_action(store, memory, config):
     await compactor.compact(lease, await store.conversation("c"), original, None, run["id"],
                             history_search=False)
     text = (await store.get_summary((await store.conversation("c"))["summary_id"]))["text"]
-    assert "cannot be read back" in text
-    # A concrete recovery instruction, not just a warning.
-    assert "re-establish" in text and "workspace" in text
-    assert "as unknown rather than" in text
+    assert "Full-transcript retrieval is unavailable" in text
+    # Recovery guidance must not promise a workspace/shell capability either.
+    assert "ask the host" in text
+    assert "unstated details as unknown" in text
 
 
 async def test_disabled_summarizer_is_told_the_summary_is_the_only_record(store, memory, config):
@@ -199,7 +199,7 @@ async def test_disabled_summarizer_is_told_the_summary_is_the_only_record(store,
                             history_search=False)
     system = model.calls[0]["messages"][0]["content"]
     assert "Earlier transcript rows remain retained" in system
-    assert "no history tools" in system
+    assert "no full-transcript retrieval tool" in system
     assert "exact file paths" in system
 
 

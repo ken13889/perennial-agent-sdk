@@ -327,6 +327,7 @@ class AgentSDK:
         generation_hooks: GenerationHooks | None = None,
         admission_gate: AdmissionGate | None = None,
         archive_store: BlobStore | None = None,
+        infrastructure_identity: str | None = None,
         attachment_handler: AttachmentHandler | None = None,
         on_queue_update: QueueObserver | None = None,
         tool_hooks: ToolHooks | None = None,
@@ -358,6 +359,12 @@ class AgentSDK:
         self._default_tools = defaults if default_tools is None else frozenset(default_tools)
         self.parallel_safe_callbacks = frozenset(parallel_safe_callbacks)
         config = config.model_copy(deep=True)
+        from .infrastructure import describe
+        if infrastructure_identity is not None:
+            ExecutionIdentity(execution_identity=infrastructure_identity)
+        for shared in (archive_store, index, embedder):
+            if shared is not None:
+                describe(shared, infrastructure_identity)
         self._config = config
         self.store = Store(config.database)
         self.store.max_branch_depth = config.agent.max_branch_depth
@@ -468,8 +475,12 @@ class AgentSDK:
         self.store.partition = self.partition
         self.store.profile_fingerprint = self.profile_fingerprint
         self.infrastructure_fingerprint = isolation.digest({
-            "archive": config.archive.model_dump(mode="json"),
-            "attachments": config.attachments.model_dump(mode="json"),
+            "services": {"archive": describe(self.archive.reader.blobs, infrastructure_identity),
+                         "attachments": describe(self.attachment_store.blobs, infrastructure_identity),
+                         "index": describe(self.index, infrastructure_identity),
+                         "embedding": describe(self.embedder, infrastructure_identity)},
+            "archive": config.archive.model_dump(mode="json", exclude={"directory"}),
+            "attachments": config.attachments.model_dump(mode="json", exclude={"directory"}),
             "embedding": config.embedding.model_dump(mode="json", exclude={"api_key"}),
             "memory": config.memory.model_dump(mode="json", exclude={"qdrant_api_key", "history_search",
                 "embedding_workers", "embedding_batch_size", "poll_seconds", "query_embedding_timeout",
@@ -1798,7 +1809,7 @@ class AgentSDK:
                             lease, conversation_id, run["id"])
                     prompt = render_context(conversation["system_prompt"],
                                             summary["text"] if summary else None, active,
-                                            self._config.agent, history_search=history_search,
+                                            self._config.agent, history_search=(history_search and self._is_exposed("read_history", history_search)),
                                             max_tool_chars=projection.max_tool_context_chars,
                                             attachments=loaded,
                                             input_modalities=endpoint_config.input_modalities)
@@ -1843,7 +1854,7 @@ class AgentSDK:
                             lease, conversation_id, run["id"],
                             detail=self._context_detail(
                                 conversation, active, summary, schemas, budget.projection("agent"), budget,
-                                history_search=history_search))
+                                history_search=(history_search and self._is_exposed("read_history", history_search))))
                     overflow = None
                     break
                 if base_steps + generated >= self._config.agent.max_steps:
@@ -2157,7 +2168,7 @@ class AgentSDK:
                   + summary["text"] + "\n</conversation-summary>"}], [])
         retained = self.counter.count(
             [message.wire(max_tool_chars=projection.max_tool_context_chars,
-                          history_search=history_search)
+                          history_search=(history_search and self._is_exposed("read_history", history_search)))
              for message in active if not message.raw.get("context_hidden")], [])
         components = {"system_prompt_and_tools": system, "summary": handoff,
                       "retained_messages": retained}
@@ -3260,7 +3271,7 @@ class AgentSDK:
                      chars: int) -> list[JSON]:
             return render_context(conversation["system_prompt"],
                                   handoff["text"] if handoff else None, messages,
-                                  self._config.agent, history_search=history_search,
+                                  self._config.agent, history_search=(history_search and self._is_exposed("read_history", history_search)),
                                   max_tool_chars=chars)
         prompt = rendered(active, summary, projection.max_tool_context_chars)
         selected = pending[:4]
@@ -3297,7 +3308,7 @@ class AgentSDK:
                    "job_ids": [j["id"] for j in selected], "result_spans": spans}
             preview = Message(conversation_id, 0, "user", text, raw=raw)
             fits = (len(text) <= projection.max_tool_context_chars and
-                    self.counter.count(prompt + [preview.wire(history_search=history_search)], schemas)
+                    self.counter.count(prompt + [preview.wire(history_search=(history_search and self._is_exposed("read_history", history_search)))], schemas)
                     <= projection.input_budget(self._config.agent.safety_tokens))
             if fits:
                 await self.store.append_delivery_message(lease, conversation_id, run_id=run_id,

@@ -19,9 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "examples" / "orchestration"))
 
-from common import make_config, make_worker  # noqa: E402
+from common import make_config  # noqa: E402
+from helpers import FakeEmbedder, FakeIndex, TestCounter  # noqa: E402
 
-from continuum_agent import AgentError, Completion  # noqa: E402
+from continuum_agent import AgentError, AgentSDK, Completion  # noqa: E402
 
 
 class CountingModel:
@@ -43,8 +44,9 @@ async def main(directory: Path, name: str, seconds: float) -> None:
             ledger.write(name + "\n")
         raise AssertionError("a continued run must never re-dispatch the executor")
 
-    sdk = make_worker(make_config(directory), CountingModel(directory, name),
-                      run_command=run_command)
+    sdk = AgentSDK(make_config(directory), model=CountingModel(directory, name),
+                   embedder=FakeEmbedder(), index=FakeIndex(), token_counter=TestCounter(),
+                   run_command=run_command)
     outcomes: list[dict] = []
     async with sdk:
         deadline = time.monotonic() + seconds

@@ -19,6 +19,7 @@ from tests.orch import make_sdk
 
 
 class Blobs:
+    infrastructure_identity = "test.shared.Blobs"
     def __init__(self):
         self.data = {}
         self.reads = 0

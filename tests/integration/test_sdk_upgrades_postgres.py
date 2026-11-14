@@ -118,6 +118,9 @@ async def test_reconfiguration_cannot_miss_an_uncommitted_first_runner_lease(pg_
     async with make_sdk(pg_config, ScriptedModel([]), partition="a") as source, \
             make_sdk(role(pg_config, "other"), ScriptedModel([]), partition="b") as target:
         await source.as_owner("owner").create_conversation("new")
+        # Existing upgraded conversations may predate idle lease materialization.
+        from sqlalchemy import delete
+        await source.store.call(lambda conn: conn.execute(delete(s.leases).where(s.leases.c.resource == "run:new")))
         def acquiring(conn):
             conn.execute(insert(s.leases).values(resource="run:new", owner="runner", fence=1,
                                                expires_at=source.store._now(conn) + 30))
@@ -221,6 +224,14 @@ async def test_schema19_adoption_and_concurrent_migration_on_postgres(pg_config,
             from sqlalchemy.exc import SAWarning
             warnings.filterwarnings("ignore", message="WARNING: SQL-parsed foreign key constraint.*", category=SAWarning)
             metadata.reflect(legacy)
+        # Restore the duplicate endpoint lost by SQLite reflection. Both actions
+        # are present in the frozen schema-19 DDL, and in a real PostgreSQL baseline.
+        from sqlalchemy import ForeignKeyConstraint
+        legacy_state = metadata.tables["run_async_state"]
+        actions = {fk.ondelete for fk in legacy_state.foreign_key_constraints}
+        for action in (None, "CASCADE"):
+            if action not in actions:
+                legacy_state.append_constraint(ForeignKeyConstraint(["run_id"], ["runs.id"], ondelete=action))
         metadata.create_all(target)
         with legacy.connect() as source, target.begin() as dest:
             for table in metadata.sorted_tables:

@@ -33,6 +33,8 @@ def describe_callable(obj) -> str:
 
 def describe_class(cls: type) -> dict:
     entry: dict = {"kind": "class"}
+    if cls is continuum_agent.AgentSDK:
+        entry["constructor"] = describe_callable(cls)
     if dataclasses.is_dataclass(cls):
         entry["fields"] = {f.name: str(f.type) for f in dataclasses.fields(cls)}
     elif hasattr(cls, "model_fields"):
