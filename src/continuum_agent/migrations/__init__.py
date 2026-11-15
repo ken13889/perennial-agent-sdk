@@ -20,7 +20,7 @@ from sqlalchemy.engine import Connection
 from .. import schema as s
 from ..errors import ConfigurationError
 
-HEAD = 21
+HEAD = 22
 
 
 def _baseline(conn: Connection) -> None:
@@ -87,7 +87,15 @@ def _upgrade21(conn: Connection) -> None:
     conn.execute(update(s.schema_revision).where(s.schema_revision.c.id == 1).values(revision=21))
 
 
-REVISIONS = {20: _upgrade20, 21: _upgrade21}
+def _upgrade22(conn: Connection) -> None:
+    conn.exec_driver_sql("ALTER TABLE responses ADD COLUMN input_files JSON")
+    s.response_input_files.create(conn)
+    for index in s.event_feed.indexes:
+        index.create(conn, checkfirst=True)
+    conn.execute(update(s.schema_revision).where(s.schema_revision.c.id == 1).values(revision=22))
+
+
+REVISIONS = {20: _upgrade20, 21: _upgrade21, 22: _upgrade22}
 
 
 def migrate(conn: Connection) -> None:

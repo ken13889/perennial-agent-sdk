@@ -621,8 +621,8 @@ not falsely confirm termination or prevent cleanup forever.
 
 ### Schema initialization
 
-The packaged head is revision 21. `manage migrate` initializes an empty database or
-upgrades a complete schema-19 database without resetting transcripts. Stop workers
+The packaged head is revision 22. `manage migrate` initializes an empty database or
+upgrades complete schema-19/20/21 databases without resetting transcripts. Stop workers
 first. Unsupported/incomplete/newer revisions are rejected without destructive repair.
 
 After a schema-19 upgrade, run `manage bootstrap-events` to import archived/hot events,

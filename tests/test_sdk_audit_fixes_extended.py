@@ -140,6 +140,10 @@ async def test_schema20_upgrade_reattests_infrastructure_without_resetting_data(
     await store.create_conversation("preserved", "prompt", owner_id="owner")
     original = await store.conversation("preserved")
     epoch = await store.call(lambda conn: conn.scalar(select(s.sdk_state.c.feed_epoch)))
+    # Reverse only the additive v22 DDL to represent the actual schema-20/21 shape.
+    await store.call(lambda conn: conn.exec_driver_sql("DROP TABLE response_input_files"))
+    await store.call(lambda conn: conn.exec_driver_sql("ALTER TABLE responses DROP COLUMN input_files"))
+    await store.call(lambda conn: conn.exec_driver_sql("DROP INDEX ix_event_feed_conversation_kind"))
     await store.call(lambda conn: conn.execute(update(s.schema_revision).values(revision=20)))
     await store.call(lambda conn: conn.execute(update(s.sdk_state).values(infrastructure="old-config-only-hash")))
     await store.migrate()

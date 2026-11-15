@@ -32,11 +32,14 @@ import re
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, MutableMapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial, wraps
 from typing import Any, Literal
 from urllib.parse import parse_qs, quote
 from uuid import uuid4
 
+from . import isolation
 from .attachments import AttachmentUnavailable
 from .errors import (
     AgentError,
@@ -174,6 +177,23 @@ class _Parsed:
     conversation_id: str | None = None
 
 
+def _conversation_access(method):
+    @wraps(method)
+    async def wrapped(self, principal, conversation_id, *args, **kwargs):
+        async with self._access(principal.id, conversation_id):
+            return await method(self, principal, conversation_id, *args, **kwargs)
+    return wrapped
+
+
+def _response_access(method):
+    @wraps(method)
+    async def wrapped(self, principal, response_id, *args, **kwargs):
+        row = await self._owned(principal, response_id)
+        async with self._access(principal.id, row["conversation_id"], row["_generation"]):
+            return await method(self, principal, response_id, *args, **kwargs)
+    return wrapped
+
+
 class ResponsesService:
     """Create, retrieve and cancel responses on top of an open :class:`AgentSDK`."""
 
@@ -191,6 +211,20 @@ class ResponsesService:
                 logger.warning("responses_body_limit_too_small", extra={
                     "operation": "responses", "max_body_bytes": self.config.max_body_bytes,
                     "required_bytes": required})
+
+    @asynccontextmanager
+    async def _access(self, owner, cid, generation=None):
+        current = isolation.access.get()
+        guard = (current if current is not None and current.store is self.sdk.store
+                 and current.cid == cid and current.owner == owner else
+                 isolation.Access(self.sdk.store, cid, owner, generation=generation))
+        token = isolation.access.set(guard)
+        try:
+            yield
+        except (UnknownConversation, ConfigurationError):
+            raise ResponsesError(404, "conversation_not_found", "The conversation was not found.") from None
+        finally:
+            isolation.access.reset(token)
 
     # -- lifecycle ----------------------------------------------------------- #
     async def start(self) -> None:
@@ -447,14 +481,26 @@ class ResponsesService:
                                      "The previous response was not found.",
                                      param="previous_response_id")
             conversation_id = previous["conversation_id"]
+            generation = previous["_generation"]
         elif parsed.conversation_id is not None:
-            await self._owned_conversation(principal, parsed.conversation_id)
+            selected = await self._owned_conversation(principal, parsed.conversation_id)
+            generation = selected["archive_namespace"]
             conversation_id = parsed.conversation_id
         else:
             conversation_id = "conv_" + uuid4().hex
-            await self.sdk.as_owner(principal.id).create_conversation(
+            selected = await self.sdk.as_owner(principal.id).create_conversation(
                 conversation_id, identity=principal.identity)
+            generation = selected["archive_namespace"]
             created_conversation_here = True
+
+        try:
+            prepared, created_files = await self.sdk._resolve_attachments(principal.id, list(parsed.attachments))
+        except (ValueError, ConfigurationError, AttachmentUnavailable, OSError) as exc:
+            if created_conversation_here:
+                await self.sdk.store.delete_conversation_if_empty(conversation_id, principal.id)
+            raise ResponsesError(400 if isinstance(exc, (ValueError, ConfigurationError)) else 503,
+                "invalid_attachment" if isinstance(exc, (ValueError, ConfigurationError)) else "attachment_storage_unavailable",
+                "The input attachments could not be accepted.", param="input") from None
 
         async def abandon(reason: ResponsesError) -> ResponsesError:
             # A request that produced no response must also remove the conversation it
@@ -463,6 +509,7 @@ class ResponsesService:
             if created_conversation_here:
                 await self.sdk.store.delete_conversation_if_empty(
                     conversation_id, principal.id)
+            await self.sdk._delete_uploaded_files(created_files)
             return reason
 
         try:
@@ -473,21 +520,31 @@ class ResponsesService:
                 request_hash=request_hash,
                 previous_response_id=parsed.previous_response_id,
                 idempotency_key=idempotency_key,
-                new_conversation=created_conversation_here)
+                new_conversation=created_conversation_here, files=prepared, expected_generation=generation)
+        except (UnknownConversation, ConfigurationError):
+            await self.sdk._delete_uploaded_files(created_files)
+            raise ResponsesError(404, "conversation_not_found", "The conversation was not found.") from None
         except ValueError as exc:
             raise await abandon(ResponsesError(
                 400, "not_branchable", str(exc), param="previous_response_id")) from exc
         except PendingRun as exc:
             raise await abandon(
                 ResponsesError(409, "conversation_busy", str(exc))) from exc
+        except BaseException:
+            await self.sdk._delete_uploaded_files(created_files)
+            raise
         outcome = created["outcome"]
+        if outcome != "created":
+            await self.sdk._delete_uploaded_files(created_files)
         if outcome in {"replayed", "idempotency_mismatch", "unknown_previous",
                        "previous_not_completed", "not_branchable", "sequence_conflict"}:
             if created_conversation_here:
                 await self.sdk.store.delete_conversation_if_empty(
                     conversation_id, principal.id)
         if outcome == "replayed":
-            return await self._present(await self._refresh(created["row"]))
+            prior = created["row"]
+            async with self._access(principal.id, prior["conversation_id"], prior["_generation"]):
+                return await self._present(await self._refresh(prior))
         if outcome == "idempotency_mismatch":
             raise ResponsesError(409, "idempotency_key_reused",
                                  "This Idempotency-Key was already used with a different request.")
@@ -511,11 +568,16 @@ class ResponsesService:
         if outcome != "created":
             raise ResponsesError(400, "invalid_request", "The request could not be created")
         row = created["row"]
+        async with self._access(principal.id, row["conversation_id"], row["_generation"]):
+            return await self._accept(principal, parsed, row, bool(created.get("created_conversation")), created_files)
+
+    async def _accept(self, principal, parsed, row, response_created_conversation, created_files):
+        repo = self.sdk.store.responses
         conversation_id = row["conversation_id"]
-        response_created_conversation = bool(created.get("created_conversation"))
 
         async def discard_response() -> None:
             await repo.discard(row["id"])
+            await self.sdk._delete_uploaded_files(created_files)
             if response_created_conversation:
                 await self.sdk.store.delete_conversation_if_empty(
                     conversation_id, principal.id)
@@ -523,7 +585,7 @@ class ResponsesService:
         try:
             run = await self.sdk.as_owner(principal.id).enqueue(
                 conversation_id, parsed.input_text, request_id=row["id"],
-                correlation_id=row["id"], attachments=parsed.attachments)
+                correlation_id=row["id"], attachments=[FileRef(fid) for fid in row["input_files"]])
         except (PendingRun, ConversationBusy):
             # Nothing ran: release the response's place in the lineage so a retry works.
             await discard_response()
@@ -552,6 +614,7 @@ class ResponsesService:
             await asyncio.wait({task})
         return await self._present(await self._refresh(await self._row(row["id"])))
 
+    @_response_access
     async def get(self, principal: Principal, response_id: str) -> JSON:
         return await self._present(await self._refresh(await self._owned(principal, response_id)))
 
@@ -633,7 +696,7 @@ class ResponsesService:
     async def _owned_conversation(self, principal: Principal, conversation_id: str) -> JSON:
         try:
             row = await self.sdk.store.conversation(conversation_id)
-        except KeyError:
+        except (KeyError, ConfigurationError):
             raise ResponsesError(404, "conversation_not_found",
                                  "The conversation was not found.") from None
         if row["owner_id"] != principal.id:
@@ -666,15 +729,18 @@ class ResponsesService:
                                  param="items")
         metadata = self._validate_metadata(body.get("metadata"))
         identifier = "conv_" + uuid4().hex
-        await self.sdk.as_owner(principal.id).create_conversation(
+        created = await self.sdk.as_owner(principal.id).create_conversation(
             identifier, identity=principal.identity)
-        row = await self.sdk.store.set_conversation_metadata(identifier, metadata or None)
-        return self.conversation_object(row)
+        async with self._access(principal.id, identifier, created["archive_namespace"]):
+            row = await self.sdk.store.set_conversation_metadata(identifier, metadata or None)
+            return self.conversation_object(row)
 
+    @_conversation_access
     async def get_conversation(self, principal: Principal, conversation_id: str) -> JSON:
         return self.conversation_object(
             await self._owned_conversation(principal, conversation_id))
 
+    @_conversation_access
     async def update_conversation(self, principal: Principal, conversation_id: str,
                                   body: Any) -> JSON:
         await self._owned_conversation(principal, conversation_id)
@@ -778,6 +844,7 @@ class ResponsesService:
             items.extend(await self._message_items(conversation_id, message, files))
         return items
 
+    @_conversation_access
     async def conversation_items(self, principal: Principal, conversation_id: str, *,
                                  limit: int = 20, after: str | None = None,
                                  order: str = "desc") -> JSON:
@@ -828,6 +895,7 @@ class ResponsesService:
                 "last_id": data[-1]["id"] if data else None,
                 "has_more": has_more}
 
+    @_conversation_access
     async def get_conversation_item(self, principal: Principal, conversation_id: str,
                                     item_id: str) -> JSON:
         await self._owned_conversation(principal, conversation_id)
@@ -843,6 +911,7 @@ class ResponsesService:
                 return item
         raise ResponsesError(404, "item_not_found", "The item was not found.")
 
+    @_response_access
     async def cancel(self, principal: Principal, response_id: str) -> JSON:
         row = await self._owned(principal, response_id)
         if not row["background"]:
@@ -854,7 +923,11 @@ class ResponsesService:
             return await self._present(row)
         await self.sdk.store.responses.update(row["id"], cancel_requested=True)
         try:
-            await self.sdk.as_owner(principal.id).cancel(row["conversation_id"], reason="response cancelled")
+            if row["run_id"]:
+                await self.sdk.as_owner(principal.id).cancel(row["conversation_id"],
+                    reason="response cancelled", run_id=row["run_id"])
+            else:
+                self._launch(row["id"])
         except AgentError:
             logger.warning("response_cancel_failed", extra={"operation": "response_cancel"})
         deadline = time.monotonic() + self.config.cancel_wait_seconds
@@ -876,19 +949,54 @@ class ResponsesService:
         return task
 
     async def _drive(self, response_id: str) -> None:
-        """Run the response's run to its next resting point, independent of any HTTP call."""
+        try:
+            row = await self._row(response_id)
+            async with self._access(row["principal_id"], row["conversation_id"], row["_generation"]):
+                await self._drive_owned(response_id, row)
+        except ResponsesError as exc:
+            if exc.status != 404:
+                raise
+
+    async def _drive_owned(self, response_id: str, row: JSON) -> None:
         repo = self.sdk.store.responses
-        row = await self._row(response_id)
         if row["status"] in TERMINAL_RESPONSE_STATES:
             return
-        await repo.update(response_id, status="in_progress", only_if=("queued", "in_progress"))
+        updated = await repo.update(response_id, status="in_progress", only_if=("queued", "in_progress"))
+        if updated is None:
+            return
+        row = updated
         try:
-            if row["run_id"] is None:
-                # A crash between creating the response and creating its run. The request
-                # ID makes this idempotent: it finds the run if one was in fact created.
-                run = await self.sdk.as_owner(row["principal_id"]).enqueue(row["conversation_id"], row["input_text"],
-                                             request_id=row["id"], correlation_id=row["id"])
-                await repo.update(response_id, run_id=run.run_id)
+            while row["run_id"] is None:
+                if row["cancel_requested"]:
+                    settled = await repo.cancel_staged(response_id)
+                    if settled is None or settled["status"] in TERMINAL_RESPONSE_STATES:
+                        return
+                    row = settled
+                    if row["run_id"] is not None:
+                        break
+                existing = await self.sdk.store.call(partial(_find_run, row=row), write=False)
+                if existing is not None:
+                    await repo.update(response_id, run_id=existing["id"])
+                elif row.get("input_files") is None:
+                    await self._fail(response_id, "input_acceptance_unknown",
+                        "This pre-upgrade request has no durable attachment inventory; submit a new request.")
+                    return
+                else:
+                    try:
+                        run = await self.sdk.as_owner(row["principal_id"]).enqueue(
+                            row["conversation_id"], row["input_text"], request_id=row["id"], correlation_id=row["id"],
+                            attachments=[FileRef(fid) for fid in row["input_files"]])
+                        await repo.update(response_id, run_id=run.run_id)
+                    except ConversationBusy:
+                        await asyncio.sleep(self.config.busy_retry_seconds)
+                row = await self._row(response_id)
+                if row["status"] in TERMINAL_RESPONSE_STATES:
+                    return
+            if row["cancel_requested"]:
+                await self.sdk.as_owner(row["principal_id"]).cancel(row["conversation_id"],
+                    reason="response cancelled", run_id=row["run_id"])
+                await self._refresh(await self._row(response_id))
+                return
             result = await self._resume_when_free(response_id, row["conversation_id"])
             if result is None:
                 return  # finished (or failed) elsewhere while we waited
@@ -913,8 +1021,12 @@ class ResponsesService:
         """
         while True:
             try:
-                row = await self._row(response_id)
-                return await self.sdk.as_owner(row["principal_id"]).resume(conversation_id)
+                row = await self._refresh(await self._row(response_id))
+                if row["status"] in TERMINAL_RESPONSE_STATES:
+                    return None
+                # _access carries authenticated owner/profile/generation through the
+                # private runner; expected_run_id is checked under its run lease.
+                return await self.sdk._resume(conversation_id, expected_run_id=row["run_id"])
             except ConversationBusy:
                 row = await self._refresh(await self._row(response_id))
                 if row["status"] in TERMINAL_RESPONSE_STATES:
@@ -933,7 +1045,7 @@ class ResponsesService:
             return row
         run_id = row["run_id"]
         if run_id is None:
-            run = await self.sdk.store.call(lambda conn: _find_run(conn, row), write=False)
+            run = await self.sdk.store.call(partial(_find_run, row=row), write=False)
             if run is None:
                 return row
             run_id = run["id"]
@@ -968,9 +1080,8 @@ class ResponsesService:
         message_id = run.get("final_message_id")
         text = ""
         if message_id is not None:
-            messages = await self.sdk.store.read_messages(
-                row["conversation_id"], message_id, message_id)
-            text = messages[0].content if messages else ""
+            result = await self.sdk.as_owner(row["principal_id"]).get_run_result(row["conversation_id"], run["id"])
+            text = result.content
         return [{"type": "message",
                  "id": "msg_" + hashlib.sha256(row["id"].encode()).hexdigest()[:48],
                  "status": "completed", "role": "assistant",

@@ -44,6 +44,9 @@ def scoped(method):
         cid = bound.arguments.get("conversation_id", bound.arguments.get("source_id"))
         if cid is None:
             return None
+        inherited = access.get()
+        if inherited is not None and inherited.store is self._sdk.store and inherited.cid == cid and inherited.owner == self._owner_id:
+            return inherited
         return Access(self._sdk.store, cid, self._owner_id,
                       method.__name__ in {"run", "enqueue", "create_conversation"})
     if inspect.isasyncgenfunction(method):
@@ -173,5 +176,7 @@ def check_idle(store, conn, row):
         s.async_jobs.c.state.not_in(TERMINAL_JOB_STATES)).limit(1))
     queued = conn.scalar(select(s.run_requests.c.request_id).where(s.run_requests.c.conversation_id == cid,
         s.run_requests.c.state == "queued").limit(1))
-    if row["active_run_id"] or row["status"] == "deleting" or jobs or queued:
-        raise PendingRun("Reconfiguration requires no unfinished run, queued request or nonterminal job")
+    staged = conn.scalar(select(s.responses.c.id).where(s.responses.c.conversation_id == cid,
+        s.responses.c.run_id.is_(None), s.responses.c.status.in_(("queued", "in_progress"))).limit(1))
+    if row["active_run_id"] or row["status"] == "deleting" or jobs or queued or staged:
+        raise PendingRun("Reconfiguration requires no unfinished run, queued request, staged response or nonterminal job")

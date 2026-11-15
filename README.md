@@ -154,8 +154,8 @@ It does not contact either model endpoint. Services use persistent named volumes
 and bind database ports to localhost. Do not use the development password or
 expose these unauthenticated development services to other machines.
 
-`migrate` initializes empty databases and upgrades complete schema-19/20 databases to
-revision 21 without discarding durable data. Stop workers and follow the
+`migrate` initializes empty databases and upgrades complete schema-19/20/21 databases to
+revision 22 without discarding durable data. Stop workers and follow the
 [migration and adoption procedure](docs/sdk-upgrades.md#migration-and-deployment),
 including event bootstrap, before restarting upgraded services. Unsupported or
 incomplete schemas are rejected without mutation.

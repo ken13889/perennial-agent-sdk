@@ -138,13 +138,20 @@ class ConversationOperations:
                                 delete(table).where(predicate)
                             ).rowcount
                     orphan_ids: list[str] = []
-                    for file_id in set(candidate_files):
+                    # Serialize with concurrent acceptance/reservation before reading
+                    # references, rather than discovering a new FK only at DELETE.
+                    for file_id in sorted(set(candidate_files)):
+                        conn.execute(select(s.files.c.id).where(
+                            s.files.c.id == file_id).with_for_update()).first()
+                    for file_id in sorted(set(candidate_files)):
                         still_linked = conn.scalar(
                             select(func.count()).select_from(s.attachments).where(
                                 s.attachments.c.file_id == file_id))
                         reserved = conn.scalar(select(func.count()).select_from(s.run_request_files).where(
                             s.run_request_files.c.file_id == file_id))
-                        if still_linked or reserved:
+                        staged = conn.scalar(select(func.count()).select_from(s.response_input_files).where(
+                            s.response_input_files.c.file_id == file_id))
+                        if still_linked or reserved or staged:
                             continue
                         orphan_ids.append(file_id)
                     for file_id in orphan_ids:

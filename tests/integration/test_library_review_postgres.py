@@ -1,0 +1,102 @@
+﻿"""Full-library adapter, migration and retention regressions on PostgreSQL."""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import threading
+
+import pytest
+from sqlalchemy import event
+
+from continuum_agent import Completion, DatabaseConfig
+from tests import test_library_review as probes
+from tests.helpers import ScriptedModel, tool_completion
+from tests.orch import make_sdk
+from tests.test_sdk_audit_fixes import stop_scheduler
+
+pytestmark = pytest.mark.integration
+
+
+@pytest.fixture
+def review_pg_config(isolated_database_url, config):
+    return config.model_copy(update={"database": DatabaseConfig(
+        url=isolated_database_url, auto_migrate=True)})
+
+
+@pytest.mark.parametrize("name", [name for name in vars(probes) if name.startswith("test_")])
+async def test_on_postgres(name, review_pg_config, tmp_path, monkeypatch):
+    probe = getattr(probes, name)
+    available = {"config": review_pg_config, "tmp_path": tmp_path, "monkeypatch": monkeypatch}
+    await probe(**{key: available[key] for key in inspect.signature(probe).parameters})
+
+
+async def test_concurrent_purges_report_only_rows_actually_removed(review_pg_config):
+    async def execute(arguments, context):
+        return "done"
+    async with make_sdk(review_pg_config, ScriptedModel([
+        tool_completion("run_command", {"command": "go"}), Completion("done")]), run_command=execute) as a, \
+            make_sdk(review_pg_config, ScriptedModel([]), run_command=execute) as b:
+        await stop_scheduler(a)
+        await stop_scheduler(b)
+        await a.as_owner("owner").run("c", "go")
+        await a.supervisor.publish_outbox()
+        await a.store.backfill_job_archive_anchors()
+        archived = await a.store.archive_eligible_jobs("c", older_than_seconds=0)
+        assert archived
+        barrier = threading.Barrier(2)
+        def selected(conn, cursor, statement, parameters, context, many):
+            if "FROM async_jobs" in statement and "archived_at <=" in statement and "async_job_outbox" in statement:
+                barrier.wait(timeout=10)
+        for store in (a.store, b.store):
+            event.listen(store.engine, "after_cursor_execute", selected)
+        try:
+            results = await asyncio.wait_for(asyncio.gather(
+                a.store.purge_archived_jobs(older_than_seconds=0),
+                b.store.purge_archived_jobs(older_than_seconds=0)), 20)
+            assert sorted(item["count"] for item in results) == [0, 1]
+            assert sum(item["by_conversation"].get("c", 0) for item in results) == 1
+        finally:
+            for store in (a.store, b.store):
+                event.remove(store.engine, "after_cursor_execute", selected)
+
+async def test_delete_waits_for_concurrent_staged_file_reservation(review_pg_config, tmp_path):
+    from sqlalchemy import select
+
+    from continuum_agent import FileRef
+    from continuum_agent import schema as s
+    from tests.integration.test_sdk_audit_fixes_postgres import wait_for_database_lock
+    reserved, release = threading.Event(), threading.Event()
+    config = probes.attached(review_pg_config, tmp_path)
+    async with make_sdk(config, ScriptedModel([Completion("done")])) as a, \
+            make_sdk(config, ScriptedModel([])) as b:
+        await stop_scheduler(a)
+        await stop_scheduler(b)
+        scope = a.as_owner("owner")
+        file = await scope.upload_file(b"CONCURRENT_STAGING_FILE", filename="proof.txt", media_type="text/plain")
+        await scope.run("a", "go", attachments=[FileRef(file["id"])])
+        await b.as_owner("owner").create_conversation("c")
+        def locked(conn, cursor, statement, parameters, context, many):
+            if "FROM files" in statement and "FOR UPDATE" in statement:
+                reserved.set()
+                if not release.wait(10):
+                    raise RuntimeError("reservation barrier was not released")
+        event.listen(b.store.engine, "after_cursor_execute", locked)
+        creating = asyncio.create_task(b.store.responses.create(
+            principal_id="owner", conversation_id="c", model="continuum-local", input_text="inspect",
+            background=True, metadata={}, request_hash="fixture", previous_response_id=None,
+            idempotency_key=None, files=[file]))
+        deleting = None
+        try:
+            assert await asyncio.to_thread(reserved.wait, 5)
+            deleting = asyncio.create_task(scope.delete_conversation("a"))
+            await asyncio.wait_for(wait_for_database_lock(b.store), 5)
+            release.set()
+            row = (await creating)["row"]
+            await deleting
+            assert await scope.get_file(file["id"])
+            assert await b.store.call(lambda conn: conn.scalar(select(s.response_input_files.c.file_id)
+                .where(s.response_input_files.c.response_id == row["id"]))) == file["id"]
+        finally:
+            release.set()
+            await asyncio.gather(creating, *([deleting] if deleting else []), return_exceptions=True)
+            event.remove(b.store.engine, "after_cursor_execute", locked)

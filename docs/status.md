@@ -9,7 +9,7 @@ not refreshed by changing dates.
 
 ## SDK upgrade implementation
 
-The current work adds ordered revision-21 migration from schema 19, partition/profile
+The current work adds ordered revision-22 migrations from schemas 19/20/21, partition/profile
 binding, defensive schema snapshots, explicit registered tool/skill context, atomic
 fork identity, paginated pending lookup, a retained global feed, and queued-turn
 ingress/promotion. See [sdk-upgrades.md](sdk-upgrades.md) for exact contracts and
@@ -20,11 +20,13 @@ Regression tests live in `test_sdk_upgrades.py`, `test_upgrade_migrations.py` an
 results belong to the current working tree; the release manifest has not been rebuilt
 or published by this implementation task.
 
-Validation on 2026-11-15: **855 non-integration tests passed with 87.13% coverage**,
-plus **52 live PostgreSQL/Qdrant/MinIO integration tests**. Lint, types, API contracts
-and a freshly installed wheel smoke test passed. All eight reproduced SDK audit
-findings have fixes and normal safe-behavior regression tests; see
-[audit closure and evidence](audits/2026-11-15-sdk-audit-fixes.md).
+Validation on 2026-11-15: **875 non-integration tests passed with 87.20% coverage**,
+plus **74 live PostgreSQL/Qdrant/MinIO integration tests**. Lint, types,
+API/event contracts and a freshly installed wheel smoke test passed. The additional
+full-library review closes 13 findings with 20 new unit regressions and 22 focused
+PostgreSQL regressions, including parallel cancellation, staging, reconfiguration
+and file-reservation races. See the [full-library review and evidence](audits/2026-11-15-full-library-review.md).
+The [preceding audit closure](audits/2026-11-15-sdk-audit-fixes.md) remains historical.
 
 The optional Redis admission integration modules were excluded. The harness's Linux
 sandbox/Git/MCP release gate remains separate. Existing project databases were not

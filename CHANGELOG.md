@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Close additional full-library findings: isolate Responses/Conversations adapters
+  and listing cursors by profile; pin owner and generation through adapter operations;
+  target cancellation and resume to the original run; roll back failed response forks;
+  block idle reconfiguration while staged response inputs await acceptance.
+- Add schema 22 durable staged-response input inventories and file reservations.
+  Recover accepted runs idempotently, retry lease contention, and fail ambiguous older
+  unaccepted responses without dropping possible attachments. Preserve referenced files
+  during cleanup/deletion, retained usage after archival, and accurate concurrent purge
+  counts. Preserve signal-bearing conversations during refused-response cleanup.
+
 - Close audit F1–F8: pin owner/profile/conversation generation through scoped data
   transactions; scope maintenance and retention; serialize completion/expiry locks;
   preserve promoted runs on terminal replay; validate head schema invariants and
@@ -10,7 +20,7 @@
   project data or event cursors. Injected shared services require a stable namespace
   identity. Convert audit reproductions into normal safe-behavior regression tests.
 
-- Add ordered, transactional migrations from complete schemas 19/20 to revision 21.
+- Add ordered, transactional migrations from complete schemas 19/20/21 to revision 22.
   Schema 19 needs event bootstrap and profile adoption; schema 20 preserves its existing
   adoption and feed. Stop workers and follow the [deployment instructions](docs/sdk-upgrades.md#migration-and-deployment).
 - Bind conversations and recovery discovery to immutable execution profiles and

@@ -7,13 +7,13 @@ control. Never expose an SDK `SystemScope` or service credentials to a model.
 
 ## Migration and deployment
 
-The packaged schema head is revision 21. Ordered migrations live in
+The packaged schema head is revision 22. Ordered migrations live in
 `continuum_agent.migrations`; there is one revision authority, `sdk_schema_revision`.
 There is no automatic destructive reset and no compatibility version mirror.
 
 1. Stop all workers, archive sweepers and embedding services. Back up SQL and archives.
 2. Run `python -m continuum_agent.manage migrate`. Empty databases are initialized;
-   complete schema-19 and schema-20 databases upgrade in place. Unknown, incomplete, newer and
+   complete schema-19, schema-20 and schema-21 databases upgrade in place. Unknown, incomplete, newer and
    unrelated schemas are rejected. PostgreSQL migrators serialize on an advisory
    transaction lock; SQLite writes use `BEGIN IMMEDIATE`.
 3. For a schema-19 database whose feed is unready, run `python -m continuum_agent.manage bootstrap-events`.
@@ -34,6 +34,13 @@ cursor epoch. It clears only the old infrastructure fingerprint so the first wor
 can attest the effective shared service descriptors. Existing schema-20 conversations
 do not need re-adoption or a second feed bootstrap. Verify the shared namespace before
 starting the first worker; all subsequent workers must match it.
+
+Schema 21 to 22 adds durable Responses input inventories and file reservations,
+plus an index for retained usage projection. It preserves conversations, profiles,
+infrastructure attestation, feed coverage and cursor epochs. Existing responses have
+an unknown (`NULL`) input inventory: recovery first binds any already-accepted native
+run by request ID. If no such run exists, it fails with `input_acceptance_unknown`;
+submit a new request. It never silently runs text without possibly missing files.
 
 Migrations are maintenance operations, not rolling upgrades with old live workers.
 Downgrades are unsupported; restore a coordinated backup. After a rollback restore,
@@ -232,3 +239,36 @@ structural drift without resetting the database. Prompt truncation and summary h
 follow the actual read/search tool subset independently of history-indexing policy.
 
 See [audit fixes and validation](audits/2026-11-15-sdk-audit-fixes.md).
+
+## Further library review: adapters and staging
+
+Responses and Conversations API reads, idempotency replay, restart scans and mutations
+use the SDK's registered execution profile. Their authenticated owner and conversation
+generation remain pinned through SQL transactions, including nested SDK scope calls.
+A missing or reassigned target returns 404; cross-profile idempotency reuse returns a
+conflict without disclosing the original response. Conversation listing and its page
+cursor use the same profile filter.
+
+Response inputs are resolved once, reserved in SQL with the staged response, and
+recovered as ordered file references. A run binding transfers protection to native
+attachment links. Terminal or discarded unaccepted responses release reservations.
+Cleanup never removes a file reserved by a queued request, staged response or accepted
+run. Conversation deletion preserves files referenced by another staged response.
+
+Cancellation and recovery resume target the recorded native run, including after
+another worker promotes the next turn. A cancellation during staging atomically finds
+an already-accepted run or closes the unaccepted request; late acceptance of a terminal
+response is refused. Acceptance lease contention is retried rather than recorded as a
+permanent response failure.
+
+Provider-reported response usage is projected from retained event-feed records, so hot
+event archival does not erase it. Historical usage is limited by the feed's declared
+bootstrap coverage. Purge reports count only jobs actually removed by that transaction.
+See the [full-library review](audits/2026-11-15-full-library-review.md) for regression
+coverage and verification boundaries.
+
+An unbound queued/in-progress response is also pending work for idle profile,
+execution identity and history-tool reconfiguration. Complete or cancel its staging
+before reconfiguration; it cannot silently acquire a replacement execution context.
+Conversation orphan-file collection locks candidates before checking references,
+serializing with concurrent native acceptance and staged-input reservation.

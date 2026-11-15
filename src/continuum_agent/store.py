@@ -667,13 +667,13 @@ class Store:
 
         def operation(conn: Connection) -> list[JSON]:
             statement = select(*columns).where(
-                s.conversations.c.owner_id == owner_id)
+                s.conversations.c.owner_id == owner_id, isolation.clause(self))
             if after is not None:
                 cursor = conn.execute(select(
                     s.conversations.c.created_at, s.conversations.c.id,
                 ).where(
                     s.conversations.c.id == after,
-                    s.conversations.c.owner_id == owner_id,
+                    s.conversations.c.owner_id == owner_id, isolation.clause(self),
                 )).mappings().first()
                 if cursor is None:
                     raise UnknownConversation(after)
@@ -767,9 +767,7 @@ class Store:
         return await self.call(operation)
 
     async def delete_file_row(self, file_id: str) -> None:
-        await self.call(lambda conn: conn.execute(
-            delete(s.files).where(s.files.c.id == file_id,
-                ~select(s.run_request_files.c.file_id).where(s.run_request_files.c.file_id == s.files.c.id).exists())))
+        await self.delete_file_rows([file_id])
 
     async def stale_pending_files(self, older_than_seconds: float,
                                   limit: int = 100) -> list[JSON]:
@@ -817,9 +815,16 @@ class Store:
     async def delete_file_rows(self, file_ids: list[str]) -> None:
         if not file_ids:
             return
-        await self.call(lambda conn: conn.execute(
-            delete(s.files).where(s.files.c.id.in_(file_ids),
-                ~select(s.run_request_files.c.file_id).where(s.run_request_files.c.file_id == s.files.c.id).exists())))
+        def operation(conn: Connection) -> None:
+            # Lock before checking references: a concurrent acceptance may have
+            # reserved/linked the file while cleanup waited for this row.
+            for fid in sorted(set(file_ids)):
+                conn.execute(select(s.files.c.id).where(s.files.c.id == fid).with_for_update()).first()
+            conn.execute(delete(s.files).where(s.files.c.id.in_(file_ids),
+                ~select(s.run_request_files.c.file_id).where(s.run_request_files.c.file_id == s.files.c.id).exists(),
+                ~select(s.response_input_files.c.file_id).where(s.response_input_files.c.file_id == s.files.c.id).exists(),
+                ~select(s.attachments.c.file_id).where(s.attachments.c.file_id == s.files.c.id).exists()))
+        await self.call(operation)
 
     async def file_blob_keys(self, file_ids: list[str]) -> list[str]:
         if not file_ids:
@@ -1052,7 +1057,8 @@ class Store:
             row = conn.execute(select(
                 s.conversations.c.owner_id, s.conversations.c.next_message_id,
                 s.conversations.c.parent_until,
-            ).where(s.conversations.c.id == conversation_id).with_for_update()).mappings().first()
+            ).where(s.conversations.c.id == conversation_id, isolation.clause(self))
+              .with_for_update()).mappings().first()
             if row is None:
                 return False
             if owner_id is not None and row["owner_id"] != owner_id:
@@ -1070,6 +1076,10 @@ class Store:
             if conn.scalar(select(func.count()).select_from(s.conversations).where(
                     s.conversations.c.parent_id == conversation_id)):
                 return False
+            for durable in (s.signals, s.run_requests):
+                if conn.scalar(select(durable.c.conversation_id).where(
+                        durable.c.conversation_id == conversation_id).limit(1)):
+                    return False
             # Branch creation itself writes a ``conversation.forked`` event and copies
             # small context metadata. Those rows exist only for this conversation, so
             # they are removed with it.
@@ -1219,6 +1229,10 @@ class Store:
         conversation = isolation.require(self, conn, conversation_id)
         if conversation["status"] == "deleting":
             raise PendingRun("Conversation deletion is in progress")
+        response_status = conn.scalar(select(s.responses.c.status).where(
+            s.responses.c.id == request_id, s.responses.c.conversation_id == conversation_id))
+        if response_status in {"completed", "failed", "cancelled", "incomplete"}:
+            raise ProtocolError("Response request became terminal before run acceptance")
         if conversation["active_run_id"]:
             raise PendingRun("An unfinished run exists; call resume() before submitting another request")
         run_id = str(uuid4())
@@ -3149,6 +3163,9 @@ class Store:
                 return {"purged": [], "count": 0, "by_conversation": {}}
             for cid in sorted({row["conversation_id"] for row in rows}):
                 isolation.require(self, conn, cid)
+            existing = set(conn.scalars(select(s.async_jobs.c.id).where(
+                s.async_jobs.c.id.in_([row["id"] for row in rows])).with_for_update()))
+            rows = [row for row in rows if row["id"] in existing]
             ids = [row["id"] for row in rows]
             by_conversation: dict[str, int] = {}
             for row in rows:

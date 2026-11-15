@@ -982,10 +982,16 @@ class AgentSDK:
         """
         if not file_ids:
             return
-        keys = await self.store.file_blob_keys(file_ids)
-        await self.store.delete_file_rows(file_ids)
-        for key in keys:
-            await self._remove_blob_if_unreferenced(key)
+        # Only newly-created upload IDs reach this cleanup. Reference checks,
+        # not the continued existence of a conversation, govern their deletion.
+        token = isolation.access.set(None)
+        try:
+            keys = await self.store.file_blob_keys(file_ids)
+            await self.store.delete_file_rows(file_ids)
+            for key in keys:
+                await self._remove_blob_if_unreferenced(key)
+        finally:
+            isolation.access.reset(token)
 
     async def _resolve_attachments(self, owner_id: str,
                                    attachments: list[Attachment | FileRef] | None,
@@ -1204,7 +1210,7 @@ class AgentSDK:
             conversation_id, history_search=bool(enabled),
             system_prompt=self._system_prompt(bool(enabled)))
 
-    async def _resume(self, conversation_id: str) -> RunResult:
+    async def _resume(self, conversation_id: str, *, expected_run_id: str | None = None) -> RunResult:
         """Continue the conversation's unfinished run from its exact stored position.
 
         Nothing already committed is repeated: a committed tool call is not regenerated,
@@ -1221,7 +1227,9 @@ class AgentSDK:
         try:
             # Only a resume may join the SDK's own automatic resume; a new user message
             # must never be satisfied by another request's result.
-            result = await self._with_runner(conversation_id, None, None, join_scheduler=True)
+            result = await self._with_runner(conversation_id, None, None,
+                                             join_scheduler=expected_run_id is None,
+                                             expected_run_id=expected_run_id)
         except Exception as exc:
             await self._observe_lifecycle("on_run_error", conversation_id,
                                           error_type=type(exc).__name__)
@@ -1297,6 +1305,11 @@ class AgentSDK:
                     await self._delete_uploaded_files(created_file_ids or [])
             else:
                 conversation = await self._conversation(conversation_id)
+                if not automatic and expected_run_id is not None and conversation["active_run_id"] != expected_run_id:
+                    original = await self.store.find_run(conversation_id, expected_run_id)
+                    if original is None:
+                        raise PendingRun("The expected run no longer exists")
+                    return await self._result(original)
                 if not conversation["active_run_id"]:
                     raise PendingRun("No unfinished run exists to resume")
                 run = await self.store.get_run(conversation["active_run_id"])

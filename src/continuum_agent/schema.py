@@ -532,6 +532,8 @@ responses = Table(
     Column("background", Boolean, nullable=False, default=False),
     Column("status", String(16), nullable=False),
     Column("input_text", Text, nullable=False),
+    # NULL identifies pre-v22 staging rows whose attachment inventory is unknown.
+    Column("input_files", JSON),
     Column("metadata", JSON, nullable=False),
     Column("output", JSON),
     Column("usage", JSON),
@@ -544,6 +546,13 @@ responses = Table(
     UniqueConstraint("principal_id", "idempotency_key", name="uq_response_idempotency"),
 )
 Index("ix_response_status", responses.c.status, responses.c.background)
+
+response_input_files = Table(
+    "response_input_files", metadata,
+    Column("response_id", ForeignKey("responses.id"), primary_key=True),
+    Column("file_id", ForeignKey("files.id"), primary_key=True),
+)
+Index("ix_response_input_file", response_input_files.c.file_id)
 
 archive_segments = Table(
     "archive_segments", metadata,
@@ -585,6 +594,7 @@ event_feed = Table("event_feed", metadata,
     sqlite_autoincrement=True)
 Index("ix_event_feed_order", event_feed.c.tx_id, event_feed.c.seq)
 Index("ix_event_feed_partition_order", event_feed.c.partition, event_feed.c.tx_id, event_feed.c.seq)
+Index("ix_event_feed_conversation_kind", event_feed.c.conversation_id, event_feed.c.kind, event_feed.c.seq)
 run_requests = Table("run_requests", metadata,
     Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
     Column("request_id", String(128), primary_key=True),
