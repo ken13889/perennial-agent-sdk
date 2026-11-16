@@ -11,6 +11,7 @@ import importlib.metadata
 import json
 import os
 import subprocess
+import threading
 import time
 import traceback
 import zipfile
@@ -40,6 +41,8 @@ from continuum_agent.config import EndpointConfig
 from continuum_agent.providers import build_chat_model
 from continuum_agent.tools import Arguments
 
+from .assurance import AssuranceRequirements, assess, bind
+
 HERE = Path(__file__).resolve().parent
 SDK_ROOT = HERE.parent
 DATA = HERE / "data"
@@ -52,9 +55,19 @@ SYSTEM = (
 
 def save_json(path: Path, value: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False), encoding="utf-8")
-    temporary.replace(path)
+    # On Windows an atomic replace can fail while another thread holds a read handle to
+    # the destination. Retrying briefly is the correct durable behavior: the temporary
+    # file already contains the complete document.
+    for attempt in range(50):
+        try:
+            temporary.replace(path)
+            return
+        except PermissionError:
+            if attempt == 49:
+                raise
+            time.sleep(min(0.05, 0.005 * (attempt + 1)))
 
 
 def read_json(path: Path) -> dict:
@@ -142,6 +155,15 @@ class EmptyArguments(Arguments):
 
 class ScriptedModel:
     """Offline integration test model; never selected implicitly in live mode."""
+    instances: list = []
+
+    def __init__(self) -> None:
+        self.closed = False
+        ScriptedModel.instances.append(self)
+
+    async def close(self) -> None:
+        self.closed = True
+
     async def complete(self, messages, *, tools=None, max_output_tokens=1000, summarizing=False):
         results = [m for m in messages if m.get("role") == "tool"]
         if results:
@@ -233,6 +255,7 @@ class LiveExecutor(TrustedFixtureExecutor):
             "attachments": base.attachments.model_copy(update={"directory": str(directory / "attachments")}),
         })
         events = []
+        publication: dict = {}
         model = ScriptedModel() if self.offline else build_chat_model(config.model)
         if not self.offline:
             async def provider_diagnostic(response):
@@ -249,35 +272,62 @@ class LiveExecutor(TrustedFixtureExecutor):
                            for name in ("code", "type", "param", "message")},
                     })
             model.client.event_hooks["response"].append(provider_diagnostic)
-        async with AgentSDK(
-            config, partition="local-testing", profile_revision="local-testing-v1",
-            tools=[ToolSpec(name="read_invoice", description="Read this trial's invoice extraction.",
-                            arguments=EmptyArguments, handler=read_invoice)],
-            default_tools=frozenset(),
-            model=model,
-            index=NoIndex(), embedder=NoEmbeddings(), generation_hooks=capture.hooks(resolve),
-        ) as sdk:
-            result = await asyncio.wait_for(
-                sdk.as_owner(context.actor.owner_id).run(
-                    conversation, "Read the invoice with read_invoice and return its exact JSON.",
-                    request_id=request.trial_id), timeout=240)
-            cursor = 0
-            while True:
-                page = await sdk.as_owner(context.actor.owner_id).read_events(conversation, cursor, limit=1000)
-                events.extend(page.events)
-                if not page.events or page.next_cursor == cursor:
-                    break
-                cursor = page.next_cursor
+        try:
+            async with AgentSDK(
+                config, partition="local-testing", profile_revision="local-testing-v1",
+                tools=[ToolSpec(name="read_invoice", description="Read this trial's invoice extraction.",
+                                arguments=EmptyArguments, handler=read_invoice)],
+                default_tools=frozenset(),
+                model=model,
+                index=NoIndex(), embedder=NoEmbeddings(), generation_hooks=capture.hooks(resolve),
+            ) as sdk:
+                owner_scope = sdk.as_owner(context.actor.owner_id)
+                result = await asyncio.wait_for(
+                    owner_scope.run(
+                        conversation, "Read the invoice with read_invoice and return its exact JSON.",
+                        request_id=request.trial_id), timeout=240)
+                # The run has returned, so this trial's producers are quiesced. Publish its
+                # durable event intents through the public scope, then read through the
+                # committed cursor. Never rely on the one read that happened before the
+                # scheduler's next tick.
+                published = await owner_scope.flush_events(conversation, timeout_seconds=5.0,
+                                                           max_batches=10)
+                publication = {
+                    "published_count": published.published_count,
+                    "pending_count": published.pending_count,
+                    "delayed_count": published.delayed_count,
+                    "drained": published.drained,
+                    "event_cursor": published.event_cursor,
+                    "reason": published.reason,
+                }
+                cursor = 0
+                while True:
+                    page = await owner_scope.read_events(conversation, cursor, limit=1000)
+                    events.extend(page.events)
+                    if not page.events or page.next_cursor == cursor:
+                        break
+                    cursor = page.next_cursor
 
-            async def owner_resolver(environment, conversation_id):
-                if environment != environment_id or conversation_id != conversation:
-                    raise PermissionError("Unexpected SDK feed identity")
-                return context.actor.owner_id
+                async def owner_resolver(environment, conversation_id):
+                    if environment != environment_id or conversation_id != conversation:
+                        raise PermissionError("Unexpected SDK feed identity")
+                    return context.actor.owner_id
 
-            bridge = SDKFeedBridge(self.store, purposes, owner_resolver)
-            reader = ContinuumEventReader(sdk)
-            while await bridge.ingest(host_context, "feed-" + request.trial_id, environment_id, reader, limit=1000):
-                pass
+                bridge = SDKFeedBridge(self.store, purposes, owner_resolver)
+                reader = ContinuumEventReader(sdk)
+                while await bridge.ingest(host_context, "feed-" + request.trial_id, environment_id,
+                                          reader, limit=1000):
+                    pass
+        finally:
+            # Live adapters constructed here are injected into the SDK, which correctly
+            # treats them as caller-owned. This owner must close them on success, provider
+            # rejection, cancellation and capture/finalization failure alike.
+            closer = getattr(model, "close", None)
+            if closer is not None:
+                try:
+                    await closer()
+                except Exception:
+                    pass
         attempts = [e.data for e in events if e.kind == "model.usage.recorded" and e.data.get("model_invoked")]
         usage = {key: (sum(e[key] for e in attempts) if attempts and all(e.get(key) is not None for e in attempts) else None)
                  for key in ("input_tokens", "output_tokens", "total_tokens")}
@@ -291,6 +341,7 @@ class LiveExecutor(TrustedFixtureExecutor):
                  "run_id": result.run_id, "environment_id": environment_id,
                  "sdk_status": result.status, "sdk_reason": result.reason, "tool_used": tool_used,
                  "output": output, "raw_output": result.content, "model_calls": len(attempts), **usage,
+                 "publication": publication,
                  "events": [{"id": e.id, "uid": e.uid, "kind": e.kind, "data": e.data} for e in events]}
         save_json(directory / "trace.json", trace)
         self.summary["trials"].append({key: value for key, value in trace.items() if key != "events"})
@@ -327,6 +378,11 @@ async def run_experiment(root: Path, *, repetitions=2, offline=False) -> dict:
     try:
         fixture = await build_fixture(root / "experiment", repetitions=repetitions, include_test=False,
                                       max_model_calls=64, max_parallel_trials=2)
+        # Strict assurance is bound before scheduling: best-effort SDK hooks are telemetry,
+        # while these declared requirements gate review eligibility separately.
+        requirements = AssuranceRequirements(effective_inputs="required", terminal_events="required")
+        await bind(fixture.db.store, fixture.context, fixture.plan.experiment_id, requirements)
+        summary["assurance_requirements"] = requirements.model_dump(mode="json")
         executor = LiveExecutor(fixture, root, summary, offline=offline)
         runner = TrialRunner(fixture.service, executor, ExactOutputEvaluator(fixture.artifacts, fixture.registry))
         await fixture.service.start(operation(fixture.context, "evaluate-live"), fixture.plan.experiment_id,
@@ -337,11 +393,20 @@ async def run_experiment(root: Path, *, repetitions=2, offline=False) -> dict:
         report = await fixture.service.compare(operation(fixture.context, "compare-live"),
                                                fixture.plan.experiment_id, "baseline", "candidate-fixed")
         save_json(root / "comparison.json", report.model_dump(mode="json"))
+        traces = [read_json(path) for path in sorted((root / "agents").glob("*/trace.json"))]
+        publications = {trace["conversation_id"]: trace.get("publication") or {} for trace in traces}
+        summary["phase"] = "finalizing_observation"
         summary.update(state="evaluated", comparison=report.model_dump(mode="json"),
                        baseline_sha256=content_digest(fixture.plan.baseline),
                        observation_id=fixture.observation_id,
                        snapshot_ids=[ref.snapshot_id for ref in fixture.plan.baseline.snapshots],
                        model_calls=sum(t["model_calls"] for t in summary["trials"]))
+        assessment = await assess(fixture.db.store, fixture.artifacts, fixture.context,
+                                  requirements=requirements,
+                                  experiment_id=fixture.plan.experiment_id,
+                                  traces=traces, publications=publications)
+        summary["assurance"] = assessment.model_dump(mode="json")
+        save_json(root / "summary.json", summary)
     except BaseException as exc:
         summary.update(state="interrupted" if isinstance(exc, asyncio.CancelledError) else "failed",
                        error=type(exc).__name__ + ": execution did not finish; inspect local traces.")

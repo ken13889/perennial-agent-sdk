@@ -170,6 +170,29 @@ class EventPage:
 
 
 @dataclass(frozen=True, slots=True)
+class EventPublicationStatus:
+    """A point-in-time view of durable event publication for one conversation.
+
+    Job settlement writes a durable outbox row; the scheduler publishes it into the
+    committed event log later. That is ordinary eventual publication, not lost data.
+    This result says where a caller's terminal trace stands *now* — future producers
+    may append more outbox intents after the observation.
+
+    ``drained`` is exactly ``pending_count == 0`` at the final durable observation. It
+    covers durable publication only: listener callbacks and downstream exporters are a
+    separate, at-least-once concern and are not implied by ``drained``.
+    """
+
+    conversation_id: str
+    published_count: int
+    pending_count: int
+    delayed_count: int
+    drained: bool
+    event_cursor: int
+    reason: Literal["drained", "pending", "deadline", "batch_limit", "publication_error"]
+
+
+@dataclass(frozen=True, slots=True)
 class QueuedRequestReceipt:
     conversation_id: str
     request_id: str

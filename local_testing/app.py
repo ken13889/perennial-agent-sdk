@@ -1,4 +1,9 @@
-"""Loopback UI and bounded run/review endpoints. Start with python -m local_testing."""
+"""Loopback UI and bounded run/review endpoints. Start with python -m local_testing.
+
+The API exposes a durable phase contract rather than inferring activity from
+``state == running``. Every workflow mutation is owned through a durable operation lease,
+so a crash is recoverable and a second process cannot race a JSON replace.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -8,11 +13,21 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from .engine import DATA, HERE, read_json, run_experiment, save_json
-from .review import decide, request_review
+from .review import (
+    credential_inventory,
+    decide,
+    download_evidence,
+    export_status,
+    read_evidence,
+    request_review,
+    review_detail,
+    revoke_process_credentials,
+)
+from .state import EVALUATED_PHASES, AppState, WorkflowConflict
 
 
 class StartRequest(BaseModel):
@@ -27,24 +42,62 @@ class DecisionRequest(BaseModel):
     simulated: bool = False
 
 
+class RetryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    generation: int | None = Field(default=None, ge=1, le=100)
+
+
+def _summary_phase(summary: dict) -> str:
+    if summary.get("phase"):
+        return str(summary["phase"])
+    legacy = str(summary.get("state") or "queued")
+    return {"running": "evaluating", "evaluated": "finalizing_observation",
+            "awaiting_review": "awaiting_review", "interrupted": "interrupted",
+            "failed": "failed", "denied": "denied", "succeeded": "succeeded"}.get(legacy, legacy)
+
+
 def create_app(data: Path = DATA):
-    tasks = set()
+    tasks: set[asyncio.Task] = set()
     lock = asyncio.Lock()
     token = secrets.token_urlsafe(32)
+    state = AppState(data)
+
+    async def adopt_retained() -> None:
+        # Do not silently rerun inference. Adopt durable summaries into the app-state
+        # store, and turn any non-terminal phase with no live owner into an explicit
+        # recoverable phase. Startup never regenerates inference or dispatches effects.
+        for path in await asyncio.to_thread(lambda: list(data.glob("*/summary.json"))):
+            summary = read_json(path)
+            phase = _summary_phase(summary)
+            await asyncio.to_thread(state.adopt, summary["run_id"], phase)
+            row = state.get(summary["run_id"]) or {}
+            if state.operation_active(summary["run_id"]):
+                continue
+            current = str(row.get("phase") or phase)
+            recovered = {"evaluating": "interrupted",
+                         "finalizing_observation": "review_retryable",
+                         "review_submitting": "review_retryable"}.get(current)
+            if summary.get("state") == "running":
+                recovered = "interrupted"
+            if recovered is not None:
+                summary.update(state=recovered, phase=recovered,
+                               error="Previous server stopped; retained data was not reset.")
+                save_json(path, summary)
+                await asyncio.to_thread(state.set_phase, summary["run_id"], recovered)
 
     @asynccontextmanager
     async def lifespan(app):
         await asyncio.to_thread(data.mkdir, parents=True, exist_ok=True)
-        # Do not silently rerun model generations if the previous server died.
-        for path in await asyncio.to_thread(lambda: list(data.glob("*/summary.json"))):
-            summary = read_json(path)
-            if summary["state"] == "running":
-                summary.update(state="interrupted", error="Previous server stopped; retained data was not reset.")
-                save_json(path, summary)
+        await asyncio.to_thread(state.initialize)
+        await adopt_retained()
         yield
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        try:
+            await revoke_process_credentials(data)
+        finally:
+            state.close()
 
     app = FastAPI(title="Continuum local integration lab", lifespan=lifespan)
 
@@ -55,6 +108,28 @@ def create_app(data: Path = DATA):
         if not (path / "summary.json").is_file():
             raise HTTPException(404, "Unknown run")
         return path
+
+    def view(run_id: str) -> dict:
+        path = root(run_id)
+        summary = read_json(path / "summary.json")
+        row = state.get(run_id) or {}
+        phase = str(row.get("phase") or _summary_phase(summary))
+        active = state.operation_active(run_id)
+        summary.update(
+            run_id=run_id, phase=phase,
+            operation_active=active,
+            can_retry_review=(phase == "review_retryable" and not active),
+            terminal=phase in {"not_eligible", "blocked", "failed", "denied", "succeeded",
+                               "effect_uncertain"},
+            evaluated=phase in EVALUATED_PHASES,
+            operation_kind=row.get("operation_kind"),
+            reason=row.get("reason") or summary.get("reason"),
+            review_error=row.get("review_error") or summary.get("review_error"),
+            revision=row.get("revision"),
+        )
+        # `state` is retained for older clients but is never the activity signal.
+        summary.setdefault("state", phase)
+        return summary
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
@@ -75,20 +150,43 @@ def create_app(data: Path = DATA):
 
     @app.get("/api/runs")
     async def runs():
-        return await asyncio.to_thread(lambda: [read_json(path) for path in sorted(
-            data.glob("*/summary.json"), key=lambda p: p.stat().st_mtime, reverse=True)])
+        def collect() -> list[dict]:
+            return [view(path.parent.name) for path in sorted(
+                data.glob("*/summary.json"), key=lambda p: p.stat().st_mtime, reverse=True)]
+        return await asyncio.to_thread(collect)
 
     async def execute(path, settings):
+        run_id = path.name
+        owner = ""
         try:
-            await run_experiment(path, repetitions=settings.repetitions, offline=settings.offline)
-            await request_review(path)
+            owner = state.claim(run_id, kind="evaluate")
+            state.set_phase(run_id, "evaluating")
+            summary = read_json(path / "summary.json")
+            summary.update(state="running", phase="evaluating")
+            save_json(path / "summary.json", summary)
+            summary = await run_experiment(path, repetitions=settings.repetitions,
+                                           offline=settings.offline)
+            state.set_phase(run_id, "finalizing_observation")
+            summary = await request_review(path, state=state)
+            state.release(run_id, owner, phase=str(summary.get("phase") or "awaiting_review"))
         except Exception as exc:
             # Exceptions may contain provider URLs; publish only the type.
             summary = read_json(path / "summary.json")
-            summary.update(state="failed", error=type(exc).__name__ + ": inspect retained local data.")
+            evaluated = bool(summary.get("comparison"))
+            phase = "review_retryable" if evaluated else "failed"
+            summary.update(state=phase, phase=phase,
+                           error=type(exc).__name__ + ": inspect retained local data.",
+                           review_error=type(exc).__name__,
+                           review_retryable=evaluated)
             save_json(path / "summary.json", summary)
+            if owner:
+                try:
+                    state.release(run_id, owner, phase=phase, review_error=type(exc).__name__)
+                except WorkflowConflict:
+                    pass
         finally:
-            lock.release()
+            if lock.locked():
+                lock.release()
 
     @app.post("/api/runs", status_code=202)
     async def start(settings: StartRequest):
@@ -97,19 +195,67 @@ def create_app(data: Path = DATA):
         await lock.acquire()
         run_id = "run-" + secrets.token_hex(6)
         path = data / run_id
-        save_json(path / "summary.json", {"run_id": run_id, "state": "running", "trials": []})
+        save_json(path / "summary.json",
+                  {"run_id": run_id, "state": "queued", "phase": "queued", "trials": []})
+        await asyncio.to_thread(state.create, run_id, "queued")
         task = asyncio.create_task(execute(path, settings))
         tasks.add(task)
         task.add_done_callback(tasks.discard)
-        return {"run_id": run_id}
+        return {"run_id": run_id, "phase": "queued"}
 
     @app.get("/api/runs/{run_id}")
     async def detail(run_id: str):
-        return read_json(root(run_id) / "summary.json")
+        def payload() -> dict:
+            summary = view(run_id)
+            path = data / run_id
+            summary["exports"] = export_status(path)
+            summary["credentials"] = credential_inventory(path)
+            return summary
+        return await asyncio.to_thread(payload)
 
     @app.get("/api/runs/{run_id}/traces")
     async def traces(run_id: str):
         return [read_json(path) for path in sorted(root(run_id).glob("agents/*/trace.json"))]
+
+    async def review_job(path: Path) -> None:
+        run_id = path.name
+        owner = ""
+        try:
+            owner = state.claim(run_id, kind="review")
+            state.set_phase(run_id, "review_submitting")
+            summary = await request_review(path, state=state)
+            state.release(run_id, owner, phase=str(summary.get("phase") or "awaiting_review"))
+        except Exception as exc:
+            summary = read_json(path / "summary.json")
+            phase = "review_retryable" if summary.get("comparison", {}).get("eligible") else "failed"
+            summary.update(state=phase, phase=phase, review_error=type(exc).__name__,
+                           review_retryable=True)
+            save_json(path / "summary.json", summary)
+            if owner:
+                try:
+                    state.release(run_id, owner, phase=phase, review_error=type(exc).__name__)
+                except WorkflowConflict:
+                    pass
+        finally:
+            if lock.locked():
+                lock.release()
+
+    @app.post("/api/runs/{run_id}/review", status_code=202)
+    async def retry_review(run_id: str, settings: RetryRequest | None = None):
+        path = root(run_id)
+        if lock.locked():
+            raise HTTPException(409, "An operation is already running")
+        summary = read_json(path / "summary.json")
+        if not (summary.get("comparison") or {}).get("eligible") and summary.get("phase") != "review_retryable":
+            raise HTTPException(409, "This run has no recoverable review")
+        if (summary.get("assurance") or {}).get("status") != "complete":
+            raise HTTPException(409, "Required evidence is incomplete; review is blocked")
+        await lock.acquire()
+        task = asyncio.create_task(review_job(path))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return {"run_id": run_id, "phase": "review_submitting",
+                "generation": (settings.generation if settings else None)}
 
     @app.post("/api/runs/{run_id}/decision")
     async def review(run_id: str, settings: DecisionRequest):
@@ -118,11 +264,98 @@ def create_app(data: Path = DATA):
         async with lock:
             path = root(run_id)
             summary = read_json(path / "summary.json")
-            if summary["state"] not in {"awaiting_review", "succeeded", "denied"}:
+            phase = str((state.get(run_id) or {}).get("phase") or _summary_phase(summary))
+            if phase not in {"awaiting_review", "succeeded", "denied"}:
                 raise HTTPException(409, "This run has no pending review")
+            owner = state.claim(run_id, kind="decision")
             try:
-                return await decide(path, settings.decision, simulated=settings.simulated)
+                result = await decide(path, settings.decision, simulated=settings.simulated,
+                                      state=state)
             except Exception as exc:
                 raise HTTPException(409, type(exc).__name__ + ": decision could not be applied") from None
+            finally:
+                state.release(run_id, owner, phase=str(read_json(path / "summary.json").get("phase")
+                                                       or "awaiting_review"))
+            return result
+
+    # -- run-qualified review evidence ------------------------------------
+    def bound_request_id(path: Path) -> str:
+        summary = read_json(path / "summary.json")
+        try:
+            return str(summary["approval"]["request_id"])
+        except (KeyError, TypeError):
+            raise HTTPException(404, "This run has no retained review") from None
+
+    @app.get("/api/runs/{run_id}/review")
+    async def run_review(run_id: str):
+        path = root(run_id)
+        request_id = bound_request_id(path)
+        try:
+            return await review_detail(path, request_id)
+        except Exception as exc:
+            raise HTTPException(409, type(exc).__name__ + ": review detail is unavailable") from None
+
+    @app.get("/api/runs/{run_id}/review/evidence/{artifact_id:path}")
+    async def run_evidence(run_id: str, artifact_id: str):
+        path = root(run_id)
+        request_id = bound_request_id(path)
+        try:
+            return await read_evidence(path, request_id, artifact_id)
+        except Exception as exc:
+            raise HTTPException(409, type(exc).__name__ + ": evidence is unavailable") from None
+
+    @app.get("/api/runs/{run_id}/review/download/{artifact_id:path}")
+    async def run_download(run_id: str, artifact_id: str):
+        path = root(run_id)
+        request_id = bound_request_id(path)
+        try:
+            body = await download_evidence(path, request_id, artifact_id)
+        except Exception as exc:
+            raise HTTPException(409, type(exc).__name__ + ": evidence is unavailable") from None
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", artifact_id)
+        return Response(body, media_type="application/octet-stream",
+                        headers={"Content-Disposition": f'attachment; filename="{safe}"',
+                                 "X-Content-Type-Options": "nosniff"})
+
+    @app.get("/runs/{run_id}/review", response_class=HTMLResponse)
+    async def review_deep_link(run_id: str):
+        path = root(run_id)
+        summary = read_json(path / "summary.json")
+        request_id = bound_request_id(path)
+        evidence = []
+        try:
+            detail = await review_detail(path, request_id)
+            evidence = detail.get("action", {}).get("evidence") or []
+        except Exception:
+            detail = None
+        rows = "".join(
+            f"<tr><td>{_escape(item.get('artifact_id'))}</td>"
+            f"<td><code>{_escape(item.get('sha256'))}</code></td>"
+            f"<td>{_escape(item.get('byte_size'))}</td>"
+            f"<td><a href=\"/api/runs/{_escape(run_id)}/review/evidence/"
+            f"{_escape(item.get('artifact_id'))}\">inspect text</a> · "
+            f"<a href=\"/api/runs/{_escape(run_id)}/review/download/"
+            f"{_escape(item.get('artifact_id'))}\">download</a></td></tr>"
+            for item in evidence)
+        body = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<title>Review · {_escape(run_id)}</title>
+<style>body{{font:15px/1.6 system-ui;max-width:1000px;margin:40px auto;padding:0 24px}}
+table{{width:100%;border-collapse:collapse}}td,th{{text-align:left;padding:8px;
+border-bottom:1px solid #ccc}}code{{word-break:break-all}}</style></head><body>
+<h1>Local review deep link</h1>
+<p>Run <code>{_escape(run_id)}</code> · phase <code>{_escape(summary.get('phase'))}</code>
+· request <code>{_escape(request_id)}</code></p>
+<p>This is a local deep link. The upstream authorization receipt is presented separately
+and its signed bytes are never modified.</p>
+<table><thead><tr><th>Artifact</th><th>SHA-256</th><th>Bytes</th><th>Actions</th></tr></thead>
+<tbody>{rows or '<tr><td colspan="4">No bound evidence.</td></tr>'}</tbody></table>
+<p><a href="/">Back to the lab</a></p></body></html>"""
+        return HTMLResponse(body)
 
     return app
+
+
+def _escape(value: object) -> str:
+    text = str(value if value is not None else "")
+    return (text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            .replace('"', "&quot;").replace("'", "&#39;"))

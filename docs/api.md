@@ -201,6 +201,9 @@ Orchestration (see [orchestration](orchestration.md)):
 - `await pending_work(conversation_id) -> PendingWork`, `await list_runnable() -> list[RunnableConversation]`,
   `await list_pending_tools(...)`, `await list_pending_authorizations(...)`
 - `await read_events(conversation_id, after=0) -> EventPage`, `await get_run_result(conversation_id, run_id) -> RunResult`
+- `await event_publication_status(conversation_id) -> EventPublicationStatus`,
+  `await flush_events(conversation_id, timeout_seconds=5.0, max_batches=10) -> EventPublicationStatus`
+  (see [events](events.md#publication-boundary))
 - `await reconcile_pending_tools() -> int`, `await prune_orchestration_records(older_than_seconds=...) -> dict`
 
 `RunResult` has conversation ID, run ID, status (`completed`, `paused`, `queued`, `suspended`,

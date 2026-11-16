@@ -87,6 +87,63 @@ automatically. The two implementations are intentionally controlled. Two cases
 and a few replicates do not establish statistical significance or generalization.
 GEPA, MCP servers, Opik servers and production databases are not needed here.
 
+## Durable lifecycle and review recovery
+
+`app-state.db` is a small ordered-migration SQLite store that owns the workflow
+phase, a revision for compare-and-swap, process ownership of the active operation
+and the retained review-submission identity. `summary.json` is the derived
+human-readable summary; it is never the authority for activity. Phases are
+`queued`, `evaluating`, `finalizing_observation`, `review_submitting`,
+`awaiting_review`, `not_eligible`, `blocked`, `review_retryable`, `interrupted`,
+`failed`, `denied`, `succeeded` and `effect_uncertain`. An evaluated comparison
+is a checkpoint, not the terminal state of run-to-review.
+
+The API exposes `phase`, `operation_active`, `can_retry_review`, the phase-specific
+`reason` and `review_error`. The UI and HTTP smoke poll that contract, not
+`state != running`. `POST /api/runs/{run_id}/review` retries or reconciles the
+exact retained review with **zero inference**; it is rejected while another
+operation is active. A crash between comparison and submission is recovered as
+`review_retryable` or `interrupted`; startup never regenerates inference, approves
+a review or dispatches an effect.
+
+Strict assurance is bound before scheduling (`effective_inputs` and
+`terminal_events` both `required`). Each trial's expected physical generation IDs
+come from SDK `model.generation.started` events, and captured IDs come from the
+retained `effective_request` artifacts. Counts are summaries of those exact sets.
+A missing, duplicate or unexpected generation identity, a capture-gap reference or
+an undrained durable-publication boundary marks the trial `incomplete` and blocks
+review while retaining the answers and quality scores.
+
+Review identity is run-qualified: `local-review:{run_id}:{generation}`. The exact
+submission binding is persisted **before** the request leaves the process; a lost
+acknowledgement is reconciled by fetching the same request identity. Historical
+runs keep their original stored request IDs. A distinct provisioned
+`local-self-test-reviewer` principal supplies immutable `decided_by` provenance for
+simulated decisions; the browser human reviewer is separate, and replaying a
+decision with the opposite flag rewrites neither the decision nor its provenance.
+
+## Review evidence
+
+- `GET /api/runs/{run_id}/review` returns the exact authenticated `ActionDetail`
+  (action, receipt, policy, evidence pins) plus the retained assurance assessment.
+- `GET /api/runs/{run_id}/review/evidence/{artifact_id}` returns bounded, verified
+  UTF-8 evidence.
+- `GET /api/runs/{run_id}/review/download/{artifact_id}` returns exact retained
+  bytes as an attachment for inspection; nothing is executed or extracted.
+- `GET /runs/{run_id}/review` is a real local deep link, presented separately from
+  the upstream receipt link. Upstream tokens never reach the browser.
+
+The app's `ArtifactHost` overrides the observer's memory-only reader to authorize
+and read the exact pinned bytes from the durable artifact store; proxying the
+authorization URL alone still returns 409 for retained evidence.
+
+Exports are reported honestly as `not_configured` with the real pending backlog;
+no no-op sink is ever marked delivered. Authorization credentials are reused from
+a bounded process-owned pool with expiry, rotated when expiring, and revoked on
+normal teardown; retained hashed rows and audit history are reported separately.
+Live model adapters constructed by the app are closed in `finally` on success,
+rejection, cancellation and finalization failure.
+
 ## Retained files
 
 Each fresh `data/run-<id>/` contains:
@@ -125,6 +182,9 @@ must support short filenames. Linux uses the original path.
 # Live inference; leave the review pending for the browser:
 .\local_testing\.venv\Scripts\python.exe -m local_testing run --repetitions 2
 
+# Retry/reconcile the exact retained review of an existing run (zero inference):
+.\local_testing\.venv\Scripts\python.exe -m local_testing review-retry --run-id run-<id>
+
 # Real HTTP smoke against the running server; default is offline:
 .\local_testing\.venv\Scripts\python.exe -m local_testing.http_smoke --simulate-review
 
@@ -145,5 +205,6 @@ Failed/interrupted work is retained without resetting stores or automatically
 rerunning ambiguous model calls. The UI allows a fresh experiment with new
 identities; it does not claim general process/checkpoint resumption. Completed
 local effects are idempotent, and approval/reporting can be retried from retained
-records. Production providers still own their full sandbox, runtime, secret,
-network and fenced-effect implementations.
+records. Recoverable review submission is explicit (`review_retryable`); missing
+required evidence fails closed as `blocked`. Production providers still own their
+full sandbox, runtime, secret, network and fenced-effect implementations.

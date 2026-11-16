@@ -13,6 +13,7 @@ from .lifecycle import (
     AuthorizationReceipt,
     CancelReceipt,
     EventPage,
+    EventPublicationStatus,
     GlobalEventPage,
     PendingAuthorization,
     PendingToolPage,
@@ -409,6 +410,37 @@ class _Scope:
         """
         await self._authorize(conversation_id)
         return await self._sdk._read_events(conversation_id, after, limit=limit)
+
+    @scoped
+    async def event_publication_status(
+        self, conversation_id: str
+    ) -> EventPublicationStatus:
+        """Read-only durable publication status for this conversation.
+
+        Publishes nothing and executes no work. A host that needs a complete terminal
+        trace should first quiesce its producers, then call :meth:`flush_events`, and
+        finally read the committed event log through ``event_cursor``.
+        """
+        await self._authorize(conversation_id)
+        return await self._sdk._event_publication_status(conversation_id)
+
+    @scoped
+    async def flush_events(
+        self, conversation_id: str, *, timeout_seconds: float = 5.0,
+        max_batches: int = 10,
+    ) -> EventPublicationStatus:
+        """Publish durable event intents for one conversation within a hard bound.
+
+        This is ordinary eventual publication made explicitly observable. It resumes no
+        run, executes no tool or model, and waits for no active job; it only moves rows
+        already committed to the outbox into the committed event log. The result is a
+        point-in-time observation: a producer may append afterwards. Listener callbacks
+        and downstream export are separate from durable publication and are not implied
+        by ``drained``.
+        """
+        await self._authorize(conversation_id)
+        return await self._sdk._flush_events(
+            conversation_id, timeout_seconds=timeout_seconds, max_batches=max_batches)
 
     @scoped
     async def status(self, conversation_id: str) -> JSON:

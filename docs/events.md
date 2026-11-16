@@ -18,6 +18,36 @@ cursor = page.next_cursor              # persist it; resume from here after a re
 `agent.events(conversation_id, after=cursor, follow=...)` is the same log as an async
 iterator, and `on_event=` still receives each event after it commits (best effort).
 
+## Publication boundary
+
+Some events describe work whose settlement is committed before the notification is
+published: a job writes a durable outbox row and the scheduler later appends the event.
+That is normal eventual publication, not lost data. A short-lived host that reads once
+and closes is reading a point in time, not a completion proof.
+
+```python
+status = await agent.flush_events(conversation_id, timeout_seconds=5.0, max_batches=10)
+# status.published_count  rows this call moved into the committed log
+# status.pending_count    unpublished rows at the final observation (incl. leased/backoff)
+# status.delayed_count    of those, throttled by a claim lease/backoff right now
+# status.drained          exactly pending_count == 0 at that observation
+# status.event_cursor     committed per-conversation frontier read with that backlog
+# status.reason           drained | pending | deadline | batch_limit | publication_error
+page = await agent.read_events(conversation_id, after=0)
+```
+
+`flush_events` only moves durable event intents into the committed log. It resumes no
+run, executes no tool or model, starts no scheduler, and waits for no active job. The
+host must quiesce its own producers first, then read through `event_cursor`. The result
+is a point-in-time observation: future producers may append afterwards. Listener
+callbacks and downstream export are separate from durable publication and are not
+implied by `drained`. `event_publication_status` is the same observation without
+publishing anything. Concurrent publishers keep the existing durable claim-generation
+fencing, so a row is never published twice.
+
+Both methods require the caller to own the conversation and belong to the current
+execution partition/profile; unknown and foreign conversations are indistinguishable.
+
 ### Envelope (`Event.envelope()`, schema `1.0`)
 
 ```json

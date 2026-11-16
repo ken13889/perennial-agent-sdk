@@ -1,4 +1,8 @@
-"""Exercise the running app over real HTTP; defaults to the offline model."""
+"""Exercise the running app over real HTTP; defaults to the offline model.
+
+Polling uses the durable operation contract (``operation_active`` and ``phase``), never
+``state != running``. A paused finalization is not a failure and is polled through.
+"""
 import argparse
 import asyncio
 import json
@@ -6,6 +10,8 @@ import re
 import time
 
 import httpx
+
+TERMINAL = {"not_eligible", "blocked", "failed", "denied", "succeeded", "effect_uncertain"}
 
 
 async def main(live=False, simulate_review=False):
@@ -23,25 +29,43 @@ async def main(live=False, simulate_review=False):
             response = await client.get("/api/runs/" + run_id)
             response.raise_for_status()
             summary = response.json()
-            if summary["state"] != "running":
+            if summary["phase"] in TERMINAL or summary["phase"] == "awaiting_review":
                 break
+            if summary["phase"] == "review_retryable" and not summary["operation_active"]:
+                await client.post(f"/api/runs/{run_id}/review", headers=headers, json={})
             if time.monotonic() >= deadline:
                 raise TimeoutError("The app is still running; inspect it without submitting duplicate work")
             await asyncio.sleep(1)
-        assert summary["state"] == "awaiting_review", summary.get("error", summary["state"])
+        assert summary["phase"] == "awaiting_review", summary.get("review_error", summary["phase"])
         assert summary["comparison"]["eligible"]
+        assert summary["assurance"]["status"] == "complete"
+        review = (await client.get(f"/api/runs/{run_id}/review")).json()
+        assert review["action"]["request_id"] == summary["approval"]["request_id"]
+        evidence = review["action"]["evidence"]
+        text = await client.get(f"/api/runs/{run_id}/review/evidence/{evidence[0]['artifact_id']}")
+        assert text.status_code == 200 and text.json()["content_utf8"]
+        download = await client.get(f"/api/runs/{run_id}/review/download/{evidence[0]['artifact_id']}")
+        assert download.status_code == 200 and len(download.content) == evidence[0]["byte_size"]
+        deep = await client.get(f"/runs/{run_id}/review")
+        assert deep.status_code == 200 and "Local review deep link" in deep.text
         if simulate_review:
             response = await client.post(f"/api/runs/{run_id}/decision", headers=headers,
                                          json={"decision": "approved", "simulated": True})
             response.raise_for_status()
             summary = response.json()
-            assert summary["state"] == "succeeded"
+            assert summary["phase"] == "succeeded"
+            assert summary["review_provenance"] == "self_test"
         traces = (await client.get(f"/api/runs/{run_id}/traces")).json()
         assert len(traces) == 8 and all(t["tool_used"] for t in traces)
-        print(json.dumps({"run_id": run_id, "state": summary["state"], "mode": summary["mode"],
-                          "model": summary["model"], "trials": len(traces), "model_calls": summary["model_calls"],
+        assert all(t["publication"]["drained"] for t in traces)
+        print(json.dumps({"run_id": run_id, "phase": summary["phase"], "mode": summary["mode"],
+                          "model": summary["model"], "trials": len(traces),
+                          "model_calls": summary["model_calls"],
+                          "assurance": summary["assurance"]["status"],
+                          "review_provenance": summary.get("review_provenance"),
                           "baseline_success_rate": summary["comparison"]["baseline"]["success_rate"],
-                          "candidate_success_rate": summary["comparison"]["candidate"]["success_rate"]}, indent=2))
+                          "candidate_success_rate": summary["comparison"]["candidate"]["success_rate"]},
+                         indent=2))
 
 
 if __name__ == "__main__":

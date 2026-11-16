@@ -440,6 +440,18 @@
     "envelopes": "(self) -> 'list[JSON]'"
    }
   },
+  "EventPublicationStatus": {
+   "fields": {
+    "conversation_id": "str",
+    "delayed_count": "int",
+    "drained": "bool",
+    "event_cursor": "int",
+    "pending_count": "int",
+    "published_count": "int",
+    "reason": "Literal['drained', 'pending', 'deadline', 'batch_limit', 'publication_error']"
+   },
+   "kind": "class"
+  },
   "ExecutionAdapter": {
    "kind": "class",
    "methods": {
@@ -701,7 +713,9 @@
     "create_conversation": "async (self, conversation_id: 'str', *, identity: 'ExecutionIdentity | None' = None, history_search: 'bool | None' = None) -> 'JSON'",
     "delete_conversation": "async (self, conversation_id: 'str') -> 'JSON'",
     "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, when_busy: \"Literal['raise', 'queue']\" = 'raise', history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment | FileRef]' = ()) -> 'RunResult | QueuedRequestReceipt'",
+    "event_publication_status": "async (self, conversation_id: 'str') -> 'EventPublicationStatus'",
     "events": "(self, conversation_id: 'str', after: 'int' = 0, *, follow: 'bool' = True) -> 'AsyncIterator[Event]'",
+    "flush_events": "async (self, conversation_id: 'str', *, timeout_seconds: 'float' = 5.0, max_batches: 'int' = 10) -> 'EventPublicationStatus'",
     "fork_conversation": "async (self, source_id: 'str', new_id: 'str', *, through_message_id: 'int | None' = None, identity: 'ExecutionIdentity | None' = None) -> 'JSON'",
     "get_file": "async (self, file_id: 'str') -> 'JSON'",
     "get_job": "async (self, conversation_id: 'str', job_id: 'str', *, preview_chars: 'int | None' = None, cursor: 'str | None' = None, max_chars: 'int | None' = None) -> 'JSON | None'",
@@ -1001,7 +1015,9 @@
     "create_conversation": "async (self, conversation_id: 'str', *, owner_id: 'str', identity: 'ExecutionIdentity | None' = None, history_search: 'bool | None' = None) -> 'JSON'",
     "delete_conversation": "async (self, conversation_id: 'str') -> 'JSON'",
     "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, when_busy: \"Literal['raise', 'queue']\" = 'raise', history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment | FileRef]' = ()) -> 'RunResult | QueuedRequestReceipt'",
+    "event_publication_status": "async (self, conversation_id: 'str') -> 'EventPublicationStatus'",
     "events": "(self, conversation_id: 'str', after: 'int' = 0, *, follow: 'bool' = True) -> 'AsyncIterator[Event]'",
+    "flush_events": "async (self, conversation_id: 'str', *, timeout_seconds: 'float' = 5.0, max_batches: 'int' = 10) -> 'EventPublicationStatus'",
     "fork_conversation": "async (self, source_id: 'str', new_id: 'str', *, through_message_id: 'int | None' = None, identity: 'ExecutionIdentity | None' = None) -> 'JSON'",
     "get_job": "async (self, conversation_id: 'str', job_id: 'str', *, preview_chars: 'int | None' = None, cursor: 'str | None' = None, max_chars: 'int | None' = None) -> 'JSON | None'",
     "get_queued_request": "async (self, conversation_id: 'str', request_id: 'str') -> 'JSON'",

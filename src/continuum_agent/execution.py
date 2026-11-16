@@ -1210,18 +1210,31 @@ class ExecutionSupervisor:
                                   "error_type": "LockTimeout"})
             return False
 
-    async def publish_outbox(self, *, batches: int = 10) -> int:
+    async def publish_outbox(self, *, batches: int = 10,
+                             conversation_id: str | None = None,
+                             raise_on_error: bool = False) -> int:
         """Publish claimable events, up to ``batches`` pages.
 
         Retention and admission are driven by the same cycle; stopping after a single
         batch left later rows unpublished and blocked the purge behind them. The page cap
         keeps one cycle bounded when a large backlog exists; whatever remains is picked up
         by the next tick, and stopping at the cap is reported rather than silent.
+
+        ``conversation_id`` narrows publication to one authorized conversation so a host
+        can flush a terminal trace without draining unrelated work. Whether a row is
+        claimable, its claim lease, and its atomic commit are unchanged: concurrent
+        publishers still use durable claim-generation fencing.
+
+        By default a failed row is retried durably and publication continues (the
+        scheduler's hygiene cycle must not abort on one bad row). ``raise_on_error`` makes
+        the failure observable to a caller that must report an incomplete flush; the row
+        is still durably retried first, so it is never lost.
         """
         published = 0
         for page in range(batches):
             rows = await self.store.claim_outbox(
-                self.owner, limit=self.config.cleanup_batch_size)
+                self.owner, limit=self.config.cleanup_batch_size,
+                conversation_id=conversation_id)
             if not rows:
                 return published
             for row in rows:
@@ -1237,7 +1250,9 @@ class ExecutionSupervisor:
                     logger.warning("outbox_publish_failed",
                                    extra=safe_error_metadata(exc, operation="outbox_publish"))
                     await self.store.retry_outbox(row, type(exc).__name__)
-            if page == batches - 1:
+                    if raise_on_error:
+                        raise
+            if page == batches - 1 and batches > 1:
                 logger.warning("outbox_backlog_remaining",
                                extra={"operation": "outbox_publish",
                                       "error_type": "PageLimitReached"})

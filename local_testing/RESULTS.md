@@ -1,5 +1,29 @@
 # Local integration results — 2026-11-16
 
+## Remediation results (findings F1–F9, A10)
+
+Implemented and verified offline; live model acceptance was **not** rerun in this pass.
+The historical live run below remains valid for its original scope and is not rewritten.
+
+| Check | Actual result |
+|---|---|
+| SDK offline suite | **884 passed, 76 skipped** (skips require a PostgreSQL/S3 endpoint) |
+| SDK Ruff + mypy | Ruff passed; mypy `Success: no issues found in 45 source files` |
+| Lab offline suite | **17 passed** (`local_testing/tests`) |
+| New SDK publication tests | **9 passed** (`tests/test_event_publication.py`) |
+| Durable event publication | `event_publication_status` / `flush_events` publish settled outbox rows, respect claim fencing, and report `drained`/`pending`/`delayed`/`deadline`/`batch_limit`/`publication_error` |
+| Strict assurance | Missing/duplicate/unexpected generation identities and undrained publication mark a trial `incomplete` and block review, retaining scores |
+| Review recovery | `POST /api/runs/{run_id}/review` reuses the exact request identity and performs zero inference |
+| Immutable provenance | Self-test and human decisions carry distinct `decided_by`; replay does not rewrite either |
+| Evidence | Run-qualified detail, bounded text and byte-exact download verified against the durable artifact store |
+| Exports | Reported `not_configured` with real pending backlog; never marked delivered |
+| Credentials | Bounded process pool reuses keys across stack opens; active/expired/revoked counts exposed |
+| Model adapters | App-constructed adapters closed on every path (asserted with instrumented scripted models) |
+
+Coverage limits: PostgreSQL-only integration tests and real provider calls were not run.
+The lab has no exporter configured, so export delivery is intentionally untested here.
+
+
 ## Live result retained for browser review
 
 The app is available at **http://127.0.0.1:8768** while the launched local server

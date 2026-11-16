@@ -5,6 +5,7 @@ import copy
 import hashlib
 import inspect
 import logging
+import math
 import random
 import time
 from collections import OrderedDict
@@ -96,6 +97,7 @@ from .lifecycle import (
     AuthorizationReceipt,
     CancelReceipt,
     EventPage,
+    EventPublicationStatus,
     PendingAuthorization,
     PendingWork,
     QueuedRequestReceipt,
@@ -3941,6 +3943,89 @@ class AgentSDK:
             raise ValueError("after must not be negative")
         events = await self.store.list_events(conversation_id, after, max(1, min(int(limit), 1000)))
         return EventPage(conversation_id, events, events[-1].id if events else after)
+
+    async def _event_publication_status(self, conversation_id: str) -> EventPublicationStatus:
+        """Read-only publication status; it publishes nothing and runs no work."""
+        self._require_started()
+        snapshot = await self.store.publication_snapshot(conversation_id)
+        return self._publication_status(conversation_id, 0, snapshot, None)
+
+    async def _flush_events(self, conversation_id: str, *,
+                            timeout_seconds: float = 5.0,
+                            max_batches: int = 10) -> EventPublicationStatus:
+        """Publish durable event intents for one conversation within a hard bound.
+
+        This resumes no run, executes no tool or model, starts no scheduler, releases no
+        evidence, and waits for no active job. It only moves already-committed outbox
+        rows into the committed event log. Callers must quiesce their own producers
+        first; the result is a point-in-time observation.
+        """
+        self._require_started()
+        if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
+            raise ValueError("timeout_seconds must be a finite positive number")
+        if (isinstance(max_batches, bool) or not isinstance(max_batches, int)
+                or not 1 <= max_batches <= 100):
+            raise ValueError("max_batches must be an integer between 1 and 100")
+        deadline = asyncio.get_running_loop().time() + float(timeout_seconds)
+        published = 0
+        failure: str | None = None
+        batch_limit = False
+        try:
+            async with asyncio.timeout(float(timeout_seconds)):
+                for page in range(max_batches):
+                    if asyncio.get_running_loop().time() >= deadline:
+                        break
+                    published += await self.supervisor.publish_outbox(
+                        batches=1, conversation_id=conversation_id, raise_on_error=True)
+                    # One page with nothing claimable means the durable backlog is
+                    # either empty or only leased/backing off; stop instead of
+                    # spinning until the deadline.
+                    snapshot = await self.store.publication_snapshot(conversation_id)
+                    if snapshot["pending"] == 0:
+                        break
+                    if page == max_batches - 1:
+                        batch_limit = True
+        except TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            failure = type(exc).__name__
+            logger.warning("event_flush_failed",
+                           extra=safe_error_metadata(exc, operation="flush_events"))
+        snapshot = await self.store.publication_snapshot(conversation_id)
+        reason: Literal["drained", "pending", "deadline", "batch_limit",
+                        "publication_error"] | None = None
+        if failure is not None:
+            reason = "publication_error"
+        elif snapshot["pending"] == 0:
+            reason = "drained"
+        elif asyncio.get_running_loop().time() >= deadline:
+            reason = "deadline"
+        elif batch_limit and snapshot["delayed"] < snapshot["pending"]:
+            # Claimable rows remained when the page cap was reached. If every remaining
+            # row is leased or backing off, the honest reason is a pending backlog, not
+            # a page-cap truncation.
+            reason = "batch_limit"
+        else:
+            reason = "pending"
+        return self._publication_status(conversation_id, published, snapshot, reason)
+
+    @staticmethod
+    def _publication_status(conversation_id: str, published: int, snapshot: JSON,
+                            reason: Literal["drained", "pending", "deadline",
+                                            "batch_limit", "publication_error"] | None
+                            ) -> EventPublicationStatus:
+        pending = int(snapshot["pending"])
+        drained = pending == 0
+        if reason is None:
+            reason = "drained" if drained else "pending"
+        return EventPublicationStatus(
+            conversation_id=conversation_id, published_count=published,
+            pending_count=pending, delayed_count=int(snapshot["delayed"]),
+            drained=drained, event_cursor=int(snapshot["event_cursor"]),
+            reason=reason)
 
     async def _status(self, conversation_id: str) -> JSON:
         self._require_started()

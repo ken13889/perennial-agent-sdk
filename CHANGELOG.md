@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Add owner/conversation-scoped durable event publication: `event_publication_status`
+  and bounded `flush_events` publish settled outbox rows, reuse claim-generation
+  fencing, and report `drained`/`pending`/`delayed`/`deadline`/`batch_limit`/
+  `publication_error`. Read-only status publishes nothing and neither method resumes
+  work or waits for active jobs. Export `EventPublicationStatus`.
+- Local lab: persist a versioned workflow phase with a durable SQLite state store and
+  compare-and-swap operation ownership; poll the operation contract instead of
+  `state == running`; add idempotent `POST /api/runs/{run_id}/review` and CLI
+  `review-retry` that reconstruct the exact retained review without inference.
+- Local lab: bind strict assurance before scheduling (expected vs captured physical
+  generation identities, gap and publication evidence) and block review when required
+  evidence is incomplete. Add run-qualified review keys and an immutable self-test
+  reviewer identity; implement durable `read_evidence` and run-qualified evidence /
+  download / deep-link routes; expose honest export backlog and bounded credential
+  lifetime; close app-owned model adapters on every path.
+
 - Close additional full-library findings: isolate Responses/Conversations adapters
   and listing cursors by profile; pin owner and generation through adapter operations;
   target cancellation and resume to the original run; roll back failed response forks;

@@ -286,6 +286,7 @@ Recommended starting policy (tune to your producers' retry horizon and audit nee
 | Record | Policy |
 | --- | --- |
 | Messages, summaries, `events` | Kept. Archive or delete only through your own retention job; export events with `read_events` and keep your cursor. |
+| Unpublished outbox rows | Durable intent. Publish with `flush_events` (bounded, scoped) or the scheduler; never delete an owed row. `drained` is a point-in-time observation. |
 | Applied / cancelled continuations, resolved authorizations, consumed signals | `prune_orchestration_records(older_than_seconds=...)` daily; keep the age **above** the longest time a producer may redeliver the same signal or result (default suggestion: 7 days). |
 | Open waits, deferrals, uncertain executions, unseen signals | Never pruned. Alert on their age instead. |
 

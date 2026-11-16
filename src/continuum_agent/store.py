@@ -3184,13 +3184,19 @@ class Store:
         return await self.call(operation)
 
     # -- outbox ------------------------------------------------------------
-    async def claim_outbox(self, owner: str, *, limit: int = 100) -> list[JSON]:
+    async def claim_outbox(self, owner: str, *, limit: int = 100,
+                           conversation_id: str | None = None) -> list[JSON]:
         def operation(conn: Connection) -> list[JSON]:
             now = self._now(conn)
-            rows = [dict(r) for r in conn.execute(select(s.async_job_outbox).where(
+            conditions = [
                 isolation.clause(self, column=s.async_job_outbox.c.conversation_id),
                 s.async_job_outbox.c.published_at.is_(None),
                 s.async_job_outbox.c.retry_at <= now,
+            ]
+            if conversation_id is not None:
+                conditions.append(s.async_job_outbox.c.conversation_id == conversation_id)
+            rows = [dict(r) for r in conn.execute(select(s.async_job_outbox).where(
+                *conditions,
             ).order_by(s.async_job_outbox.c.created_at).limit(limit)
              ).mappings()]
             claimed = []
@@ -3208,6 +3214,29 @@ class Store:
                     claimed.append({**row, "owner": owner, "claim_generation": generation})
             return claimed
         return await self.call(operation)
+
+    async def publication_snapshot(self, conversation_id: str) -> JSON:
+        """Consistent final observation of durable backlog and committed frontier.
+
+        Read in one transaction so ``pending_count`` and ``event_cursor`` describe the
+        same durable state. The conversation row is read without a write lock: this is
+        an observation, not a publication, and must never block a producer.
+        """
+        def operation(conn: Connection) -> JSON:
+            row = isolation.require(self, conn, conversation_id, lock=False)
+            now = self._now(conn)
+            retry_at = conn.execute(select(s.async_job_outbox.c.retry_at).where(
+                s.async_job_outbox.c.conversation_id == conversation_id,
+                s.async_job_outbox.c.published_at.is_(None),
+            )).scalars().all()
+            return {
+                "pending": len(retry_at),
+                "delayed": sum(1 for value in retry_at if value > now),
+                # ``next_event_id`` is the next id to allocate, so the committed
+                # frontier is the greatest allocated id.
+                "event_cursor": int(row["next_event_id"]) - 1,
+            }
+        return await self.call(operation, write=False)
 
     async def publish_outbox_event(self, row: JSON) -> Event | None:
         def operation(conn: Connection) -> Event | None:

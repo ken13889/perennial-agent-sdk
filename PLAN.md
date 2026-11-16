@@ -1,405 +1,214 @@
-# Feature plan: files of any type, shared-history branching, Conversations API
-
-Five tasks, in this order. Each task ends with a green gate before the next begins.
-
-1. Files: any type, owner-scoped registry, deployment-selected storage, handler hook
-2. `/v1/files` upload endpoint and `file_id` references
-3. Shared-history branching in the SDK core (replaces the copying fork)
-4. Branching through `previous_response_id`
-5. `/v1/conversations`
-
-## Ground rules
-
-- `AGENTS.md` applies: dev mode, no legacy code, no compatibility fallbacks, no
-  migrations. Bump `SCHEMA_VERSION`; databases are recreated.
-- **Nothing is deletable over HTTP.** No `DELETE` route is added for responses,
-  conversations, items or files, and `store: false` stays rejected. Conversation deletion
-  remains an operator action only (`manage delete-conversation` and the Python scope).
-- **The SDK never fetches a URL** and never unpacks, executes or interprets an uploaded
-  file. A file the model cannot view natively is stored and described, nothing more.
-- **Owner isolation:** every new read path authorizes through the owner scope. A
-  missing object and another owner's object are indistinguishable (404 /
-  `UnknownConversation`), for conversations, responses, items and files alike.
-- Bytes and base64 never reach a token counter, event, hook snapshot, log or search index.
-- Every behavior change gets a test that fails before the change. Tests must not order
-  concurrent work with sleeps; use events/barriers.
-- Regenerate the contract snapshot (`UPDATE_CONTRACTS=1 python -m pytest
-  tests/test_contracts.py`) and list the diff in the report.
-- Update docs with the code: `docs/attachments.md`, `docs/responses-api.md`,
-  `docs/api.md`, `docs/architecture.md`, `docs/operations.md`, `docs/status.md`, README.
-- Gate per task: offline `pytest -m "not integration"` with coverage >= 85, `ruff`,
-  `mypy`, `compileall`, then the Docker Compose gate. Report exact commands and results.
-
----
-
-## Task 1 — Files: any type, owner-scoped registry, storage backend, handler hook
-
-### 1.1 Data model
-
-Replace the per-conversation attachment model with an owner-scoped file registry plus a
-per-conversation link.
-
-- New table `files`: `id` (`file_` + 32 hex, unique per upload), `owner_id`, `sha256`,
-  `key`, `byte_size`, `media_type`, `filename` (sanitized, nullable), `kind`
-  (`image` | `text` | `document` | `other`), `purpose`, `created_at`. Index on
-  `(owner_id, created_at, id)` and on `key`.
-- Blob key: `sha256(owner_id)[:32] + "/" + sha256(content)`. Identical bytes uploaded
-  twice by one owner are **one blob and two file rows**, so each upload keeps its own
-  name. Bytes are never shared across owners.
-- `attachments` becomes the link table: `(conversation_id, file_id)` primary key, plus
-  `note` (text, nullable), `note_attempts` (int), `created_at`. `messages.attachments`
-  holds ordered file IDs.
-- Remove `blob_key(conversation_id, archive_namespace, ...)`, the `att_` content-hash
-  IDs and `_discard_prepared_attachments`. A file row is now durable from the moment it
-  is uploaded, so a refused run start leaves an ordinary unreferenced file, not an
-  orphan blob. When `start_run` returns an existing run (`_created` false), delete the
-  file rows this call created inline.
-- `input_hash` keeps covering the ordered content digests (not file IDs), so a replay
-  with re-uploaded identical bytes is still the same request.
-
-### 1.2 Accept anything
-
-- `AttachmentConfig.enabled` defaults to **true**.
-- Classification never rejects on type:
-  - `image`: declared PNG/JPEG/GIF/WebP **and** the signature matches.
-  - `document`: declared `application/pdf` and starts with `%PDF-`.
-  - `text`: declared `text/*` or JSON/XML/YAML, valid UTF-8, and within
-    `max_text_chars`.
-  - everything else, including a declared type whose signature does not match or text
-    that is too long: `other`.
-- Still enforced: `max_bytes_per_file` (raise the default to 100 MiB),
-  `max_files_per_message`, `max_bytes_per_message`, and a new optional
-  `max_total_bytes_per_owner` (default `None`; when set, an upload that would exceed the
-  owner's summed `byte_size` is refused).
-- File names: keep the existing sanitization; never use a client name in a storage key.
-
-### 1.3 Rendering
-
-For each attachment on a message, in order:
-
-1. `text` -> inlined as text (unchanged).
-2. `image` / `document` and the selected endpoint declares the modality -> native part
-   (unchanged).
-3. Otherwise -> a text part: the link's `note` when present, else the default notice:
-   `[file <id> "<name>" (<media type>, <size>) was uploaded and is stored. It cannot be
-   read in this conversation: no tool is available to open this file type.]`
-
-The same text is used in the counting view, hook snapshots, `transcript_text` and
-summaries.
-
-### 1.4 Handler hook
-
-New optional constructor argument `AgentSDK(attachment_handler=...)`:
-
-```python
-@dataclass(frozen=True, slots=True)
-class AttachmentContext:
-    file_id: str
-    filename: str | None
-    media_type: str
-    kind: str
-    byte_size: int
-    sha256: str
-    owner_id: str
-    conversation_id: str
-    run_id: str
-    identity: ExecutionIdentity | None
-    read: Callable[[], Awaitable[bytes]]          # loads the bytes on demand
-    stream: Callable[[], AsyncIterator[bytes]]    # bounded chunks, for large files
-
-AttachmentHandler = Callable[[AttachmentContext], Awaitable[str | None]]
-```
-
-- Purpose: a future host uploads the file to a VM/sandbox and returns what the model
-  should be told (for example the path inside the sandbox). No handler ships now.
-- When called: at the start of driving a run, before its first generation, for each
-  attachment on the run's input message whose link has `note IS NULL` and that is
-  **not natively viewable**: kind `other`, or `image`/`document` when no configured
-  endpoint (primary and fallbacks) declares that modality.
-- Result: a non-empty string is truncated to `AttachmentConfig.note_max_chars`
-  (default 2000) and stored in `attachments.note`. `None` leaves the default notice.
-- Failure isolation: bounded by `handler_timeout_seconds` (default 30). An exception or
-  timeout never fails the run: log `attachment_handler_failed` (type only), emit
-  `attachment.handler_failed`, increment `note_attempts`, use the default notice. It is
-  retried at the start of the next run of that conversation while `note_attempts <
-  handler_max_attempts` (default 3).
-- Events: `attachment.handled` with `file_id` and note length, never the note text or
-  bytes.
-- A branch (Task 3) reads its parent's notes for inherited messages; it does not re-run
-  the handler for them.
-
-### 1.5 Storage backend, selected by the deployment only
-
-- Remove the `attachment_store=` constructor argument. No public API selects the backend.
-- The backend is read from the **process environment** when `AgentSDK` is constructed,
-  not from `SDKConfig`, so embedding code cannot choose it:
-  - `CONTINUUM_ATTACHMENTS_BACKEND` = `local` (default) | `s3`
-  - `CONTINUUM_ATTACHMENTS_S3_BUCKET`, `..._S3_PREFIX`, `..._S3_REGION`,
-    `..._S3_ENDPOINT_URL` (for MinIO). Credentials come from the standard AWS chain;
-    never from SDK config, never logged.
-  - `local` uses `AttachmentConfig.directory`.
-- An unknown backend value, or `s3` without a bucket or without `boto3`, raises
-  `ConfigurationError` at construction (fail closed, never fall back to local).
-- New module `blobstores.py`: move `FilesystemArchiveStore` there (rename
-  `FilesystemBlobStore`), add `S3BlobStore`. New optional extra `s3 = ["boto3>=1.34,<2"]`.
-- Extend the `BlobStore` protocol for large files:
-  `put_file(key, path)` and `iter_bytes(key, chunk_size) -> Iterator[bytes]`, next to
-  `put/get/delete`. Uploads are spooled to a temporary file while hashing, then stored
-  with `put_file`; the full content is never required in memory for storage.
-  Integrity: local keeps write-fsync-replace and verifies by re-hash; S3 sends
-  `ChecksumSHA256` and does not read the object back.
-- The cold-archive store (`archive_store=`) is unchanged and out of scope.
-- Log the selected backend once at startup (`attachment_backend`, no credentials).
-
-### 1.6 Python API
-
-- `as_owner(o).upload_file(data | path, *, filename, media_type, purpose="user_data")
-  -> JSON`, `get_file(file_id)`, `list_files(limit, after)`, `read_file(file_id)`.
-- `attachments=` on `run`/`enqueue` accepts `Attachment(...)` (uploaded inline, as
-  today) and `FileRef(file_id)`. A `FileRef` to another owner's or a missing file is a
-  `ValueError("Unknown file")` raised before anything is written.
-- Operator delete of a conversation removes its links, then file rows that no link in
-  any conversation references, then blobs no file row references. A file never linked
-  to any conversation is not touched by conversation deletion.
-
-### 1.7 Tests
-
-- A zip, a `.docx`, and a PNG-named zip are accepted as `other`; the model receives the
-  default notice and no bytes.
-- Same bytes, two names, one owner: one blob, two rows, each prompt shows its own name.
-- Same bytes, two owners: two blobs; neither prompt shows the other's name.
-- Handler: returned note is rendered and stored; called once across multiple steps and
-  across a resume; exception and timeout keep the run going with the default notice and
-  are retried up to the limit; never called for a natively viewable image.
-- Backend selection: default local; `s3` with a fake client stores and reads; `s3`
-  without bucket/boto3 and an unknown value fail at construction; no constructor
-  argument selects a store (contract test).
-- `max_total_bytes_per_owner` refuses the upload that crosses it.
-- One integration test against MinIO added to `compose.test.yaml` (put, read, delete).
-- Existing attachment tests are rewritten to the new model, not kept beside it.
-
----
-
-## Task 2 — `/v1/files` and `file_id` references
-
-### 2.1 Endpoints (OpenAI Files API shapes)
-
-| Route | Behavior |
-| --- | --- |
-| `POST /v1/files` | `multipart/form-data` with `file` and `purpose`. Returns the file object. |
-| `GET /v1/files/{id}` | File object. |
-| `GET /v1/files` | Cursor-paginated list (`limit` 1..100 default 20, `after`, `order`), owner-scoped. |
-| `GET /v1/files/{id}/content` | The bytes, streamed. |
-
-File object: `{"id", "object": "file", "bytes", "created_at", "filename", "purpose"}`.
-No `DELETE`.
-
-### 2.2 Requirements
-
-- Parse multipart as a stream (add `python-multipart` to the `responses` and `test`
-  extras). Never buffer the whole body: spool to a temp file, hash incrementally,
-  enforce `max_bytes_per_file` while reading and answer 413 as soon as it is crossed.
-  The JSON `max_body_bytes` limit does not apply to this route.
-- `purpose`: accept `user_data`, `assistants`, `vision`; store it; reject others (400).
-- Content download: `Content-Type: application/octet-stream`,
-  `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment` with the
-  sanitized name. Never serve a stored type that a browser could render.
-- A client disconnect mid-upload leaves no file row and no blob.
-- In `/v1/responses` input: `input_file` and `input_image` accept `file_id`; inline
-  base64 `data:` URLs keep working (and create a file row). Remote URLs stay refused
-  with `url_not_allowed`. An unknown or foreign `file_id` is 404 `file_not_found`.
-- The response's `request_hash` covers content digests in both forms, so the same
-  request sent by `file_id` or inline is one idempotent request.
-
-### 2.3 Tests
-
-Round trip with the official `openai` client (`files.create`, `files.retrieve`,
-`files.list`, `files.content`, then `responses.create` with `file_id`); oversize stream
-is cut with 413 and leaves nothing behind; cross-owner retrieve/content/reference are
-404; pagination is stable across inserts; download headers are as specified.
-
----
-
-## Task 3 — Shared-history branching in the SDK core
-
-Goal: a branch stores nothing of its parent's history. History is append-only and
-permanent, so a branch points at it.
-
-### 3.1 Model
-
-- `conversations`: add `parent_id` (nullable FK) and `parent_until` (int, default 0).
-  A branch starts with `next_message_id = parent_until + 1`, so message numbering is
-  continuous across the lineage.
-- **Normalization invariant:** a conversation's parent always *owns* message
-  `parent_until` (that is, `parent.parent_until < child.parent_until`). Branching
-  conversation C at a message that C itself inherited attaches the new branch to the
-  ancestor that owns that message. Chains therefore only grow when a branch really
-  adds its own messages before being branched again.
-- A branch belongs to the same owner as its parent. The branch point must be a clean
-  boundary (no open tool round, no unfinished run at or before it); keep the existing
-  boundary validation and its "nearest valid boundary" error.
-- Creating a branch must **not** take the parent's run lease: everything at or below
-  the branch point is immutable, and a parent with a run in progress must still be
-  branchable from an earlier completed point. Validate and insert in one transaction.
-
-### 3.2 Reads
-
-- Resolve the lineage once per read into ordered segments
-  `[(owner_conversation, first_id, last_id), ...]` with a single recursive query (or a
-  bounded loop with a cycle/depth guard, `max_branch_depth` default 256, enforced at
-  creation).
-- `Store._history_rows(cid, "messages", ...)` is the only place that changes: it splits
-  the requested range across segments and reads each from its owning conversation,
-  using that conversation's own hot rows, `archived_until` and archive manifests. Rows
-  are returned with `conversation_id` set to the requested conversation and `run_id`
-  cleared for inherited rows. The existing read-only transaction, bounded retry and
-  clamp-to-last-ID behavior are preserved per segment.
-- The `events` stream is not inherited; a branch's events start at 1.
-- Attachment links and notes for inherited messages resolve through the lineage.
-
-### 3.3 Summaries, context, archive
-
-- At creation the branch **references** (does not copy) the parent's newest summary
-  with `through_id <= parent_until`: set `summary_id` and `summary_until` to it. If the
-  parent was summarized past the branch point, an older summary in its chain is used;
-  if none qualifies, the branch starts unsummarized and compacts normally.
-- New summaries created by the branch belong to the branch.
-- Small per-conversation metadata (context checkpoints for the referenced summary) may
-  be copied. Message rows, archive manifests, chunks and summary text must not be.
-- The branch's own `archived_until` starts at `parent_until`; its sweep only ever
-  archives its own rows. The parent keeps archiving its rows on its own timers.
-
-### 3.4 History search
-
-- Extend the index and store search paths from one conversation to a scope list:
-  `[(conversation_id, max_message_id | None), ...]` built from the lineage. Update the
-  `VectorIndex` protocol, the Qdrant adapter (one filter with `should` clauses, each a
-  conversation match plus a message-id range), the lexical path and `FakeIndex`.
-- A branch indexes only its own messages. No chunk is duplicated.
-
-### 3.5 Deletion (operator only)
-
-- Deleting a conversation that any conversation names as `parent_id` is refused with a
-  new `ConversationHasBranches` error listing the count. Deleting a branch removes only
-  the branch's own rows.
-
-### 3.6 API
-
-- `fork_conversation(source_id, new_id, through_message_id=None)` keeps its name and
-  becomes the branch operation. Delete the copying implementation entirely.
-- `list_conversations` rows and `status` include `parent_id` and `parent_until`.
-
-### 3.7 Tests
-
-- Branching writes zero message, chunk, manifest and summary rows (assert row counts).
-- A branch reads inherited history correctly when the parent's rows are hot, cold, and
-  split across the watermark; and after the parent archives rows *after* the branch was
-  created.
-- Parent and branch diverge: each appends, neither sees the other's new messages.
-- Branch of a branch of a branch; normalization (branching at an inherited message
-  attaches to the owning ancestor); depth limit refused at creation.
-- Branch from a parent whose summary is past the branch point uses the older summary or
-  none, and the model prompt never contains parent content from after the branch point.
-- History search in a branch finds inherited content up to the branch point and never
-  beyond it; parent search never finds branch content.
-- Branch while the parent has a run in progress succeeds without `ConversationBusy`.
-- Operator delete of a parent with branches is refused; deleting the branch works and
-  leaves the parent intact.
-- Cross-owner branch attempt is `UnknownConversation`.
-- Inherited attachments render in the branch with the parent's note.
-
----
-
-## Task 4 — Branching through `previous_response_id`
-
-- `responses`: drop the unique constraint on `previous_response_id`; add
-  `last_message_id` (set when the response completes, the last message its run wrote).
-- `POST /v1/responses` with `previous_response_id = P`:
-  - P not found / not owned -> 404 (unchanged). P not `completed` -> 409 (unchanged).
-  - P is the tip of its conversation -> continue in place (unchanged).
-  - P already has a continuation in its conversation -> **branch**: create a
-    conversation with `parent_id = P.conversation`, `parent_until = P.last_message_id`,
-    and create the new response there with `previous_response_id = P.id`.
-  - Decide tip-or-branch inside the transaction that inserts the response row, with P's
-    row locked, so two concurrent continuations of the same tip produce one in-place
-    continuation and one branch, never an error and never two responses in one slot.
-- Remove the `conversation_fork_unsupported` error and its docs.
-- Idempotency-Key replays still return the original response and never create a branch.
-- Every response object carries `"conversation": {"id": ...}`.
-- Tests: regenerate from an old response three times -> three distinct conversations
-  sharing the parent's history, each answer sees only history up to P; concurrent
-  continuation race; replay does not branch; branch from a response whose conversation
-  has since been archived to cold storage; cross-owner 404.
-
----
-
-## Task 5 — `/v1/conversations`
-
-OpenAI Conversations API shapes. New conversation IDs from HTTP are `conv_` + 32 hex
-(replace the `rc_` prefix everywhere).
-
-### 5.1 Endpoints
-
-| Route | Behavior |
-| --- | --- |
-| `POST /v1/conversations` | Create. Body: optional `metadata`. A non-empty `items` is 400 `unsupported_parameter`. |
-| `GET /v1/conversations/{id}` | `{"id", "object": "conversation", "created_at", "metadata"}` plus `parent_id` when branched. |
-| `POST /v1/conversations/{id}` | Replace `metadata` (same limits as response metadata). |
-| `GET /v1/conversations` | Extension, documented as such: owner-scoped cursor-paginated list. |
-| `GET /v1/conversations/{id}/items` | Paginated items (below). |
-| `GET /v1/conversations/{id}/items/{item_id}` | One item. |
-
-`POST .../items`, and every `DELETE`, answer 405.
-
-Add a `metadata` JSON column to `conversations`.
-
-### 5.2 `conversation` on `/v1/responses`
-
-- Accept `conversation` (an ID string or `{"id": ...}`); mutually exclusive with
-  `previous_response_id` (400 when both are given).
-- It appends to that conversation's tip. An unfinished run there is 409
-  `conversation_busy` (existing behavior).
-
-### 5.3 Items and pagination
-
-- Query: `limit` (1..100, default 20), `after` (item ID), `order` (`desc` default,
-  `asc`). Response: `{"object": "list", "data", "first_id", "last_id", "has_more"}`.
-  Unknown query parameters are 400.
-- One stored message maps to one or more items, in a fixed order:
-  - user message -> `message` item, role `user`, content `input_text` plus one
-    `input_image` / `input_file` part per attachment carrying `file_id` and filename
-    (metadata only; bytes are fetched through `/v1/files/{id}/content`);
-  - assistant message -> a `message` item with `output_text` when it has content, then
-    one `function_call` item per tool call;
-  - tool message -> `function_call_output`.
-  - Reasoning text and the conversation summary are not exposed.
-- Item IDs are opaque, stable and encode `(message_id, ordinal)`, so `after` resumes
-  exactly, including in the middle of a message that produced several items. A
-  malformed or foreign cursor is 400 `invalid_cursor`.
-- Pages are filled by bounded range reads through `Store._history_rows` (never a full
-  conversation load, never `OFFSET`), so cold storage and inherited parent history are
-  covered transparently. A cold-storage failure is 503, not a truncated page.
-- Items of an in-progress run are returned as far as they are durably written.
-
-### 5.4 Tests
-
-Official-client round trip (`conversations.create/retrieve/update`,
-`conversations.items.list` auto-pagination, `responses.create(conversation=...)`);
-walking a 250-message conversation forward and backward yields every item exactly once
-in both orders; cursor inside a multi-tool message; pages spanning hot rows, cold
-segments and a parent's inherited history; cross-owner 404 on every route; `DELETE` and
-`POST items` are 405; attachment parts expose `file_id` and no bytes.
-
----
-
-## Out of scope
-
-`stream: true`, `store: false`, any HTTP delete, per-response `input_items`, S3 for the
-cold archive, expiry of never-referenced files, weighted fairness, tool-returned files.
-
-## Final report
-
-Per task: files changed, schema changes, the tests added and what each proves, the
-contract diff, and the exact gate commands with results (offline, Docker Compose, MinIO
-and Redis integration). State anything not run and anything that deviates from this plan,
-with the reason.
+# Remaining SDK/app work after implementation recheck — 2026-11-16
+
+Status: **combined acceptance blocked; implement only the remaining work below**.
+The previous implemented plan is archived in
+`docs/audits/2026-11-16-implemented-plan-before-recheck.md`.
+Current AGENTS.md overrides its old predecessors: preserve durable data and use ordered,
+tested migrations; unsupported/incomplete schemas must be rejected without mutation.
+
+Read `docs/audits/2026-11-16-remediation-recheck.md` and its adjacent probe/evidence files.
+The focused suites pass (26 SDK/app, 49 observer, 11 auth/joint), but independent probes
+demonstrate R1–R11. No existing implementation changes should be discarded. This pass
+produced plans/evidence, not fixes. No live model calls are necessary for regression.
+
+## Ownership and parallel sequence
+
+- SDK agent: SDK flush boundary, **all local_testing changes**, SDK release artifact.
+- Observer agent: default bound-policy enforcement, publication contract invariants,
+  per-destination diagnostics and observer release integration. See its PLAN.md.
+- Authorization: current runtime conformance accepted; only release dependency alignment
+  and joined acceptance remain. Do not add a simulated wire field or new protocol.
+
+SDK/app state, credential and history packets can proceed in parallel with observer
+fixes. Join authoritative assurance after the observer fixes; final artifact acceptance
+comes after code joins. Coordinate shared package metadata instead of editing peer source.
+
+## 1. Remove the duplicate assurance engine and join the actual observer service (R1)
+
+Current local_testing.assurance implements a second AssuranceRequirements, policy key
+and flat row format incompatible with `continuum_observer.capture.assurance`. Probe:
+app says complete, real policy lookup returns None, comparison says not_declared, and
+corrupt capture bytes still allow pending review. This is the principal acceptance blocker.
+
+Required implementation:
+
+1. Import observer's actual AssuranceRequirements and AssuranceService. Remove the app's
+   duplicate bind/assess/models and direct writes to its assurance tables. The app keeps
+   only trusted adapters and local presentation; no legacy detection/import fallback.
+2. Bind the real service policy before scheduling using its public bind API. Construct
+   ExperimentService with the real assurance service before start/compare. The helper's
+   default non-assurance service is insufficient for this strict app.
+3. Implement the observer's GenerationAttemptSource adapter against retained actual SDK
+   attempt evidence. Enumerate physical generation IDs including failed/non-invoked
+   attempts and summaries where present; do not derive expectation from captures or a
+   fixed calls-per-trial formula. If enumeration cannot be proven, return incomplete/
+   unknown. Persist trusted receipt/inventory evidence and implementation revisions.
+4. Implement PublicationEvidenceProvider using public SDK flush/status receipts plus
+   actual ingested event identities/frontiers. Prove each selected conversation/run
+   independently: per-conversation integers and opaque global feed cursors are not
+   interchangeable. An aggregate must not let surplus events in one conversation hide
+   missing events in another. Keep external export delivery independent.
+5. Call real assess/compare and consume their typed status, policy hash, assessment IDs
+   and artifact refs. Quality scores remain available when strict assurance blocks review.
+6. Review submission and dispatch must use the observer's canonical verified assessment
+   and evidence path. A cached summary `status=complete` never authorizes promotion.
+   The exact action includes policy, assessment, capture and relevant gap/publication
+   refs. Required artifacts are verified again before a new effect.
+7. Retain old app-format rows/artifacts as historical evidence. Do not overwrite them
+   into the new format or retrospectively bind policy after old trials were scheduled.
+   Display those runs as unproven for the new strict policy. Existing actions/decisions
+   remain immutable and readable; new strict promotion may require an explicit new run/
+   review rather than fabricating missing historical assurance.
+
+Tests use real SDK scripted inference + real observer + real auth ASGI: happy path has
+policy_declared and matching canonical hashes; missing capture blocks; corrupt one
+capture after assessment and before review/dispatch and assert rejection/no effect;
+wrong owner/environment/run or duplicate IDs fail; changed summary flag cannot bypass
+the service; default compare omission fails closed under the bound policy. Test uneven
+multi-conversation ingestion. No peer test imports or private SDK supervisor calls.
+
+## 2. Fix durable workflow ownership, renewal and mutation fencing (R2)
+
+`AppState._recover` currently clears even an unexpired operation owned by another live
+instance. The probe starts A, opens B, then B successfully steals A's work. Every worker
+also lacks lease renewal, and optional owner checks permit unfenced phase writes.
+
+- Opening/initializing a second instance must not revoke live leases. Recover only an
+  expired lease, or after verifiable owner-death proof with PID/boot identity or an
+  appropriate OS lock. A random instance token alone is not death proof.
+- Add a monotonically increasing operation generation/fence. Claim/renew/update/release
+  must atomically check owner, fence and valid lease/expected revision. A stale worker
+  cannot change phase, submission state or a derived summary after takeover.
+- Renew legitimate long operations; expiry must not allow a second worker while the
+  first is still legitimately working. A controllable clock or explicit lock lease
+  interface makes this testable without waiting fifteen minutes.
+- Eliminate unrestricted set_phase writes on actively owned work. Separate read-only
+  adoption/inspection from authorized transitions and explicit recovery.
+- Keep summary writes derived from committed authoritative state and fence them too.
+  An in-memory asyncio lock remains a local optimization, not the authority.
+
+Tests: two live AppState instances and two processes; unexpired A survives B startup;
+renewal; actual death/expiry recovery; stale updates/releases after re-claim; concurrent
+review retry; no repeated inference/effect. Use barriers/fake time, not sleeps.
+
+## 3. Reject unsupported/partial app schemas without mutation (R3)
+
+Probe schema_migrations version 999 was accepted and changed to versions [1,999] with
+new app tables. initialize also uses script length as a checksum and changes WAL mode
+before determining support. This concerns app-state.db, not SDK schema 22.
+
+- Preflight existing stores read-only: ordered supported migration history, genuine
+  definition/checksum identity, required tables/columns/indexes and complete schema.
+- Unknown future versions, gaps, tampered definitions and partial schemas must fail
+  before CREATE/ALTER, migration bookkeeping, persistent PRAGMA changes or recovery writes.
+- Migrate known supported versions atomically with real checksums. Provide a deliberate
+  verified upgrade for already-created v1 app stores containing the old length marker;
+  do not discard them, silently recalculate historical checksums, or accept arbitrary
+  structures just because they have a v1 row. Preserve submissions and operation history.
+- Serialize initialization/migration across concurrent processes.
+
+Test new store; recognized v1 preservation/upgrade; future 999; missing migration/table/
+index; changed checksum; failed migration rollback; concurrent initialize. Compare
+schema/rows and relevant persistent metadata before/after every rejected case.
+
+## 4. Bound the entire public SDK flush and final consistent observation (R4)
+
+The final publication_snapshot awaits outside `_flush_events`' timeout, and public
+scope authorization happens earlier still. A 20 ms call stayed pending at a controlled
+final-read barrier and later returned drained. Fix the **public** operation, not just
+one loop inside it.
+
+- Cover authorization, publication and final observation with one finite deadline.
+  Cancellation must propagate and not run tools/models. Document bounded cleanup overhead.
+- Do not perform an unbounded final status read after the deadline. If no confirmed
+  snapshot exists, raise a documented observation timeout/unknown result; do not invent
+  counts, return a falsely current drained status, or loop on delayed claims.
+- Use bounded SQL aggregates instead of fetching every pending retry timestamp. Counts
+  and event frontier must share an actual observation snapshot, including PostgreSQL READ
+  COMMITTED semantics; one transaction around multiple SELECTs is not sufficient by itself.
+  A single correctly scoped aggregate statement is a straightforward option.
+- Keep owner/partition authorization and existing claim-generation fencing. Listener
+  notification failure after durable commit is not a failed event commit; keep count/
+  reason semantics honest and do not republish the logical event.
+- Preserve read-only status and close() ownership/boundedness. Do not solve this with a
+  fixed sleep or a private supervisor call in the app.
+
+Tests: paused authorization; paused initial/final snapshot; paused publisher; batch cap;
+delayed/leased row; cancellation; concurrent publisher between snapshot reads; PostgreSQL
+cursor/backlog consistency; large backlog aggregation; no duplicate event after notification
+failure. Return within deadline plus documented cleanup bound, not only after probe release.
+
+## 5. Preserve authoritative terminal outcomes and exact bindings on retry (R5)
+
+Probe: denied action + request_review retry becomes phase/state awaiting_review while
+receipt.state remains denied. Fix both API and CLI reconciliation:
+
+- Map pending, denied, cancelled, expired, approved-not-started, claimed, succeeded,
+  failed and uncertain authoritative states explicitly. Add an approved-ready phase if
+  needed; an approved action is not waiting for another human decision.
+- A review retry never automatically dispatches, resets decisions, redoes inference or
+  makes a fresh request ID. Existing effect receipts remain idempotent read-only outcomes.
+- Bind the full canonical review package/action (including destination revision, evidence,
+  evaluator, limitations and rollback/migration statements), not only selected fields.
+  Verify a fetched receipt against the stored action binding before accepting it.
+- Persist reconciled receipt/outcome and phase atomically/fenced. Preserve immutable
+  human/self-test provenance. UI controls derive from those facts.
+
+Test retry after every authoritative state, after lost response and after service restart;
+same ID/digest, no additional model/effect, no pending UI on terminal denial, changed
+package conflict and stable decided_by even when replay passes the opposite simulation flag.
+
+## 6. Migrate recognized historical test identities without rewriting decisions (R6)
+
+Opening a read-only backup of run-6d9ae0c019fc with current review_detail fails
+principal_disabled: the new human/self-test identities are only registered for fresh DBs.
+
+Add an explicit versioned **application test-profile provisioning migration** for known
+prior local databases. Register the new scoped identities/group/grants through authorized
+service APIs, once, after validating the expected owner/test target/profile. Preserve old
+principals, action bytes, request IDs, reviewer IDs, decisions and old simulation ambiguity.
+Never reset the store or automatically expand an arbitrary deployment's permissions.
+
+Test from a true prior-profile database fixture/safe SQLite backup, not a summary-only
+mock. Historical detail and evidence remain readable, terminal replay preserves effect
+identity/count, and new test identities have no production access. Unknown profiles fail
+with a clear supported-upgrade message and no mutation.
+
+## 7. Route credential retirement to the originating store (R7)
+
+Pool eviction currently revokes an A key via B's backend, swallows the failure and forgets
+the still-active A key. Web shutdown calls the cleanup helper on the data parent, while
+the helper expects a run directory containing authorization.db.
+
+- Retain origin-qualified cleanup ownership, expiry and key ID. Resolve the matching
+  backend/admin for retirement; never use the backend for the newest request by accident.
+- Do not forget an entry before confirmed revocation or explicit pending-retirement
+  tracking. Distinguish not-found, failed cleanup and expired/inert rather than swallowing
+  every exception as already inert. Plaintext remains memory-only.
+- Teardown visits all run stores containing this process's keys, without creating/migrating
+  missing databases or revoking another process's keys. Expiry remains crash protection.
+- Make active/cached/retiring/revoked counts honest and capacity behavior explicit.
+
+Tests: >1 database with max_entries=1, eviction/rotation, backend outage, real lifespan
+shutdown of multiple runs, and isolation from another process's credentials.
+
+## 8. Release and joined acceptance (R11)
+
+Current root SDK dist lacks scopes.py; observer's vendor SDK lacks flush_events;
+observer dist lacks its assurance module. Editable passes are not a release gate.
+
+After fixes, build clean SDK and coordinate observer's pin/vendor/provenance/locks.
+Choose versions from actual publication history: never replace publicly published bytes
+under the same identity. If SDK version changes, coordinate authorization's optional
+SDK pin too. Keep the authoritative authorization contracts unchanged.
+
+Install all products into a fresh non-editable environment, outside source cwd/PYTHONPATH
+overrides. Verify import origins, SDK publication API, assurance policy/assessment,
+migration resources, real review/evidence and duplicate dispatch. Run current focused
+SDK/app tests plus all new probes as regressions, required SDK offline/contract/Ruff/mypy
+checks, and disposable PostgreSQL gates for changed query/migration behavior.
+
+Update README/RESULTS and the recheck disposition with actual evidence. Historical live
+scores remain historical; no new live calls are needed while these offline blockers are
+open. Done means the probes demonstrate corrected behavior and the clean installed-artifact
+join passes. Do not reimplement already working F3/F5/F6/F9/model-client cleanup paths.
