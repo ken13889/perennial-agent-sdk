@@ -24,10 +24,13 @@ def main() -> int:
         AgentConfig,
         AgentSDK,
         DatabaseConfig,
+        ExternalSignal,
         GenerationHooks,
+        LifecycleHooks,
         SDKConfig,
+        ToolHooks,
+        ToolPending,
     )
-    from continuum_agent import ExternalSignal, LifecycleHooks, ToolHooks, ToolPending
     from continuum_agent.responses import ResponsesConfig, create_responses_app
     from continuum_agent.store import Store
 
@@ -51,7 +54,7 @@ def main() -> int:
     assert prompt.strip()
     baseline = json.loads(files("continuum_agent.migrations").joinpath("baseline19.json").read_text(encoding="utf-8"))
     assert {"conversations", "runs", "events", "tool_continuations"} <= set(baseline)
-    from continuum_agent import GlobalEventPage, QueuedRequestReceipt, ContextAwareExecutionAdapter
+    from continuum_agent import ContextAwareExecutionAdapter, GlobalEventPage, QueuedRequestReceipt
     assert GlobalEventPage([], None).coverage == "complete"
     assert QueuedRequestReceipt("c", "r", 1, "queued_behind_run").run_id is None
     assert ContextAwareExecutionAdapter is not None

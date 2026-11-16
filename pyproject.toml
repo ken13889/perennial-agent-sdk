@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "continuum-agent-sdk"
-version = "0.1.0"
+version = "0.1.1"
 description = "Durable Python agent runtime with VS Code-derived foreground compaction and scoped hybrid conversation memory"
 requires-python = ">=3.12"
 license = "MIT"

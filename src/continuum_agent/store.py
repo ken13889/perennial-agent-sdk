@@ -22,6 +22,7 @@ from sqlalchemy import (
     insert,
     or_,
     select,
+    text,
     true,
     tuple_,
     update,
@@ -3218,24 +3219,41 @@ class Store:
     async def publication_snapshot(self, conversation_id: str) -> JSON:
         """Consistent final observation of durable backlog and committed frontier.
 
-        Read in one transaction so ``pending_count`` and ``event_cursor`` describe the
-        same durable state. The conversation row is read without a write lock: this is
-        an observation, not a publication, and must never block a producer.
+        One statement, one snapshot: the pending/delayed counts and the committed
+        frontier are read by a single bounded aggregate, so no producer commit can
+        land between them (PostgreSQL READ COMMITTED takes one snapshot per statement;
+        several statements in one transaction would not be sufficient). The aggregate
+        never loads individual retry timestamps.
+
+        ``event_cursor`` is the number of committed events for the conversation, which
+        equals the per-conversation next event id because the log is gap-free.
         """
+        outbox = s.async_job_outbox.name
+        conversations = s.conversations.name
+        clock = ("(julianday('now') - 2440587.5) * 86400" if self.sqlite
+                 else "extract(epoch from statement_timestamp())")
+        materialized = "" if self.sqlite else " AS MATERIALIZED"
+        statement = text(f"""
+            WITH obs{materialized} AS (
+                SELECT {clock} AS now,
+                       (SELECT COUNT(*) FROM {outbox}
+                         WHERE conversation_id = :cid AND published_at IS NULL) AS pending,
+                       (SELECT next_event_id FROM {conversations} WHERE id = :cid) AS next_id
+            )
+            SELECT obs.pending AS pending,
+                   (SELECT COUNT(*) FROM {outbox}
+                     WHERE conversation_id = :cid AND published_at IS NULL
+                       AND retry_at > obs.now) AS delayed,
+                   obs.next_id AS next_id
+            FROM obs
+        """)
         def operation(conn: Connection) -> JSON:
-            row = isolation.require(self, conn, conversation_id, lock=False)
-            now = self._now(conn)
-            retry_at = conn.execute(select(s.async_job_outbox.c.retry_at).where(
-                s.async_job_outbox.c.conversation_id == conversation_id,
-                s.async_job_outbox.c.published_at.is_(None),
-            )).scalars().all()
-            return {
-                "pending": len(retry_at),
-                "delayed": sum(1 for value in retry_at if value > now),
-                # ``next_event_id`` is the next id to allocate, so the committed
-                # frontier is the greatest allocated id.
-                "event_cursor": int(row["next_event_id"]) - 1,
-            }
+            row = conn.execute(statement, {"cid": conversation_id}).mappings().first()
+            if row is None or row["next_id"] is None:
+                raise KeyError("Unknown conversation")
+            return {"pending": int(row["pending"] or 0),
+                    "delayed": int(row["delayed"] or 0),
+                    "event_cursor": int(row["next_id"]) - 1}
         return await self.call(operation, write=False)
 
     async def publish_outbox_event(self, row: JSON) -> Event | None:

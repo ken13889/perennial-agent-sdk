@@ -11,7 +11,9 @@ import time
 
 import httpx
 
-TERMINAL = {"not_eligible", "blocked", "failed", "denied", "succeeded", "effect_uncertain"}
+TERMINAL = {"not_eligible", "blocked", "failed", "denied", "succeeded", "effect_uncertain",
+            "cancelled", "expired"}
+RETRYABLE = {"review_retryable", "interrupted"}
 
 
 async def main(live=False, simulate_review=False):
@@ -31,7 +33,7 @@ async def main(live=False, simulate_review=False):
             summary = response.json()
             if summary["phase"] in TERMINAL or summary["phase"] == "awaiting_review":
                 break
-            if summary["phase"] == "review_retryable" and not summary["operation_active"]:
+            if summary["phase"] in RETRYABLE and not summary["operation_active"]:
                 await client.post(f"/api/runs/{run_id}/review", headers=headers, json={})
             if time.monotonic() >= deadline:
                 raise TimeoutError("The app is still running; inspect it without submitting duplicate work")

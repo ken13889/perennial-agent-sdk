@@ -36,29 +36,31 @@ def _report(summary: dict, directory: str | None = None) -> dict:
 
 
 async def run(args):
+    import secrets
+
     state = AppState(DATA)
     state.initialize()
-    prefix = args.run_id or None
-    if prefix is None:
-        import secrets
-        prefix = "run-" + secrets.token_hex(6)
-    root = DATA / prefix
-    state.create(prefix, "queued")
-    owner = state.claim(prefix, kind="evaluate")
+    run_id = args.run_id or ("run-" + secrets.token_hex(6))
+    root = DATA / run_id
+    state.create(run_id, "queued")
+    token = state.acquire(run_id, kind="evaluate")
     try:
-        state.set_phase(prefix, "evaluating")
-        summary = await run_experiment(root, repetitions=args.repetitions, offline=args.offline)
-        state.set_phase(prefix, "finalizing_observation")
-        summary = await request_review(root, state=state)
+        state.transition(token, "evaluating")
+        await run_experiment(root, repetitions=args.repetitions, offline=args.offline)
+        state.transition(token, "finalizing_observation")
+        summary = await request_review(root, state=state, token=token)
         if args.simulate_review and summary.get("approval"):
-            summary = await decide(root, "approved", simulated=True, state=state)
+            summary = await decide(root, "approved", simulated=True, state=state, token=token)
         print(json.dumps(_report(summary, str(root)), indent=2))
         if args.simulate_review and summary["state"] != "succeeded":
             raise SystemExit("Self-test did not reach a successful approved local effect")
     finally:
         summary = read_json(root / "summary.json") if (root / "summary.json").exists() else {}
-        state.release(prefix, owner, phase=str(summary.get("phase") or "failed"),
-                      review_error=summary.get("review_error"))
+        try:
+            state.release(token, phase=str(summary.get("phase") or "failed"),
+                          review_error=summary.get("review_error"))
+        except Exception:
+            pass
         await revoke_process_credentials(DATA)
         state.close()
 
@@ -69,16 +71,20 @@ async def review_retry(args):
         raise SystemExit(f"Unknown retained run: {args.run_id}")
     state = AppState(DATA)
     state.initialize()
-    owner = state.claim(args.run_id, kind="review")
+    token = state.acquire(args.run_id, kind="review")
     try:
-        state.set_phase(args.run_id, "review_submitting")
-        summary = await request_review(root, state=state, generation=args.generation,
+        state.transition(token, "review_submitting")
+        summary = await request_review(root, state=state, token=token,
+                                       generation=args.generation,
                                        allow_new_generation=args.new_generation)
         print(json.dumps(_report(summary), indent=2))
     finally:
         summary = read_json(root / "summary.json")
-        state.release(args.run_id, owner, phase=str(summary.get("phase") or "review_retryable"),
-                      review_error=summary.get("review_error"))
+        try:
+            state.release(token, phase=str(summary.get("phase") or "review_retryable"),
+                          review_error=summary.get("review_error"))
+        except Exception:
+            pass
         await revoke_process_credentials(DATA)
         state.close()
 

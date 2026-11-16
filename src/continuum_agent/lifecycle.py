@@ -181,6 +181,13 @@ class EventPublicationStatus:
     ``drained`` is exactly ``pending_count == 0`` at the final durable observation. It
     covers durable publication only: listener callbacks and downstream exporters are a
     separate, at-least-once concern and are not implied by ``drained``.
+
+    ``event_cursor`` is the number of committed events for the conversation (equal to the
+    next per-conversation event id, because the log is gap-free), not a global cursor.
+
+    ``confirmed`` is ``False`` when the bounded operation ended before a final consistent
+    observation completed. In that case the counts and cursor describe the last confirmed
+    observation (or are ``-1`` when none was taken) and must not be read as current.
     """
 
     conversation_id: str
@@ -190,6 +197,7 @@ class EventPublicationStatus:
     drained: bool
     event_cursor: int
     reason: Literal["drained", "pending", "deadline", "batch_limit", "publication_error"]
+    confirmed: bool = True
 
 
 @dataclass(frozen=True, slots=True)

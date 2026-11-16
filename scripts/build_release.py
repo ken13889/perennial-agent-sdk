@@ -19,6 +19,7 @@ import platform
 import subprocess
 import sys
 import tomllib
+import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -54,18 +55,36 @@ def build_wheel() -> Path:
     DIST.mkdir(exist_ok=True)
     for stale in DIST.glob("*.whl"):
         stale.unlink()
-    # `--no-cache-dir` is deliberate: a cached wheel keyed on a local directory can be
-    # reused across source edits, which would make the recorded digest describe stale
-    # bytes. The manifest must describe this build.
+    # Build from source every time. The build frontend is a declared dev dependency;
+    # unlike `python -m pip`, it also works in uv-created environments without pip.
     subprocess.run(
-        [sys.executable, "-m", "pip", "wheel", "--no-cache-dir", "--no-deps",
-         "--wheel-dir", str(DIST), "."],
+        [sys.executable, "-m", "build", "--wheel", "--outdir", str(DIST)],
         cwd=ROOT, check=True, stdout=subprocess.DEVNULL,
     )
     wheels = sorted(DIST.glob("*.whl"), key=lambda item: item.stat().st_mtime)
     if not wheels:
         raise SystemExit("No wheel was produced")
     return wheels[-1]
+
+
+def verify_wheel(wheel: Path, version: str) -> None:
+    """A reused artifact must prove that it actually contains the current package."""
+    with zipfile.ZipFile(wheel) as archive:
+        metadata = archive.read(next(name for name in archive.namelist()
+                                     if name.endswith(".dist-info/METADATA"))).decode()
+        if f"Version: {version}" not in metadata.splitlines():
+            raise SystemExit("Wheel version does not match pyproject.toml")
+        source = ROOT / "src/continuum_agent"
+        expected = {"continuum_agent/" + path.relative_to(source).as_posix(): path
+                    for path in source.rglob("*") if path.is_file()
+                    and "__pycache__" not in path.parts and path.suffix != ".pyc"}
+        actual = {name for name in archive.namelist() if name.startswith("continuum_agent/")
+                  and not name.endswith("/")}
+        if actual != set(expected):
+            raise SystemExit("Wheel package inventory does not match source")
+        for name, path in expected.items():
+            if archive.read(name) != path.read_bytes():
+                raise SystemExit(f"Wheel differs from source: {name}")
 
 
 def main() -> int:
@@ -85,6 +104,8 @@ def main() -> int:
 
     wheel = (sorted(DIST.glob("*.whl"), key=lambda item: item.stat().st_mtime)[-1]
              if arguments.no_build and list(DIST.glob("*.whl")) else build_wheel())
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    verify_wheel(wheel, version)
     files = _source_files()
     tree_hasher = hashlib.sha256()
     hashes = {}
@@ -95,7 +116,7 @@ def main() -> int:
 
     manifest = {
         "distribution": "continuum-agent-sdk",
-        "version": tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"],
+        "version": version,
         "source": {
             "commit": _git("rev-parse", "HEAD"),
             "commit_subject": _git("log", "-1", "--pretty=%s"),
@@ -109,7 +130,7 @@ def main() -> int:
             "name": wheel.name,
             "size_bytes": wheel.stat().st_size,
             "sha256": _digest(wheel),
-            "build_command": "python -m pip wheel --no-cache-dir --no-deps --wheel-dir dist .",
+            "build_command": "python -m build --wheel --outdir dist",
         },
         "generated_at": datetime.now(UTC).isoformat(),
         "environment": {

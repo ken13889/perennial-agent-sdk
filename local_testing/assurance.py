@@ -1,253 +1,231 @@
-"""Strict experiment assurance for the local lab.
+"""Trusted adapters that join the observer's authoritative assurance service.
 
-The SDK's generation hooks are best effort: a capture can be skipped by a timeout or a
-crash. That is fine for telemetry and unacceptable as proof that a review has the exact
-effective inputs. This module binds explicit, immutable requirements to an experiment and
-assesses the retained generation ledger and captures against them. Identity matching is by
-physical generation ID, never by a count such as ``2 * trials``.
+There is exactly one assurance implementation: ``continuum_observer.capture.assurance``.
+This module supplies the two host-injected adapters it requires. It never defines a
+second policy or assessment format and never writes the observer's assurance tables.
+
+* :class:`SdkAttemptSource` enumerates physical generation attempts from retained SDK
+  attempt evidence. A count such as ``2 * trials`` is never used.
+* :class:`RetainedPublicationProvider` proves the publication/ingestion boundary per
+  selected conversation from retained public ``flush_events`` receipts plus the actual
+  ingested event identities. Each conversation gets its own frontier, so one
+  conversation's surplus events cannot certify another's shortfall.
 """
 from __future__ import annotations
 
-import hashlib
-from typing import Any, Literal
+import json
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
 
-from continuum_observer.contracts import ArtifactRef, OperationContext, canonical_bytes, content_digest
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from continuum_observer.capture.assurance import (
+    AssuranceService,
+    GenerationInventory,
+    ObservationCaptureSource,
+    PublicationEvidence,
+    PublicationFrontier,
+    PublicationScope,
+)
+from continuum_observer.contracts import OperationContext
 
-POLICY_REVISION = "local-testing-assurance-v1"
-
-
-class AssuranceRequirements(BaseModel):
-    """Trusted host policy. Missing dimensions are declared, never assumed."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    effective_inputs: Literal["required", "optional", "not_applicable"] = "required"
-    terminal_events: Literal["required", "optional", "not_applicable"] = "required"
-    policy_revision: str = Field(default=POLICY_REVISION, min_length=1, max_length=120)
-    not_applicable_reason: str | None = Field(default=None, max_length=500)
-
-    @model_validator(mode="after")
-    def _describe_not_applicable(self) -> AssuranceRequirements:
-        if "not_applicable" in (self.effective_inputs, self.terminal_events):
-            if not (self.not_applicable_reason or "").strip():
-                raise ValueError("not_applicable assurance requirements need an explicit reason")
-        return self
+ATTEMPT_KINDS = ("model.generation.started", "model.generation.failed",
+                 "model.generation.completed", "model.usage.recorded")
 
 
-class TrialAssessment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    trial_id: str
-    conversation_id: str
-    run_id: str | None
-    environment_id: str
-    expected_generation_ids: list[str]
-    captured_generation_ids: list[str]
-    missing_generation_ids: list[str]
-    duplicate_generation_ids: list[str]
-    mismatched_generation_ids: list[str]
-    gap_references: list[str]
-    publication_status: dict[str, Any]
-    final_cursor: int
-    ingestion_cursor: str | None
-    status: Literal["complete", "incomplete", "unknown", "not_applicable"]
-    reasons: list[str]
+def read_json(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
-class AssuranceAssessment(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    policy_revision: str
-    requirements: AssuranceRequirements
-    status: Literal["complete", "incomplete", "unknown", "not_applicable"]
-    trials: list[TrialAssessment]
-    counts: dict[str, int]
-    reasons: list[str]
-    assessment_sha256: str = ""
-    evidence: ArtifactRef | None = None
-
-
-def _generation_ids(events: list[dict[str, Any]]) -> list[str]:
-    """Physical attempt identities. ``started`` already covers failed attempts too."""
-    identifiers = []
+def _generation_ids(events: Sequence[Mapping[str, Any]]) -> set[str]:
+    identifiers: set[str] = set()
     for event in events:
-        if event.get("kind") == "model.generation.started":
-            generation = (event.get("data") or {}).get("generation_id")
-            if isinstance(generation, str) and generation:
-                identifiers.append(generation)
+        if event.get("kind") not in ATTEMPT_KINDS:
+            continue
+        generation = (event.get("data") or {}).get("generation_id")
+        if isinstance(generation, str) and generation:
+            identifiers.add(generation)
     return identifiers
 
 
-async def _capture_index(store, artifacts, owner_id: str) -> dict[tuple[str, str | None], list[str]]:
-    """Map (conversation, run) to the physical generation IDs actually captured."""
-    index: dict[tuple[str, str | None], list[str]] = {}
-    records = await store.list("observation_records", owner_id, limit=10000)
-    for record in records:
-        if record.data.get("record_kind") != "effective_request":
-            continue
-        run = record.data.get("run") or {}
-        payload_ref = record.data.get("payload")
-        if not isinstance(payload_ref, dict):
-            continue
-        try:
-            ref = ArtifactRef.model_validate(payload_ref)
-            body = await artifacts.get(owner_id, ref)
-            payload = __import__("json").loads(body.decode("utf-8"))
-            values = payload.get("values") if isinstance(payload, dict) else None
-            generation = (values or payload).get("generation_id") if isinstance(values or payload, dict) else None
-        except Exception:
-            generation = None
-        key = (str(run.get("conversation_id")), run.get("run_id"))
-        if isinstance(generation, str):
-            index.setdefault(key, []).append(generation)
-    return index
-
-
-async def _gap_events(store, owner_id: str, environment_id: str) -> dict[str, list[str]]:
-    gaps: dict[str, list[str]] = {}
-    try:
-        page = await store.read_events(owner_id, kinds=("capture.gap",), limit=500)
-    except Exception:
-        return gaps
-    for event in page.get("events", []):
-        payload = event.get("payload") or {}
-        if payload.get("environment_id") not in (None, environment_id):
-            continue
-        gaps.setdefault(str(event.get("subject_id")), []).append(
-            str(payload.get("reason") or "capture_gap"))
-    return gaps
-
-
-async def _ingestion_cursor(store, owner_id: str, trial_id: str) -> str | None:
-    try:
-        record = await store.get("feed_checkpoints", owner_id, "feed-" + trial_id)
-    except Exception:
+def _event_inventory(trace: Mapping[str, Any]) -> list[dict] | None:
+    """Require the exact contiguous committed page set through the flush receipt."""
+    cursor = (trace.get("publication") or {}).get("event_cursor")
+    events = trace.get("events")
+    if type(cursor) is not int or cursor < 0 or not isinstance(events, list):
         return None
-    cursor = record.data.get("cursor")
-    return cursor if isinstance(cursor, str) else None
+    selected = []
+    uids = set()
+    for event in events:
+        if not isinstance(event, dict) or type(event.get("id")) is not int:
+            return None
+        if event["id"] > cursor:
+            continue
+        uid = event.get("uid")
+        if (event["id"] != len(selected) + 1 or not isinstance(uid, str) or not uid
+                or uid in uids or "run_id" not in event):
+            return None
+        uids.add(uid)
+        selected.append(event)
+    return selected if len(selected) == cursor else None
 
 
-async def bind(store, context: OperationContext, experiment_id: str,
-               requirements: AssuranceRequirements) -> dict[str, Any]:
-    """Persist the immutable policy before scheduling; changes conflict."""
-    owner = context.actor.owner_id
-    policy_id = "assurance-policy-" + content_digest(
-        {"owner": owner, "experiment": experiment_id, "revision": requirements.policy_revision})
-    data = {"experiment_id": experiment_id, **requirements.model_dump(mode="json")}
-    try:
-        existing = await store.get("assurance_policies", owner, policy_id)
-    except Exception:
-        existing = None
-    if existing is not None:
-        if existing.data != data:
-            raise ValueError("Assurance policy for this experiment already changed")
-        return existing.data
-    await store.create("assurance_policies", owner, policy_id, data,
-                       idempotency_key=policy_id)
-    return data
+class SdkAttemptSource:
+    """Physical attempt enumeration from retained, app-recorded SDK event evidence.
+
+    Each retained trace stores the complete committed event page set for one trial plus
+    the publication receipt that proved it was drained at that boundary. That receipt is
+    what makes the enumeration provable; without it the inventory is reported incomplete
+    rather than guessed.
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+
+    def _trace(self, trial: Mapping[str, Any]) -> dict | None:
+        trial_id = trial.get("trial_id")
+        if not isinstance(trial_id, str):
+            return None
+        path = self.root / "agents" / trial_id / "trace.json"
+        if not path.is_file():
+            return None
+        try:
+            return read_json(path)
+        except (OSError, ValueError):
+            return None
+
+    async def inventory(self, context: OperationContext,
+                        trial: Mapping[str, Any]) -> GenerationInventory:
+        trace = self._trace(trial)
+        if trace is None:
+            return GenerationInventory(
+                generation_ids=(), complete=False, model_invoked=None,
+                reason="no retained SDK attempt evidence exists for this trial")
+        events = list(trace.get("events") or ())
+        publication = dict(trace.get("publication") or {})
+        drained = publication.get("drained") is True and publication.get("confirmed") is True
+        drained = drained and _event_inventory(trace) is not None
+        attempts = tuple(sorted(_generation_ids(events)))
+        invoked = any(
+            event.get("kind") == "model.usage.recorded"
+            and (event.get("data") or {}).get("model_invoked")
+            for event in events)
+        if attempts:
+            return GenerationInventory(
+                generation_ids=attempts, complete=drained, model_invoked=True,
+                reason=None if drained else "the retained event boundary was not proven drained")
+        if trace.get("model_calls") == 0 and drained:
+            # A proven no-model trial is honestly empty, not unknown.
+            return GenerationInventory(generation_ids=(), complete=True, model_invoked=False,
+                                       reason="the trial completed without a model invocation")
+        return GenerationInventory(
+            generation_ids=(), complete=False, model_invoked=True if invoked else None,
+            reason="the retained attempt inventory cannot be proven complete")
 
 
-async def assess(store, artifacts, context: OperationContext, *,
-                 requirements: AssuranceRequirements, experiment_id: str,
-                 traces: list[dict[str, Any]], publications: dict[str, dict[str, Any]],
-                 ) -> AssuranceAssessment:
-    """Reconcile the retained generation ledger, captures, gaps and publication boundary."""
-    owner = context.actor.owner_id
-    captures = await _capture_index(store, artifacts, owner)
-    trials: list[TrialAssessment] = []
-    for trace in traces:
-        trial_id = str(trace.get("trial_id"))
-        conversation = str(trace.get("conversation_id"))
-        run_id = trace.get("run_id")
-        environment = str(trace.get("environment_id"))
-        expected = sorted(set(_generation_ids(list(trace.get("events") or []))))
-        sampled = _generation_ids(list(trace.get("events") or []))
-        duplicates = sorted({value for value in sampled if sampled.count(value) > 1})
-        captured = sorted(set(captures.get((conversation, run_id), [])))
-        missing = sorted(set(expected) - set(captured))
-        mismatched = sorted(set(captured) - set(expected))
-        gaps = await _gap_events(store, owner, environment)
-        gap_references = sorted({gap for value in expected for gap in gaps.get(value, [])})
-        publication = dict(publications.get(conversation) or {})
-        cursor = int(publication.get("event_cursor") or 0)
-        ingestion = await _ingestion_cursor(store, owner, trial_id)
-        reasons: list[str] = []
+class RetainedPublicationProvider:
+    """Publication/ingestion proof per selected conversation from retained receipts.
 
-        if requirements.effective_inputs == "not_applicable":
-            status: Literal["complete", "incomplete", "unknown", "not_applicable"] = "not_applicable"
-            reasons.append("effective inputs are explicitly not applicable under policy")
-        elif not expected and int(trace.get("model_calls") or 0) == 0:
-            status = "not_applicable"
-            reasons.append("no model generation was attempted for this trial")
-        elif not expected:
-            status = "unknown"
-            reasons.append("model attempts are not durably enumerable for this trial")
-        else:
-            if missing:
-                reasons.append("captured generation identity is missing: " + ", ".join(missing))
-            if mismatched:
-                reasons.append("captured generation identity is unexpected: " + ", ".join(mismatched))
-            if duplicates:
-                reasons.append("duplicate generation identity observed: " + ", ".join(duplicates))
-            if gap_references:
-                reasons.append("capture gap references: " + ", ".join(gap_references))
-            status = "incomplete" if reasons else "complete"
+    Each selected conversation gets its own frontier. The aggregate repeats the
+    invariant sums the observer contract requires; the observer then evaluates every
+    trial against the frontiers that cover it, so a surplus in one conversation can
+    never hide a shortfall in another.
+    """
 
-        if requirements.terminal_events == "required" and not publication.get("drained", False):
-            status = "incomplete" if status != "not_applicable" else status
-            reasons.append("durable publication is not drained: "
-                           + str(publication.get("reason") or "unknown"))
-        trials.append(TrialAssessment(
-            trial_id=trial_id, conversation_id=conversation, run_id=run_id,
-            environment_id=environment, expected_generation_ids=expected,
-            captured_generation_ids=captured, missing_generation_ids=missing,
-            duplicate_generation_ids=duplicates, mismatched_generation_ids=mismatched,
-            gap_references=gap_references, publication_status=publication,
-            final_cursor=cursor, ingestion_cursor=ingestion,
-            status=status, reasons=reasons))
+    def __init__(self, root: Path, store) -> None:
+        self.root = Path(root)
+        self.store = store
 
-    if requirements.effective_inputs == "not_applicable" and requirements.terminal_events == "not_applicable":
-        overall: Literal["complete", "incomplete", "unknown", "not_applicable"] = "not_applicable"
-    elif any(trial.status == "incomplete" for trial in trials):
-        overall = "incomplete"
-    elif any(trial.status == "unknown" for trial in trials):
-        overall = "unknown"
-    elif all(trial.status == "not_applicable" for trial in trials) and trials:
-        overall = "not_applicable"
-    else:
-        overall = "complete" if trials else "unknown"
+    def _receipts(self) -> dict[tuple[str, str, str], list[dict]]:
+        receipts: dict[tuple[str, str, str], list[dict]] = {}
+        for path in sorted((self.root / "agents").glob("*/trace.json")):
+            try:
+                trace = read_json(path)
+            except (OSError, ValueError):
+                continue
+            key = tuple(trace.get(name) for name in ("environment_id", "conversation_id", "run_id"))
+            if all(isinstance(value, str) and value for value in key):
+                receipts.setdefault(key, []).append(trace)
+        return receipts
 
-    counts = {
-        "trials": len(trials),
-        "complete": sum(trial.status == "complete" for trial in trials),
-        "incomplete": sum(trial.status == "incomplete" for trial in trials),
-        "unknown": sum(trial.status == "unknown" for trial in trials),
-        "not_applicable": sum(trial.status == "not_applicable" for trial in trials),
-        "expected_generations": sum(len(trial.expected_generation_ids) for trial in trials),
-        "captured_generations": sum(len(trial.captured_generation_ids) for trial in trials),
-    }
-    reasons = sorted({reason for trial in trials for reason in trial.reasons})
-    payload = AssuranceAssessment(
-        policy_revision=requirements.policy_revision, requirements=requirements,
-        status=overall, trials=trials, counts=counts, reasons=reasons)
-    body = content_digest(payload.model_dump(mode="json"))
-    payload = payload.model_copy(update={"assessment_sha256": body})
-    artifact = await artifacts.put(context, canonical_bytes(payload.model_dump(mode="json")),
-                                   "application/json")
-    payload = payload.model_copy(update={"evidence": artifact})
-    assessment_id = "assurance-assessment-" + body
-    data = payload.model_dump(mode="json")
-    try:
-        existing = await store.get("assurance_assessments", owner, assessment_id)
-    except Exception:
-        existing = None
-    if existing is None:
-        await store.create("assurance_assessments", owner, assessment_id,
-                           {"experiment_id": experiment_id, **data}, idempotency_key=assessment_id)
-    # Re-assessment generates a new digest/report; it never mutates an existing one.
-    return payload
+    async def _ingested(self, owner_id: str) -> dict[tuple[str, str, str], list[dict]]:
+        """Retain actual scoped identities; counts cannot prove an event frontier."""
+        events: dict[tuple[str, str, str], list[dict]] = {}
+        after = None
+        while True:
+            page = await self.store.list("ingested_events", owner_id, limit=1000, after=after)
+            for record in page:
+                data = record.data
+                event = data.get("event") or {}
+                key = (data.get("environment_id"), event.get("conversation_id"), data.get("event_uid"))
+                events.setdefault(key, []).append(event)
+            if len(page) < 1000:
+                return events
+            after = page[-1].id
+
+    async def status(self, context: OperationContext,
+                     scope: PublicationScope) -> PublicationEvidence:
+        receipts = self._receipts()
+        ingested = await self._ingested(context.actor.owner_id)
+        selected = {key: traces for key, traces in receipts.items()
+                    if (not scope.environment_ids or key[0] in scope.environment_ids)
+                    and (not scope.conversation_ids or key[1] in scope.conversation_ids)
+                    and (not scope.run_ids or key[2] in scope.run_ids)}
+        frontiers: list[PublicationFrontier] = []
+        quiesced = bool(selected)
+        for (environment, conversation, run_id), traces in sorted(selected.items()):
+            trace = traces[0]
+            receipt = trace.get("publication") or {}
+            inventory = _event_inventory(trace) if len(traces) == 1 else None
+            quiesced = quiesced and trace.get("sdk_status") in {"completed", "failed", "cancelled"}
+            identity = dict(environment_id=environment, conversation_id=conversation, run_ids=(run_id,))
+            pending = receipt.get("pending_count")
+            delayed = receipt.get("delayed_count")
+            valid_backlog = (type(pending) is int and type(delayed) is int
+                             and 0 <= delayed <= pending
+                             and receipt.get("drained") is (pending == 0)
+                             and receipt.get("reason") in ({"drained"} if pending == 0 else
+                                 {"pending", "deadline", "batch_limit", "publication_error"}))
+            if inventory is None or not valid_backlog or receipt.get("confirmed") is not True:
+                frontiers.append(PublicationFrontier(
+                    **identity, available=False, drained=False, pending_count=None,
+                    delayed_count=None, event_cursor=None, ingestion_cursor=None, reason="unavailable"))
+                continue
+            observed = 0
+            for event in inventory:
+                matches = ingested.get((environment, conversation, event["uid"]), ())
+                if len(matches) != 1:
+                    break
+                actual = matches[0]
+                envelope = actual.get("envelope") or {}
+                if (actual.get("event_id") != event["uid"] or envelope.get("event_id") != event["uid"]
+                        or envelope.get("sequence") != event["id"]
+                        or actual.get("run_id") != event["run_id"]
+                        or envelope.get("run_id") != event["run_id"]):
+                    break
+                observed = event["id"]
+            frontiers.append(PublicationFrontier(
+                **identity, available=True, drained=pending == 0, pending_count=pending,
+                delayed_count=delayed, event_cursor=receipt["event_cursor"],
+                ingestion_cursor=observed, reason="drained" if pending == 0 else receipt["reason"]))
+        if not frontiers or any(not frontier.available for frontier in frontiers):
+            return PublicationEvidence(available=False, quiesced=quiesced, delivered=False,
+                                       drained=False, pending_count=None, delayed_count=None,
+                                       event_cursor=None, ingestion_cursor=None,
+                                       reason="unavailable", frontiers=tuple(frontiers))
+        pending = sum(frontier.pending_count for frontier in frontiers)
+        delayed = sum(frontier.delayed_count for frontier in frontiers)
+        return PublicationEvidence(
+            available=True, quiesced=quiesced, delivered=False,
+            drained=pending == 0, pending_count=pending, delayed_count=delayed,
+            event_cursor=sum(frontier.event_cursor for frontier in frontiers),
+            ingestion_cursor=sum(frontier.ingestion_cursor for frontier in frontiers),
+            reason="drained" if pending == 0 else "pending", frontiers=tuple(frontiers))
 
 
-def digest_of(value: Any) -> str:
-    import json
-    return hashlib.sha256(
-        json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
-    ).hexdigest()
+def build_assurance(store, artifacts, root: Path) -> AssuranceService:
+    """Construct the authoritative service with the app's trusted adapters."""
+    return AssuranceService(
+        store, artifacts,
+        attempt_source=SdkAttemptSource(root),
+        capture_source=ObservationCaptureSource(store, artifacts),
+        publication_provider=RetainedPublicationProvider(root, store))

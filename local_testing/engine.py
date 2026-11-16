@@ -18,20 +18,24 @@ import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from continuum_observer.agents.capture import EffectiveInputCapture
+from continuum_observer.agents.capture import EffectiveRequest
+from continuum_observer.capture.assurance import AssuranceRequirements
 from continuum_observer.capture.feed import ContinuumEventReader, SDKFeedBridge
 from continuum_observer.capture.purpose import PurposeRecord, PurposeRegistry
+from continuum_observer.capture.recording import RecordingService
 from continuum_observer.contracts import RunLink, canonical_bytes, content_digest
 from continuum_observer.evaluation import ExactOutputEvaluator
 from continuum_observer.experiments import TrialOutcome, TrialRunner, Usage
 from continuum_observer.experiments.offline import TrustedFixtureExecutor, build_fixture, operation
+from continuum_observer.experiments.service import ExperimentService
 from dotenv import load_dotenv
-from pydantic import SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from continuum_agent import (
     AgentSDK,
     Completion,
     DatabaseConfig,
+    GenerationHooks,
     MemoryConfig,
     SDKConfig,
     ToolResult,
@@ -41,7 +45,7 @@ from continuum_agent.config import EndpointConfig
 from continuum_agent.providers import build_chat_model
 from continuum_agent.tools import Arguments
 
-from .assurance import AssuranceRequirements, assess, bind
+from .assurance import build_assurance
 
 HERE = Path(__file__).resolve().parent
 SDK_ROOT = HERE.parent
@@ -153,6 +157,14 @@ class EmptyArguments(Arguments):
     """Read the one invoice assigned to this isolated trial; accepts no parameters."""
 
 
+class CaptureGap(BaseModel):
+    """Explicit retained evidence that one effective-input capture is unproven."""
+
+    model_config = ConfigDict(extra="forbid")
+    generation_id: str = Field(min_length=1, description="Physical attempt without a capture.")
+    reason: str = Field(min_length=1, max_length=200, description="Safe bounded gap reason.")
+
+
 class ScriptedModel:
     """Offline integration test model; never selected implicitly in live mode."""
     instances: list = []
@@ -231,11 +243,66 @@ class LiveExecutor(TrustedFixtureExecutor):
         purposes = PurposeRegistry(self.store)
         await purposes.register(host_context, PurposeRecord(run=run_link, purpose="evaluation_trial",
                                                       generation_depth=1, profile_revision="local-testing-v1"))
-        capture = EffectiveInputCapture(self.store, self.artifacts, self.registry, purposes,
-                                        implementation_revision="local-testing-v1")
+        # Effective inputs are recorded through the observer's recording facade, which
+        # writes an Observation plus typed `input` records. The authoritative assurance
+        # capture source reads exactly that shape; it cannot read a flat app-only row.
+        self.registry.register(
+            "continuum.effective_request", 1, EffectiveRequest,
+            "Effective SDK input captured by the local integration host",
+            "local-testing-recording-v1")
+        self.registry.register(
+            "continuum.capture_gap", 1, CaptureGap,
+            "Explicit capture gap for one physical generation attempt",
+            "local-testing-recording-v1")
+        recording = RecordingService(self.store, self.registry, self.artifacts, self.snapshots,
+                                     integration_revision="local-testing-recording-v1")
 
         async def resolve(_request):
             return local_context
+
+        async def capture_attempt(request) -> dict:
+            """Record one physical attempt's effective input, or an explicit gap."""
+            run = run_link.model_copy(update={"conversation_id": request.conversation_id,
+                                              "run_id": request.run_id})
+            attempt_context = host_context.model_copy(update={
+                "run": run, "operation_id": "capture:" + request.generation_id,
+                "idempotency_key": "capture:" + request.generation_id})
+            try:
+                async with asyncio.timeout(2.0):
+                    purpose = await purposes.lookup(context.actor.owner_id, run)
+                    model_payload = EffectiveRequest(
+                        generation_id=request.generation_id, run=run,
+                        configured_model=request.configured_model,
+                        configured_endpoint=request.configured_endpoint,
+                        adapter=request.adapter,
+                        messages=tuple(request.messages),
+                        tools=None if request.tools is None else tuple(request.tools),
+                        provider_options=request.provider_options,
+                        max_output_tokens=request.max_output_tokens,
+                        estimated_input_tokens=request.estimated_input_tokens,
+                        attempt=request.attempt,
+                        purpose=purpose.purpose if purpose else "unknown")
+                    payload = self.registry.payload("continuum.effective_request", 1, model_payload)
+                    observation = await recording.begin_observation(attempt_context, "pre_turn")
+                    receipt = await recording.record_input(
+                        attempt_context, observation.observation_id, payload)
+                return {"observer_capture": "recorded", "artifact_id": receipt.artifact.artifact_id}
+            except Exception:
+                # Best-effort capture must never reject a generation, but the gap is
+                # retained so strict assurance can see that this attempt is unproven.
+                try:
+                    async with asyncio.timeout(0.5):
+                        observation = await recording.begin_observation(attempt_context, "pre_turn")
+                        await recording.record_gap(
+                            attempt_context, observation.observation_id,
+                            self.registry.payload("continuum.capture_gap", 1, CaptureGap(
+                                generation_id=request.generation_id,
+                                reason="effective_request_recording_unconfirmed")))
+                except Exception:
+                    pass
+                return {"observer_capture": "unconfirmed"}
+
+        hooks = GenerationHooks(before_generation=capture_attempt, timeout_seconds=3.0)
 
         tool_used = False
 
@@ -279,7 +346,7 @@ class LiveExecutor(TrustedFixtureExecutor):
                                 arguments=EmptyArguments, handler=read_invoice)],
                 default_tools=frozenset(),
                 model=model,
-                index=NoIndex(), embedder=NoEmbeddings(), generation_hooks=capture.hooks(resolve),
+                index=NoIndex(), embedder=NoEmbeddings(), generation_hooks=hooks,
             ) as sdk:
                 owner_scope = sdk.as_owner(context.actor.owner_id)
                 result = await asyncio.wait_for(
@@ -299,6 +366,7 @@ class LiveExecutor(TrustedFixtureExecutor):
                     "drained": published.drained,
                     "event_cursor": published.event_cursor,
                     "reason": published.reason,
+                    "confirmed": published.confirmed,
                 }
                 cursor = 0
                 while True:
@@ -342,7 +410,8 @@ class LiveExecutor(TrustedFixtureExecutor):
                  "sdk_status": result.status, "sdk_reason": result.reason, "tool_used": tool_used,
                  "output": output, "raw_output": result.content, "model_calls": len(attempts), **usage,
                  "publication": publication,
-                 "events": [{"id": e.id, "uid": e.uid, "kind": e.kind, "data": e.data} for e in events]}
+                 "events": [{"id": e.id, "uid": e.uid, "run_id": e.run_id,
+                             "kind": e.kind, "data": e.data} for e in events]}
         save_json(directory / "trace.json", trace)
         self.summary["trials"].append({key: value for key, value in trace.items() if key != "events"})
         save_json(self.root / "summary.json", self.summary)
@@ -375,37 +444,69 @@ async def run_experiment(root: Path, *, repetitions=2, offline=False) -> dict:
     save_json(root / "summary.json", summary)
     await asyncio.to_thread(retain_inputs, root, summary, configured)
     fixture = None
+    assurance_service = None
     try:
         fixture = await build_fixture(root / "experiment", repetitions=repetitions, include_test=False,
                                       max_model_calls=64, max_parallel_trials=2)
-        # Strict assurance is bound before scheduling: best-effort SDK hooks are telemetry,
-        # while these declared requirements gate review eligibility separately.
-        requirements = AssuranceRequirements(effective_inputs="required", terminal_events="required")
-        await bind(fixture.db.store, fixture.context, fixture.plan.experiment_id, requirements)
+        # One authoritative assurance implementation: the observer's. The app supplies
+        # only trusted attempt/publication adapters and binds the policy before any trial
+        # is scheduled. A flat app-format policy/assessment is not acceptable.
+        assurance_service = build_assurance(fixture.db.store, fixture.artifacts, root)
+        requirements = AssuranceRequirements(
+            policy_revision="local-testing-assurance-v1",
+            effective_inputs="required", terminal_events="required",
+            capture_revision="local-testing-recording-v1",
+            provider_revision="local-testing-retained-receipts-v1")
+        binding = await assurance_service.bind(fixture.context, fixture.plan.experiment_id, requirements)
         summary["assurance_requirements"] = requirements.model_dump(mode="json")
+        summary["assurance_policy"] = {"policy_sha256": binding.policy_sha256,
+                                       "policy_revision": requirements.policy_revision,
+                                       "policy_id": binding.policy_id}
+        service = ExperimentService(
+            fixture.db.store, fixture.artifacts, fixture.registry,
+            ledger=fixture.service.ledger,
+            execution_mode_validator=fixture.service.execution_mode_validator,
+            migration_validator=fixture.service.migration_validator,
+            assurance=assurance_service)
         executor = LiveExecutor(fixture, root, summary, offline=offline)
-        runner = TrialRunner(fixture.service, executor, ExactOutputEvaluator(fixture.artifacts, fixture.registry))
-        await fixture.service.start(operation(fixture.context, "evaluate-live"), fixture.plan.experiment_id,
-                                    ("baseline", "candidate-fixed"))
+        runner = TrialRunner(service, executor, ExactOutputEvaluator(fixture.artifacts, fixture.registry))
+        await service.start(operation(fixture.context, "evaluate-live"), fixture.plan.experiment_id,
+                            ("baseline", "candidate-fixed"))
         rows = await runner.run_pending(fixture.context, fixture.plan.experiment_id)
         if any(row.state not in ("completed", "failed", "invalid", "cancelled") for row in rows):
             raise RuntimeError("Some trial outcomes need reconciliation; no comparison was promoted")
-        report = await fixture.service.compare(operation(fixture.context, "compare-live"),
-                                               fixture.plan.experiment_id, "baseline", "candidate-fixed")
+        report = await service.compare(operation(fixture.context, "compare-live"),
+                                       fixture.plan.experiment_id, "baseline", "candidate-fixed")
         save_json(root / "comparison.json", report.model_dump(mode="json"))
-        traces = [read_json(path) for path in sorted((root / "agents").glob("*/trace.json"))]
-        publications = {trace["conversation_id"]: trace.get("publication") or {} for trace in traces}
         summary["phase"] = "finalizing_observation"
         summary.update(state="evaluated", comparison=report.model_dump(mode="json"),
                        baseline_sha256=content_digest(fixture.plan.baseline),
+                       experiment_id=fixture.plan.experiment_id,
                        observation_id=fixture.observation_id,
                        snapshot_ids=[ref.snapshot_id for ref in fixture.plan.baseline.snapshots],
                        model_calls=sum(t["model_calls"] for t in summary["trials"]))
-        assessment = await assess(fixture.db.store, fixture.artifacts, fixture.context,
-                                  requirements=requirements,
-                                  experiment_id=fixture.plan.experiment_id,
-                                  traces=traces, publications=publications)
-        summary["assurance"] = assessment.model_dump(mode="json")
+        # The typed comparison report is the authority for presentation. Quality scores
+        # remain visible even when required assurance is not complete.
+        assessment_ids = tuple(report.assurance_assessment_ids)
+        assessments = [await assurance_service.get_assessment(fixture.context, assessment_id)
+                       for assessment_id in assessment_ids]
+        summary["assurance"] = {
+            "status": report.assurance_status,
+            "effective_inputs": report.assurance_effective_inputs,
+            "terminal_events": report.assurance_terminal_events,
+            "policy_declared": bool(report.assurance_policy_sha256),
+            "policy_sha256": report.assurance_policy_sha256,
+            "policy_revision": report.assurance_policy_revision,
+            "blockers": list(report.assurance_blockers),
+            "reasons": sorted({reason for assessment in assessments
+                               for reason in assessment.reasons}),
+            "assessment_ids": list(assessment_ids),
+            "assessment_artifact": (assessments[0].assessment_artifact.model_dump(mode="json")
+                                    if assessments else None),
+            "counts": ([{"expected": assessment.expected_captures,
+                         "captured": assessment.captured,
+                         "gaps": assessment.gaps} for assessment in assessments]),
+        }
         save_json(root / "summary.json", summary)
     except BaseException as exc:
         summary.update(state="interrupted" if isinstance(exc, asyncio.CancelledError) else "failed",

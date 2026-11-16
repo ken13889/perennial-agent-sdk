@@ -1,0 +1,1 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="0" skipped="0" tests="1" time="7.302" timestamp="2026-11-16T16:22:18.029407+03:00" hostname="MSI"><testcase classname="local_testing.tests.test_lifecycle" name="test_assurance_is_declared_and_complete_through_the_observer" time="6.163" /></testsuite></testsuites>

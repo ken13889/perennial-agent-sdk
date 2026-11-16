@@ -442,6 +442,7 @@
   },
   "EventPublicationStatus": {
    "fields": {
+    "confirmed": "bool",
     "conversation_id": "str",
     "delayed_count": "int",
     "drained": "bool",

@@ -1,19 +1,23 @@
 """Real authorization service with distinct local test identities and a file target.
 
-Two design rules drive this module:
+Three rules drive this module:
 
 * A run's review is identified by a run-qualified key. Reusing a shared key across runs
   collides historical actions, so new submissions namespace by run and generation.
 * Simulation provenance is immutable. A separate provisioned self-test reviewer supplies
   machine-readable ``decided_by``; replay never rewrites the original decision.
+* A reconcile never resets a terminal authoritative state. A denied, cancelled or
+  expired action stays terminal in the local workflow too, and a retry never dispatches.
 """
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import httpx
 from continuum_authorization.api.app import create_app
@@ -40,14 +44,20 @@ from continuum_observer.errors import Conflict, Forbidden, NotFound
 from continuum_observer.persistence import Database
 from continuum_observer.snapshots.artifacts import ArtifactStore
 
+from .assurance import build_assurance
 from .engine import read_json, save_json
-from .state import AppState
+from .state import AppState, Phase, Token
 
 OWNER, TARGET, ENVIRONMENT, POLICY = "demo-owner", "local-file", "local-testing", "local-policy-v1"
 HUMAN_REVIEWER = "local-human-reviewer"
 SELF_TEST_REVIEWER = "local-self-test-reviewer"
 REVIEW_GROUP = "local-reviewers"
 CREDENTIAL_TTL_SECONDS = 3600
+PROFILE_VERSION = 1
+
+
+class UnsupportedProfile(RuntimeError):
+    """The authorization database is not a recognized local test profile."""
 
 
 def review_submission_key(run_id: str, generation: int = 1) -> str:
@@ -149,28 +159,36 @@ class FilePromotion:
         return receipt if receipt.execution_id == claim.execution_id else None
 
 
+# -- credentials ------------------------------------------------------------
 @dataclass
-class _Credential:
+class _Entry:
     key_id: str
     token: str
     expires_at: float
+    database: str
+    principal_id: str
+    kind: str
+    state: str = "cached"  # cached | retiring | revoked | not_found | failed
 
 
 @dataclass
 class CredentialPool:
-    """Bounded process-owned credentials, reused across reads and stack opens.
+    """Bounded, origin-qualified process credentials.
 
-    Plaintext stays in memory only. An expired entry is rotated, never reused. Normal
-    teardown revokes the keys this process issued; a crash is bounded by expiry. Retained
-    hashed rows and audit history are a different quantity from active credentials.
+    Each entry retains the database it was issued from, so retirement always goes to the
+    originating backend and administrator. An entry is never forgotten before its
+    revocation is confirmed; a failed cleanup stays in ``retiring`` and counts against
+    capacity. Plaintext remains memory-only. Expiry is crash protection, not cleanup.
     """
     ttl_seconds: int = CREDENTIAL_TTL_SECONDS
-    max_entries: int = 32
-    _entries: dict[tuple[str, str, str], _Credential] = field(default_factory=dict)
+    max_entries: int = 16
+    _entries: dict[tuple[str, str, str], _Entry] = field(default_factory=dict)
+    _retiring: list[_Entry] = field(default_factory=list)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     issued: int = 0
-    revoked: int = 0
     rotated: int = 0
+    revoked: int = 0
+    failed: int = 0
 
     async def token(self, backend: DatabaseTokenBackend, administrator: Principal,
                     database: str, principal_id: str, kind: str) -> str:
@@ -178,85 +196,157 @@ class CredentialPool:
         async with self._lock:
             now = time.time()
             entry = self._entries.get(key)
-            if entry is not None and entry.expires_at - 60 > now:
+            if entry is not None and entry.state == "cached" and entry.expires_at - 60 > now:
                 return entry.token
             if entry is not None:
-                self.rotated += 1
-                await self._revoke(backend, administrator, entry)
-            if len(self._entries) >= self.max_entries:
-                oldest = min(self._entries, key=lambda item: self._entries[item].expires_at)
-                await self._revoke(backend, administrator, self._entries.pop(oldest))
+                if not await self._retire(entry):
+                    # A rotating key that cannot be revoked is retained for a later
+                    # attempt; it is not silently forgotten.
+                    self.rotated += 1
+                self._entries.pop(key, None)
+            await self._enforce_capacity()
             expires_at = datetime.now(UTC) + timedelta(seconds=self.ttl_seconds)
             key_id, token = await backend.issue(administrator, principal_id, kind,
                                                 expires_at=expires_at)
             self.issued += 1
-            self._entries[key] = _Credential(key_id, token, now + self.ttl_seconds)
+            self._entries[key] = _Entry(key_id, token, now + self.ttl_seconds, database,
+                                        principal_id, kind)
             return token
 
-    async def _revoke(self, backend, administrator, entry: _Credential) -> None:
+    async def _enforce_capacity(self) -> None:
+        """Evict oldest cached entries through their own origin backend."""
+        while len(self._entries) + len(self._retiring) >= self.max_entries and self._entries:
+            oldest = min(self._entries, key=lambda item: self._entries[item].expires_at)
+            entry = self._entries.pop(oldest)
+            await self._retire(entry)
+
+    async def _retire(self, entry: _Entry) -> bool:
+        try:
+            backend, administrator = await _origin(entry.database)
+        except Exception:
+            entry.state = "retiring"
+            if entry not in self._retiring:
+                self._retiring.append(entry)
+            self.failed += 1
+            return False
         try:
             await backend.revoke(administrator, entry.key_id)
-            self.revoked += 1
+        except AuthorizationError as exc:
+            if exc.code == "not_found":
+                # Already inert (expired or removed): not a failed cleanup.
+                entry.state = "not_found"
+                self.revoked += 1
+                return True
+            entry.state = "retiring"
+            if entry not in self._retiring:
+                self._retiring.append(entry)
+            self.failed += 1
+            return False
         except Exception:
-            # A missing/expired key is already inert; never fail teardown on it.
-            pass
+            entry.state = "retiring"
+            if entry not in self._retiring:
+                self._retiring.append(entry)
+            self.failed += 1
+            return False
+        entry.state = "revoked"
+        if entry in self._retiring:
+            self._retiring.remove(entry)
+        self.revoked += 1
+        return True
 
-    async def revoke_all(self, backend, administrator) -> None:
-        async with self._lock:
-            for entry in list(self._entries.values()):
-                await self._revoke(backend, administrator, entry)
-            self._entries.clear()
-
-    async def release_for_database(self, backend, administrator, database: str) -> None:
+    async def retire_database(self, database: str) -> None:
         async with self._lock:
             for key in [key for key in self._entries if key[0] == database]:
-                await self._revoke(backend, administrator, self._entries.pop(key))
+                await self._retire(self._entries.pop(key))
+            for entry in [item for item in self._retiring if item.database == database]:
+                await self._retire(entry)
+
+    async def retire_all(self) -> dict[str, int]:
+        """Teardown: visit every originating store this process issued keys into."""
+        async with self._lock:
+            entries = list(self._entries.values()) + list(self._retiring)
+            databases = sorted({entry.database for entry in entries})
+            for database in databases:
+                for entry in [item for item in entries if item.database == database]:
+                    await self._retire(entry)
+            self._entries.clear()
+            return {"databases": len(databases), "revoked": self.revoked,
+                    "failed": self.failed, "remaining": len(self._retiring)}
 
     def stats(self) -> dict[str, int]:
         now = time.time()
+        cached = [entry for entry in self._entries.values() if entry.state == "cached"]
         return {
-            "active": sum(1 for entry in self._entries.values() if entry.expires_at > now),
-            "expired": sum(1 for entry in self._entries.values() if entry.expires_at <= now),
+            "active": sum(1 for entry in cached if entry.expires_at > now),
+            "expired": sum(1 for entry in cached if entry.expires_at <= now),
+            "cached": len(cached),
+            "retiring": len(self._retiring),
             "revoked": self.revoked,
+            "failed": self.failed,
             "issued": self.issued,
             "rotated": self.rotated,
+            "capacity": self.max_entries,
         }
+
+    def reset(self) -> None:
+        """Forget in-memory entries without revoking (process restart simulation).
+
+        The durable keys remain active until expiry, which is exactly the documented
+        crash behavior; this is not a teardown path.
+        """
+        self._entries.clear()
+        self._retiring.clear()
 
 
 CREDENTIALS = CredentialPool()
+
+
+@asynccontextmanager
+async def _origin(database_path: str):
+    """Open an existing authorization store for retirement only (never migrate)."""
+    database = AuthDatabase(f"sqlite+aiosqlite:///{database_path}", allow_sqlite=True)
+    try:
+        await database.check_ready()
+        service = AuthorizationService(database, host=MemoryHost(test_mode=True),
+                                       cursor_secret=b"local-testing-disposable-secret-32bytes")
+        admin = Principal(owner_id=OWNER, principal_id="local-admin", role="service",
+                          scopes=frozenset({"admin", "read"}))
+        yield DatabaseTokenBackend(service), admin
+    finally:
+        await database.dispose()
 
 
 def credential_inventory(root) -> dict:
     """Durable credential counts plus an explicit retention statement."""
     import sqlite3
 
-    path = root / "authorization.db"
-    counts = {"active": 0, "expired": 0, "revoked": 0, "retained": 0}
+    path = Path(root) / "authorization.db"
+    counts: dict[str, object] = {"active": 0, "expired": 0, "revoked": 0, "retained": 0}
     if path.exists():
-        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10)
         try:
             now = str(datetime.now(UTC).replace(tzinfo=None))
             try:
                 rows = list(connection.execute(
                     "SELECT revoked, expires_at FROM api_credentials"))
             except sqlite3.OperationalError:
-                # The database exists but its migration has not committed yet.
                 rows = []
             for revoked, expires in rows:
-                counts["retained"] += 1
+                counts["retained"] = int(counts["retained"]) + 1
                 if revoked:
-                    counts["revoked"] += 1
+                    counts["revoked"] = int(counts["revoked"]) + 1
                 elif expires is not None and str(expires) <= now:
-                    counts["expired"] += 1
+                    counts["expired"] = int(counts["expired"]) + 1
                 else:
-                    counts["active"] += 1
+                    counts["active"] = int(counts["active"]) + 1
         finally:
             connection.close()
     counts["policy"] = (
-        "Plaintext credentials live only in this process. Issued keys expire after "
-        f"{CREDENTIAL_TTL_SECONDS}s and are revoked on normal teardown; crashes are bounded "
-        "by expiry. Revocation marks rows inactive but does not delete retained hashed "
-        "rows or audit history.")
+        "Plaintext credentials live only in this process. Keys are reused from a bounded "
+        f"pool, expire after {CREDENTIAL_TTL_SECONDS}s, rotate when expiring, and are revoked "
+        "in their originating store on normal teardown; crashes are bounded by expiry. "
+        "Revocation marks rows inactive but does not delete retained hashed rows or audit "
+        "history.")
     counts["process"] = CREDENTIALS.stats()
     return counts
 
@@ -265,10 +355,10 @@ def export_status(root) -> dict:
     """Exports are not configured in this local profile; show real pending backlog."""
     import sqlite3
 
-    path = root / "experiment" / "observer.db"
+    path = Path(root) / "experiment" / "observer.db"
     pending = delivered = 0
     if path.exists():
-        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+        connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10)
         try:
             try:
                 for state, count in connection.execute(
@@ -285,20 +375,109 @@ def export_status(root) -> dict:
             "delivered": delivered, "reason": "not_configured"}
 
 
+# -- test-profile provisioning ---------------------------------------------
+def _profile_path(root: Path) -> Path:
+    return Path(root) / "authorization-profile.json"
+
+
+def _profile_document() -> dict:
+    return {"profile": "local-testing-demo", "version": PROFILE_VERSION, "owner": OWNER,
+            "target": TARGET, "environment": ENVIRONMENT, "reviewers": [HUMAN_REVIEWER,
+                                                                        SELF_TEST_REVIEWER]}
+
+
+def preread_profile(root: Path) -> dict:
+    """Read-only validation of a retained authorization store.
+
+    Only the expected owner and test target/environment are accepted. Anything else is
+    refused with a clear message and is never mutated.
+    """
+    import sqlite3
+
+    path = Path(root) / "authorization.db"
+    if not path.exists():
+        return {"exists": False}
+    connection = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10)
+    try:
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        required = {"principals", "actions", "resource_grants", "reviewer_groups",
+                    "api_credentials"}
+        if not required.issubset(tables):
+            raise UnsupportedProfile(
+                "authorization.db is not a recognized local test profile; use a new run "
+                "directory instead of mutating it")
+        owner = connection.execute(
+            "SELECT COUNT(*) FROM principals WHERE owner_id=?", (OWNER,)).fetchone()[0]
+        if not owner:
+            raise UnsupportedProfile(
+                f"authorization.db has no {OWNER!r} principals; unsupported profile, "
+                "no changes were made")
+        environments = set()
+        for (canonical,) in connection.execute("SELECT canonical FROM actions"):
+            try:
+                environments.add(json.loads(canonical).get("target_environment"))
+            except (ValueError, AttributeError):
+                raise UnsupportedProfile(
+                    "authorization.db contains an unreadable retained action; unsupported "
+                    "profile, no changes were made") from None
+        unexpected = {value for value in environments if value not in (None, ENVIRONMENT)}
+        if unexpected:
+            raise UnsupportedProfile(
+                "authorization.db contains non-test target environments: "
+                + ", ".join(sorted(str(value) for value in unexpected)))
+        return {"exists": True, "environments": sorted(str(value) for value in environments
+                                                       if value)}
+    finally:
+        connection.close()
+
+
+async def provision_profile(service: AuthorizationService, root: Path, *,
+                            principals: dict[str, Principal], grants: dict[str, ResourceGrant],
+                            schema_factory, policy_factory) -> dict:
+    """Idempotent, versioned application-profile provisioning.
+
+    Existing principals, grants, actions, request IDs, decisions and their historical
+    simulation ambiguity are preserved. Only the identities this application owns are
+    registered, and only through the authorized service API.
+    """
+    admin = Principal(owner_id=OWNER, principal_id="local-admin", role="service",
+                      scopes=frozenset({"admin", "read"}))
+    for principal in principals.values():
+        try:
+            await service.principal(principal.owner_id, principal.principal_id)
+        except AuthorizationError:
+            await service.register_principal(admin, principal)
+    for grant in grants.values():
+        await service.set_grant(admin, grant)
+    await service.set_reviewer_group(admin, REVIEW_GROUP,
+                                     [principals["human"].principal_id,
+                                      principals["self_test"].principal_id])
+    await service.register_schema(admin, schema_factory())
+    await service.register_policy(admin, policy_factory())
+    document = {**_profile_document(), "provisioned_at": datetime.now(UTC).isoformat(),
+                "identities": sorted(principals)}
+    save_json(_profile_path(root), document)
+    return document
+
+
+# -- stack ------------------------------------------------------------------
 @asynccontextmanager
 async def stack(root):
     observer = Database(f"sqlite+aiosqlite:///{root / 'experiment/observer.db'}", test_mode=True)
     await observer.initialize()
     artifacts = ArtifactStore(root / "experiment/artifacts", observer.store)
+    profile = preread_profile(root)
     database = AuthDatabase(f"sqlite+aiosqlite:///{root / 'authorization.db'}", allow_sqlite=True)
-    fresh = not (root / "authorization.db").exists()
-    if fresh:
+    if not profile["exists"]:
         await database.migrate()
     else:
         await database.check_ready()
     host = ArtifactHost(artifacts, root / "deployment.json")
-    service = AuthorizationService(database, host=host, cursor_secret=b"local-testing-disposable-secret-32bytes")
-    admin = Principal(owner_id=OWNER, principal_id="local-admin", role="service", scopes=frozenset({"admin", "read"}))
+    service = AuthorizationService(database, host=host,
+                                   cursor_secret=b"local-testing-disposable-secret-32bytes")
+    admin = Principal(owner_id=OWNER, principal_id="local-admin", role="service",
+                      scopes=frozenset({"admin", "read"}))
     await service.bootstrap_principal(admin)
     principals = {
         "requester": Principal(owner_id=OWNER, principal_id="local-requester", role="observer",
@@ -312,28 +491,46 @@ async def stack(root):
         "recovery": Principal(owner_id=OWNER, principal_id="local-recovery", role="service",
                               scopes=frozenset({"admin", "read"})),
     }
-    if fresh:
-        for name, principal in principals.items():
+    grants = {
+        name: ResourceGrant(
+            grant_id="grant-" + name, principal_id=principals[name].principal_id,
+            operations=principals[name].scopes, action_kinds=frozenset({"candidate.promote"}),
+            target_ids=frozenset({TARGET}), environments=frozenset({ENVIRONMENT}))
+        for name in ("requester", "human", "self_test", "executor")}
+
+    def schema_factory():
+        return SchemaRegistration(
+            action_kind="candidate.promote", version="1", description="Local candidate review",
+            schema_document=ReviewPackage.model_json_schema())
+
+    def policy_factory():
+        return PolicyDefinition(revision=POLICY, rules=(PolicyRule(
+            rule_id="local-human-review", effect="review", action_kinds=("candidate.promote",),
+            environments=(ENVIRONMENT,), targets=(TARGET,), reviewer_group=REVIEW_GROUP,
+            reason="Human review of exact local candidate and evidence is required."),))
+
+    if not profile["exists"]:
+        for principal in principals.values():
             await service.register_principal(admin, principal)
-            if name != "recovery":
-                await service.set_grant(admin, ResourceGrant(
-                    grant_id="grant-" + name, principal_id=principal.principal_id,
-                    operations=principal.scopes, action_kinds=frozenset({"candidate.promote"}),
-                    target_ids=frozenset({TARGET}), environments=frozenset({ENVIRONMENT})))
+        for grant in grants.values():
+            await service.set_grant(admin, grant)
         await service.set_reviewer_group(admin, REVIEW_GROUP,
                                          [principals["human"].principal_id,
                                           principals["self_test"].principal_id])
-        await service.register_schema(admin, SchemaRegistration(
-            action_kind="candidate.promote", version="1", description="Local candidate review",
-            schema_document=ReviewPackage.model_json_schema()))
-        await service.register_policy(admin, PolicyDefinition(revision=POLICY, rules=(PolicyRule(
-            rule_id="local-human-review", effect="review", action_kinds=("candidate.promote",),
-            environments=(ENVIRONMENT,), targets=(TARGET,), reviewer_group=REVIEW_GROUP,
-            reason="Human review of exact local candidate and evidence is required."),)))
+        await service.register_schema(admin, schema_factory())
+        await service.register_policy(admin, policy_factory())
+        save_json(_profile_path(root), {**_profile_document(),
+                                        "provisioned_at": datetime.now(UTC).isoformat()})
+    else:
+        # Recognized prior store: explicit, idempotent application-profile migration.
+        await provision_profile(service, root, principals=principals, grants=grants,
+                                schema_factory=schema_factory, policy_factory=policy_factory)
+
     backend = DatabaseTokenBackend(service)
     application = create_app(service, backend, settings=Settings(
-        environment="test", database_url=database.url, cursor_secret="local-testing-disposable-secret-32bytes"))
-    database_key = str(root / "authorization.db")
+        environment="test", database_url=database.url,
+        cursor_secret="local-testing-disposable-secret-32bytes"))
+    database_key = str((root / "authorization.db").resolve())
     clients, tokens = {}, {}
     try:
         for name, kind in {"requester": "service", "human": "reviewer", "self_test": "reviewer",
@@ -363,37 +560,51 @@ async def stack(root):
     finally:
         for client in clients.values():
             await client.aclose()
-        # The authorization database is retained; credentials remain in the bounded
-        # process pool for reuse. Revocation is an explicit teardown action.
         await database.dispose()
         await observer.dispose()
 
 
-def _review_binding(summary: dict, generation: int, submission_key: str) -> dict:
-    assessment = summary.get("assurance") or {}
-    return {
-        "run_id": summary["run_id"], "generation": generation, "submission_key": submission_key,
-        "comparison_id": (summary.get("comparison") or {}).get("comparison_id"),
-        "candidate_sha256": (summary.get("comparison") or {}).get("candidate_sha256"),
-        "baseline_sha256": summary.get("baseline_sha256"),
-        "assurance_sha256": assessment.get("assessment_sha256"),
-        "assurance_status": assessment.get("status"),
-        "target_id": TARGET, "target_environment": ENVIRONMENT, "policy_revision": POLICY,
-    }
+# -- phase mapping ----------------------------------------------------------
+_PHASE_BY_EXECUTION = {
+    "not_started": "approved_ready",
+    "claimed": "executing",
+    "succeeded": "succeeded",
+    "failed": "failed",
+    "uncertain": "effect_uncertain",
+    "blocked": "blocked",
+}
+_PHASE_BY_STATE = {"pending": "awaiting_review", "denied": "denied",
+                   "cancelled": "cancelled", "expired": "expired"}
+
+
+def phase_for_receipt(receipt) -> tuple[str, str | None]:
+    """Map the authoritative receipt onto the local workflow phase.
+
+    An approved action is never presented as waiting for another human decision, and a
+    terminal state is never reset by a retry.
+    """
+    state = str(receipt.state)
+    if state == "approved":
+        execution = str(receipt.execution_state or "not_started")
+        phase = _PHASE_BY_EXECUTION.get(execution)
+        if phase is None:
+            return "approved_ready", f"unrecognized execution state {execution!r}"
+        return phase, None
+    phase = _PHASE_BY_STATE.get(state)
+    if phase is None:
+        return "review_retryable", f"unrecognized review state {state!r}"
+    return phase, None
 
 
 def _package(summary: dict) -> ReviewPackage:
     report = summary["comparison"]
-    assessment = summary.get("assurance") or {}
-    evidence = [report["report_artifact"]]
-    if assessment.get("evidence"):
-        evidence.append(assessment["evidence"])
     return ReviewPackage(
         candidate_id="candidate-fixed", candidate_sha256=report["candidate_sha256"],
         comparison_id=report["comparison_id"], baseline_sha256=summary["baseline_sha256"],
-        evaluator_sha256=report["evaluator_sha256"], evidence=tuple(evidence),
-        snapshot_ids=tuple(summary["snapshot_ids"]), target_id=TARGET, target_environment=ENVIRONMENT,
-        expected_target_revision="revision-1", policy_revision=POLICY,
+        evaluator_sha256=report["evaluator_sha256"], evidence=(report["report_artifact"],),
+        snapshot_ids=tuple(summary["snapshot_ids"]), target_id=TARGET,
+        target_environment=ENVIRONMENT, expected_target_revision="revision-1",
+        policy_revision=POLICY,
         migration_plan="No data migration; only write a local deployment descriptor.",
         rollback_plan="Retain the original source and snapshot; any replacement needs a separate review.",
         limitations=("Synthetic deliberately faulty baseline; not a real-world improvement claim.",
@@ -401,84 +612,129 @@ def _package(summary: dict) -> ReviewPackage:
                      "Trusted local fixture only; not a production sandbox."))
 
 
-async def request_review(root, *, state: AppState | None = None, generation: int | None = None,
+def _binding(summary: dict, package: ReviewPackage, generation: int,
+             submission_key: str) -> dict:
+    report = summary.get("comparison") or {}
+    return {
+        "run_id": summary["run_id"], "generation": generation, "submission_key": submission_key,
+        "package": package.model_dump(mode="json"),
+        "target_revision": package.expected_target_revision,
+        "experiment_id": summary.get("experiment_id"),
+        "assurance_policy_sha256": report.get("assurance_policy_sha256"),
+        "assurance_assessment_ids": list(report.get("assurance_assessment_ids") or []),
+        "comparison_id": report.get("comparison_id"),
+    }
+
+
+async def request_review(root, *, state: AppState | None = None, token: Token | None = None,
+                         generation: int | None = None,
                          allow_new_generation: bool = False) -> dict:
-    """Submit or reconcile the exact retained review with zero inference."""
+    """Submit or reconcile the exact retained review with zero inference.
+
+    Strict assurance is re-assessed through the authoritative observer service at this
+    boundary, so a cached ``complete`` string can never authorize promotion. Authority
+    for the final submission remains the observer's own policy/assessment verification.
+    """
     summary = read_json(root / "summary.json")
     run_id = summary["run_id"]
-    if generation is None:
-        generation = int(summary.get("review_generation") or 1)
+    generation = generation or int(summary.get("review_generation") or 1)
     if state is not None:
         previous = state.latest_submission(run_id)
         if previous and not allow_new_generation and generation <= previous["generation"]:
             generation = int(previous["generation"])
 
+    def persist(phase: Phase, **updates) -> dict:
+        summary.update(phase=phase, **updates)
+        save_json(root / "summary.json", summary)
+        if state is not None and token is not None:
+            state.transition(token, phase, reason=updates.get("reason"),
+                             review_error=updates.get("review_error"))
+        return summary
+
     if not (summary.get("comparison") or {}).get("eligible"):
-        summary.update(state="not_eligible", phase="not_eligible",
+        return persist("not_eligible", state="not_eligible",
                        reason="comparison is not eligible for review")
-        save_json(root / "summary.json", summary)
-        if state is not None:
-            state.set_phase(run_id, "not_eligible", reason="comparison is not eligible for review")
-        return summary
 
-    assessment = summary.get("assurance") or {}
-    if assessment.get("status") != "complete":
-        reason = "; ".join(assessment.get("reasons") or []) or "assurance was not declared complete"
-        summary.update(state="blocked", phase="blocked", blocked_reason=reason,
-                       review_error=reason)
-        save_json(root / "summary.json", summary)
-        if state is not None:
-            state.set_phase(run_id, "blocked", reason=reason, review_error=reason)
-        return summary
+    report = summary["comparison"]
+    if not report.get("assurance_policy_sha256") or not summary.get("experiment_id"):
+        return persist("blocked", state="blocked",
+                       blocked_reason="strict assurance was not declared for this run; "
+                                      "it cannot be promoted under the current policy",
+                       review_error="assurance_not_declared")
 
+    package = _package(summary)
     submission_key = review_submission_key(run_id, generation)
     expected = expected_request_id(submission_key)
-    historical: str | None = None
-    # A retained pre-namespacing action keeps its stored identity. Never rename or
-    # reconstruct it with the new run-qualified key.
-    previous = state.latest_submission(run_id) if state is not None else None
-    stored_request = (summary.get("approval") or {}).get("request_id")
-    if previous is None and stored_request and not summary.get("submission_key"):
-        historical = str(stored_request)
-        expected = historical
-        submission_key = str(summary.get("submission_key") or ("historical:" + historical))
-    binding = _review_binding(summary, generation, submission_key)
+    binding = _binding(summary, package, generation, submission_key)
     binding_sha = content_digest(binding)
     if state is not None:
-        state.bind_submission(run_id, generation, submission_key=submission_key,
+        state.bind_submission(token, run_id, generation, submission_key=submission_key,
                               expected_request_id=expected, binding_sha256=binding_sha)
 
-    summary.update(state="review_submitting", phase="review_submitting",
-                   submission_key=submission_key, review_generation=generation,
-                   expected_request_id=expected, review_retryable=False)
+    summary.update(state="review_submitting", submission_key=submission_key,
+                   review_generation=generation, expected_request_id=expected,
+                   review_retryable=False)
     save_json(root / "summary.json", summary)
-    if state is not None:
-        state.set_phase(run_id, "review_submitting")
+    if state is not None and token is not None:
+        state.transition(token, "review_submitting")
 
-    async with stack(root) as (observer, artifacts, promotion, adapters, clients, context, principals):
-        package = _package(summary)
+    async with stack(root) as (observer, artifacts, promotion, adapters, clients, context,
+                               principals):
+        assessment = await build_assurance(observer.store, artifacts, root).assess(
+            context("executor", f"assess-{submission_key}"),
+            summary["experiment_id"], ("baseline", "candidate-fixed"))
+        summary["assurance"] = {
+            "status": assessment.status,
+            "effective_inputs": assessment.effective_inputs,
+            "terminal_events": assessment.terminal_events,
+            "policy_declared": assessment.policy_declared,
+            "policy_sha256": assessment.policy_sha256,
+            "policy_revision": assessment.policy_revision,
+            "blockers": list(assessment.blockers),
+            "assessment_ids": [assessment.assessment_id],
+            "assessment_artifact": (assessment.assessment_artifact.model_dump(mode="json")
+                                    if assessment.assessment_artifact else None),
+        }
+        if assessment.status != "complete":
+            reason = "; ".join(assessment.blockers or assessment.reasons) or \
+                f"assurance is {assessment.status}"
+            return persist("blocked", state="blocked", assurance=summary["assurance"],
+                           blocked_reason=reason, review_error="assurance_incomplete")
+        if assessment.policy_sha256 != report.get("assurance_policy_sha256"):
+            return persist("blocked", state="blocked", assurance=summary["assurance"],
+                           blocked_reason="the bound assurance policy differs from the "
+                                          "comparison's declared policy",
+                           review_error="assurance_policy_changed")
+        if assessment.assessment_id not in tuple(report.get("assurance_assessment_ids") or ()):
+            # Re-assessment produced new evidence: the comparison no longer describes
+            # this exact observation. A new review generation/run is required.
+            return persist("blocked", state="blocked", assurance=summary["assurance"],
+                           blocked_reason="retained evidence changed after the comparison; "
+                                          "a new run or review generation is required",
+                           review_error="assurance_evidence_changed")
+
         receipt = None
         try:
-            receipt = await adapters["requester"].fetch(context("requester", submission_key), expected)
+            receipt = await adapters["requester"].fetch(
+                context("requester", submission_key), expected)
         except AuthorizationUnavailable:
             raise
         except NotFound:
             receipt = None
         if receipt is None:
-            if historical is not None:
-                raise ValueError("historical review binding is unavailable; do not resubmit it")
-            receipt = await promotion.submit_for_review(context("requester", submission_key), package)
+            receipt = await promotion.submit_for_review(
+                context("requester", submission_key), package)
         if receipt.request_id != expected:
             raise Conflict("authorization returned an unexpected review identity")
         if state is not None:
-            state.record_submission(run_id, generation, request_id=receipt.request_id,
+            state.record_submission(token, run_id, generation, request_id=receipt.request_id,
                                     action_sha256=receipt.action_sha256, state=receipt.state)
-        summary.update(state="awaiting_review", phase="awaiting_review",
-                       approval=receipt.model_dump(mode="json"), review_retryable=False,
-                       review_error=None)
-    save_json(root / "summary.json", summary)
-    if state is not None:
-        state.set_phase(run_id, "awaiting_review")
+        phase, warning = phase_for_receipt(receipt)
+        summary.update(state=phase, phase=phase, approval=receipt.model_dump(mode="json"),
+                       review_retryable=False, review_error=warning)
+        save_json(root / "summary.json", summary)
+        if state is not None and token is not None:
+            state.transition(token, phase, review_error=warning)
     return summary
 
 
@@ -493,11 +749,13 @@ def _provenance(receipt) -> str:
     return "unknown"
 
 
-async def decide(root, decision, *, simulated=False, state: AppState | None = None) -> dict:
+async def decide(root, decision, *, simulated=False, state: AppState | None = None,
+                 token: Token | None = None) -> dict:
     summary = read_json(root / "summary.json")
     run_id = summary["run_id"]
     request_id = summary["approval"]["request_id"]
-    async with stack(root) as (observer, artifacts, promotion, adapters, clients, context, principals):
+    async with stack(root) as (observer, artifacts, promotion, adapters, clients, context,
+                               principals):
         receipt = await adapters["requester"].fetch(context("requester", "read-review"), request_id)
         reviewer = clients["self_test"] if simulated else clients["human"]
         if receipt.state == "pending":
@@ -510,34 +768,39 @@ async def decide(root, decision, *, simulated=False, state: AppState | None = No
             response.raise_for_status()
         elif receipt.state != decision:
             raise ValueError("The immutable review decision is already different")
+        phase = "denied"
         if decision == "approved":
             result = await promotion.dispatch(context("executor", "local-dispatch"), request_id)
             repeated = await promotion.dispatch(context("executor", "local-dispatch"), request_id)
             assert repeated == result
-            summary.update(state="succeeded", phase="succeeded",
-                           execution=result.model_dump(mode="json"))
-        else:
-            summary.update(state="denied", phase="denied")
+            summary["execution"] = result.model_dump(mode="json")
         final = await adapters["requester"].fetch(
             context("requester", f"final-review-{request_id}"), request_id)
+        phase, _warning = phase_for_receipt(final)
         provenance = _provenance(final)
-        summary.update(approval=final.model_dump(mode="json"),
+        summary.update(state=phase, phase=phase, approval=final.model_dump(mode="json"),
                        review_provenance=provenance,
                        local_review_url=f"/runs/{run_id}/review",
                        simulated_review=provenance == "self_test")
     save_json(root / "summary.json", summary)
-    if state is not None:
-        state.set_phase(run_id, summary["phase"])
+    if state is not None and token is not None:
+        state.transition(token, phase)
     return summary
 
 
 async def review_detail(root, request_id: str) -> dict:
     """Exact ActionDetail plus verified local assurance, resolved from the run binding."""
     summary = read_json(root / "summary.json")
-    async with stack(root) as (observer, artifacts, promotion, adapters, clients, context, principals):
+    stored = (summary.get("approval") or {})
+    if stored.get("request_id") and stored["request_id"] != request_id:
+        raise Conflict("review request is not the run's retained binding")
+    async with stack(root) as (observer, artifacts, promotion, adapters, clients, context,
+                               principals):
         response = await clients["human"].get(f"/v1/actions/{request_id}/detail")
         response.raise_for_status()
         detail = response.json()
+    if stored.get("action_sha256") and detail["receipt"]["action_sha256"] != stored["action_sha256"]:
+        raise Conflict("retained action bytes differ from the stored binding")
     return {"run_id": summary["run_id"], "request_id": request_id,
             "action": detail["action"], "receipt": detail["receipt"],
             "policy_reason": detail["policy_reason"], "evidence_pins": detail["evidence_pins"],
@@ -549,10 +812,10 @@ async def review_detail(root, request_id: str) -> dict:
 async def read_evidence(root, request_id: str, artifact_id: str, *,
                         max_bytes: int = 1_048_576) -> dict:
     """Authenticated bounded UTF-8 evidence through the real host reader."""
-    async with stack(root) as (observer, artifacts, promotion, adapters, clients, context, principals):
+    async with stack(root) as (observer, artifacts, promotion, adapters, clients, context,
+                               principals):
         response = await clients["human"].get(
-            f"/v1/actions/{request_id}/evidence/{artifact_id}",
-            params=None)
+            f"/v1/actions/{request_id}/evidence/{artifact_id}")
         response.raise_for_status()
         return response.json()
 
@@ -560,7 +823,8 @@ async def read_evidence(root, request_id: str, artifact_id: str, *,
 async def download_evidence(root, request_id: str, artifact_id: str, *,
                             max_bytes: int = 16 * 1024 * 1024) -> bytes:
     """Exact durable bytes for inspection, authorized against the run's bound action."""
-    async with stack(root) as (observer, artifacts, promotion, adapters, clients, context, principals):
+    async with stack(root) as (observer, artifacts, promotion, adapters, clients, context,
+                               principals):
         response = await clients["human"].get(f"/v1/actions/{request_id}/detail")
         response.raise_for_status()
         action = response.json()["action"]
@@ -576,18 +840,6 @@ async def download_evidence(root, request_id: str, artifact_id: str, *,
         return body
 
 
-async def revoke_process_credentials(root) -> None:
-    """Explicit teardown for the CLI and the app's lifespan."""
-    if not (root / "authorization.db").exists():
-        return
-    database = AuthDatabase(f"sqlite+aiosqlite:///{root / 'authorization.db'}", allow_sqlite=True)
-    try:
-        await database.check_ready()
-        service = AuthorizationService(database, host=MemoryHost(test_mode=True),
-                                       cursor_secret=b"local-testing-disposable-secret-32bytes")
-        admin = Principal(owner_id=OWNER, principal_id="local-admin", role="service",
-                          scopes=frozenset({"admin", "read"}))
-        backend = DatabaseTokenBackend(service)
-        await CREDENTIALS.release_for_database(backend, admin, str(root / "authorization.db"))
-    finally:
-        await database.dispose()
+async def revoke_process_credentials(root: Path | None = None) -> dict[str, int]:
+    """Teardown: retire every key this process issued, in its originating store."""
+    return await CREDENTIALS.retire_all()

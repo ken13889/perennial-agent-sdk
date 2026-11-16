@@ -31,10 +31,26 @@ status = await agent.flush_events(conversation_id, timeout_seconds=5.0, max_batc
 # status.pending_count    unpublished rows at the final observation (incl. leased/backoff)
 # status.delayed_count    of those, throttled by a claim lease/backoff right now
 # status.drained          exactly pending_count == 0 at that observation
-# status.event_cursor     committed per-conversation frontier read with that backlog
+# status.event_cursor     committed events for this conversation at that observation
 # status.reason           drained | pending | deadline | batch_limit | publication_error
+# status.confirmed        False when the bound expired before a final observation
 page = await agent.read_events(conversation_id, after=0)
 ```
+
+`timeout_seconds` bounds the **whole public operation**: owner/partition/completion
+authorization, publication, and the final consistent backlog/frontier observation. The
+return value never fabricates a current state after that bound. If no final observation
+completed, `confirmed` is `False`, `drained` is `False`, and the counts describe the last
+confirmed observation (or are `-1` when none was taken). No await happens after the
+deadline, so the only excess over it is process scheduling.
+
+`event_cursor` is this conversation's committed event count (equal to the next event id,
+because the log is gap-free). It is **not** a global cursor and is not comparable with
+another conversation's cursor; correlate per conversation.
+
+The backlog counts and the frontier come from one bounded aggregate statement, so they
+describe a single database snapshot (PostgreSQL READ COMMITTED takes one snapshot per
+statement). No individual retry timestamps are loaded.
 
 `flush_events` only moves durable event intents into the committed log. It resumes no
 run, executes no tool or model, starts no scheduler, and waits for no active job. The

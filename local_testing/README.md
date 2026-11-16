@@ -89,38 +89,73 @@ GEPA, MCP servers, Opik servers and production databases are not needed here.
 
 ## Durable lifecycle and review recovery
 
-`app-state.db` is a small ordered-migration SQLite store that owns the workflow
-phase, a revision for compare-and-swap, process ownership of the active operation
-and the retained review-submission identity. `summary.json` is the derived
-human-readable summary; it is never the authority for activity. Phases are
-`queued`, `evaluating`, `finalizing_observation`, `review_submitting`,
-`awaiting_review`, `not_eligible`, `blocked`, `review_retryable`, `interrupted`,
-`failed`, `denied`, `succeeded` and `effect_uncertain`. An evaluated comparison
-is a checkpoint, not the terminal state of run-to-review.
+`app-state.db` is a small ordered-migration SQLite store. It owns the authoritative
+phase, a monotonic **operation fence**, process ownership of the active operation and
+the retained review-submission identity. `summary.json` is a derived summary, never the
+activity authority. Phases are `queued`, `evaluating`, `finalizing_observation`,
+`review_submitting`, `awaiting_review`, `approved_ready`, `executing`, `not_eligible`,
+`blocked`, `review_retryable`, `interrupted`, `failed`, `cancelled`, `expired`, `denied`,
+`succeeded` and `effect_uncertain`. An evaluated comparison is a checkpoint, not the
+terminal state of run-to-review.
+
+Ownership rules:
+
+- Opening a second instance or process never revokes a live, unexpired lease. Startup
+  recovery applies only to expired leases, and bumps the fence so the stale worker's
+  writes are rejected.
+- `claim/renew/transition/release` and derived-summary writes all check owner + fence +
+  valid lease atomically. `renew` keeps a legitimately long operation alive.
+- Unsupported, partial, tampered or future-versioned `app-state.db` files are rejected
+  read-only before any CREATE/ALTER/PRAGMA change. Migrations are ordered and checksummed;
+  a recognized legacy v1 store is upgraded deliberately, preserving its rows and its
+  historical (non-digest) marker.
 
 The API exposes `phase`, `operation_active`, `can_retry_review`, the phase-specific
 `reason` and `review_error`. The UI and HTTP smoke poll that contract, not
 `state != running`. `POST /api/runs/{run_id}/review` retries or reconciles the
 exact retained review with **zero inference**; it is rejected while another
-operation is active. A crash between comparison and submission is recovered as
-`review_retryable` or `interrupted`; startup never regenerates inference, approves
-a review or dispatches an effect.
+operation is active and for a terminal outcome, so a denial is never reopened.
 
-Strict assurance is bound before scheduling (`effective_inputs` and
-`terminal_events` both `required`). Each trial's expected physical generation IDs
-come from SDK `model.generation.started` events, and captured IDs come from the
-retained `effective_request` artifacts. Counts are summaries of those exact sets.
-A missing, duplicate or unexpected generation identity, a capture-gap reference or
-an undrained durable-publication boundary marks the trial `incomplete` and blocks
-review while retaining the answers and quality scores.
+## Authoritative assurance and publication proof
+
+There is exactly one assurance implementation: the observer's `AssuranceService`. The
+app supplies two trusted adapters and never keeps a second policy/assessment format.
+
+- The policy (`effective_inputs` and `terminal_events` both `required`) is bound through
+  `AssuranceService.bind` before any trial is scheduled, and `ExperimentService` is
+  constructed with that service so `compare` enforces it.
+- Expected physical generation IDs come from the retained SDK attempt evidence
+  (`model.generation.started/failed/completed` and `model.usage.recorded`), never from
+  captures or a fixed calls-per-trial formula. A trace whose publication boundary was
+  not proven drained yields an incomplete inventory rather than a guess.
+- Effective inputs are recorded through the observer `RecordingService`, so the
+  authoritative capture source can verify the exact artifacts by generation identity.
+- Publication proof is per conversation: each selected conversation gets its own
+  frontier (backlog plus committed and ingested counts) from the public `flush_events`
+  receipt and the actual ingested events. Surplus events in one conversation cannot
+  certify another.
+
+Review submission re-assesses through the same service, and the observer's
+`PromotionService` independently verifies the policy, the assessment artifacts and the
+required dimensions before an action exists. A cached `status=complete` summary string
+never authorizes promotion, and evidence changed after the comparison blocks review.
+
+Runs created before this format are shown as unproven under the strict policy; their
+existing actions and decisions remain readable and immutable.
 
 Review identity is run-qualified: `local-review:{run_id}:{generation}`. The exact
 submission binding is persisted **before** the request leaves the process; a lost
-acknowledgement is reconciled by fetching the same request identity. Historical
-runs keep their original stored request IDs. A distinct provisioned
-`local-self-test-reviewer` principal supplies immutable `decided_by` provenance for
-simulated decisions; the browser human reviewer is separate, and replaying a
-decision with the opposite flag rewrites neither the decision nor its provenance.
+acknowledgement is reconciled by fetching the same request identity and verifying it
+against the stored action bytes. Historical runs keep their original stored request IDs.
+A distinct provisioned `local-self-test-reviewer` principal supplies immutable
+`decided_by` provenance for simulated decisions; the browser human reviewer is separate,
+and replaying a decision with the opposite flag rewrites neither the decision nor its
+provenance.
+
+Recognized prior local authorization stores are upgraded by an explicit, versioned
+application-profile provisioning migration that registers only this app's scoped
+test identities, group and grants. Unknown stores are refused with a clear message and
+no mutation.
 
 ## Review evidence
 
@@ -138,11 +173,13 @@ and read the exact pinned bytes from the durable artifact store; proxying the
 authorization URL alone still returns 409 for retained evidence.
 
 Exports are reported honestly as `not_configured` with the real pending backlog;
-no no-op sink is ever marked delivered. Authorization credentials are reused from
-a bounded process-owned pool with expiry, rotated when expiring, and revoked on
-normal teardown; retained hashed rows and audit history are reported separately.
-Live model adapters constructed by the app are closed in `finally` on success,
-rejection, cancellation and finalization failure.
+no no-op sink is ever marked delivered. Authorization credentials are reused from a
+bounded process-owned pool, keyed by their originating database, rotated when expiring,
+and revoked in that same store on normal teardown; a failed retirement stays visible in
+the retiring count instead of being forgotten. Retained hashed rows and audit history
+are reported separately from active credentials. Live model adapters constructed by
+the app are closed in `finally` on success, rejection, cancellation and finalization
+failure.
 
 ## Retained files
 

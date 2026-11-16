@@ -33,10 +33,21 @@ async def test_complete_offline_workflow_and_restart(tmp_path):
     assert read_json(root / "deployment.json")["physical_effects"] == 1
     with pytest.raises(ValueError):
         await decide(root, "denied")
-    async with stack(root) as (observer, *_rest):
-        captures = await observer.store.list("observation_records", OWNER, limit=100)
+    async with stack(root) as (observer, artifacts, *_rest):
+        captures = await observer.store.list("observation_records", OWNER, limit=200)
         ingested = await observer.store.list("ingested_events", OWNER, limit=1000)
-        assert len([r for r in captures if r.data.get("record_kind") == "effective_request"]) == 16
+        effective = 0
+        for record in captures:
+            if record.data.get("kind") != "input":
+                continue
+            ref = record.data["payload"]
+            body = await artifacts.get(OWNER, __import__(
+                "continuum_observer.contracts", fromlist=["ArtifactRef"]).ArtifactRef(
+                    **{key: ref[key] for key in ("artifact_id", "sha256", "media_type",
+                                                 "byte_size")}))
+            if __import__("json").loads(body).get("kind") == "continuum.effective_request":
+                effective += 1
+        assert effective == 16
         assert len(ingested) > 16
         purposes = await observer.store.list("purpose_registry", OWNER, limit=100)
         assert all(r.data["purpose"] == "evaluation_trial" for r in purposes)

@@ -5,7 +5,6 @@ import copy
 import hashlib
 import inspect
 import logging
-import math
 import random
 import time
 from collections import OrderedDict
@@ -3950,59 +3949,70 @@ class AgentSDK:
         snapshot = await self.store.publication_snapshot(conversation_id)
         return self._publication_status(conversation_id, 0, snapshot, None)
 
-    async def _flush_events(self, conversation_id: str, *,
-                            timeout_seconds: float = 5.0,
+    async def _flush_events(self, conversation_id: str, *, deadline: float,
                             max_batches: int = 10) -> EventPublicationStatus:
-        """Publish durable event intents for one conversation within a hard bound.
+        """Publish durable event intents for one conversation within an absolute deadline.
 
         This resumes no run, executes no tool or model, starts no scheduler, releases no
         evidence, and waits for no active job. It only moves already-committed outbox
         rows into the committed event log. Callers must quiesce their own producers
         first; the result is a point-in-time observation.
+
+        ``deadline`` is an absolute event-loop time. It bounds publication and the final
+        consistent observation together, and the caller's authorization has already been
+        covered by the same bound. If the deadline is reached before a final observation
+        completes, the result is explicitly unconfirmed: the SDK never invents counts or
+        reports a stale backlog as a current drained frontier. No await happens after the
+        deadline, so the only overhead over ``deadline`` is process scheduling.
         """
         self._require_started()
-        if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
-                or not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
-            raise ValueError("timeout_seconds must be a finite positive number")
-        if (isinstance(max_batches, bool) or not isinstance(max_batches, int)
-                or not 1 <= max_batches <= 100):
-            raise ValueError("max_batches must be an integer between 1 and 100")
-        deadline = asyncio.get_running_loop().time() + float(timeout_seconds)
         published = 0
         failure: str | None = None
         batch_limit = False
+        observed: list[tuple[int, JSON]] = []
         try:
-            async with asyncio.timeout(float(timeout_seconds)):
+            async with asyncio.timeout_at(deadline):
                 for page in range(max_batches):
-                    if asyncio.get_running_loop().time() >= deadline:
-                        break
                     published += await self.supervisor.publish_outbox(
                         batches=1, conversation_id=conversation_id, raise_on_error=True)
                     # One page with nothing claimable means the durable backlog is
-                    # either empty or only leased/backing off; stop instead of
-                    # spinning until the deadline.
+                    # either empty or only leased/backing off; observe and stop rather
+                    # than spinning until the deadline.
                     snapshot = await self.store.publication_snapshot(conversation_id)
+                    observed[:] = [(published, snapshot)]
                     if snapshot["pending"] == 0:
                         break
                     if page == max_batches - 1:
                         batch_limit = True
+                final = await self.store.publication_snapshot(conversation_id)
+                observed[:] = [(published, final)]
         except TimeoutError:
-            pass
+            return self._unconfirmed_publication(conversation_id, observed)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             failure = type(exc).__name__
             logger.warning("event_flush_failed",
                            extra=safe_error_metadata(exc, operation="flush_events"))
-        snapshot = await self.store.publication_snapshot(conversation_id)
+            # A publication failure is not a deadline: when budget remains, take one
+            # confirmed observation of what is still owed. The deadline is never
+            # exceeded, and no observation is invented when it is.
+            if asyncio.get_running_loop().time() < deadline:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        snapshot = await self.store.publication_snapshot(conversation_id)
+                    return self._publication_status(conversation_id, published, snapshot,
+                                                     "publication_error")
+                except (TimeoutError, KeyError):
+                    pass
+            return self._unconfirmed_publication(
+                conversation_id, observed, reason="publication_error",
+                detail=failure)
+        snapshot = observed[-1][1]
         reason: Literal["drained", "pending", "deadline", "batch_limit",
                         "publication_error"] | None = None
-        if failure is not None:
-            reason = "publication_error"
-        elif snapshot["pending"] == 0:
+        if snapshot["pending"] == 0:
             reason = "drained"
-        elif asyncio.get_running_loop().time() >= deadline:
-            reason = "deadline"
         elif batch_limit and snapshot["delayed"] < snapshot["pending"]:
             # Claimable rows remained when the page cap was reached. If every remaining
             # row is leased or backing off, the honest reason is a pending backlog, not
@@ -4011,6 +4021,25 @@ class AgentSDK:
         else:
             reason = "pending"
         return self._publication_status(conversation_id, published, snapshot, reason)
+
+    @classmethod
+    def _unconfirmed_publication(cls, conversation_id: str,
+                                 observed: list[tuple[int, JSON]],
+                                 *, reason: Literal["deadline", "publication_error"] = "deadline",
+                                 detail: str | None = None) -> EventPublicationStatus:
+        """A bounded operation that ended without a confirmed final observation."""
+        if observed:
+            published, snapshot = observed[-1]
+            return EventPublicationStatus(
+                conversation_id=conversation_id, published_count=published,
+                pending_count=int(snapshot["pending"]),
+                delayed_count=int(snapshot["delayed"]),
+                drained=False, event_cursor=int(snapshot["event_cursor"]),
+                reason=reason, confirmed=False)
+        return EventPublicationStatus(
+            conversation_id=conversation_id, published_count=0, pending_count=-1,
+            delayed_count=-1, drained=False, event_cursor=-1, reason=reason,
+            confirmed=False)
 
     @staticmethod
     def _publication_status(conversation_id: str, published: int, snapshot: JSON,
@@ -4025,7 +4054,7 @@ class AgentSDK:
             conversation_id=conversation_id, published_count=published,
             pending_count=pending, delayed_count=int(snapshot["delayed"]),
             drained=drained, event_cursor=int(snapshot["event_cursor"]),
-            reason=reason)
+            reason=reason, confirmed=True)
 
     async def _status(self, conversation_id: str) -> JSON:
         self._require_started()

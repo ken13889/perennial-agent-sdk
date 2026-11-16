@@ -1,8 +1,9 @@
 """Loopback UI and bounded run/review endpoints. Start with python -m local_testing.
 
 The API exposes a durable phase contract rather than inferring activity from
-``state == running``. Every workflow mutation is owned through a durable operation lease,
-so a crash is recoverable and a second process cannot race a JSON replace.
+``state == running``. Every workflow mutation holds a fenced operation lease, so a crash
+is recoverable, a second process cannot race a JSON replace, and a stale worker cannot
+overwrite a taken-over run.
 """
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .engine import DATA, HERE, read_json, run_experiment, save_json
 from .review import (
+    UnsupportedProfile,
     credential_inventory,
     decide,
     download_evidence,
@@ -27,7 +29,11 @@ from .review import (
     review_detail,
     revoke_process_credentials,
 )
-from .state import EVALUATED_PHASES, AppState, WorkflowConflict
+from .state import EVALUATED_PHASES, TERMINAL_PHASES, AppState, Token, WorkflowConflict
+
+# Terminal phases plus the ones a caller may explicitly retry without inference.
+RETRYABLE = {"review_retryable", "interrupted", "finalizing_observation", "review_submitting",
+             "awaiting_review", "approved_ready", "executing"}
 
 
 class StartRequest(BaseModel):
@@ -63,11 +69,12 @@ def create_app(data: Path = DATA):
     state = AppState(data)
 
     async def adopt_retained() -> None:
-        # Do not silently rerun inference. Adopt durable summaries into the app-state
-        # store, and turn any non-terminal phase with no live owner into an explicit
-        # recoverable phase. Startup never regenerates inference or dispatches effects.
+        """Adopt retained summaries without revoking live leases or rerunning work."""
         for path in await asyncio.to_thread(lambda: list(data.glob("*/summary.json"))):
-            summary = read_json(path)
+            try:
+                summary = read_json(path)
+            except (OSError, ValueError):
+                continue
             phase = _summary_phase(summary)
             await asyncio.to_thread(state.adopt, summary["run_id"], phase)
             row = state.get(summary["run_id"]) or {}
@@ -83,7 +90,7 @@ def create_app(data: Path = DATA):
                 summary.update(state=recovered, phase=recovered,
                                error="Previous server stopped; retained data was not reset.")
                 save_json(path, summary)
-                await asyncio.to_thread(state.set_phase, summary["run_id"], recovered)
+                await asyncio.to_thread(state.adopt, summary["run_id"], recovered)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -116,24 +123,20 @@ def create_app(data: Path = DATA):
         phase = str(row.get("phase") or _summary_phase(summary))
         active = state.operation_active(run_id)
         summary.update(
-            run_id=run_id, phase=phase,
-            operation_active=active,
-            can_retry_review=(phase == "review_retryable" and not active),
-            terminal=phase in {"not_eligible", "blocked", "failed", "denied", "succeeded",
-                               "effect_uncertain"},
+            run_id=run_id, phase=phase, operation_active=active,
+            can_retry_review=(phase in RETRYABLE and phase not in TERMINAL_PHASES and not active),
+            terminal=phase in TERMINAL_PHASES,
             evaluated=phase in EVALUATED_PHASES,
             operation_kind=row.get("operation_kind"),
             reason=row.get("reason") or summary.get("reason"),
             review_error=row.get("review_error") or summary.get("review_error"),
             revision=row.get("revision"),
         )
-        # `state` is retained for older clients but is never the activity signal.
         summary.setdefault("state", phase)
         return summary
 
     @app.middleware("http")
     async def local_only(request: Request, call_next):
-        # Prevent browser drive-by generation requests and DNS rebinding.
         if request.url.hostname not in {"127.0.0.1", "localhost", "testserver"}:
             return HTMLResponse("Loopback host required", status_code=403)
         if request.method not in {"GET", "HEAD"}:
@@ -155,20 +158,39 @@ def create_app(data: Path = DATA):
                 data.glob("*/summary.json"), key=lambda p: p.stat().st_mtime, reverse=True)]
         return await asyncio.to_thread(collect)
 
-    async def execute(path, settings):
-        run_id = path.name
-        owner = ""
+    def _release(task_token: Token, phase: str | None = None, error: str | None = None) -> None:
         try:
-            owner = state.claim(run_id, kind="evaluate")
-            state.set_phase(run_id, "evaluating")
+            state.release(task_token, phase=phase, review_error=error)
+        except WorkflowConflict:
+            pass
+        finally:
+            if lock.locked():
+                lock.release()
+
+    async def execute(path: Path, settings: StartRequest) -> None:
+        run_id = path.name
+        task_token: Token | None = None
+        try:
+            task_token = state.acquire(run_id, kind="evaluate")
+            state.transition(task_token, "evaluating")
             summary = read_json(path / "summary.json")
-            summary.update(state="running", phase="evaluating")
+            summary.update(state="evaluating", phase="evaluating")
             save_json(path / "summary.json", summary)
-            summary = await run_experiment(path, repetitions=settings.repetitions,
-                                           offline=settings.offline)
-            state.set_phase(run_id, "finalizing_observation")
-            summary = await request_review(path, state=state)
-            state.release(run_id, owner, phase=str(summary.get("phase") or "awaiting_review"))
+            await run_experiment(path, repetitions=settings.repetitions, offline=settings.offline)
+            state.transition(task_token, "finalizing_observation")
+            summary = await request_review(path, state=state, token=task_token)
+            state.release(task_token, phase=str(summary.get("phase") or "awaiting_review"))
+            task_token = None
+        except asyncio.CancelledError:
+            raise
+        except UnsupportedProfile as exc:
+            summary = read_json(path / "summary.json")
+            summary.update(state="blocked", phase="blocked", blocked_reason=str(exc),
+                           review_error="unsupported_profile")
+            save_json(path / "summary.json", summary)
+            if task_token is not None:
+                _release(task_token, "blocked", "unsupported_profile")
+                task_token = None
         except Exception as exc:
             # Exceptions may contain provider URLs; publish only the type.
             summary = read_json(path / "summary.json")
@@ -176,16 +198,15 @@ def create_app(data: Path = DATA):
             phase = "review_retryable" if evaluated else "failed"
             summary.update(state=phase, phase=phase,
                            error=type(exc).__name__ + ": inspect retained local data.",
-                           review_error=type(exc).__name__,
-                           review_retryable=evaluated)
+                           review_error=type(exc).__name__, review_retryable=evaluated)
             save_json(path / "summary.json", summary)
-            if owner:
-                try:
-                    state.release(run_id, owner, phase=phase, review_error=type(exc).__name__)
-                except WorkflowConflict:
-                    pass
+            if task_token is not None:
+                _release(task_token, phase, type(exc).__name__)
+                task_token = None
         finally:
-            if lock.locked():
+            if task_token is not None:
+                _release(task_token)
+            elif lock.locked():
                 lock.release()
 
     @app.post("/api/runs", status_code=202)
@@ -217,27 +238,34 @@ def create_app(data: Path = DATA):
     async def traces(run_id: str):
         return [read_json(path) for path in sorted(root(run_id).glob("agents/*/trace.json"))]
 
-    async def review_job(path: Path) -> None:
+    async def review_job(path: Path, generation: int | None,
+                         allow_new_generation: bool) -> None:
         run_id = path.name
-        owner = ""
+        task_token: Token | None = None
         try:
-            owner = state.claim(run_id, kind="review")
-            state.set_phase(run_id, "review_submitting")
-            summary = await request_review(path, state=state)
-            state.release(run_id, owner, phase=str(summary.get("phase") or "awaiting_review"))
+            task_token = state.acquire(run_id, kind="review")
+            state.transition(task_token, "review_submitting")
+            summary = await request_review(path, state=state, token=task_token,
+                                           generation=generation,
+                                           allow_new_generation=allow_new_generation)
+            state.release(task_token, phase=str(summary.get("phase") or "review_retryable"))
+            task_token = None
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             summary = read_json(path / "summary.json")
-            phase = "review_retryable" if summary.get("comparison", {}).get("eligible") else "failed"
+            phase = ("review_retryable"
+                     if (summary.get("comparison") or {}).get("eligible") else "failed")
             summary.update(state=phase, phase=phase, review_error=type(exc).__name__,
                            review_retryable=True)
             save_json(path / "summary.json", summary)
-            if owner:
-                try:
-                    state.release(run_id, owner, phase=phase, review_error=type(exc).__name__)
-                except WorkflowConflict:
-                    pass
+            if task_token is not None:
+                _release(task_token, phase, type(exc).__name__)
+                task_token = None
         finally:
-            if lock.locked():
+            if task_token is not None:
+                _release(task_token)
+            elif lock.locked():
                 lock.release()
 
     @app.post("/api/runs/{run_id}/review", status_code=202)
@@ -246,16 +274,20 @@ def create_app(data: Path = DATA):
         if lock.locked():
             raise HTTPException(409, "An operation is already running")
         summary = read_json(path / "summary.json")
-        if not (summary.get("comparison") or {}).get("eligible") and summary.get("phase") != "review_retryable":
+        phase = str((state.get(run_id) or {}).get("phase") or _summary_phase(summary))
+        if phase in TERMINAL_PHASES:
+            # A terminal authoritative outcome is preserved; a retry never resets it.
+            raise HTTPException(409, f"This run is terminal ({phase})")
+        if not (summary.get("comparison") or {}).get("eligible"):
             raise HTTPException(409, "This run has no recoverable review")
-        if (summary.get("assurance") or {}).get("status") != "complete":
-            raise HTTPException(409, "Required evidence is incomplete; review is blocked")
         await lock.acquire()
-        task = asyncio.create_task(review_job(path))
+        task = asyncio.create_task(review_job(path,
+                                              settings.generation if settings else None,
+                                              bool(settings and settings.generation)))
         tasks.add(task)
         task.add_done_callback(tasks.discard)
         return {"run_id": run_id, "phase": "review_submitting",
-                "generation": (settings.generation if settings else None)}
+                "generation": settings.generation if settings else None}
 
     @app.post("/api/runs/{run_id}/decision")
     async def review(run_id: str, settings: DecisionRequest):
@@ -265,17 +297,22 @@ def create_app(data: Path = DATA):
             path = root(run_id)
             summary = read_json(path / "summary.json")
             phase = str((state.get(run_id) or {}).get("phase") or _summary_phase(summary))
-            if phase not in {"awaiting_review", "succeeded", "denied"}:
+            if phase not in {"awaiting_review", "approved_ready", "executing", "succeeded",
+                             "denied"}:
                 raise HTTPException(409, "This run has no pending review")
-            owner = state.claim(run_id, kind="decision")
+            try:
+                task_token = state.acquire(run_id, kind="decision")
+            except WorkflowConflict as exc:
+                raise HTTPException(409, str(exc)) from None
             try:
                 result = await decide(path, settings.decision, simulated=settings.simulated,
-                                      state=state)
+                                      state=state, token=task_token)
             except Exception as exc:
                 raise HTTPException(409, type(exc).__name__ + ": decision could not be applied") from None
             finally:
-                state.release(run_id, owner, phase=str(read_json(path / "summary.json").get("phase")
-                                                       or "awaiting_review"))
+                state.release(task_token,
+                              phase=str(read_json(path / "summary.json").get("phase")
+                                        or "awaiting_review"))
             return result
 
     # -- run-qualified review evidence ------------------------------------

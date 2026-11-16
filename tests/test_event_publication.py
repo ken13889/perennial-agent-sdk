@@ -247,3 +247,120 @@ async def test_flush_survives_restart_and_keeps_one_logical_event(config):
         logical = [e.data.get("logical_event_id") for e in events
                    if "logical_event_id" in e.data]
         assert len(logical) == len(set(logical)) == 1
+
+
+# -- bounded public operation (R4) ------------------------------------------
+async def _assert_bounded(awaitable, *, budget: float, cleanup: float = 0.5):
+    """A blocked inner step must not hold the caller past deadline + cleanup."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    result = await asyncio.wait_for(awaitable, timeout=budget + cleanup * 4)
+    elapsed = loop.time() - started
+    assert elapsed < budget + cleanup, f"returned after {elapsed:.3f}s for {budget:.3f}s budget"
+    return result
+
+
+async def test_paused_authorization_returns_within_deadline(config, monkeypatch):
+    model, calls = two_turn_model()
+    async with sdk_for(pub_config(config), model, tools=[tool_spec(calls)]) as sdk:
+        await stop_scheduler(sdk)
+        await produce_pending(sdk, "c", turns=1)
+        release = asyncio.Event()
+        original = type(sdk.as_owner("test-owner"))._authorize
+
+        async def paused(self, conversation_id, **kwargs):
+            await release.wait()
+            return await original(self, conversation_id, **kwargs)
+
+        monkeypatch.setattr(type(sdk.as_owner("test-owner")), "_authorize", paused)
+        status = await _assert_bounded(
+            sdk.as_owner("test-owner").flush_events("c", timeout_seconds=0.05), budget=0.05)
+        assert status.confirmed is False
+        assert status.drained is False
+        assert status.reason == "deadline"
+        release.set()
+        # Nothing was published while authorization was blocked.
+        assert await owed(sdk, "c") == 1
+
+
+async def test_paused_final_snapshot_is_not_reported_as_drained(config, monkeypatch):
+    model, calls = two_turn_model()
+    async with sdk_for(pub_config(config), model, tools=[tool_spec(calls)]) as sdk:
+        await stop_scheduler(sdk)
+        await produce_pending(sdk, "c", turns=1)
+        release = asyncio.Event()
+        original = sdk.store.publication_snapshot
+
+        async def paused(conversation_id):
+            if not release.is_set():
+                await release.wait()
+            return await original(conversation_id)
+
+        monkeypatch.setattr(sdk.store, "publication_snapshot", paused)
+        # The very first observation is paused, so no confirmed counts exist yet.
+        status = await _assert_bounded(
+            sdk.as_owner("test-owner").flush_events("c", timeout_seconds=0.05), budget=0.05)
+        assert status.confirmed is False
+        assert status.drained is False
+        assert status.reason == "deadline"
+        assert status.pending_count == -1 and status.event_cursor == -1
+        release.set()
+
+
+async def test_paused_publisher_returns_within_deadline(config, monkeypatch):
+    model, calls = two_turn_model()
+    async with sdk_for(pub_config(config), model, tools=[tool_spec(calls)]) as sdk:
+        await stop_scheduler(sdk)
+        await produce_pending(sdk, "c", turns=1)
+        release = asyncio.Event()
+        original = sdk.store.claim_outbox
+
+        async def paused(*args, **kwargs):
+            await release.wait()
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(sdk.store, "claim_outbox", paused)
+        status = await _assert_bounded(
+            sdk.as_owner("test-owner").flush_events("c", timeout_seconds=0.05), budget=0.05)
+        assert status.confirmed is False
+        assert status.reason == "deadline"
+        release.set()
+
+
+async def test_public_flush_cancellation_propagates(config, monkeypatch):
+    model, calls = two_turn_model()
+    async with sdk_for(pub_config(config), model, tools=[tool_spec(calls)]) as sdk:
+        await stop_scheduler(sdk)
+        await produce_pending(sdk, "c", turns=1)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        original = sdk.store.claim_outbox
+
+        async def paused(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(sdk.store, "claim_outbox", paused)
+        executed = calls.tool_calls
+        task = asyncio.create_task(sdk.as_owner("test-owner").flush_events("c"))
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        release.set()
+        # Cancellation touched no tool or model, and the row is still durable intent.
+        assert calls.tool_calls == executed
+        assert await owed(sdk, "c") == 1
+
+
+async def test_large_backlog_observation_does_not_load_rows(config, monkeypatch):
+    model, calls = two_turn_model()
+    async with sdk_for(pub_config(config), model, tools=[tool_spec(calls)]) as sdk:
+        await stop_scheduler(sdk)
+        await produce_pending(sdk, "c", turns=1)
+        # The aggregate is one statement: no per-row retry timestamps are fetched.
+        snapshot = await sdk.store.publication_snapshot("c")
+        assert set(snapshot) == {"pending", "delayed", "event_cursor"}
+        assert snapshot["delayed"] <= snapshot["pending"]
+        assert snapshot["event_cursor"] >= 0

@@ -1,4 +1,33 @@
+# Latest acceptance ? 2026-11-16
+
+The final remediation is accepted for continued offline testing. Combined app/publication: **52 passed**; retained-boundary regressions: **17 passed**; clean installed-wheel app: **38 passed**. Observer Linux: **227 passed, 7 skipped**, plus **4 PostgreSQL**; authorization installed wheel: **218 passed, 5 skipped**, then **5 joint** and **2 PostgreSQL** checks passed. See `../docs/audits/2026-11-16-final-remediation.md` for exact evidence and limits. SDK 0.1.1, observer 0.1.3, authorization 1.2.3, contracts 1.2.0.
+
+Earlier sections below are historical.
+
 # Local integration results — 2026-11-16
+
+## Recheck remediation results (R1–R7)
+
+Implemented and verified offline. Live model acceptance and PostgreSQL gates were **not**
+rerun in this pass.
+
+| Check | Actual result |
+|---|---|
+| SDK offline suite | **889 passed, 76 deselected** (service-dependent integration tests) |
+| SDK Ruff + mypy | Ruff passed; mypy `Success: no issues found in 45 source files` |
+| Lab offline suite | **26 passed** (`local_testing/tests`) |
+| R1 assurance join | App no longer defines policy/assessment models; the observer `AssuranceService` binds before scheduling and `compare` reports `policy_declared=True`, `complete/complete/complete` with 8 expected = 8 captured attempts |
+| R1 tamper | Missing capture, deleted capture records, corrupt capture bytes and removed ingested events block review; no action and no effect |
+| R2 ownership | A live unexpired lease survives a second instance; expiry recovery bumps the fence and rejects the stale token; renewal keeps a long operation alive |
+| R3 schema | Future version 999, partial schema, tampered checksum and legacy-v1 upgrade all verified with before/after byte comparison for rejected stores |
+| R4 flush bound | Paused authorization, initial/final snapshot and publisher all return within deadline + cleanup; cancellation propagates; `confirmed=False` instead of a stale `drained`; one bounded aggregate observation |
+| R5 reconciliation | Denial survives a retry; approval/lost-receipt retry stays `succeeded` with zero new inference and one physical effect; submission binding conflicts are rejected |
+| R6 provisioning | A copy with the new reviewer identities removed is provisioned through authorized service APIs; the approved decision and its retained effect are unchanged |
+| R7 credentials | Reuse across stack opens, origin-qualified retirement, honest active/cached/retiring/revoked counts |
+
+Coverage limits: no live provider call, no PostgreSQL gate, no clean installed-wheel join
+were performed in this pass. Historical live scores below remain historical and are not
+rewritten.
 
 ## Remediation results (findings F1–F9, A10)
 

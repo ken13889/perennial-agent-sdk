@@ -93,3 +93,37 @@ def test_container_manifests():
     assert deployment["services"]["postgres"]["image"] == "postgres:18-alpine"
     assert test_stack["services"]["tests"]["environment"]["REQUIRE_INTEGRATION"] == "1"
     assert not test_stack["services"]["qdrant"].get("ports")
+
+
+def test_release_verifier_rejects_incomplete_or_stale_wheel(tmp_path):
+    import zipfile
+
+    import pytest
+
+    from scripts.build_release import verify_wheel
+
+    source = ROOT / "src/continuum_agent"
+    paths = {"continuum_agent/" + path.relative_to(source).as_posix(): path.read_bytes()
+             for path in source.rglob("*") if path.is_file()
+             and "__pycache__" not in path.parts and path.suffix != ".pyc"}
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    wheel = tmp_path / "candidate.whl"
+
+    def write(contents):
+        with zipfile.ZipFile(wheel, "w") as archive:
+            archive.writestr("candidate.dist-info/METADATA", f"Name: continuum-agent-sdk\nVersion: {version}\n")
+            for name, data in contents.items():
+                archive.writestr(name, data)
+
+    write(paths)
+    verify_wheel(wheel, version)
+    omitted = dict(paths)
+    omitted.pop("continuum_agent/scopes.py")
+    write(omitted)
+    with pytest.raises(SystemExit, match="inventory"):
+        verify_wheel(wheel, version)
+    stale = dict(paths)
+    stale["continuum_agent/scopes.py"] += b"\n# stale wheel\n"
+    write(stale)
+    with pytest.raises(SystemExit, match="differs"):
+        verify_wheel(wheel, version)

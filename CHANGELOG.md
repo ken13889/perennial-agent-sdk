@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Bound the whole public `flush_events` operation: authorization, publication and the
+  final consistent observation share one deadline. A result that could not observe the
+  final state reports `confirmed=False` instead of a stale `drained`. The backlog and
+  frontier are read by one bounded aggregate statement, and `event_cursor` is documented
+  as the per-conversation committed event count.
+- Local lab: replace the duplicate app assurance engine with the observer's authoritative
+  `AssuranceService` plus trusted SDK attempt and retained-publication adapters. Effective
+  inputs are recorded through the observer recording facade, so the authoritative capture
+  source can verify them. Strict review re-assesses at submission and remains enforced by
+  the observer's own policy/assessment verification.
+- Local lab: app-state store now rejects unsupported, partial, tampered and
+  future-versioned schemas read-only, uses real checksums with a deliberate legacy-v1
+  upgrade, serializes initialization across processes, and fences claim/renew/transition/
+  release/derived-summary writes with a monotonic operation fence. Startup recovery only
+  touches expired leases.
+- Local lab: reconcile authoritative review and execution states explicitly (including
+  approved-ready, executing, cancelled and expired) so a retry never reopens a terminal
+  decision; add an explicit versioned test-profile provisioning migration for recognized
+  prior databases; and make credential retirement origin-qualified with honest
+  active/cached/retiring/revoked counts.
+
 - Add owner/conversation-scoped durable event publication: `event_publication_status`
   and bounded `flush_events` publish settled outbox rows, reuse claim-generation
   fencing, and report `drained`/`pending`/`delayed`/`deadline`/`batch_limit`/

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import unicodedata
 from collections.abc import AsyncIterator, Sequence
@@ -437,10 +438,30 @@ class _Scope:
         point-in-time observation: a producer may append afterwards. Listener callbacks
         and downstream export are separate from durable publication and are not implied
         by ``drained``.
+
+        The bound covers authorization, publication and the final consistent observation.
+        If it expires before the final observation completes, the result has
+        ``confirmed=False`` and must not be read as a current backlog.
         """
-        await self._authorize(conversation_id)
+        import math
+
+        if (isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(timeout_seconds) or timeout_seconds <= 0):
+            raise ValueError("timeout_seconds must be a finite positive number")
+        if (isinstance(max_batches, bool) or not isinstance(max_batches, int)
+                or not 1 <= max_batches <= 100):
+            raise ValueError("max_batches must be an integer between 1 and 100")
+        self._sdk._require_started()
+        deadline = asyncio.get_running_loop().time() + float(timeout_seconds)
+        try:
+            async with asyncio.timeout_at(deadline):
+                # Owner/partition/completion authorization shares the same deadline:
+                # the public operation, not just one loop inside it, is bounded.
+                await self._authorize(conversation_id)
+        except TimeoutError:
+            return self._sdk._unconfirmed_publication(conversation_id, [])
         return await self._sdk._flush_events(
-            conversation_id, timeout_seconds=timeout_seconds, max_batches=max_batches)
+            conversation_id, deadline=deadline, max_batches=max_batches)
 
     @scoped
     async def status(self, conversation_id: str) -> JSON:
