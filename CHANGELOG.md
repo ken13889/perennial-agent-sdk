@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Local lab: revoke credentials inside the originating store context; retain pending
+  cleanup across failure/cancellation, enforce capacity before issuing more keys, and
+  include retiring keys in active counts. Verify durable revocation on app shutdown.
+- Local lab: return fixed review/evidence error messages, keeping exception types in
+  server logs.
+
 - Bound the whole public `flush_events` operation: authorization, publication and the
   final consistent observation share one deadline. A result that could not observe the
   final state reports `confirmed=False` instead of a stale `drained`. The backlog and

@@ -199,58 +199,54 @@ class CredentialPool:
             if entry is not None and entry.state == "cached" and entry.expires_at - 60 > now:
                 return entry.token
             if entry is not None:
-                if not await self._retire(entry):
-                    # A rotating key that cannot be revoked is retained for a later
-                    # attempt; it is not silently forgotten.
-                    self.rotated += 1
-                self._entries.pop(key, None)
+                self._entries.pop(key)
+                await self._retire(entry)
             await self._enforce_capacity()
             expires_at = datetime.now(UTC) + timedelta(seconds=self.ttl_seconds)
             key_id, token = await backend.issue(administrator, principal_id, kind,
                                                 expires_at=expires_at)
             self.issued += 1
-            self._entries[key] = _Entry(key_id, token, now + self.ttl_seconds, database,
+            if entry is not None:
+                self.rotated += 1
+            self._entries[key] = _Entry(key_id, token, expires_at.timestamp(), database,
                                         principal_id, kind)
             return token
 
     async def _enforce_capacity(self) -> None:
-        """Evict oldest cached entries through their own origin backend."""
+        """Retry pending cleanup and refuse issuance until there is a free slot."""
+        if self.max_entries < 1:
+            raise ValueError("Credential capacity must be positive")
+        for entry in list(self._retiring):
+            await self._retire(entry)
         while len(self._entries) + len(self._retiring) >= self.max_entries and self._entries:
             oldest = min(self._entries, key=lambda item: self._entries[item].expires_at)
-            entry = self._entries.pop(oldest)
-            await self._retire(entry)
+            await self._retire(self._entries.pop(oldest))
+        if len(self._entries) + len(self._retiring) >= self.max_entries:
+            raise RuntimeError("Credential capacity is exhausted while revocation is pending")
+
+    def _queue_retirement(self, entry: _Entry) -> None:
+        # Queue before I/O, so cancellation also retains ownership of the live key.
+        entry.state = "retiring"
+        if entry not in self._retiring:
+            self._retiring.append(entry)
 
     async def _retire(self, entry: _Entry) -> bool:
+        self._queue_retirement(entry)
         try:
-            backend, administrator = await _origin(entry.database)
-        except Exception:
-            entry.state = "retiring"
-            if entry not in self._retiring:
-                self._retiring.append(entry)
-            self.failed += 1
-            return False
-        try:
-            await backend.revoke(administrator, entry.key_id)
+            async with _origin(entry.database) as (backend, administrator):
+                await backend.revoke(administrator, entry.key_id)
         except AuthorizationError as exc:
-            if exc.code == "not_found":
-                # Already inert (expired or removed): not a failed cleanup.
-                entry.state = "not_found"
-                self.revoked += 1
-                return True
-            entry.state = "retiring"
-            if entry not in self._retiring:
-                self._retiring.append(entry)
-            self.failed += 1
-            return False
+            if exc.code != "not_found":
+                self.failed += 1
+                return False
+            # A removed key is already inert; clear its pending retirement too.
+            entry.state = "not_found"
         except Exception:
-            entry.state = "retiring"
-            if entry not in self._retiring:
-                self._retiring.append(entry)
             self.failed += 1
             return False
-        entry.state = "revoked"
-        if entry in self._retiring:
-            self._retiring.remove(entry)
+        else:
+            entry.state = "revoked"
+        self._retiring.remove(entry)
         self.revoked += 1
         return True
 
@@ -265,20 +261,25 @@ class CredentialPool:
         """Teardown: visit every originating store this process issued keys into."""
         async with self._lock:
             entries = list(self._entries.values()) + list(self._retiring)
-            databases = sorted({entry.database for entry in entries})
-            for database in databases:
-                for entry in [item for item in entries if item.database == database]:
-                    await self._retire(entry)
+            # Queue the complete set before the first await. If shutdown is cancelled,
+            # every issued key remains tracked for the next cleanup attempt.
+            for entry in entries:
+                self._queue_retirement(entry)
             self._entries.clear()
+            databases = sorted({entry.database for entry in entries})
+            for entry in list(self._retiring):
+                await self._retire(entry)
             return {"databases": len(databases), "revoked": self.revoked,
                     "failed": self.failed, "remaining": len(self._retiring)}
 
     def stats(self) -> dict[str, int]:
         now = time.time()
         cached = [entry for entry in self._entries.values() if entry.state == "cached"]
+        tracked = {(entry.database, entry.key_id): entry
+                   for entry in (*cached, *self._retiring)}
         return {
-            "active": sum(1 for entry in cached if entry.expires_at > now),
-            "expired": sum(1 for entry in cached if entry.expires_at <= now),
+            "active": sum(entry.expires_at > now for entry in tracked.values()),
+            "expired": sum(entry.expires_at <= now for entry in tracked.values()),
             "cached": len(cached),
             "retiring": len(self._retiring),
             "revoked": self.revoked,

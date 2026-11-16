@@ -1,3 +1,7 @@
+# Second-round findings fixes - 2026-11-16
+
+N1 credential retirement/capacity and N2 public error messages are fixed. New regressions: **10 passed**. Full local app suite, including those regressions: **53 passed** in 208.02 seconds. Ruff is clean. See `../docs/audits/2026-11-16-round2-fixes.md` for the actual-bug/expected-behavior disposition and limits. No SDK, observer or authorization core code, schema or distribution version changed.
+
 # Latest acceptance ? 2026-11-16
 
 The final remediation is accepted for continued offline testing. Combined app/publication: **52 passed**; retained-boundary regressions: **17 passed**; clean installed-wheel app: **38 passed**. Observer Linux: **227 passed, 7 skipped**, plus **4 PostgreSQL**; authorization installed wheel: **218 passed, 5 skipped**, then **5 joint** and **2 PostgreSQL** checks passed. See `../docs/audits/2026-11-16-final-remediation.md` for exact evidence and limits. SDK 0.1.1, observer 0.1.3, authorization 1.2.3, contracts 1.2.0.

@@ -8,6 +8,7 @@ overwrite a taken-over run.
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 import secrets
 from contextlib import asynccontextmanager
@@ -30,6 +31,8 @@ from .review import (
     revoke_process_credentials,
 )
 from .state import EVALUATED_PHASES, TERMINAL_PHASES, AppState, Token, WorkflowConflict
+
+logger = logging.getLogger(__name__)
 
 # Terminal phases plus the ones a caller may explicitly retry without inference.
 RETRYABLE = {"review_retryable", "interrupted", "finalizing_observation", "review_submitting",
@@ -330,7 +333,8 @@ def create_app(data: Path = DATA):
         try:
             return await review_detail(path, request_id)
         except Exception as exc:
-            raise HTTPException(409, type(exc).__name__ + ": review detail is unavailable") from None
+            logger.warning("Review detail is unavailable (%s)", type(exc).__name__)
+            raise HTTPException(409, "Review detail is unavailable") from None
 
     @app.get("/api/runs/{run_id}/review/evidence/{artifact_id:path}")
     async def run_evidence(run_id: str, artifact_id: str):
@@ -339,7 +343,8 @@ def create_app(data: Path = DATA):
         try:
             return await read_evidence(path, request_id, artifact_id)
         except Exception as exc:
-            raise HTTPException(409, type(exc).__name__ + ": evidence is unavailable") from None
+            logger.warning("Evidence is unavailable (%s)", type(exc).__name__)
+            raise HTTPException(409, "Evidence is unavailable for this review") from None
 
     @app.get("/api/runs/{run_id}/review/download/{artifact_id:path}")
     async def run_download(run_id: str, artifact_id: str):
@@ -348,7 +353,8 @@ def create_app(data: Path = DATA):
         try:
             body = await download_evidence(path, request_id, artifact_id)
         except Exception as exc:
-            raise HTTPException(409, type(exc).__name__ + ": evidence is unavailable") from None
+            logger.warning("Evidence is unavailable (%s)", type(exc).__name__)
+            raise HTTPException(409, "Evidence is unavailable for this review") from None
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", artifact_id)
         return Response(body, media_type="application/octet-stream",
                         headers={"Content-Disposition": f'attachment; filename="{safe}"',

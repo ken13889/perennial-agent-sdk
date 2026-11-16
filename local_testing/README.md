@@ -44,7 +44,7 @@ tools. The app explicitly uses that value. `LOCAL_TEST_REASONING_EFFORT` can
 override it; an empty value omits the option for endpoints that do not support it.
 Provider errors retain only a bounded, key-redacted diagnostic.
 
-Each run has two cases, two implementations, 1–4 replicates per pair, and at most
+Each run has two cases, two implementations, 1â€“4 replicates per pair, and at most
 two concurrent trials. The SDK permits three steps and 1,024 output tokens per
 generation; provider retries are disabled. The observer's aggregate model budget
 is 64 calls. A normal two-replicate run uses eight trials and sixteen model
@@ -176,7 +176,10 @@ Exports are reported honestly as `not_configured` with the real pending backlog;
 no no-op sink is ever marked delivered. Authorization credentials are reused from a
 bounded process-owned pool, keyed by their originating database, rotated when expiring,
 and revoked in that same store on normal teardown; a failed retirement stays visible in
-the retiring count instead of being forgotten. Retained hashed rows and audit history
+the retiring count instead of being forgotten. Pending retirements count against capacity;
+new issuance stops when revocation cannot free a slot and retries cleanup on the next
+admission. Process `active` includes unexpired retiring keys until their revocation is
+confirmed. `failed` counts failed cleanup attempts cumulatively. Retained hashed rows and audit history
 are reported separately from active credentials. Live model adapters constructed by
 the app are closed in `finally` on success, rejection, cancellation and finalization
 failure.
