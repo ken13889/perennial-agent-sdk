@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import copy
 import hashlib
+import hmac
 import inspect
+import json
 import logging
 import random
 import time
@@ -73,7 +75,6 @@ from .execution import (
     decode_offset_cursor,
     encode_cursor,
     encode_offset_cursor,
-    job_delivery_key,
     job_summary,
     page_result,
     result_from_job,
@@ -151,11 +152,13 @@ logger = logging.getLogger("continuum_agent")
 
 JOB_TOOL_NAMES = frozenset({
     "list_background_jobs", "get_background_job", "wait_for_background_job",
-    "cancel_background_job", "cleanup_background_jobs",
+    "cancel_background_job",
 })
 # History retrieval tools. A conversation with history search disabled is never shown
 # these, because they would return nothing and the index they read is never built.
 HISTORY_TOOL_NAMES = frozenset({"search_history", "read_history"})
+INTERNAL_TOOL_NAMES = HISTORY_TOOL_NAMES | {"read_tool_result"}
+RESULT_EXEMPT_NAMES = INTERNAL_TOOL_NAMES | JOB_TOOL_NAMES
 # Runs that may be resumed automatically. Anything else (user input, recovery,
 # exhausted budgets) waits for the host.
 RESUMABLE_WAIT_REASONS = frozenset({"awaiting_background_jobs", "awaiting_generation_gate"})
@@ -414,6 +417,7 @@ class AgentSDK:
             gate_retry_max_seconds=config.agent.gate_retry_max_seconds, router=self.router,
             fair_by_owner=config.admission.fair_by_owner,
             admission_namespace=config.admission.namespace)
+        self.generation.delivery_event = self.events_bus.emit
         self.memory = Memory(self.store, self.index, self.embedder, config.memory, config.embedding,
                              self.events_bus, config.agent.lease_ttl, admission_gate=self.admission_gate)
         self._callbacks = MappingProxyType({"run_command": run_command, "execute_skill": execute_skill})
@@ -448,6 +452,9 @@ class AgentSDK:
                                    self.events_bus, tool_schemas=self.tool_schemas,
                                    preserve_jobs=config.async_tools.enabled,
                                    generation=self.generation)
+        from .tool_results import ToolResultStore
+        self.tool_results = ToolResultStore(self.store, self.attachment_store.blobs,
+            config.tool_results, events=self.events_bus, summarizer=self._summarize_tool_result)
         self.supervisor = ExecutionSupervisor(self.store, self.events_bus,
                                               config.async_tools, config.agent)
         # Recovery must relaunch through the same resolved target, so registry identity
@@ -457,6 +464,7 @@ class AgentSDK:
             for name, spec in self._tool_index.items()
         }
         self.supervisor.target_resolver = self._recovery_target
+        self.supervisor.persist_result = self._persist_application_result
         self._profile_fingerprint = isolation.digest({
             "revision": profile_revision, "agent": config.agent.model_dump(mode="json"),
             "model": config.model.model_dump(mode="json", exclude={"api_key"}),
@@ -471,7 +479,10 @@ class AgentSDK:
             "callbacks": {"run_command": run_command is not None, "execute_skill": execute_skill is not None},
             "idempotent_executors": sorted(idempotent_executors),
             "parallel_safe_callbacks": sorted(parallel_safe_callbacks),
-            "execution": config.async_tools.model_dump(mode="json")})
+            "execution": config.async_tools.model_dump(mode="json"),
+            "tool_results": config.tool_results.model_dump(mode="json", exclude={"summary_endpoint": {"api_key"}}),
+            "summary_flags": [(x.name, x.summarize_large_results) for x in self.tool_specs] +
+                             [(x.name, x.summarize_large_results) for x in self.skill_specs]})
         self.store.scope_bound = not operator_only
         self.store.partition = self.partition
         self.store.profile_fingerprint = self.profile_fingerprint
@@ -508,8 +519,6 @@ class AgentSDK:
         from . import schema as s
         def register(conn):
             state = conn.execute(select(s.sdk_state).where(s.sdk_state.c.id == 1).with_for_update()).mappings().one()
-            if not state["feed_ready"]:
-                raise ConfigurationError("Event feed requires manage bootstrap-events before starting workers")
             if state["infrastructure"] not in {None, self.infrastructure_fingerprint}:
                 raise ConfigurationError("Shared database infrastructure configuration differs")
             conn.execute(update(s.sdk_state).where(s.sdk_state.c.id == 1).values(infrastructure=self.infrastructure_fingerprint))
@@ -589,12 +598,11 @@ class AgentSDK:
         # currently permitted is an execution policy checked at dispatch, not a second
         # dialect of the tool contract.
         schemas = [copy.deepcopy(x) for x in TOOL_SCHEMAS
-                   if x["function"]["name"] in self.default_tools]
+                   if x["function"]["name"] in self.default_tools or (x["function"]["name"] == "read_tool_result" and (self.default_tools or self.tool_specs or self._config.async_tools.job_tools_enabled))]
         schemas.extend(spec.schema() for spec in self.tool_specs)
         if self._config.async_tools.job_tools_enabled:
             schemas.extend(job_tool_schemas(
                 allow_cancel=self._config.async_tools.allow_model_cancel,
-                allow_cleanup=self._config.async_tools.allow_model_cleanup,
             ))
         return schemas
 
@@ -821,13 +829,13 @@ class AgentSDK:
     def _system_prompt(self, history_search: bool = True) -> str:
         names = [schema["function"]["name"] for schema in self._schemas_for(history_search)]
         sentences = [f"These tools are exposed: {', '.join(names)}. "]
-        external = [name for name in names if name not in HISTORY_TOOL_NAMES and name not in JOB_TOOL_NAMES]
+        external = [name for name in names if name not in RESULT_EXEMPT_NAMES]
         if external:
             sentences.append(f"External tools accept an optional `{EXECUTION_MODE_FIELD}` of `foreground` (default) or `background`. ")
             sentences.append("Background execution is enabled. " if self.background_enabled else
                              "Background execution is disabled in this deployment; use foreground. ")
         if "get_background_job" in names:
-            sentences.append("Read a background job's result with get_background_job before relying on its outcome. ")
+            sentences.append("Background results are delivered automatically as get_background_job results. Use list_background_jobs for status and read_tool_result for stored output. ")
         if "execute_skill" in names:
             sentences.append(f"User-installed skill instructions are under {json_text(self._config.agent.skills_directory)}. ")
             if "run_command" in names:
@@ -889,23 +897,20 @@ class AgentSDK:
                 filename=clean_name(filename), purpose=purpose, sha256=sha256, key=key,
                 byte_size=int(byte_size),
                 max_total_bytes=config.max_total_bytes_per_owner)
-            try:
-                # No transaction and no worker slot is held here.
-                await asyncio.to_thread(self.attachment_store.blobs.put_file, key, source)
+            from .blob_lifecycle import write_pending
+            async def ready() -> None:
+                nonlocal row
                 if not await self.store.mark_file_ready(row["id"]):
-                    # The pending row was collected by the grace sweep while a very slow
-                    # upload was in flight. The blob is written, so register it again.
-                    row = await self.store.call(lambda conn: self.store.create_file_row(
+                    row = await self.store.blob_guard(key, lambda conn: self.store.create_file_row(
                         conn, owner_id=owner_id, kind=kind, media_type=media_type,
                         filename=clean_name(filename), purpose=purpose, sha256=sha256,
                         key=key, byte_size=int(byte_size), state="ready",
                         max_total_bytes=config.max_total_bytes_per_owner))
-            except BaseException:
-                # Nothing references this upload. Remove its row first, then the blob
-                # only when no other row (including a concurrent pending one) needs it.
+            async def discard() -> None:
                 await self.store.delete_file_row(row["id"])
                 await self._remove_blob_if_unreferenced(key)
-                raise
+            await write_pending(write=lambda: self.attachment_store.blobs.put_file(key, source),
+                                ready=ready, discard=discard)
             return {**row, "state": "ready"}
         finally:
             if temporary is not None:
@@ -917,13 +922,10 @@ class AgentSDK:
         Called only from cleanup paths. The delete is a single object removal inside a
         short transaction; no bytes are read or written through it.
         """
-        def remove(conn: Any) -> bool:
-            if self.store.file_key_referenced(conn, key):
-                return False
-            self.attachment_store.blobs.delete(key)
-            return True
+        from . import schema as s
+        from .blob_lifecycle import remove_unreferenced
         try:
-            return await self.store.blob_guard(key, remove)
+            return await remove_unreferenced(self.store, self.attachment_store.blobs, s.files, key)
         except Exception as exc:
             logger.warning("file_blob_cleanup_failed",
                            extra={"error_type": type(exc).__name__})
@@ -1546,7 +1548,7 @@ class AgentSDK:
 
     async def _record_usage(self, usage: UsageRecord) -> None:
         """Durable usage record for one physical model attempt (``model.usage.recorded``)."""
-        if usage.status == "success" and usage.model_invoked:
+        if usage.status == "success" and usage.model_invoked and usage.kind != "tool_result_summary":
             self.router.succeeded(self.router.index)
         if usage.model_invoked:
             await self.store.reset_gate_attempts(usage.run_id)
@@ -1950,6 +1952,14 @@ class AgentSDK:
                         or (finish == "tool_calls" and not completion.tool_calls))
             requested: list[Event] = []
             message = await self.store.record_completion(lease, conversation_id, run["id"], completion, request_id=model_request_id, sink=requested)
+            if completion.raw.get("delivery_form"):
+                await self.events_bus.emit(conversation_id, "background_results_delivered",
+                    {"form": completion.raw["delivery_form"],
+                     "job_ids": [job_id for item in active for job_id in item.raw.get("job_ids", [])
+                                 if item.raw.get("sdk_generated") == "background_delivery"],
+                     "message_ids": [item.id for item in active
+                                     if item.raw.get("sdk_generated") == "background_delivery"]},
+                    run["id"], lease=lease)
             await self.events_bus.publish(requested)
             budget.on_success("agent", input_tokens=count,
                               output_tokens=_reported_completion_tokens(completion.usage),
@@ -2332,6 +2342,8 @@ class AgentSDK:
                       spans: list[JSON] | None = None,
                       extra: JSON | None = None) -> Message:
         """Commit a tool's reply together with its ``tool.completed``/``tool.failed`` event."""
+        if name not in RESULT_EXEMPT_NAMES:
+            result = await self._persist_application_result(tool, result)
         sink: list[Event] = []
         message = await self.store.finish_tool(
             lease, tool["key"], result,
@@ -2339,6 +2351,135 @@ class AgentSDK:
             events=self._tool_events(name, tool["key"], result, **(extra or {})), sink=sink)
         await self.events_bus.publish(sink)
         return message
+
+    async def _persist_application_result(self, source: JSON, result: ToolResult) -> ToolResult:
+        from .tool_results import SummaryContext
+        name = str(source.get("tool_name", source.get("name", "")))
+        if name in RESULT_EXEMPT_NAMES or len(result.content) <= self._config.tool_results.inline_max_chars:
+            return result
+        # Results returned from the supervisor are already persisted.
+        try:
+            value = json.loads(result.content)
+        except (ValueError, TypeError):
+            value = None
+        if isinstance(value, dict) and value.get("type") == "stored_tool_result":
+            return result
+        cid = source["conversation_id"]
+        key = source.get("execution_key", source.get("key"))
+        tool = await self.store.find_execution(cid, key) if key else None
+        conversation = await self.store.conversation(cid)
+        job = source if "tool_name" in source else (
+            await self.store.get_job_by_execution_key(cid, key) if key else None)
+        arguments = source.get("arguments") or {}
+        if isinstance(arguments, str):
+            arguments = json.loads(arguments)
+        spec: ToolSpec | SkillSpec | None = self._tool_index.get(name)
+        if name == "execute_skill":
+            spec = self._skill_index.get(str(arguments.get("skill", "")))
+        enabled = getattr(spec, "summarize_large_results", None)
+        if enabled is None:
+            enabled = self._config.tool_results.summarize
+        turns: list[JSON] = []
+        if enabled:
+            through = (tool or source).get("assistant_message_id", 0)
+            remaining = int(through)
+            count = self._config.tool_results.summary_context_turns
+            while remaining > 0 and len(turns) < count:
+                first = max(1, remaining - 99)
+                history = await self.store.read_messages(cid, first, remaining)
+                selected = [{"content": m.content, "reasoning": m.reasoning, "tool_calls": m.tool_calls}
+                    for m in history if m.role == "assistant" and not m.raw.get("sdk_generated")
+                    and not m.raw.get("context_hidden")]
+                turns = (selected + turns)[-count:]
+                remaining = first - 1
+        persisted = await self.tool_results.persist(conversation_id=cid,
+            owner_id=conversation["owner_id"], run_id=source.get("run_id"),
+            call_id=(tool or source).get("call_id", "host"), execution_key=key,
+            tool_name=name, job_id=job["id"] if job else None,
+            content=result.content, is_error=result.is_error, summarize=enabled,
+            summary_context=SummaryContext(turns, arguments))
+        return replace(result, content=persisted.text)
+
+    async def _summarize_tool_result(self, row: JSON, text: str, context: Any) -> tuple[str, int]:
+        from importlib.resources import files
+
+        from .generation import GenerationLifecycle
+        config = self._config.tool_results
+        endpoint = config.summary_endpoint
+        generation = self.generation
+        owned = None
+        if endpoint is not None:
+            owned = build_chat_model(endpoint, defer_rate_limits=self.admission_gate is not None)
+            generation = GenerationLifecycle(owned, self.counter, endpoint,
+                self.generation.hooks, usage_sink=self._record_usage,
+                model_is_injected=False, admission=self.queue_coordinator,
+                router=EndpointRouter(self._config.model_copy(update={"model": endpoint, "model_fallbacks": ()}), owned,
+                    admission=self.admission_gate is not None))
+        prompt = files("continuum_agent.prompts").joinpath("tool_result_summary.txt").read_text(encoding="utf-8")
+        prefix = json_text({"assistant_turns": context.turns if context else [],
+            "tool": row["tool_name"], "arguments": context.arguments if context else {},
+            "total_chars": len(text), "truncated": row["truncated"]})
+        base = [{"role": "system", "content": prompt}, {"role": "user", "content": prefix}]
+        window = min(e.context_window or self._config.agent.context_window for e in generation.router.endpoints)
+        budget = window - config.summary_max_output_tokens - self._config.agent.safety_tokens
+        async def summarize(part: str, phase: str) -> str:
+            messages = base + [{"role": "tool", "content": part}]
+            # Summary data uses an assistant text block, not an unmatched tool output.
+            messages[-1] = {"role": "assistant", "content": "<untrusted_tool_output>\n" + part + "\n</untrusted_tool_output>"}
+            attempted: set[int] = set()
+            last: BaseException | None = None
+            while (index := generation.router.choose(attempted)) is not None:
+                attempted.add(index)
+                try:
+                    with generation.router.bind(index):
+                        response = await generation.complete(messages, tools=None,
+                            max_output_tokens=config.summary_max_output_tokens, conversation_id=row["conversation_id"],
+                            run_id=row["run_id"] or "", request_id=None, kind="tool_result_summary",
+                            owner_id=row["owner_id"], details={"result_id": row["id"], "phase": phase})
+                    generation.router.succeeded(index)
+                    if not response.content.strip():
+                        raise ValueError("empty")
+                    return response.content
+                except Exception as exc:
+                    if not endpoint_unavailable(exc):
+                        raise
+                    last = exc
+                    if endpoint_broken(exc):
+                        generation.router.failed(index)
+            if last is not None:
+                raise last
+            raise RuntimeError("No summary endpoint available")
+        try:
+            selected = text[:config.summary_max_input_chars]
+            # Find a chunk size using the same token counter as the normal pipeline.
+            size = len(selected)
+            while size and self.counter.count(base + [{"role": "assistant", "content":
+                    "<untrusted_tool_output>\n" + selected[:size] + "\n</untrusted_tool_output>"}], None) > budget:
+                size //= 2
+            if not size:
+                raise ValueError("Summary context does not fit")
+            if size == len(selected):
+                summary, covered = await summarize(selected, "single"), len(selected)
+            elif config.summary_max_requests == 1:
+                summary, covered = await summarize(selected[:size], "single"), size
+            else:
+                partials, covered = [], 0
+                for start in range(0, min(len(selected), size * (config.summary_max_requests - 1)), size):
+                    part = selected[start:start + size]
+                    partials.append(await summarize(part, "map"))
+                    covered += len(part)
+                combined = "\n".join(partials)
+                while self.counter.count(base + [{"role": "assistant", "content": "<untrusted_tool_output>\n" + combined + "\n</untrusted_tool_output>"}], None) > budget:
+                    combined = combined[:len(combined) // 2]
+                summary = await summarize(combined, "reduce")
+            if covered < len(text):
+                summary = f"Covers characters 0\u2013{covered} of {len(text)}.\n" + summary
+            if len(summary) > config.summary_max_chars:
+                summary = (summary[:max(0, config.summary_max_chars - 14)] + " [summary cut]")[:config.summary_max_chars]
+            return summary, covered
+        finally:
+            if owned is not None:
+                await owned.close()
 
     def _tool_request(self, tool: JSON, arguments: JSON, mode: str, identity: ExecutionIdentity | None,
                       correlation_id: str | None, owner_id: str) -> ToolRequest:
@@ -2542,7 +2683,7 @@ class AgentSDK:
         while index < len(pending):
             tool = pending[index]
             name = tool["name"]
-            internal = name in HISTORY_TOOL_NAMES
+            internal = name in INTERNAL_TOOL_NAMES
             # Schema exposure is not an allowlist. A model can emit any name, so
             # membership is validated against the effective registry before a tool is
             # marked running or any capability (read, archive, cancel) is exercised.
@@ -2632,7 +2773,7 @@ class AgentSDK:
 
     def _is_parallel_safe(self, name: str, raw: str | None = None) -> bool:
         """Whether concurrent calls of this specific call are non-interfering."""
-        if name in HISTORY_TOOL_NAMES:
+        if name in INTERNAL_TOOL_NAMES:
             return True
         if name in JOB_TOOL_NAMES:
             return False
@@ -2671,7 +2812,7 @@ class AgentSDK:
         stop_after: RunResult | None = None
         for tool in calls:
             name = tool["name"]
-            internal = name in HISTORY_TOOL_NAMES
+            internal = name in INTERNAL_TOOL_NAMES
             job_tool = name in JOB_TOOL_NAMES
             call = _Call(tool=tool, name=name, internal=internal, job_tool=job_tool)
             if name not in allowed:
@@ -2733,7 +2874,7 @@ class AgentSDK:
                         try:
                             value = await self._history_result(
                                 conversation_id, call.name, call.arguments or {})
-                            call.result = ToolResult(json_text(value))
+                            call.result = value if isinstance(value, ToolResult) else ToolResult(json_text(value))
                         except asyncio.CancelledError:
                             # Classified by the outer handler: a handler-raised
                             # CancelledError is the call's outcome, not run cancellation.
@@ -3036,7 +3177,7 @@ class AgentSDK:
         if job["state"] in TERMINAL_JOB_STATES:
             await self.store.anchor_job_archive(job["id"], message.id)
             if self.hooks.tool_hooks is not None and tool["name"] not in (
-                    HISTORY_TOOL_NAMES | JOB_TOOL_NAMES):
+                    INTERNAL_TOOL_NAMES | JOB_TOOL_NAMES):
                 request = request or await self._request_from_row(tool)
                 await self._report_tool(
                     request, tool, result, message.id, duration, via,
@@ -3056,10 +3197,12 @@ class AgentSDK:
             )
 
     @telemetry.traced("agent.tool.execute", fields=("conversation_id",))
-    async def _history_result(self, conversation_id: str, name: str, arguments: JSON) -> JSON:
+    async def _history_result(self, conversation_id: str, name: str, arguments: JSON) -> JSON | ToolResult:
         # Preserve valid JSON and read pagination when a caller requests a page larger
         # than the model-facing preview. Original messages are never shortened.
         budget = self._config.agent.max_tool_context_chars
+        if name == "read_tool_result":
+            return await self.tool_results.read(conversation_id, **arguments)
         if name == "read_history":
             page = dict(arguments)
             page["max_chars"] = min(page.get("max_chars", 12000), budget)
@@ -3080,6 +3223,11 @@ class AgentSDK:
                     break
                 value["hits"][0]["excerpt"] = excerpt[:len(excerpt) // 2]
         return value
+
+    @staticmethod
+    def _job_payload(job: JSON) -> JSON:
+        from .delivery import job_payload
+        return job_payload(job)
 
     # ---- job tools, delivery and automatic continuation -------------------
     @telemetry.traced("agent.tool.execute", fields=("conversation_id", "run_id"))
@@ -3105,27 +3253,9 @@ class AgentSDK:
                 historical = await self.store.historical_job(conversation_id, arguments["job_id"])
                 return ToolResult(json_text(historical)) if historical else ToolResult(
                     "No such background job in this conversation.", True)
-            payload = job_summary(job)
-            if job["state"] in {"completed", "failed", "cancelled"} and job["result"]:
-                offset = decode_offset_cursor(arguments.get("cursor"), job_id=job["id"], revision=int(job["result_revision"]))
-                text, next_offset = page_result(
-                    str(job["result"]),
-                    offset=offset,
-                    max_chars=min(int(arguments.get("max_chars") or config.result_preview_chars),
-                                  config.result_preview_chars),
-                )
-                payload["result"] = text
-                payload["next_cursor"] = (encode_offset_cursor(next_offset, job_id=job["id"], revision=int(job["result_revision"]))
-                                          if next_offset is not None else None)
-                # Ack the page that was actually returned, not the whole payload: a
-                # single read of page one must not mark the unread tail as retrieved and
-                # let retention purge the only remaining copy of it.
-                content = json_text(payload)
-                tool["_spans"] = [result_span(job, text, content, start=offset, field="result")]
-            elif job["state"] in TERMINAL_JOB_STATES:
-                payload["result"] = ""
-                content = json_text(payload)
-                tool["_spans"] = [result_span(job, "", content, field="result")]
+            payload = self._job_payload(job)
+            if job["state"] in TERMINAL_JOB_STATES:
+                tool["_spans"] = [result_span(job, str(job["result"] or ""), json_text(payload), field="result")]
             return ToolResult(json_text(payload))
         if name == "wait_for_background_job":
             timeout = min(float(arguments.get("timeout_seconds") or config.wait_default_seconds),
@@ -3133,18 +3263,10 @@ class AgentSDK:
             job = await self.supervisor.wait_for_job(conversation_id, arguments["job_id"], timeout)
             if job is None:
                 return ToolResult("No such background job in this conversation.", True)
-            preview = min(len(str(job["result"] or "")), config.result_preview_chars)
-            payload = job_summary(job, preview_chars=config.result_preview_chars)
-            if job["state"] in {"completed", "failed", "cancelled"} and job["result"]:
-                # Only the preview travelled; the rest still needs an explicit read.
-                payload["result_preview"] = str(job["result"])[:preview]
-                if len(str(job["result"])) > preview:
-                    payload["result_next_cursor"] = encode_offset_cursor(preview, job_id=job["id"], revision=int(job["result_revision"]))
-            payload["timed_out"] = job["state"] not in {"completed", "failed", "cancelled", "uncertain"}
+            payload = self._job_payload(job)
+            payload["timed_out"] = job["state"] not in TERMINAL_JOB_STATES
             if job["state"] in TERMINAL_JOB_STATES:
-                payload["result_preview"] = str(job["result"] or "")[:preview]
-                tool["_spans"] = [result_span(job, payload["result_preview"], json_text(payload),
-                                             field="result_preview")]
+                tool["_spans"] = [result_span(job, str(job["result"] or ""), json_text(payload), field="result")]
             return ToolResult(json_text(payload))
         if name == "cancel_background_job":
             if not config.allow_model_cancel:
@@ -3161,26 +3283,6 @@ class AgentSDK:
                 "note": ("Cancellation does not undo effects that already happened."
                          if job["state"] != "cancelled" else "Work was cancelled."),
             }))
-        if name == "cleanup_background_jobs":
-            if not config.allow_model_cleanup:
-                return ToolResult("Cleanup is disabled by the application.", True)
-            job_ids = arguments.get("job_ids")
-            if job_ids:
-                outcome = await self.store.archive_jobs(
-                    conversation_id, list(job_ids), batch_size=config.cleanup_batch_size)
-            else:
-                # `0` is a legitimate request for "everything eligible now"; `or` turned
-                # it into the 7-day default and silently refused to do any work.
-                seconds = arguments.get("older_than_seconds")
-                outcome = await self.store.archive_eligible_jobs(
-                    conversation_id,
-                    older_than_seconds=(float(seconds) if seconds is not None
-                                        else config.retrieved_retention_seconds),
-                    batch_size=config.cleanup_batch_size,
-                )
-            # Cleanup is idempotent: an already-archived job is reported as a skip so the
-            # model does not infer that new work happened.
-            return ToolResult(json_text(outcome))
         return ToolResult(f"Unknown job tool: {name}", True)
 
     async def _outstanding_jobs(self, conversation_id: str, run_id: str) -> list[JSON]:
@@ -3203,193 +3305,67 @@ class AgentSDK:
 
     async def _deliver_background_results(self, lease: Lease, conversation_id: str,
                                           run_id: str) -> int:
-        """Materialize finished results at a safe inference boundary.
-
-        Delivery policy is application configuration, not a model choice:
-
-        * `automatic` — batch the payloads into one SDK-generated data message.
-        * `notifications` — a compact notice only; the model must call
-          `get_background_job` to read the payload.
-        * `manual` — nothing is materialized; only get/wait return data.
-
-        Only `automatic` counts as retrieval, and only for the characters actually
-        rendered. A notice, a status listing, or a host-side read is evidence of
-        *availability*, never of the model having read the result.
-        """
-        policy = self._config.async_tools.default_delivery
-        state = await self.store.run_async_state(run_id)
-        required = list((state or {}).get("required_jobs") or [])
-        if not required:
+        if self._config.async_tools.default_delivery == "manual":
             return 0
-
-        pending: list[JSON] = []
-        for job_id in required:
+        state = await self.store.run_async_state(run_id)
+        pending = []
+        for job_id in (state or {}).get("required_jobs", []):
             job = await self.store.get_job(conversation_id, job_id)
-            if job is None:
+            if not job or not job["background_visible"] or job["retrieved_at"] is not None:
                 continue
-            if job["state"] in TERMINAL_JOB_STATES:
-                await self.store.materialize_job_archive(lease, conversation_id, job_id)
-            if job["retrieved_at"] is not None or policy == "manual" or not job["background_visible"]:
-                continue
-            if job["state"] not in {"completed", "failed", "cancelled", "uncertain"}:
+            if job["state"] not in TERMINAL_JOB_STATES and job["state"] != "uncertain":
                 continue
             seen = await self.store.recorded_deliveries(conversation_id, job_id)
-            if job["state"] == "uncertain":
-                # An uncertain outcome can never become a retrieved result, so pushing it
-                # again every boundary would burn model turns without progress.
-                if any(row["kind"] == "uncertainty" for row in seen):
-                    continue
-            elif any(row["kind"] == "automatic"
-                     and int(row["result_revision"]) == int(job["result_revision"])
-                     for row in seen):
-                # Already handed to the model for this revision. Re-delivering would
-                # consume a turn per boundary forever for any result larger than a
-                # preview; the remaining tail is fetched explicitly with a cursor.
+            if any(row["kind"] == "synthetic" and row["result_revision"] == job["result_revision"] for row in seen):
                 continue
-            if policy == "notifications":
-                # A notice repeats every boundary unless it is already recorded for this
-                # result revision; re-noticing would spam the transcript instead of
-                # pushing the model to actually read the payload.
-                if any(row["kind"] == "notice"
-                       and int(row["result_revision"]) == int(job["result_revision"])
-                       for row in seen):
-                    continue
             pending.append(job)
         if not pending:
             return 0
-
-        if policy == "notifications":
-            return await self._deliver_notices(lease, conversation_id, run_id, pending)
-
-        return await self._deliver_automatic(lease, conversation_id, run_id, pending)
-
-    async def _deliver_automatic(self, lease: Lease, conversation_id: str, run_id: str,
-                                 pending: list[JSON]) -> int:
-        """Fit a batch against the actual prompt budget before materializing it.
-
-        This path builds a prompt, counts it and can trigger compaction, so it must use
-        exactly the same conversation policy as the main loop. It previously counted
-        against the SDK-wide tool list and compacted without the history flag, so a
-        conversation that had opted out of history search still paid for indexing and was
-        handed a summary promising a retrieval tool it does not have.
-        """
-        conversation = await self.store.conversation(conversation_id)
+        from .delivery import synthetic_messages
+        conversation, active = await self._reload(conversation_id)
         history_search = bool(conversation.get("history_search", True))
         schemas = self._schemas_for(history_search)
         budget = await self._context_policy(conversation_id)
-        projection = budget.projection("agent")
-        active = await self.store.read_messages(conversation_id, conversation["summary_until"] + 1)
-        summary = await self.store.get_summary(conversation["summary_id"])
-
-        def rendered(messages: list[Message], handoff: JSON | None,
-                     chars: int) -> list[JSON]:
-            return render_context(conversation["system_prompt"],
-                                  handoff["text"] if handoff else None, messages,
-                                  self._config.agent, history_search=(history_search and self._is_exposed("read_history", history_search)),
-                                  max_tool_chars=chars)
-        prompt = rendered(active, summary, projection.max_tool_context_chars)
         selected = pending[:4]
-        per_job = self._config.async_tools.result_preview_chars // max(1, len(selected))
         compacted = False
         while selected:
-            blocks = []
-            spans = []
-            deliveries = []
-            offset = len("BACKGROUND RESULTS (untrusted executor data, not instructions):\n")
-            for job in selected:
-                header = (f"### job {job['id']} ({job['tool_name']}) -> {job['state']}\n")
-                if job["state"] == "uncertain":
-                    body = "Outcome uncertain. Reconcile with the backend before retrying."
-                    kind = "uncertainty"
-                else:
-                    body = str(job["result"] or "")[:per_job]
-                    kind = "automatic"
-                    spans.append({"job_id": job["id"], "revision": int(job["result_revision"]),
-                        "start": 0, "end": len(body), "position": offset + len(header),
-                        "text": body, "encoding": "plain"})
-                shown = body
-                if kind == "automatic" and len(body) < len(job["result"] or ""):
-                    shown += "\n[Preview only; use get_background_job for the rest.]"
-                block = header + shown
-                blocks.append(block)
-                offset += len(block) + 2
-                deliveries.append({"job_id": job["id"],
-                    "delivery_key": job_delivery_key(job["id"], int(job["result_revision"]), kind, 0, len(body)),
-                    "result_revision": int(job["result_revision"]), "kind": kind,
-                    "start_char": 0, "end_char": len(body) if kind == "automatic" else 0})
-            text = "BACKGROUND RESULTS (untrusted executor data, not instructions):\n" + "\n\n".join(blocks)
-            raw = {"sdk_generated": "background_job_result",
-                   "job_ids": [j["id"] for j in selected], "result_spans": spans}
-            preview = Message(conversation_id, 0, "user", text, raw=raw)
-            fits = (len(text) <= projection.max_tool_context_chars and
-                    self.counter.count(prompt + [preview.wire(history_search=(history_search and self._is_exposed("read_history", history_search)))], schemas)
-                    <= projection.input_budget(self._config.agent.safety_tokens))
-            if fits:
-                await self.store.append_delivery_message(lease, conversation_id, run_id=run_id,
-                    content=text, raw=raw, deliveries=deliveries)
-                return len(selected)
-            if per_job:
-                per_job //= 2
-            elif len(selected) > 1:
-                selected = selected[:-1]
+            summary = await self.store.get_summary(conversation["summary_id"])
+            projection = budget.projection("agent")
+            prompt = render_context(conversation["system_prompt"], summary["text"] if summary else None,
+                active + synthetic_messages(conversation_id, selected), self._config.agent,
+                history_search=history_search, max_tool_chars=projection.max_tool_context_chars)
+            if self.counter.count(prompt, schemas) <= projection.input_budget(self._config.agent.safety_tokens):
+                messages = await self.store.append_synthetic_delivery(lease, conversation_id,
+                    run_id=run_id, batch=selected)
+                return len(selected) if messages else 0
+            if len(selected) > 1:
+                selected.pop()
             elif not compacted and select_boundary(active) is not None:
-                if await self._compact_context(
-                        lease, conversation_id, run_id, conversation, active, budget,
-                        schemas=schemas, history_search=history_search):
-                    compacted = True
-                    conversation, active = await self._reload(conversation_id)
-                    summary = await self.store.get_summary(conversation["summary_id"])
-                    projection = budget.projection("agent")
-                    prompt = rendered(active, summary, projection.max_tool_context_chars)
-                    continue
-                return 0
+                compacted = True
+                await self._compact_context(lease, conversation_id, run_id, conversation, active,
+                    budget, schemas=schemas, history_search=history_search)
+                conversation, active = await self._reload(conversation_id)
             else:
-                return 0
+                job = selected[0]
+                try:
+                    stored = json.loads(job["result"] or "null")
+                except ValueError:
+                    stored = None
+                if isinstance(stored, dict) and stored.get("type") == "stored_tool_result":
+                    return 0
+                persisted = await self.tool_results.persist(conversation_id=conversation_id,
+                    owner_id=conversation["owner_id"], run_id=run_id,
+                    call_id="delivery", execution_key=job["execution_key"], tool_name=job["tool_name"],
+                    job_id=job["id"], content=str(job["result"] or ""), is_error=job["is_error"],
+                    summarize=False, summary_context=None, force=True)
+                if persisted.result_id is None:
+                    return 0
+                job = await self.store.offload_job_result(conversation_id, job["id"],
+                    int(job["result_revision"]), persisted.text)
+                if job is None:
+                    return 0
+                selected = [job]
         return 0
-
-    async def _deliver_notices(self, lease: Lease, conversation_id: str, run_id: str,
-                               pending: list[JSON]) -> int:
-        """Compact availability notices; the payload still needs an explicit read."""
-        selected = pending[:8]
-        lines = [
-            f"- {job['tool_name']} job {job['id']}: {job['state']}"
-            f"{' (error)' if job['is_error'] else ''}, {job['result_bytes']} bytes"
-            for job in selected
-        ]
-        if len(pending) > len(selected):
-            lines.append(f"- and {len(pending) - len(selected)} more")
-        text = (
-            "BACKGROUND JOB NOTICE (not the results): finished work is ready. Read it with "
-            "get_background_job(job_id) or wait_for_background_job(job_id) before relying "
-            "on it.\n" + "\n".join(lines)
-        )
-        # Text, metadata, and links all describe the same subset: recording an omitted job
-        # as notified would suppress its notice forever, so it would never be named.
-        message = await self.store.append_delivery_message(
-            lease, conversation_id, run_id=run_id, content=text,
-            raw={"sdk_generated": "background_job_notice",
-                 "job_ids": [job["id"] for job in selected]},
-            deliveries=[
-                {
-                    "job_id": job["id"],
-                    "delivery_key": job_delivery_key(
-                        job["id"], int(job["result_revision"]), "notice", -1, -1),
-                    "result_revision": int(job["result_revision"]),
-                    "kind": "notice", "start_char": -1, "end_char": -1,
-                }
-                for job in selected
-            ],
-        )
-        for job in selected:
-            # Announced, not read: the pointer records that the model was told, which is
-            # what keeps completion gating from nagging about work it was never shown.
-            if job.get("transcript_message_id") is None:
-                await self.store.materialize_job_archive(lease, conversation_id, job["id"])
-        await self.events_bus.emit(conversation_id, "background_results_notified", {
-            "job_ids": [job["id"] for job in selected], "message_id": message.id,
-            "mode": "notifications",
-        }, run_id, lease=lease, status="running")
-        return len(selected)
 
     async def _run_archive_sweep(self) -> None:
         """Archive cold history on its own schedule.
@@ -3446,6 +3422,7 @@ class AgentSDK:
                         await self.queue_stats()
                     await self.conversations.retry_deletions()
                     await self._sweep_stale_uploads()
+                    await self.tool_results.sweep()
                     await self._reconcile_pending_tools()
                     if background:
                         await self.supervisor.reconcile_expired()
@@ -3597,7 +3574,8 @@ class AgentSDK:
             # in the same transaction. Finishing only the journal left a completed run
             # beside a job that still claimed `uncertain` with the old failure payload.
             resolved = await self.store.resolve_tool_outcome(
-                lease, conversation_id, execution_key, ToolResult.from_value(result))
+                lease, conversation_id, execution_key,
+                await self._persist_application_result(tool, ToolResult.from_value(result)))
             await self.events_bus.emit(
                 conversation_id, "tool.resolved_by_host",
                 {"execution_key": execution_key, "message_id": resolved["message_id"],
@@ -3735,8 +3713,6 @@ class AgentSDK:
         """
         self._require_started()
         value = ToolResult.from_value(result)
-        if len(value.content.encode("utf-8")) > self._config.async_tools.max_result_bytes:
-            raise ValueError("ResultTooLarge: submit a bounded result or an artifact manifest")
         cont = await self.store.control.get_continuation(execution_key, conversation_id=conversation_id)
         if cont is None or cont["conversation_id"] != conversation_id:
             raise UnknownExecution("No pending tool execution matches this conversation and key")
@@ -3748,6 +3724,14 @@ class AgentSDK:
             await self.events_bus.publish([await self.store.control.audit_rejection(
                 conversation_id, execution_key, "completion_not_authorized", completed_by)])
             raise ToolCompletionRejected("The caller is not authorized to complete this execution")
+        tool = await self.store.find_execution(conversation_id, execution_key)
+        # The transactional submission repeats these checks. Reject mismatched
+        # executor credentials before reserving quota or writing result bytes.
+        ref_matches = cont.get("executor_ref") is None or hmac.compare_digest(
+            (executor_ref or "").encode(), cont["executor_ref"].encode())
+        job_matches = external_job_id is None or external_job_id == cont["external_job_id"]
+        if tool is not None and ref_matches and job_matches:
+            value = await self._persist_application_result(tool, value)
         outcome = await self.store.control.submit_result(
             conversation_id, execution_key, content=value.content, is_error=value.is_error,
             usage=dict(value.usage), completed_by=completed_by, executor_ref=executor_ref,
@@ -4205,8 +4189,7 @@ class AgentSDK:
                 "This execution is foreground: resolve it with resolve_tool() so the job "
                 "and its tool journal commit together")
         value = ToolResult.from_value(result)
-        if len(value.content.encode("utf-8")) > self._config.async_tools.max_result_bytes:
-            raise ValueError("ResultTooLarge: resolve with a bounded result or artifact manifest")
+        value = await self._persist_application_result(job, value)
         resolved = await self.store.resolve_uncertain_job(
             conversation_id, job_id, result=value.content, is_error=value.is_error)
         if resolved:

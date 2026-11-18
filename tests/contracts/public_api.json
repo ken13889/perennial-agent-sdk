@@ -169,11 +169,10 @@
   "AsyncToolConfig": {
    "fields": {
     "allow_model_cancel": "<class 'bool'>",
-    "allow_model_cleanup": "<class 'bool'>",
     "archived_retention_seconds": "<class 'float'>",
     "cancel_confirm_seconds": "<class 'float'>",
     "cleanup_batch_size": "<class 'int'>",
-    "default_delivery": "typing.Literal['automatic', 'notifications', 'manual']",
+    "default_delivery": "typing.Literal['automatic', 'manual']",
     "enabled": "<class 'bool'>",
     "execution_timeout_seconds": "<class 'float'>",
     "expose_job_tools": "<class 'bool'>",
@@ -182,9 +181,7 @@
     "max_concurrent_resumes": "<class 'int'>",
     "max_progress_bytes": "<class 'int'>",
     "max_queued_jobs": "<class 'int'>",
-    "max_result_bytes": "<class 'int'>",
     "max_retained_jobs_per_conversation": "<class 'int'>",
-    "max_retained_result_bytes": "<class 'int'>",
     "max_running_jobs_per_conversation": "<class 'int'>",
     "outbox_publish_seconds": "<class 'float'>",
     "reconcile_interval_seconds": "<class 'float'>",
@@ -271,7 +268,7 @@
    "methods": {
     "delete": "(self, key: 'str') -> 'None'",
     "get": "(self, key: 'str') -> 'bytes'",
-    "iter_bytes": "(self, key: 'str', chunk_size: 'int' = 1048576) -> 'Iterator[bytes]'",
+    "iter_bytes": "(self, key: 'str', chunk_size: 'int' = 1048576, start: 'int' = 0) -> 'Iterator[bytes]'",
     "put": "(self, key: 'str', data: 'bytes') -> 'None'",
     "put_file": "(self, key: 'str', path: 'str | Path') -> 'None'"
    }
@@ -376,6 +373,7 @@
     "rpm": "float | None",
     "stream": "<class 'bool'>",
     "stream_idle_timeout_seconds": "<class 'float'>",
+    "synthetic_tool_calls": "typing.Literal['auto', 'always', 'never']",
     "timeout_seconds": "<class 'float'>",
     "tpm": "float | None"
    },
@@ -400,6 +398,7 @@
     "rpm": "float | None",
     "stream": "<class 'bool'>",
     "stream_idle_timeout_seconds": "<class 'float'>",
+    "synthetic_tool_calls": "typing.Literal['auto', 'always', 'never']",
     "timeout_seconds": "<class 'float'>",
     "tpm": "float | None"
    },
@@ -507,7 +506,7 @@
    "methods": {
     "delete": "(self, key: 'str') -> 'None'",
     "get": "(self, key: 'str') -> 'bytes'",
-    "iter_bytes": "(self, key: 'str', chunk_size: 'int' = 1048576) -> 'Iterator[bytes]'",
+    "iter_bytes": "(self, key: 'str', chunk_size: 'int' = 1048576, start: 'int' = 0) -> 'Iterator[bytes]'",
     "put": "(self, key: 'str', data: 'bytes') -> 'None'",
     "put_file": "(self, key: 'str', path: 'str | Path') -> 'None'"
    }
@@ -554,7 +553,7 @@
     "details": "JSON",
     "estimated_input_tokens": "int",
     "generation_id": "str",
-    "kind": "Literal['agent', 'summary']",
+    "kind": "Literal['agent', 'summary', 'tool_result_summary']",
     "max_output_tokens": "int",
     "messages": "list[JSON]",
     "metadata": "JSON",
@@ -583,7 +582,7 @@
   "GlobalEventPage": {
    "fields": {
     "blocked_event_age_seconds": "float | None",
-    "coverage": "Literal['complete', 'from_now']",
+    "coverage": "Literal['complete']",
     "events": "list[Event]",
     "next_cursor": "str | None"
    },
@@ -936,7 +935,7 @@
    "methods": {
     "delete": "(self, key: 'str') -> 'None'",
     "get": "(self, key: 'str') -> 'bytes'",
-    "iter_bytes": "(self, key: 'str', chunk_size: 'int' = 1048576) -> 'Iterator[bytes]'",
+    "iter_bytes": "(self, key: 'str', chunk_size: 'int' = 1048576, start: 'int' = 0) -> 'Iterator[bytes]'",
     "put": "(self, key: 'str', data: 'bytes') -> 'None'",
     "put_file": "(self, key: 'str', path: 'str | Path') -> 'None'"
    }
@@ -952,7 +951,8 @@
     "embedding": "<class 'continuum_agent.config.EmbeddingConfig'>",
     "memory": "<class 'continuum_agent.config.MemoryConfig'>",
     "model": "<class 'continuum_agent.config.EndpointConfig'>",
-    "model_fallbacks": "tuple[continuum_agent.config.EndpointConfig, ...]"
+    "model_fallbacks": "tuple[continuum_agent.config.EndpointConfig, ...]",
+    "tool_results": "<class 'continuum_agent.config.ToolResultConfig'>"
    },
    "kind": "class",
    "methods": {
@@ -991,6 +991,7 @@
     "own_adapter": "bool",
     "parallel_safe": "bool",
     "pass_context": "bool",
+    "summarize_large_results": "bool | None",
     "version": "str"
    },
    "kind": "class"
@@ -1007,7 +1008,6 @@
    "kind": "class",
    "methods": {
     "acknowledge_job_result": "async (self, conversation_id: 'str', job_id: 'str') -> 'JSON | None'",
-    "adopt_conversation": "async (self, conversation_id: 'str', *, expected_partition: 'str | None' = None) -> 'JSON'",
     "archive": "async (self, conversation_id: 'str | None' = None, *, dry_run: 'bool' = False) -> 'list[JSON]'",
     "cancel": "async (self, conversation_id: 'str', *, reason: 'str | None' = None, run_id: 'str | None' = None) -> 'CancelReceipt'",
     "cancel_job": "async (self, conversation_id: 'str', job_id: 'str', reason: 'str | None' = None) -> 'JSON | None'",
@@ -1185,6 +1185,31 @@
     "from_value": "(cls, value: 'ToolResult | str | JSON') -> 'ToolResult'"
    }
   },
+  "ToolResultConfig": {
+   "fields": {
+    "inline_max_chars": "<class 'int'>",
+    "max_bytes": "<class 'int'>",
+    "max_total_bytes_per_owner": "int | None",
+    "page_max_chars": "<class 'int'>",
+    "pending_grace_seconds": "<class 'float'>",
+    "regex_max_line_chars": "<class 'int'>",
+    "regex_max_mem_bytes": "<class 'int'>",
+    "regex_overlap_chars": "<class 'int'>",
+    "regex_scan_seconds": "<class 'float'>",
+    "summarize": "<class 'bool'>",
+    "summary_context_turns": "<class 'int'>",
+    "summary_endpoint": "continuum_agent.config.EndpointConfig | None",
+    "summary_max_chars": "<class 'int'>",
+    "summary_max_input_chars": "<class 'int'>",
+    "summary_max_output_tokens": "<class 'int'>",
+    "summary_max_requests": "<class 'int'>",
+    "summary_timeout_seconds": "<class 'float'>"
+   },
+   "kind": "class",
+   "methods": {
+    "validate_results": "(self) -> 'ToolResultConfig'"
+   }
+  },
   "ToolResultConflict": {
    "kind": "class"
   },
@@ -1211,6 +1236,7 @@
     "own_adapter": "bool",
     "parallel_safe": "bool",
     "pass_context": "bool",
+    "summarize_large_results": "bool | None",
     "version": "str"
    },
    "kind": "class",

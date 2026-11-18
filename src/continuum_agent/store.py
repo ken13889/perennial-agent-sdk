@@ -4,6 +4,7 @@ import asyncio
 import contextvars
 import hashlib
 import hmac
+import json
 import logging
 import secrets
 import time
@@ -47,6 +48,7 @@ from .errors import (
 )
 from .lifecycle import TERMINAL_RUN_STATES, check_transition
 from .scopes import validate_owner_id
+from .tool_results import reference_id, stored_byte_size
 from .types import (
     JSON,
     TERMINAL_JOB_STATES,
@@ -280,7 +282,7 @@ class Store:
         return _with_remaining(job, self._now(conn), observed_at)
 
     async def migrate(self) -> None:
-        """Upgrade a supported database transactionally. Stop workers before migration."""
+        """Create the current schema on an empty database; refuse all noncurrent schemas."""
         await self.call(migrations.migrate)
 
     async def check_schema(self) -> None:
@@ -1307,6 +1309,8 @@ class Store:
                 if request["response_message_id"] is not None:
                     raise ProtocolError("Model request already has a response")
                 for item in request["coverage"]:
+                    if item.get("synthetic") and completion.raw.get("delivery_form") == "notice":
+                        continue
                     self._acknowledge_range(conn, conversation_id, item["job_id"],
                         start_char=item["start"], end_char=item["end"],
                         model_message_id=message.id, kind="model", request_id=request_id,
@@ -1394,6 +1398,16 @@ class Store:
             raise ProtocolError("Resolve tool executions in their original order")
         message = self._append(conn, tool["conversation_id"], role="tool", content=result.content,
                                tool_call_id=tool["call_id"], name=tool["name"], raw={"is_error": result.is_error, "result_spans": spans or []}, run_id=tool["run_id"])
+        try:
+            stored = json.loads(result.content)
+        except (ValueError, TypeError):
+            stored = None
+        if isinstance(stored, dict) and stored.get("type") == "stored_tool_result":
+            conn.execute(update(s.tool_results).where(
+                s.tool_results.c.id == stored.get("result_id"),
+                s.tool_results.c.conversation_id == tool["conversation_id"],
+                s.tool_results.c.message_id.is_(None),
+            ).values(message_id=message.id))
         conn.execute(update(s.tool_executions).where(s.tool_executions.c.key == key).values(status="completed", result_message_id=message.id))
         # The reply and the "applied" mark commit together, so a submitted result can be
         # applied to the transcript at most once however many workers race to resume.
@@ -1448,6 +1462,11 @@ class Store:
             content_digest = hashlib.sha256(result.content.encode()).hexdigest()
             message = self._tool_reply_for_resolution(
                 conn, lease, dict(tool), result, job_row, revision)
+            result_id = reference_id(result.content)
+            if result_id is not None:
+                conn.execute(update(s.tool_results).where(s.tool_results.c.id == result_id,
+                    s.tool_results.c.conversation_id == conversation_id,
+                    s.tool_results.c.message_id.is_(None)).values(message_id=message.id))
             state: str | None = None
             if job_row is not None and revision is not None:
                 state = str(conn.scalar(select(s.async_jobs.c.state).where(
@@ -1475,7 +1494,7 @@ class Store:
                               now: float) -> int:
         """Apply (or refuse) a host outcome, returning the revision it landed on."""
         state = job["state"]
-        payload = len(result.content.encode())
+        payload = stored_byte_size(result.content)
         digest = hashlib.sha256(result.content.encode()).hexdigest()
         if state in TERMINAL_JOB_STATES:
             # Idempotent only when it agrees. Two different answers for one execution is a
@@ -1569,9 +1588,10 @@ class Store:
                 return Message(**dict(existing))
             content = RECONCILIATION_HEADER + result.content
             return self._append(
-                conn, tool["conversation_id"], role="user", run_id=tool["run_id"],
+                conn, tool["conversation_id"], role="assistant", run_id=tool["run_id"],
                 content=content,
                 raw={"sdk_generated": "host_reconciliation",
+                     "stored_result_id": reference_id(result.content),
                      "job_id": job["id"] if job else None,
                      "tool_execution_key": tool["key"],
                      "revision": revision,
@@ -1974,10 +1994,8 @@ class Store:
                     raise ValueError("Capacity: execution reservations are exhausted; retry later.")
                 retained = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                     s.async_jobs.c.conversation_id == conversation_id)) or 0
-                used = conn.scalar(select(func.sum(s.async_jobs.c.result_bytes)).where(
-                    s.async_jobs.c.conversation_id == conversation_id)) or 0
-                if retained >= limits.max_retained_jobs_per_conversation or used + (local + 1) * limits.max_result_bytes > limits.max_retained_result_bytes:
-                    raise ValueError("Capacity: retained output reservations are exhausted.")
+                if retained >= limits.max_retained_jobs_per_conversation:
+                    raise ValueError("Capacity: finished jobs are archived automatically after reading; retry later.")
             job_id = str(uuid4())
             values = dict(
                 id=job_id, conversation_id=conversation_id, run_id=run_id,
@@ -2086,6 +2104,21 @@ class Store:
             ).values(lease_until=now + ttl, heartbeat_at=now))
             return bool(result.rowcount)
         return await self.call(operation)
+
+    async def offload_job_result(self, cid: str, job_id: str, revision: int, content: str) -> JSON | None:
+        def operation(conn: Connection) -> JSON | None:
+            conn.execute(update(s.async_jobs).where(s.async_jobs.c.conversation_id == cid,
+                s.async_jobs.c.id == job_id, s.async_jobs.c.result_revision == revision).values(
+                    result=content, result_digest=hashlib.sha256(content.encode()).hexdigest()))
+            row = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id,
+                s.async_jobs.c.conversation_id == cid, s.async_jobs.c.result_revision == revision)).mappings().first()
+            return dict(row) if row else None
+        return await self.call(operation)
+
+    async def execution_job(self, job_id: str) -> JSON | None:
+        row = await self.call(lambda c: c.execute(select(s.async_jobs).where(
+            s.async_jobs.c.id == job_id)).mappings().first(), write=False)
+        return dict(row) if row else None
 
     async def job_control(self, job_id: str) -> JSON | None:
         """Minimal control view polled by a live owner's heartbeat task."""
@@ -2214,10 +2247,17 @@ class Store:
             if generation is not None and int(job["claim_generation"] or 0) != generation:
                 # A successor claimed the job after this attempt expired.
                 return None
+            result_bytes = len(content.encode())
+            try:
+                reference = json.loads(content)
+            except (ValueError, TypeError):
+                reference = None
+            if isinstance(reference, dict) and reference.get("type") == "stored_tool_result":
+                result_bytes = int(reference["bytes"])
             revision = int(job["result_revision"]) + 1
             payload = {
                 "job_id": job_id, "state": state, "is_error": bool(is_error),
-                "result_revision": revision, "result_bytes": len(content.encode()),
+                "result_revision": revision, "result_bytes": result_bytes,
                 "side_effects_certain": side_effects_certain,
             }
             values: JSON = dict(
@@ -2228,7 +2268,7 @@ class Store:
             )
             # The operational copy is authoritative: a failure carries its explanation
             # rather than discarding the payload and leaving only a state name.
-            values.update(result=content, result_bytes=len(content.encode()),
+            values.update(result=content, result_bytes=result_bytes,
                           result_digest=hashlib.sha256(content.encode()).hexdigest(),
                           is_error=bool(is_error))
             if error_type:
@@ -2399,7 +2439,7 @@ class Store:
             state = "failed" if is_error else "completed"
             conn.execute(update(s.async_jobs).where(
                 s.async_jobs.c.id == job_id, s.async_jobs.c.state == "uncertain",
-            ).values(state=state, result=result, result_bytes=len(result.encode()),
+            ).values(state=state, result=result, result_bytes=stored_byte_size(result),
                      result_revision=revision, is_error=bool(is_error),
                      result_digest=hashlib.sha256(result.encode()).hexdigest(),
                      side_effects_certain=True, finished_at=now,
@@ -2498,72 +2538,47 @@ class Store:
             ).order_by(s.async_jobs.c.created_at)).mappings()]
         return await self.call(operation, write=False)
 
-    async def append_delivery_message(
-        self, lease: Lease, conversation_id: str, *, run_id: str, content: str, raw: JSON,
-        deliveries: list[JSON],
-    ) -> Message:
-        """Append an SDK data message and its delivery links in one transaction.
-
-        Materialization and its job-to-delivery links must commit together. Two independent store calls leave a window where the transcript
-        shows a result while no delivery row exists — a reader can therefore see a
-        payload that is not yet accounted for, and recovery cannot tell whether it was
-        already materialized.
-        """
-        def operation(conn: Connection) -> Message:
-            self._assert_lease(conn, lease)
-            if lease.resource != "run:" + conversation_id:
-                raise LeaseLost("Wrong conversation lease for delivery materialization")
-            # Idempotency: if every requested delivery already exists AND already carries
-            # a message, this is a retried boundary and appending again would duplicate
-            # the payload in the transcript. The delivery keys are the dedup identity, so
-            # they decide whether a new message is warranted at all.
-            resolved = conn.execute(select(
-                s.async_job_deliveries.c.delivery_key,
-                s.async_job_deliveries.c.message_id,
-            ).where(
-                s.async_job_deliveries.c.job_id.in_([e["job_id"] for e in deliveries]),
-                s.async_job_deliveries.c.delivery_key.in_([e["delivery_key"]
-                                                          for e in deliveries]),
-            )).all() if deliveries else []
-            previous = {row[0]: row[1] for row in resolved if row[1] is not None}
-            if deliveries and all(e["delivery_key"] in previous for e in deliveries):
-                existing_message_id = previous[deliveries[0]["delivery_key"]]
-                existing = conn.execute(select(s.messages).where(
-                    s.messages.c.id == existing_message_id,
-                    s.messages.c.conversation_id == conversation_id,
-                )).mappings().first()
-                if existing is not None:
-                    return Message(**dict(existing))
-            message = self._append(conn, conversation_id, role="user", content=content,
-                                   raw=raw, run_id=run_id)
+    async def append_synthetic_delivery(self, lease: Lease, conversation_id: str, *,
+                                         run_id: str, batch: list[JSON]) -> list[Message]:
+        from .delivery import synthetic_messages
+        from .execution import job_delivery_key
+        def operation(conn: Connection) -> list[Message]:
+            self._assert_scope(conn, lease, conversation_id)
+            fresh = []
+            for job in batch:
+                seen = conn.scalar(select(s.async_job_deliveries.c.id).where(
+                    s.async_job_deliveries.c.job_id == job["id"],
+                    s.async_job_deliveries.c.result_revision == job["result_revision"],
+                    s.async_job_deliveries.c.kind == "synthetic",
+                    s.async_job_deliveries.c.message_id.is_not(None)))
+                if not seen:
+                    fresh.append(job)
+            if not fresh:
+                return []
+            pending = conn.scalar(select(s.tool_executions.c.key).where(
+                s.tool_executions.c.conversation_id == conversation_id,
+                s.tool_executions.c.status != "completed").limit(1))
+            if pending:
+                raise ProtocolError("Synthetic delivery cannot interrupt unanswered model tool calls")
+            messages = []
+            for preview in synthetic_messages(conversation_id, fresh):
+                messages.append(self._append(conn, conversation_id, role=preview.role,
+                    content=preview.content, tool_calls=preview.tool_calls,
+                    tool_call_id=preview.tool_call_id, name=preview.name, raw=preview.raw, run_id=run_id))
             now = self._now(conn)
-            for entry in deliveries:
-                existing = conn.scalar(select(s.async_job_deliveries.c.id).where(
-                    s.async_job_deliveries.c.job_id == entry["job_id"],
-                    s.async_job_deliveries.c.delivery_key == entry["delivery_key"],
-                ))
-                if existing:
-                    conn.execute(update(s.async_job_deliveries).where(
-                        s.async_job_deliveries.c.id == existing,
-                    ).values(message_id=message.id, materialized_at=now))
-                    continue
+            for job, message in zip(fresh, messages[1:], strict=True):
+                size = len(str(job["result"] or ""))
                 conn.execute(insert(s.async_job_deliveries).values(
-                    id=str(uuid4()), conversation_id=conversation_id,
-                    job_id=entry["job_id"],
-                    result_revision=entry["result_revision"], kind=entry["kind"],
-                    start_char=entry["start_char"], end_char=entry["end_char"],
-                    delivery_key=entry["delivery_key"], message_id=message.id,
-                    materialized_at=now, retrieved_at=None,
-                    model_request_message_id=None,
-                ))
-                # The transcript anchor belongs to the same transaction: a message that
-                # carries a payload without a pointer would look "never announced" to
-                # completion gating and get delivered again.
-                conn.execute(update(s.async_jobs).where(
-                    s.async_jobs.c.id == entry["job_id"],
-                    s.async_jobs.c.transcript_message_id.is_(None),
-                ).values(transcript_message_id=message.id))
-            return message
+                    id=str(uuid4()), conversation_id=conversation_id, job_id=job["id"],
+                    result_revision=job["result_revision"], kind="synthetic", start_char=0, end_char=size,
+                    delivery_key=job_delivery_key(job["id"], int(job["result_revision"]), "synthetic", 0, size),
+                    message_id=message.id, materialized_at=now, retrieved_at=None,
+                    model_request_message_id=None))
+                conn.execute(update(s.tool_results).where(s.tool_results.c.job_id == job["id"],
+                    s.tool_results.c.message_id.is_(None)).values(message_id=message.id))
+                conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job["id"]).values(
+                    transcript_message_id=message.id, archive_revision=job["result_revision"]))
+            return messages
         return await self.call(operation)
 
     async def recorded_deliveries(self, conversation_id: str, job_id: str) -> list[JSON]:
@@ -2657,7 +2672,6 @@ class Store:
             s.async_job_deliveries.c.job_id == job_id,
             s.async_job_deliveries.c.result_revision == revision,
             s.async_job_deliveries.c.retrieved_at.is_not(None),
-            s.async_job_deliveries.c.kind.notin_(["notice"]),
         ).order_by(s.async_job_deliveries.c.start_char)).all()
         covered = 0
         for start, end in rows:
@@ -3460,11 +3474,13 @@ class Store:
                 s.tool_executions.c.conversation_id == conversation_id)).mappings().first()
             if journal is None:
                 return None
-            message = self._append(conn, job["conversation_id"], role="user", run_id=job["run_id"],
+            message = self._append(conn, job["conversation_id"], role="assistant", run_id=job["run_id"],
                 content=job["result"] or "",
                 raw={"sdk_generated": "background_result_archive", "context_hidden": True,
                      "job_id": job_id, "revision": job["result_revision"],
                      "digest": job["result_digest"]})
+            conn.execute(update(s.tool_results).where(s.tool_results.c.job_id == job_id,
+                s.tool_results.c.message_id.is_(None)).values(message_id=message.id))
             anchor = {"job_id": job_id, "state": job["state"],
                       "revision": job["result_revision"], "generation": job["claim_generation"],
                       "digest": job["result_digest"], "message_id": message.id}

@@ -1,6 +1,7 @@
 """Map final rendered message prefixes to immutable result character ranges."""
 from __future__ import annotations
 
+import hashlib
 import json
 
 from .types import JSON, Message
@@ -30,7 +31,9 @@ def rendered_coverage(messages: list[Message], max_chars: int) -> list[JSON]:
         if message.raw.get("context_hidden"):
             continue
         bounded = message.role == "tool" or bool(message.raw.get("sdk_generated"))
-        visible = min(len(message.content), max_chars) if bounded else len(message.content)
+        protected = bool(message.raw.get("stored_result_id")) or message.raw.get("sdk_generated") == "background_delivery" or message.name in {
+            "get_background_job", "wait_for_background_job", "read_tool_result"} or message.content.startswith('{"type":"stored_tool_result"')
+        visible = min(len(message.content), max_chars) if bounded and not protected else len(message.content)
         for span in message.raw.get("result_spans", []):
             position = int(span["position"])
             if position > visible:
@@ -51,6 +54,34 @@ def rendered_coverage(messages: list[Message], max_chars: int) -> list[JSON]:
                 coverage.append({"job_id": span["job_id"],
                                  "revision": int(span["revision"]),
                                  "start": int(span["start"]),
-                                 "end": int(span["start"]) + shown})
+                                 "end": int(span["start"]) + shown,
+                                 "synthetic": message.raw.get("sdk_generated") == "background_delivery"})
     return coverage
 
+
+
+def job_payload(job: JSON) -> JSON:
+    from .execution import job_summary
+    payload = job_summary(job)
+    if job["state"] in {"completed", "failed", "cancelled", "uncertain"}:
+        payload["result"] = str(job["result"] or "")
+    return payload
+
+
+def synthetic_messages(conversation_id: str, batch: list[JSON]) -> list[Message]:
+    from .types import json_text
+    calls = []
+    outputs = []
+    for job in batch:
+        call_id = "call_" + hashlib.sha256(f"{job['id']}:{job['result_revision']}".encode()).hexdigest()[:24]
+        calls.append({"id": call_id, "type": "function", "function": {
+            "name": "get_background_job", "arguments": json_text({"job_id": job["id"]})}})
+        content = json_text(job_payload(job))
+        span = result_span(job, str(job["result"] or ""), content, field="result")
+        outputs.append(Message(conversation_id, 0, "tool", content,
+            tool_call_id=call_id, name="get_background_job", raw={
+                "sdk_generated": "background_delivery", "result_spans": [span]}))
+    assistant = Message(conversation_id, 0, "assistant", tool_calls=calls, raw={
+        "sdk_generated": "background_delivery", "job_ids": [j["id"] for j in batch],
+        "tools": [j["tool_name"] for j in batch], "states": [j["state"] for j in batch]})
+    return [assistant, *outputs]

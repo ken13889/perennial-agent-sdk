@@ -125,7 +125,7 @@ async def test_summary_fit_uses_agent_preview_not_smaller_summary_preview(store,
     from continuum_agent import CompactionError
     lease, run = await seed_rounds(store)
     await store.append_message(lease, "c", role="user", content="z" * 8000,
-                               raw={"sdk_generated": "background_job_result"})
+                               raw={"sdk_generated": "signal"})
     compactor = Compactor(store, ScriptedModel([]), memory, TestCounter(), config.agent,
                            EventBus(store))
     with pytest.raises(CompactionError):

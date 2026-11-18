@@ -7,18 +7,17 @@ This page is the pointer for what has actually been verified in the current chec
 Historical review and audit documents remain scoped to their own revisions; they are
 not refreshed by changing dates.
 
-## SDK upgrade implementation
+## Current implementation
 
-The current work adds ordered revision-22 migrations from schemas 19/20/21, partition/profile
-binding, defensive schema snapshots, explicit registered tool/skill context, atomic
-fork identity, paginated pending lookup, a retained global feed, and queued-turn
-ingress/promotion. See [sdk-upgrades.md](sdk-upgrades.md) for exact contracts and
-maintenance commands. Host sandbox/Git/MCP isolation remains outside the SDK.
+Schema 23 uses fresh-start setup with exact schema validation and no upgrade path.
+Large application results use bounded reference envelopes and scoped read/RE2 search.
+Optional result summarization runs through the generation lifecycle. Automatic background
+results use synthetic tool-call/output pairs with endpoint-specific notice fallback.
 
-Regression tests live in `test_sdk_upgrades.py`, `test_upgrade_migrations.py` and
-`integration/test_sdk_upgrades_postgres.py`, alongside the existing suites. Validation
-results belong to the current working tree; the release manifest has not been rebuilt
-or published by this implementation task.
+Regression coverage is in test_schema_setup.py, test_tool_results.py,
+test_synthetic_delivery.py and the existing execution/orchestration suites. The current
+validation report is reports/plan-implementation.txt. Historical audit reports below
+remain scoped to their original revisions.
 
 Validation on 2026-11-15: **875 non-integration tests passed with 87.20% coverage**,
 plus **74 live PostgreSQL/Qdrant/MinIO integration tests**. Lint, types,

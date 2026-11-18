@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased - schema 23
+
+- Replace database upgrades with empty-database schema creation and non-mutating refusal.
+- Store large application tool results in the deployment blob backend; add read_tool_result
+  with UTF-8 paging and mandatory RE2 search, quotas, truncation and optional summaries.
+- Deliver background outcomes as deterministic synthetic tool calls and exact outputs;
+  render endpoint-specific notices only when configured or after a qualifying rejection.
+- Remove model cleanup and asynchronous result byte limits. Keep trusted cleanup and retention.
+- Extend generation kinds, events, endpoint error details and API contracts.
+
+
 ## Unreleased
 
 - Local lab: revoke credentials inside the originating store context; retain pending

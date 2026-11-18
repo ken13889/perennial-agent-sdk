@@ -26,6 +26,7 @@ from .config import (
     EndpointConfig,
     MemoryConfig,
     SDKConfig,
+    ToolResultConfig,
 )
 from .errors import (
     AgentError,
@@ -148,7 +149,7 @@ __all__ = [
     "QueueStats", "QueueObserver",
     "RedisAdmissionGate", "ProviderRateLimited",
     "CancellableExecutionAdapter", "ReconnectableExecutionAdapter",
-    "AgentSDK", "OwnerScope", "SystemScope", "SDKConfig", "AgentConfig", "AsyncToolConfig", "DatabaseConfig",
+    "AgentSDK", "OwnerScope", "SystemScope", "SDKConfig", "ToolResultConfig", "AgentConfig", "AsyncToolConfig", "DatabaseConfig",
     "EndpointConfig", "EmbeddingConfig", "MemoryConfig", "ToolContext", "ToolResult",
     "ContextAwareExecutionAdapter", "RunResult", "Event", "EVENT_SCHEMA_VERSION", "Message", "Completion", "TOOL_SCHEMAS",
     "JOB_TOOL_SCHEMAS", "ToolSpec", "SkillSpec",

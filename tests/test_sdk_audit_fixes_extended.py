@@ -22,7 +22,7 @@ async def test_hidden_history_tool_is_absent_from_truncation_guidance(config):
         await stop_scheduler(sdk)
         await sdk.as_owner("owner").run("c", "go")
         last = model.calls[-1]
-        assert {tool["function"]["name"] for tool in last["tools"]} == {"run_command"}
+        assert {tool["function"]["name"] for tool in last["tools"]} == {"run_command", "read_tool_result"}
         assert "use read_history(" not in str(last["messages"])
 
 
@@ -131,26 +131,6 @@ async def test_head_schema_rejects_a_missing_replay_index(store):
         await store.check_schema()
 
 
-async def test_schema20_upgrade_reattests_infrastructure_without_resetting_data(store):
-    from sqlalchemy import select, update
-
-    from continuum_agent import schema as s
-    from continuum_agent.migrations import HEAD
-
-    await store.create_conversation("preserved", "prompt", owner_id="owner")
-    original = await store.conversation("preserved")
-    epoch = await store.call(lambda conn: conn.scalar(select(s.sdk_state.c.feed_epoch)))
-    # Reverse only the additive v22 DDL to represent the actual schema-20/21 shape.
-    await store.call(lambda conn: conn.exec_driver_sql("DROP TABLE response_input_files"))
-    await store.call(lambda conn: conn.exec_driver_sql("ALTER TABLE responses DROP COLUMN input_files"))
-    await store.call(lambda conn: conn.exec_driver_sql("DROP INDEX ix_event_feed_conversation_kind"))
-    await store.call(lambda conn: conn.execute(update(s.schema_revision).values(revision=20)))
-    await store.call(lambda conn: conn.execute(update(s.sdk_state).values(infrastructure="old-config-only-hash")))
-    await store.migrate()
-    assert await store.conversation("preserved") == original
-    assert await store.call(lambda conn: conn.scalar(select(s.schema_revision.c.revision))) == HEAD
-    assert await store.call(lambda conn: conn.scalar(select(s.sdk_state.c.feed_epoch))) == epoch
-    assert await store.call(lambda conn: conn.scalar(select(s.sdk_state.c.infrastructure))) is None
 
 
 @pytest.mark.parametrize("names", [set(), {"read_history"}, {"search_history"}, {"read_history", "search_history"}])

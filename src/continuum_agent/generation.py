@@ -49,7 +49,9 @@ from .config import EndpointConfig
 from .errors import (
     GenerationDeferred,
     GenerationHookError,
+    ProtocolError,
     ProviderConnectionError,
+    ProviderContextOverflow,
     ProviderError,
     ProviderRateLimited,
 )
@@ -57,6 +59,56 @@ from .routing import EndpointRouter
 from .types import JSON, ChatModel, Completion, TokenCounter
 
 logger = logging.getLogger("continuum_agent")
+
+
+# Rejection capability belongs to an endpoint, never a conversation.
+_SYNTHETIC_REJECTED: set[tuple[str, str, str]] = set()
+
+
+def prepare_endpoint_messages(messages: list[JSON], *, notice: bool) -> tuple[list[JSON], str | None]:
+    if notice:
+        prepare_endpoint_messages(messages, notice=False)
+    prepared: list[JSON] = []
+    form = None
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        metadata = message.get("_sdk_delivery")
+        if metadata is not None:
+            form = "notice" if notice else "tool_call"
+            count = len(message.get("tool_calls", []))
+            outputs = messages[index + 1:index + 1 + count]
+            if len(outputs) != count or any(not m.get("_sdk_delivery_output") for m in outputs):
+                raise ProtocolError("Incomplete synthetic tool delivery")
+            if notice:
+                lines = [f'Background job {jid} ({tool}) finished with state {state}. '
+                         f'Call get_background_job("{jid}") to read the result.'
+                         for jid, tool, state in zip(metadata["job_ids"], metadata["tools"], metadata["states"], strict=True)]
+                prepared.append({"role": "user", "content": "\n".join(lines)})
+                index += count + 1
+                continue
+        prepared.append({k: copy.deepcopy(v) for k, v in message.items() if not k.startswith("_sdk_")})
+        index += 1
+    # Validate the complete tool round before a provider sees it. No fallback can
+    # conceal an SDK protocol bug, including duplicated or out-of-order outputs.
+    pending: set[str] = set()
+    for message in prepared:
+        if message.get("role") == "tool":
+            identifier = message.get("tool_call_id")
+            if identifier not in pending:
+                raise ProtocolError("Tool output has no matching unanswered call")
+            pending.remove(identifier)
+        else:
+            if pending:
+                raise ProtocolError("Unanswered tool call before the next message")
+            for call in message.get("tool_calls", []):
+                identifier = call.get("id")
+                if not identifier or identifier in pending:
+                    raise ProtocolError("Tool call ID must be unique")
+                pending.add(identifier)
+    if pending:
+        raise ProtocolError("Tool call has no matching output")
+    return prepared, form
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +119,7 @@ class GenerationRequest:
     conversation_id: str
     run_id: str
     request_id: str | None
-    kind: Literal["agent", "summary"]
+    kind: Literal["agent", "summary", "tool_result_summary"]
     started_at: datetime
     configured_model: str
     configured_endpoint: str
@@ -174,6 +226,9 @@ def build_usage_record(request: GenerationRequest, *, completion: Completion | N
     if request.kind == "summary":
         purpose = "recovery" if details.get("refine") else "summary"
         reply_to = details.get("through_message_id")
+    elif request.kind == "tool_result_summary":
+        purpose = "tool_result_summary"
+        reply_to = details.get("result_id")
     else:
         purpose = "normal"
         reply_to = details.get("reply_to_message_id")
@@ -275,6 +330,7 @@ class GenerationLifecycle:
                  rate_limit_requeues: int = 3, gate_retry_max_seconds: float = 300,
                  router: EndpointRouter, fair_by_owner: bool = True,
                  admission_namespace: str = "continuum:admission") -> None:
+        self.delivery_event: Callable[..., Awaitable[object]] | None = None
         self.model, self.counter, self.endpoint = model, counter, endpoint
         self.hooks, self.model_is_injected = hooks, model_is_injected
         self.usage_sink = usage_sink
@@ -288,7 +344,7 @@ class GenerationLifecycle:
     @telemetry.traced('agent.generation', fields=('conversation_id', 'run_id', 'request_id', 'generation_id', 'correlation_id', 'kind', 'attempt'))
     async def complete(self, messages: list[JSON], *, tools: list[JSON] | None,
                        max_output_tokens: int, conversation_id: str, run_id: str,
-                       request_id: str | None, kind: Literal["agent", "summary"],
+                       request_id: str | None, kind: Literal["agent", "summary", "tool_result_summary"],
                        generation_id: str | None = None, step: int | None = None,
                        attempt: int = 1, details: JSON | None = None,
                        correlation_id: str | None = None,
@@ -300,9 +356,17 @@ class GenerationLifecycle:
         sink = self.usage_sink
         endpoint_config = self.router.endpoints[self.router.index]
         model = self.router.models[self.router.index]
+        endpoint_key = (endpoint_config.base_url, endpoint_config.model, endpoint_config.api_style)
+        notice = endpoint_config.synthetic_tool_calls == "never" or (
+            endpoint_config.synthetic_tool_calls == "auto" and endpoint_key in _SYNTHETIC_REJECTED)
+        original_messages = messages
+        messages, delivery_form = prepare_endpoint_messages(messages, notice=notice)
+        prepared_hooks = (prepare_endpoint_messages(hook_messages, notice=notice)[0]
+                          if hook_messages is not None else messages)
         if hooks is None and sink is None and self.admission is None:
-            return await model.complete(messages, tools=tools,
-                max_output_tokens=max_output_tokens, summarizing=kind == "summary")
+            return await self._complete_endpoint(model, original_messages, messages, tools,
+                max_output_tokens, kind, delivery_form, endpoint_config, endpoint_key,
+                conversation_id, run_id)
         started = time.monotonic()
         request = GenerationRequest(
             generation_id or str(uuid4()), conversation_id, run_id, request_id, kind,
@@ -310,12 +374,12 @@ class GenerationLifecycle:
             normalized_endpoint(endpoint_config.base_url),
             f"{type(model).__module__}.{type(model).__qualname__}",
             self.model_is_injected and self.router.index == 0,
-            copy.deepcopy(hook_messages if hook_messages is not None else messages)
+            copy.deepcopy(prepared_hooks)
             if hooks is not None else [],
             copy.deepcopy(tools) if hooks is not None else None,
             max_output_tokens,
             estimated_input_tokens if estimated_input_tokens is not None
-            else self.counter.count(copy.deepcopy(messages), copy.deepcopy(tools)), step, attempt,
+            else self.counter.count(prepare_endpoint_messages(original_messages, notice=False)[0], copy.deepcopy(tools)), step, attempt,
             {"extra_body": copy.deepcopy(endpoint_config.extra_body),
              "timeout_seconds": endpoint_config.timeout_seconds,
              "transport_retries": endpoint_config.retries,
@@ -353,8 +417,12 @@ class GenerationLifecycle:
                             requeue > 0, request.generation_id, tenant=tenant), request)
                     phase = "model"
                     model_started = time.monotonic()
-                    response = await model.complete(messages, tools=tools,
-                        max_output_tokens=max_output_tokens, summarizing=kind == "summary")
+                    response = await self._complete_endpoint(model, original_messages, messages, tools,
+                        max_output_tokens, kind, delivery_form, endpoint_config, endpoint_key,
+                        conversation_id, run_id)
+                    if response.raw.get("delivery_form") == "notice" and delivery_form == "tool_call":
+                        request = replace(request, messages=prepare_endpoint_messages(
+                            hook_messages if hook_messages is not None else original_messages, notice=True)[0])
                 except AdmissionBusy as exc:
                     raise GenerationDeferred("provider_busy", min(self.gate_retry_max_seconds,
                         max(0, exc.eta_seconds))) from None
@@ -421,6 +489,37 @@ class GenerationLifecycle:
                 datetime.now(UTC), finished - started, finished - model_started, usage)
             await self._notify(lambda: success_hook(success), request,
                                "after_generation_success")
+        return response
+
+    async def _complete_endpoint(self, model: ChatModel, original: list[JSON], messages: list[JSON],
+                                  tools: list[JSON] | None, max_output_tokens: int, kind: str,
+                                  form: str | None, endpoint: EndpointConfig,
+                                  key: tuple[str, str, str], conversation_id: str, run_id: str) -> Completion:
+        try:
+            response = await model.complete(messages, tools=tools,
+                max_output_tokens=max_output_tokens, summarizing=kind != "agent")
+        except ProviderError as original_error:
+            if (form != "tool_call" or endpoint.synthetic_tool_calls != "auto" or
+                    isinstance(original_error, ProviderContextOverflow) or
+                    original_error.status_code != 400 or
+                    original_error.error_type not in {None, "invalid_request_error"}):
+                raise
+            retry, _ = prepare_endpoint_messages(original, notice=True)
+            try:
+                response = await model.complete(retry, tools=tools,
+                    max_output_tokens=max_output_tokens, summarizing=kind != "agent")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                raise original_error from None
+            _SYNTHETIC_REJECTED.add(key)
+            form = "notice"
+            logger.warning("synthetic_tool_calls_rejected", extra={"model": endpoint.model})
+            if self.delivery_event is not None:
+                await self.delivery_event(conversation_id, "model.endpoint.synthetic_tool_calls_rejected",
+                    {"model": endpoint.model, "api_style": endpoint.api_style}, run_id)
+        if form:
+            response = replace(response, raw={**response.raw, "delivery_form": form})
         return response
 
     @staticmethod

@@ -16,12 +16,12 @@ class FeedRepository:
     def __init__(self, store) -> None:
         self.store = store
 
-    def append(self, conn, record, *, historical=False):
+    def append(self, conn, record):
         conversation = conn.execute(select(s.conversations.c.owner_id, s.conversations.c.partition,
             s.conversations.c.profile_fingerprint).where(
                 s.conversations.c.id == record["conversation_id"])).mappings().one()
         tx_id = 0
-        if not self.store.sqlite and not historical:
+        if not self.store.sqlite:
             transaction = conn.get_transaction()
             cached = conn.info.get("continuum_feed_transaction")
             if cached is None or cached[0] is not transaction:
@@ -42,8 +42,6 @@ class FeedRepository:
                                   None if kinds is None else sorted(set(kinds))])
         def operation(conn):
             state = conn.execute(select(s.sdk_state).where(s.sdk_state.c.id == 1)).mappings().one()
-            if not state["feed_ready"]:
-                raise ConfigurationError("Event feed bootstrap is incomplete; run manage bootstrap-events")
             key = cursors.decode(after, scope) if after else [state["feed_epoch"], 0, 0]
             if len(key) != 3 or any(type(x) is not int or x < 0 for x in key[1:]):
                 raise ValueError("Invalid event cursor")
@@ -72,47 +70,8 @@ class FeedRepository:
                 oldest = conn.scalar(blocked)
                 if oldest is not None:
                     blocked_age = max(0.0, self.store._now(conn) - float(oldest))
-            return GlobalEventPage(events, next_cursor, state["feed_origin"], blocked_age)
+            return GlobalEventPage(events, next_cursor, "complete", blocked_age)
         return await self.store.call(operation, write=False)
-
-    async def bootstrap(self, *, from_now=False):
-        from .leases import run_leased
-        return await run_leased(self.store, "maintenance:event-feed", 30,
-                                lambda lease: self._bootstrap(lease, from_now=from_now))
-
-    async def _bootstrap(self, lease, *, from_now=False):
-        # Starts/checks refuse an unready feed. A resumed bootstrap is idempotent by
-        # stable event UID; no service may start until readiness commits.
-        def begin(conn):
-            self.store._assert_lease(conn, lease)
-            live = conn.scalar(select(s.leases.c.resource).where(
-                s.leases.c.resource != lease.resource,
-                s.leases.c.expires_at > self.store._now(conn)).limit(1))
-            if live:
-                raise ConfigurationError("Stop all workers and wait for leases before feed maintenance")
-            state = conn.execute(select(s.sdk_state).where(s.sdk_state.c.id == 1).with_for_update()).mappings().one()
-            if state["feed_ready"]:
-                raise ConfigurationError("Feed already initialized; use rotate_event_epoch after a restore")
-            return [dict(r) for r in conn.execute(select(s.conversations).order_by(s.conversations.c.id)).mappings()]
-        conversations = await self.store.call(begin)
-        if not from_now:
-            for conversation in conversations:
-                first = 1
-                while first < conversation["next_event_id"]:
-                    records = await self.store._history_rows(conversation["id"], "events", first, limit=500)
-                    if not records:
-                        raise ConfigurationError("Historical event coverage is incomplete")
-                    def append_batch(conn, rows=records):
-                        self.store._assert_lease(conn, lease)
-                        for row in rows:
-                            self.append(conn, row, historical=True)
-                    await self.store.call(append_batch)
-                    first = records[-1]["id"] + 1
-        def finish(conn):
-            self.store._assert_lease(conn, lease)
-            conn.execute(update(s.sdk_state).where(s.sdk_state.c.id == 1)
-                .values(feed_ready=True, feed_origin="from_now" if from_now else "complete"))
-        await self.store.call(finish)
 
     async def rotate_epoch(self):
         """Operator recovery after a rollback restore; invalidates old consumer cursors."""

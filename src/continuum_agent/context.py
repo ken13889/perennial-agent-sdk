@@ -35,8 +35,8 @@ from typing import Literal
 from .config import AgentConfig
 from .types import JSON, json_text
 
-RequestKind = Literal["agent", "summary"]
-KINDS: tuple[RequestKind, ...] = ("agent", "summary")
+RequestKind = Literal["agent", "summary", "tool_result_summary"]
+KINDS: tuple[RequestKind, ...] = ("agent", "summary", "tool_result_summary")
 
 
 @dataclass(frozen=True, slots=True)

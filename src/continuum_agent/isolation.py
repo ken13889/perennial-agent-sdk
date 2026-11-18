@@ -109,7 +109,7 @@ def guard_transaction(store, conn, *, write):
         raise UnknownConversation(guard.cid)
     check_access(store, row)
     if store.scope_bound and (row["partition"] != store.partition or row["profile_fingerprint"] != store.profile_fingerprint):
-        raise ConfigurationError("Conversation belongs to a different or unadopted execution profile")
+        raise ConfigurationError("Conversation belongs to a different execution profile")
 
 
 def digest(value: Any) -> str:
@@ -145,7 +145,7 @@ def require(store, conn, cid: str, *, lock: bool = True):
     check_access(store, row)
     if store.scope_bound and (row["partition"] != store.partition
                               or row["profile_fingerprint"] != store.profile_fingerprint):
-        raise ConfigurationError("Conversation belongs to a different or unadopted execution profile")
+        raise ConfigurationError("Conversation belongs to a different execution profile")
     return row
 
 

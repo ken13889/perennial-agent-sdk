@@ -96,7 +96,10 @@ class Message:
         # a tool message. Truncating only `role="tool"` let a batch of background
         # results push the rendered prompt past the input budget.
         bounded = self.role == "tool" or bool(self.raw.get("sdk_generated"))
-        if bounded and max_tool_chars is not None and len(text) > max_tool_chars:
+        protected = bool(self.raw.get("stored_result_id")) or self.raw.get("sdk_generated") == "background_delivery" or self.name in {"read_tool_result", "get_background_job", "wait_for_background_job"}
+        if text.startswith(('{"type":"stored_tool_result"', '{"type":"truncated_tool_result"')):
+            protected = True
+        if bounded and not protected and max_tool_chars is not None and len(text) > max_tool_chars:
             text = text[:max_tool_chars] + "\n" + retrieval_hint(self.id, history_search=history_search)
         result: JSON = {"role": self.role, "content": text}
         if self.tool_calls:
@@ -105,6 +108,11 @@ class Message:
             result["tool_call_id"] = self.tool_call_id
         if self.role == "assistant" and reasoning_field and self.reasoning:
             result[reasoning_field] = self.reasoning
+        if self.raw.get("sdk_generated") == "background_delivery":
+            if self.role == "assistant":
+                result["_sdk_delivery"] = {key: self.raw[key] for key in ("job_ids", "tools", "states")}
+            else:
+                result["_sdk_delivery_output"] = True
         return result
 
 

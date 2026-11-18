@@ -95,14 +95,21 @@ def test_container_manifests():
     assert not test_stack["services"]["qdrant"].get("ports")
 
 
-def test_release_verifier_rejects_incomplete_or_stale_wheel(tmp_path):
+def test_release_verifier_rejects_incomplete_or_stale_wheel(tmp_path, monkeypatch):
+    import shutil
     import zipfile
 
     import pytest
 
+    from scripts import build_release
     from scripts.build_release import verify_wheel
 
-    source = ROOT / "src/continuum_agent"
+    # Verify against a detached inventory of the imported package. This also works
+    # in the wheel-only image without putting a source tree on its import path.
+    source = tmp_path / "reference/src/continuum_agent"
+    shutil.copytree(Path(continuum_agent.__file__).parent, source,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    monkeypatch.setattr(build_release, "ROOT", source.parent.parent)
     paths = {"continuum_agent/" + path.relative_to(source).as_posix(): path.read_bytes()
              for path in source.rglob("*") if path.is_file()
              and "__pycache__" not in path.parts and path.suffix != ".pyc"}

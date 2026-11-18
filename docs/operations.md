@@ -10,11 +10,11 @@ collection change requires an explicit migration, not just a renamed setting. Do
 SQL databases with overlapping conversation IDs at the same collection.
 
 Run `python -m continuum_agent.manage initialize` as a deployment step. PostgreSQL
-schema initialization uses an advisory transaction lock. Normal startup defaults
-to `auto_migrate=False` and checks version compatibility. Ordered migrations support
-complete schema-19/20/21 databases; older, newer or incomplete baselines are rejected. Stop
-workers before migrating. An upgraded event feed must be bootstrapped and old
-conversations explicitly adopted; see [sdk-upgrades.md](sdk-upgrades.md).
+schema initialization uses an advisory transaction lock. Normal startup defaults to
+`auto_migrate=False` and checks the exact current schema. `manage migrate` initializes
+an empty database at revision 23; this build does not migrate existing schemas. Drop
+and recreate an old database explicitly, then initialize it. Refused databases are
+left unchanged. See [schema setup](sdk-upgrades.md#schema-setup-and-deployment).
 
 For local SQLite use `DatabaseConfig(url="sqlite:////absolute/path/agent.db",
 auto_migrate=True)`. Do not use SQLite on a shared/network filesystem, or a shared
@@ -129,8 +129,6 @@ from the transcript. The defaults are deliberately conservative:
 | `max_running_jobs_per_conversation` | 16 | live executions per conversation; a call beyond the free slots waits inside its round rather than being refused. There is no process-wide or database-wide running cap. |
 | `max_queued_jobs` | 128 | queued execution rows across the database; refused past this |
 | `max_retained_jobs_per_conversation` | 10 000 | admission is refused past this; the count is physical (active **and** archived rows until purge), never silently truncated |
-| `max_retained_result_bytes` | 256 MB | physical payload budget; admission is refused past this |
-| `max_result_bytes` | 1 MB | larger output fails with ResultTooLarge; use a durable manifest |
 | `retrieved_retention_seconds` | 7 d | when a fully read result becomes archivable |
 | `archived_retention_seconds` | 30 d | when an archived record may be purged |
 | `cleanup_batch_size` | 100 | bounded work per sweep |
@@ -275,9 +273,8 @@ budget is reported as `outbox_backlog_remaining` rather than silently deferred.
   `python -m continuum_agent.manage orchestration prune --older-than-seconds N [--dry-run]` removes
   only closed bookkeeping (see [events](events.md#retention)). The permanent transcript and event
   log are untouched.
-* **Schema:** revision 22 is packaged in `continuum_agent.migrations`. Upgrade schema
-  19/20/21 transactionally; schema 19 also requires event bootstrap and explicit
-  adoption of original registrations. No automatic database reset or downgrade is performed.
+* **Schema:** revision 23 is current. Empty databases are initialized; noncurrent schemas
+  are refused without modification and must be dropped and recreated.
 
 ### Retention, backup and upgrade policy for persistent use
 
@@ -386,12 +383,10 @@ immutable digests. No claim of offline-reproducible image builds is made.
 
 ## Schema upgrades and recovery
 
-`manage migrate` initializes fresh databases and upgrades complete schema-19/20/21 databases
-in place. It rejects unsupported or incomplete schemas. Use a stopped-worker maintenance
-window; concurrent migrators serialize. `manage bootstrap-events` imports retained
-hot/archive events before an upgraded feed becomes readable. Missing archives fail
-closed unless an operator explicitly chooses `--from-now` limited coverage. The
-ordered revision and baseline manifest ship in the wheel.
+`manage migrate` creates the current schema on an empty database and checks it on
+subsequent runs. It never upgrades another schema. The refusal identifies the found
+revision and current revision 23, says this build does not migrate, and requires the
+database to be dropped and recreated. Concurrent PostgreSQL initializers serialize.
 
 Execution profiles are immutable registrations: a different profile under the same
 partition name fails at startup, before a recovery attempt. Restore the original
@@ -590,3 +585,44 @@ Environment configuration for the operator matches the service: `ADMISSION_REDIS
 array of `EndpointConfig` objects for all configured fallback queues. Keep secrets in
 the environment rather than command arguments. Archive settings include
 `ARCHIVE_ENABLED`, `ARCHIVE_DIRECTORY` and `ARCHIVE_COLD_AFTER_DAYS`.
+
+## Stored tool output
+
+`ToolResultConfig` is available as `SDKConfig.tool_results`. Every field can be loaded
+with `TOOL_RESULTS_<FIELD>` using an uppercase field name. Integer/float values are
+validated; boolean settings accept `true`/`false`, and `TOOL_RESULTS_SUMMARY_ENDPOINT`
+is an EndpointConfig JSON object. Defaults:
+
+| Field | Default |
+| --- | --- |
+| inline_max_chars | 12000 |
+| page_max_chars | 8000 |
+| max_bytes | 104857600 |
+| max_total_bytes_per_owner | null (no quota) |
+| pending_grace_seconds | 21600 |
+| regex_max_line_chars | 8192 |
+| regex_overlap_chars | 512 |
+| regex_scan_seconds | 10 |
+| regex_max_mem_bytes | 8388608 |
+| summarize | false |
+| summary_context_turns | 3 |
+| summary_max_output_tokens | 1500 |
+| summary_max_chars | 6000 |
+| summary_max_input_chars | 400000 |
+| summary_max_requests | 8 |
+| summary_timeout_seconds | 60 |
+| summary_endpoint | null (main router) |
+
+Results use the attachment backend selected solely by `CONTINUUM_ATTACHMENTS_BACKEND`
+(local or s3). Keys start with `results/<owner hash>/<content hash>`. Preserve that
+prefix alongside files when backing up SQL. A bounded stale-result sweep collects up
+to 100 pending or unanchored records older than the grace period during normal
+maintenance. Conversation deletion removes its result rows and collects unreferenced
+blobs; branches share their ancestor's records through lineage.
+
+`google-re2==1.1.20251105` is tested and mandatory. Alpine-based Python images are
+unsupported (no musllinux wheels); the supplied Python images use Debian/glibc.
+The old asynchronous byte limits and model cleanup configuration are removed. Job
+retention and trusted operator/host cleanup remain available.
+
+`MODEL_SYNTHETIC_TOOL_CALLS` configures the primary endpoint form: auto, always or never.

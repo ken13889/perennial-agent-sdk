@@ -77,7 +77,7 @@ and therefore do not fire hooks again. Embeddings, tool execution, and standalon
 
 - `generation_id`, `conversation_id`, `run_id`, and the run's original caller
   `request_id` (also retained on resume);
-- `kind` (`agent` or `summary`), `step`, recovery `attempt` (one based), and
+- `kind` (`agent`, `summary` or `tool_result_summary`), `step`, recovery `attempt` (one based), and
   `details`: the effective budget projection, plus agent `automatic` or summary
   `summary_mode`, `refine`, and `through_message_id`;
 - UTC `started_at`, configured model/endpoint, adapter class, and
@@ -326,7 +326,7 @@ effect as a normal error result merely to keep the loop running.
 
 ## Model-facing tools
 
-Exactly four schemas are in `continuum_agent.TOOL_SCHEMAS` and `tool-schemas.json`.
+Five built-in schemas are in `continuum_agent.TOOL_SCHEMAS` and `tool-schemas.json`.
 They reject unknown top-level fields, duplicate JSON keys, and nonfinite numbers.
 They do not accept a model-selected conversation ID.
 
@@ -472,68 +472,41 @@ never reuses that `tool_call_id`; later results arrive on the background channel
 
 ### Job tools (only when enabled)
 
-`list_background_jobs(state?, cursor?, limit≤100)`, `get_background_job(job_id,
-cursor?, max_chars?)`, `wait_for_background_job(job_id, timeout_seconds≤60)`,
-`cancel_background_job(job_id, reason?)`, `cleanup_background_jobs(job_ids?,
-older_than_seconds?)`. Cancel and cleanup can be withheld from the model with
-`allow_model_cancel` / `allow_model_cleanup`.
+`list_background_jobs(state?, cursor?, limit<=100)`, `get_background_job(job_id)`,
+`wait_for_background_job(job_id, timeout_seconds<=60)` and
+`cancel_background_job(job_id, reason?)`. Cancel can be withheld with `allow_model_cancel`.
+The SDK always exposes `read_tool_result` for stored application output. Cleanup belongs
+to automatic retention and trusted host/operator APIs.
 
 ### Completion, retrieval, and continuation
 
-A completion commits atomically: outcome, durable outbox event, and a pending-work
-revision. A publisher then delivers the event to observers (at least once), so a crash
-between the outcome commit and the notification cannot lose it.
+A completion atomically commits its outcome, durable outbox event and pending-work
+revision. The scheduler wakes an idle conversation. A final answer while required work
+is in flight remains a draft and pauses with `awaiting_background_jobs`; uncertain work
+pauses for host reconciliation. Unread required results receive bounded reminders.
 
-A scheduler then wakes the conversation. If the model produced a final answer while
-required work was still outstanding, that answer is a **draft** and the run pauses
-with `reason="awaiting_background_jobs"`; only that reason is resumed automatically,
-and an automatic resume does not reset the step budget. A resume consumes the draft
-marker and issues a model request, so a host `resume()` always gives the model a turn
-— the draft is never mistaken for the run's final answer.
-
-Three outcomes are distinguished, because they need different handling:
-
-| Situation | Behaviour |
-| --- | --- |
-| Required work still in flight | pause `awaiting_background_jobs`, auto-resumable |
-| Required work `uncertain` | pause `awaiting_reconciliation`, **never** auto-resumed |
-| Required work finished but not fully retrieved | up to `unread_grace_turns` reminders, then pause `awaiting_result_read` |
-
-Delivery is `automatic` by default: finished outcomes are materialized as one
-SDK-generated `role="user"` data message at a safe inference boundary (never inside
-a tool round). Model retrieval is acknowledged when the successful response commits
-with the persisted request's final rendered coverage. Creating a tool reply alone
-does not count as consumption. Only ranges actually supplied to that request count. Coverage must be a **contiguous union from offset 0** of the
-current result revision; two disjoint reads are not full retrieval, and a notice or a
-status listing never counts.
-
-| Mode | What the model receives | Counts as retrieval? |
+| Mode | Model input | Retrieval |
 | --- | --- | --- |
-| `automatic` | the payloads, batched (≤4 jobs, per-job preview bounded), **once per revision** | the rendered characters only |
-| `notifications` | a compact "these finished, read them" notice, sent once per result revision | **no** — the model must call `get_background_job` |
-| `manual` | nothing; only get/wait return data | only through that call |
+| automatic | SDK-generated assistant `get_background_job` calls plus exact tool outputs, up to four per batch, once per revision | Acknowledged when the model response commits |
+| manual | Nothing is pushed; the model calls get/wait | Acknowledged when the response using that result commits |
 
-A batch that exceeds four ready jobs is paginated and the message states how many
-were omitted, so a burst of large results cannot overflow the context window. The
-unrendered tail of a previewed result stays unread, so it is never cleanup-eligible
-until it has actually been delivered.
-
-Results within `max_result_bytes` are retained in full. An oversized output produces an
-explicit `ResultTooLarge` contract failure, with honest side-effect certainty; use a
-bounded durable artifact manifest for larger output. Admission reserves running slots
-and output capacity transactionally. It never deletes unread data to make room.
-
-Required results remain blocking in every delivery mode, including manual. A preview
-or availability notice is not consumption of its unread tail. Empty terminal results
-have an explicit zero-length acknowledgement. Host-only consumers may explicitly call
-`acknowledge_job_result` after retrieving the complete result.
+Delivery happens only at safe boundaries after every model call has an output. Synthetic
+messages create no executions, steps, usage or tool hooks. Stored output is represented
+by a reference envelope; `read_tool_result` retrieves pages or searches it with RE2.
+Result text and summaries never appear in a user-role message. An endpoint configured
+with `synthetic_tool_calls="never"` receives availability notices without output text.
+`auto` retries once in notice form after a qualifying HTTP 400 and caches successful
+fallback per endpoint. `always` propagates the rejection. Authentication, rate limits,
+server failures, transport failures and context overflow never trigger this fallback.
+Notice delivery alone does not count as retrieval.
 
 ### Reading results
 
-`get_background_job(job_id, cursor?, max_chars?)` and the host
-`get_job(conversation_id, job_id, cursor?, max_chars?)` both return bounded pages with
-an opaque `next_cursor`. Cursors are versioned and validated: a malformed or
-cross-result cursor is offset zero, never a crash.
+`get_background_job(job_id)` and `wait_for_background_job` return status plus the entire
+inline result or its stored-result envelope. `read_tool_result(result_id, mode="read")`
+returns UTF-8 pages; `mode="regex"` searches with RE2. See [tools](tools.md#large-tool-results).
+The host `get_job` API retains pagination of the operational inline text or envelope.
+Host-only consumers can explicitly acknowledge a read with `acknowledge_job_result`.
 
 ### Backends that need hard termination
 
@@ -624,15 +597,11 @@ not falsely confirm termination or prevent cleanup forever.
 
 ### Schema initialization
 
-The packaged head is revision 22. `manage migrate` initializes an empty database or
-upgrades complete schema-19/20/21 databases without resetting transcripts. Stop workers
-first. Unsupported/incomplete/newer revisions are rejected without destructive repair.
-
-After a schema-19 upgrade, run `manage bootstrap-events` to import archived/hot events,
-then explicitly adopt each old conversation through its correctly registered target
-SDK before resuming it. The feed remains unready until bootstrap completes. See
-[sdk-upgrades.md](sdk-upgrades.md) for commands, explicit limited-coverage bootstrap,
-profile adoption, queued turns, contextual tools, partitioning and cursor contracts.
+`manage migrate` creates revision 23 on an empty database and validates an existing
+current schema. It never upgrades another schema. Old, newer, unversioned and partial
+databases are refused without modification; drop and recreate them explicitly.
+See [schema setup](sdk-upgrades.md#schema-setup-and-deployment). Event replay starts
+with complete coverage; epoch rotation remains available for backup recovery.
 
 ## Memory and transcript administration
 

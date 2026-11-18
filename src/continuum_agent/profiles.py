@@ -1,16 +1,16 @@
-"""Explicit operator adoption and idle profile reassignment."""
+"""Explicit operator idle profile reassignment."""
 from __future__ import annotations
 
 from sqlalchemy import select, update
 
 from . import isolation
 from . import schema as s
-from .errors import ConfigurationError, PendingRun, UnknownConversation
+from .errors import ConfigurationError, UnknownConversation
 
 
-async def reconfigure(sdk, cid, *, expected_partition, expected_fingerprint, adopt=False):
+async def reconfigure(sdk, cid, *, expected_partition, expected_fingerprint):
     if sdk.operator_only:
-        raise ConfigurationError("Profile adoption/reassignment requires the registered target execution SDK")
+        raise ConfigurationError("Profile reassignment requires the registered target execution SDK")
     def operation(conn):
         # Runner acquisition and reconfiguration use the same lease->conversation order.
         isolation.lock_idle_lease(sdk.store, conn, cid)
@@ -20,14 +20,7 @@ async def reconfigure(sdk, cid, *, expected_partition, expected_fingerprint, ado
         if row["partition"] != expected_partition or row["profile_fingerprint"] != expected_fingerprint:
             raise ConfigurationError("Source profile changed before reconfiguration")
         prompt = sdk._system_prompt(bool(row["history_search"]))
-        if adopt:
-            if row["profile_fingerprint"] is not None:
-                raise ConfigurationError("Only unmapped baseline conversations may be adopted")
-            # Operator explicitly supplies the old registration; do not guess from prompt.
-            if row["status"] == "deleting":
-                raise PendingRun("Conversation deletion is in progress")
-        else:
-            isolation.check_idle(sdk.store, conn, row)
+        isolation.check_idle(sdk.store, conn, row)
         context = dict(row["context"] or {})
         identity = dict(context.get("identity") or {})
         if identity:
@@ -38,8 +31,7 @@ async def reconfigure(sdk, cid, *, expected_partition, expected_fingerprint, ado
             system_prompt=prompt, context=context or None))
         events = [sdk.store._event(conn, cid, "conversation.partition_changed", {
             "old_partition": row["partition"], "new_partition": sdk.partition,
-            "old_fingerprint": row["profile_fingerprint"], "new_fingerprint": sdk.profile_fingerprint,
-            "adopted": adopt}, None)]
+            "old_fingerprint": row["profile_fingerprint"], "new_fingerprint": sdk.profile_fingerprint}, None)]
         if context != (row["context"] or {}):
             events.append(sdk.store._event(conn, cid, "conversation.identity_changed", {"identity": identity}, None))
         result = dict(conn.execute(select(s.conversations).where(s.conversations.c.id == cid)).mappings().one())

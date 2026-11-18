@@ -379,8 +379,11 @@ class FakeS3:
     def upload_file(self, path, bucket, key, ExtraArgs=None):
         self.objects[key] = Path(path).read_bytes()
 
-    def get_object(self, *, Bucket, Key):
+    def get_object(self, *, Bucket, Key, Range=None):
         data = self.objects[Key]
+        if Range is not None:
+            assert Range.startswith("bytes=") and Range.endswith("-")
+            data = data[int(Range[6:-1]):]
 
         class Body:
             def read(self, size=-1):

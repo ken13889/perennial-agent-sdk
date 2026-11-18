@@ -25,6 +25,7 @@ from . import isolation
 from . import schema as s
 from .errors import ProtocolError
 from .lifecycle import check_transition
+from .tool_results import stored_byte_size
 from .types import JSON, Event, Lease, PendingToolRecord, ToolPending
 
 if TYPE_CHECKING:
@@ -391,7 +392,7 @@ class ControlRepository:
                 job_state = "failed" if is_error else "completed"
                 conn.execute(update(s.async_jobs).where(
                     s.async_jobs.c.id == job["id"], s.async_jobs.c.state == "pending",
-                ).values(state=job_state, result=content, result_bytes=len(content.encode()),
+                ).values(state=job_state, result=content, result_bytes=stored_byte_size(content),
                          result_revision=revision, is_error=is_error, result_digest=digest,
                          side_effects_certain=True, finished_at=now, error_type=None,
                          owner=None, lease_until=0,
@@ -399,7 +400,7 @@ class ControlRepository:
                 self.store._job_outbox(
                     conn, dict(job), "job_failed" if is_error else "job_completed",
                     {"job_id": job["id"], "state": job_state, "is_error": is_error,
-                     "result_revision": revision, "result_bytes": len(content.encode()),
+                     "result_revision": revision, "result_bytes": stored_byte_size(content),
                      "side_effects_certain": True}, revision, now)
                 self.store._bump_work(conn, conversation_id, run_id=run_id, now=now)
             events = [audit("tool.result_submitted", {

@@ -134,7 +134,7 @@ async def test_ack_and_response_rollback_together(store, monkeypatch):
     await store.release(lease)
 
 
-@pytest.mark.parametrize("policy", ["manual", "notifications"])
+@pytest.mark.parametrize("policy", ["manual"])
 async def test_required_result_cannot_finalize_without_consumption(config, policy):
     async def handler(a, c):
         return "important decision-changing result"

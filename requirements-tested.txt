@@ -8,3 +8,5 @@ pytest-asyncio==1.3.0
 pytest-cov==7.0.0
 setuptools==82.0.1
 # PostgreSQL's psycopg extra and actual Docker images could not be run in delivery.
+
+google-re2==1.1.20251105

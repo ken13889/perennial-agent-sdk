@@ -323,7 +323,7 @@ async def test_disabled_background_still_uses_the_foreground_lifecycle(config):
         # Callbacks receive the validated business payload, including model defaults.
         assert calls == [{"command": "ls", "cwd": None, "timeout_seconds": 120}]
         names = [schema["function"]["name"] for schema in sdk.tool_schemas]
-        assert names == ["search_history", "read_history", "run_command", "execute_skill"]
+        assert names == ["search_history", "read_history", "read_tool_result", "run_command", "execute_skill"]
         # One contract: the orchestration argument is always present, even when this
         # deployment only accepts its foreground value.
         assert "execution_mode" in json.dumps(sdk.tool_schemas)
@@ -357,12 +357,12 @@ async def test_job_tools_are_exposed_only_when_enabled(config):
         assert "execution_mode" in json.dumps(
             [s for s in sdk.tool_schemas if s["function"]["name"] == "run_command"])
     model2 = ScriptedModel([Completion("done")])
-    async with sdk_for(async_config(config, expose_job_tools=False), model2, partition="no-job-tools") as sdk:
+    async with sdk_for(async_config(config, expose_job_tools=False, default_delivery="manual"), model2, partition="no-job-tools") as sdk:
         names = [schema["function"]["name"] for schema in sdk.tool_schemas]
         assert "list_background_jobs" not in names
 
 
-async def test_get_background_job_is_paginated_and_acknowledged(config):
+async def test_get_background_job_returns_the_whole_result(config):
     calls = []
 
     async def handler(arguments, controller):
@@ -414,14 +414,14 @@ async def test_get_background_job_is_paginated_and_acknowledged(config):
         assert continued.status in {"paused", "completed"}
         replies = [m for m in await sdk2.store.read_messages("c") if m.role == "tool"]
         payload = json.loads(replies[-1].content)
-        assert len(payload["result"]) == 300
-        assert payload["next_cursor"]
+        assert len(payload["result"]) == 900
+        assert "next_cursor" not in payload
         # Every recorded range stays inside the payload it describes.
         for row in await sdk2.store.recorded_deliveries("c", job_id):
             assert row["end_char"] <= 900
 
 
-async def test_partial_read_does_not_mark_the_rest_retrieved(config):
+async def test_explicit_get_acknowledges_the_whole_inline_result(config):
     """Reading page one must not acknowledge characters the model never received."""
     async def handler(arguments, controller):
         return "R" * 900
@@ -468,10 +468,9 @@ async def test_partial_read_does_not_mark_the_rest_retrieved(config):
 
         acknowledged = await until(page_read)
         assert acknowledged, "the page that was returned must be acknowledged"
-        assert all(row["end_char"] <= 300 for row in acknowledged), (
+        assert all(row["end_char"] == 900 for row in acknowledged), (
             f"a page read acknowledged beyond the returned range: {acknowledged}")
-        assert (await sdk2.as_owner("test-owner").get_job("c", job_id))["retrieved"] is False, (
-            "two thirds of the payload were never delivered to the model")
+        assert (await sdk2.as_owner("test-owner").get_job("c", job_id))["retrieved"] is True
 
 
 async def test_cancellation_of_queued_and_running_jobs(config):
@@ -545,10 +544,10 @@ async def test_scheduler_resumes_the_paused_run_after_completion(config):
         run = await sdk.store.get_run(run_id)
         assert run["status"] == "completed", f"run stayed {run['status']}"
         messages = await sdk.store.read_messages("c")
-        assert any("BACKGROUND RESULTS" in m.content for m in messages)
+        assert any(m.raw.get("sdk_generated") == "background_delivery" for m in messages)
         assert any("background payload" in m.content for m in messages)
         # The batch was materialized once, not once per loop iteration.
-        assert sum("BACKGROUND RESULTS" in m.content for m in messages) == 1
+        assert sum(m.role == "assistant" and m.raw.get("sdk_generated") == "background_delivery" for m in messages) == 1
 
 
 async def test_automatic_resume_preserves_the_step_budget(config):
@@ -703,11 +702,11 @@ async def test_retained_job_bound_refuses_admission(config):
     tuned = async_config(config, max_retained_jobs_per_conversation=1)
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
         await sdk.as_owner("test-owner").run("c", "task")
-        replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
+        replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool" and m.name == "bounded"]
         assert "Capacity" in replies[1].content
 
 
-async def test_notifications_mode_does_not_count_as_retrieval(config):
+async def test_endpoint_notice_mode_does_not_count_as_retrieval(config):
     """A notice says the result exists; it is not evidence the model read it."""
     async def handler(arguments, controller):
         return "payload that must be fetched explicitly"
@@ -720,7 +719,8 @@ async def test_notifications_mode_does_not_count_as_retrieval(config):
         Completion("final"),
         Completion("final"),
     ])
-    tuned = async_config(config, default_delivery="notifications")
+    tuned = async_config(config, default_delivery="automatic").model_copy(update={
+        "model": config.model.model_copy(update={"synthetic_tool_calls": "never"})})
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
         result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
@@ -731,11 +731,11 @@ async def test_notifications_mode_does_not_count_as_retrieval(config):
         async def noticed():
             messages = await sdk.store.read_messages("c")
             found = [m for m in messages
-                     if m.raw.get("sdk_generated") == "background_job_notice"]
+                     if m.raw.get("sdk_generated") == "background_delivery"]
             return found
 
         notices = await until(noticed)
-        assert notices, ("a notice must be materialized in notifications mode: "
+        assert notices, ("a notice must be materialized in endpoint notice mode: "
                          + await async_state_report(sdk, result.run_id))
         assert "payload that must be fetched" not in notices[0].content
         # The payload was never delivered, so the job is still unretrieved.
@@ -744,7 +744,7 @@ async def test_notifications_mode_does_not_count_as_retrieval(config):
         # The message and its links commit together, so this read cannot
         # observe the notice without the delivery row that accounts for it.
         deliveries = await sdk.store.recorded_deliveries("c", job_id)
-        assert any(row["kind"] == "notice" and row["retrieved_at"] is None
+        assert any(row["kind"] == "synthetic" and row["retrieved_at"] is None
                    for row in deliveries), (
             "the notice was visible before its delivery link committed")
 
@@ -763,7 +763,8 @@ async def test_materialized_notice_is_never_visible_before_its_delivery_link(con
         Completion("final"),
         Completion("final"),
     ])
-    tuned = async_config(config, default_delivery="notifications")
+    tuned = async_config(config, default_delivery="automatic").model_copy(update={
+        "model": config.model.model_copy(update={"synthetic_tool_calls": "never"})})
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
         result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
@@ -771,7 +772,7 @@ async def test_materialized_notice_is_never_visible_before_its_delivery_link(con
 
         async def noticed():
             messages = await sdk.store.read_messages("c")
-            return any(m.raw.get("sdk_generated") == "background_job_notice"
+            return any(m.raw.get("sdk_generated") == "background_delivery"
                        for m in messages)
 
         assert await until(noticed), (
@@ -779,7 +780,7 @@ async def test_materialized_notice_is_never_visible_before_its_delivery_link(con
             + await async_state_report(sdk, result.run_id))
         # One read, no grace period: a two-transaction implementation fails here.
         deliveries = await sdk.store.recorded_deliveries("c", job_id)
-        assert any(row["kind"] == "notice" for row in deliveries), (
+        assert any(row["kind"] == "synthetic" for row in deliveries), (
             "materialization and its delivery link must share one transaction")
 
 
@@ -796,7 +797,8 @@ async def test_notification_is_not_repeated_for_the_same_revision(config):
         Completion("final"),
         Completion("final"),
     ])
-    tuned = async_config(config, default_delivery="notifications")
+    tuned = async_config(config, default_delivery="automatic").model_copy(update={
+        "model": config.model.model_copy(update={"synthetic_tool_calls": "never"})})
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
         result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
@@ -804,7 +806,7 @@ async def test_notification_is_not_repeated_for_the_same_revision(config):
 
         async def delivered_notice():
             return [row for row in await sdk.store.recorded_deliveries("c", job_id)
-                    if row["kind"] == "notice"]
+                    if row["kind"] == "synthetic"]
 
         notices = await until(delivered_notice)
         assert len(notices) == 1, "a notice must not repeat for the same revision"
@@ -838,7 +840,7 @@ async def test_automatic_batch_is_bounded_and_reports_the_remainder(config):
         await asyncio.wait_for(run_task, timeout=6)
         messages = await sdk.store.read_messages("c")
         batches = [m for m in messages
-                   if m.raw.get("sdk_generated") == "background_job_result"]
+                   if m.raw.get("sdk_generated") == "background_delivery"]
         assert batches, "at least one batch must be delivered"
         # Bounded: no message may carry every payload, and each batch is capped.
         delivered = [job_id for m in batches for job_id in (m.raw.get("job_ids") or [])]
@@ -994,7 +996,7 @@ async def test_capacity_refusal_happens_before_side_effects(config):
     async with sdk_for(async_config(config, max_running_jobs_per_conversation=1), model,
                        tools=[spec]) as sdk:
         await sdk.as_owner("test-owner").run("c", "task")
-        replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
+        replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool" and m.name == "cap"]
         assert "Capacity" in replies[1].content
         assert len(calls) == 1
         gate.set()

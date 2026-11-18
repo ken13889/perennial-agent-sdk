@@ -31,7 +31,7 @@ class BlobStore(Protocol):
     def put(self, key: str, data: bytes) -> None: ...
     def put_file(self, key: str, path: str | Path) -> None: ...
     def get(self, key: str) -> bytes: ...
-    def iter_bytes(self, key: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]: ...
+    def iter_bytes(self, key: str, chunk_size: int = 1024 * 1024, start: int = 0) -> Iterator[bytes]: ...
     def delete(self, key: str) -> None: ...
 
 
@@ -195,8 +195,11 @@ class FilesystemBlobStore:
     def get(self, key: str) -> bytes:
         return self._path(key).read_bytes()
 
-    def iter_bytes(self, key: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
+    def iter_bytes(self, key: str, chunk_size: int = 1024 * 1024, start: int = 0) -> Iterator[bytes]:
+        if start < 0 or chunk_size < 1:
+            raise ValueError("Invalid blob range")
         with open(self._path(key), "rb") as source:
+            source.seek(start)
             while True:
                 chunk = source.read(chunk_size)
                 if not chunk:
@@ -253,8 +256,11 @@ class S3BlobStore:
         response = self.client.get_object(Bucket=self.bucket, Key=self._key(key))
         return response["Body"].read()
 
-    def iter_bytes(self, key: str, chunk_size: int = 1024 * 1024) -> Iterator[bytes]:
-        response = self.client.get_object(Bucket=self.bucket, Key=self._key(key))
+    def iter_bytes(self, key: str, chunk_size: int = 1024 * 1024, start: int = 0) -> Iterator[bytes]:
+        if start < 0 or chunk_size < 1:
+            raise ValueError("Invalid blob range")
+        response = self.client.get_object(Bucket=self.bucket, Key=self._key(key),
+                                          Range=f"bytes={start}-")
         body = response["Body"]
         try:
             while True:

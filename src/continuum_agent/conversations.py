@@ -122,6 +122,12 @@ class ConversationOperations:
                                 },
                             )
                         )
+                    result_keys = list(conn.scalars(select(s.tool_results.c.key).where(
+                        s.tool_results.c.conversation_id == cid)))
+                    for key in result_keys:
+                        conn.execute(self.store._insert_ignore(s.archive_gc, {
+                            "key": key, "store": "tool_results", "conversation_id": cid,
+                            "created_at": self.store._now(conn)}))
                     # Files are owner-level, not conversation-level. Deleting this
                     # conversation removes its links; a file no link references is then
                     # removed, and its blob only when no file row shares the key.
@@ -220,11 +226,12 @@ class ConversationOperations:
                 ).first()
                 if row is None:
                     return False
-                if store == "files":
+                if store in {"files", "tool_results"}:
+                    table = s.files if store == "files" else s.tool_results
                     references = conn.scalar(
                         select(func.count())
-                        .select_from(s.files)
-                        .where(s.files.c.key == key)
+                        .select_from(table)
+                        .where(table.c.key == key)
                     )
                 else:
                     references = conn.scalar(
@@ -238,7 +245,7 @@ class ConversationOperations:
                     conn.execute(delete(s.archive_gc).where(
                         s.archive_gc.c.key == key, s.archive_gc.c.store == store))
                     return False
-                blobs = (self.sdk.attachment_store.blobs if store == "files"
+                blobs = (self.sdk.attachment_store.blobs if store in {"files", "tool_results"}
                          else self.sdk.archive.reader.blobs)
                 try:
                     blobs.delete(key)
@@ -248,7 +255,7 @@ class ConversationOperations:
                     s.archive_gc.c.key == key, s.archive_gc.c.store == store))
                 return True
 
-            if store == "files":
+            if store in {"files", "tool_results"}:
                 # The upload path writes a blob inside the same database-level key
                 # lock, so a concurrent upload of the same bytes in another process
                 # cannot insert a row between this check and the delete.

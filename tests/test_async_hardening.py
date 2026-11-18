@@ -212,12 +212,12 @@ async def test_hidden_job_tools_cannot_be_called(config):
     spec = ToolSpec(name="visible", description="d", arguments=Args,
                     handler=lambda a, c: "ok", background_supported=True)
     model = ScriptedModel([
-        # `cleanup_background_jobs` is not exposed with allow_model_cleanup=False.
-        tool_completion("cleanup_background_jobs", {}, "c1"),
+        # `cancel_background_job` is not exposed with allow_model_cancel=False.
+        tool_completion("cancel_background_job", {"job_id": "hidden"}, "c1"),
         Completion("done"),
         Completion("done"),
     ])
-    tuned = async_config(config, allow_model_cleanup=False)
+    tuned = async_config(config, allow_model_cancel=False)
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
         await sdk.as_owner("test-owner").run("c", "task")
         replies = [m for m in await sdk.store.read_messages("c") if m.role == "tool"]
@@ -273,8 +273,8 @@ async def test_foreground_only_tool_is_never_handed_off(config):
 
 
 # -- F01/F09/F10: result accounting ------------------------------------------- #
-async def test_oversized_result_reports_explicit_contract_failure(config):
-    body = "HEAD" + ("M" * 4000) + "UNIQUE-TAIL"
+async def test_oversized_result_is_stored_with_explicit_truncation(config):
+    body = "HEAD" + ("M" * 20000) + "UNIQUE-TAIL"
     async def handler(arguments, controller):
         return body
 
@@ -284,19 +284,21 @@ async def test_oversized_result_reports_explicit_contract_failure(config):
         tool_completion("big", {"label": "a", "execution_mode": "background"}, "c1"),
         Completion("note"), Completion("final"),
     ])
-    tuned = async_config(config, max_result_bytes=1024, default_delivery="manual")
+    from continuum_agent import ToolResultConfig
+    tuned = async_config(config, default_delivery="manual").model_copy(update={
+        "tool_results": ToolResultConfig(max_bytes=1024)})
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
         result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
         raw = await sdk.store.get_job("c", job_id)
-        assert raw["state"] == "failed"
-        assert raw["error_type"] == "ResultTooLarge"
-        assert "ResultTooLarge" in raw["result"]
+        assert raw["state"] == "completed"
+        stored = json.loads(raw["result"])
+        assert stored["truncated"] and stored["truncated_reason"] == "max_bytes"
         assert raw["result_truncated"] is False
         # The host can read the complete payload through the public API.
         page = await sdk.as_owner("test-owner").get_job("c", job_id, max_chars=100000)
-        assert "ResultTooLarge" in page["result"]
+        assert json.loads(page["result"])["type"] == "stored_tool_result"
 
 
 async def test_sparse_ranges_do_not_count_as_full_retrieval(config):
@@ -326,7 +328,7 @@ async def test_sparse_ranges_do_not_count_as_full_retrieval(config):
         assert (await sdk.as_owner("test-owner").get_job("c", job_id))["retrieved"] is True
 
 
-async def test_preview_delivery_does_not_acknowledge_the_tail(config):
+async def test_synthetic_delivery_includes_the_whole_inline_result(config):
     async def handler(arguments, controller):
         return "S" * 3000
 
@@ -342,16 +344,14 @@ async def test_preview_delivery_does_not_acknowledge_the_tail(config):
         job_id = (await required_jobs(sdk, result.run_id))[0]
         await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
         assert await until(has_automatic_delivery(sdk, job_id), timeout=3)
-        job = await sdk.as_owner("test-owner").get_job("c", job_id)
-        assert job["retrieved"] is False, (
-            "a rendered preview must not mark the unread tail retrieved")
-        # Cleanup must therefore refuse it.
-        assert (await sdk.as_owner("test-owner").cleanup_jobs("c", [job_id]))["archived"] == []
+        async def read():
+            return (await sdk.as_owner("test-owner").get_job("c", job_id))["retrieved"]
+        assert await until(read), "the complete synthetic result must be acknowledged"
 
 
 async def _has_automatic_delivery(sdk, job_id):
     rows = await sdk.store.recorded_deliveries("c", job_id)
-    return any(row["kind"] == "automatic" for row in rows)
+    return any(row["kind"] == "synthetic" for row in rows)
 
 
 def has_automatic_delivery(sdk, job_id):
@@ -475,7 +475,7 @@ async def test_uncertain_outcome_is_notified_once_and_pauses_for_the_host(config
         messages = await sdk.store.read_messages("c")
         announcements = [
             m for m in messages
-            if m.raw.get("sdk_generated") == "background_job_result"
+            if m.raw.get("sdk_generated") == "background_delivery"
             and job_id in (m.raw.get("job_ids") or [])
         ]
         assert len(announcements) == 1, (
@@ -646,54 +646,10 @@ def test_malformed_cursors_are_safe():
 
 
 # -- F22: notices name exactly the jobs they link ----------------------------- #
-async def test_notice_links_only_the_jobs_it_names(config):
-    async def handler(arguments, controller):
-        return "ok"
-
-    spec = ToolSpec(name="many", description="d", arguments=Args, handler=handler,
-                    background_supported=True)
-    calls = [tool_completion("many", {"label": str(i), "execution_mode": "background"},
-                             f"c{i}") for i in range(10)]
-    model = ScriptedModel([*calls, Completion("note"), Completion("final"),
-                           Completion("final"), Completion("final")])
-    tuned = async_config(config, default_delivery="notifications",
-                         max_running_jobs_per_conversation=12)
-    async with sdk_for(tuned, model, tools=[spec]) as sdk:
-        result = await sdk.as_owner("test-owner").run("c", "task")
-        jobs = (await required_jobs(sdk, result.run_id))
-        for job_id in jobs:
-            await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
-        notices = await until(notices_now(sdk))
-        named: set[str] = set()
-        linked: set[str] = set()
-        for message in notices:
-            job_ids = message.raw.get("job_ids") or []
-            named.update(job_ids)
-            # Text, metadata, and links must describe the same subset: a job the notice
-            # does not name must never be recorded as notified, or it will be silently
-            # suppressed forever.
-            for job_id in job_ids:
-                assert job_id in message.content, (
-                    f"notice metadata names {job_id} but the text does not")
-                rows = await sdk.store.recorded_deliveries("c", job_id)
-                if any(row["kind"] == "notice" for row in rows):
-                    linked.add(job_id)
-        assert linked <= named, "a job may only be recorded as notified if it was named"
-        # Every job that got a notice row was named at least once; jobs that were never
-        # named may still be pending, which is the correct outcome.
-        for job_id in linked:
-            assert job_id in named
 
 
-async def _notices(sdk):
-    messages = await sdk.store.read_messages("c")
-    return [m for m in messages if m.raw.get("sdk_generated") == "background_job_notice"]
 
 
-def notices_now(sdk):
-    async def check():
-        return await _notices(sdk)
-    return check
 
 
 # -- F14: bounded shutdown ---------------------------------------------------- #

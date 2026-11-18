@@ -11,6 +11,7 @@ license = "MIT"
 license-files = ["LICENSE", "vendor/vscode/LICENSE.txt"]
 readme = "README.md"
 dependencies = [
+  "google-re2>=1.1.20251105,<2",
   "httpx>=0.28.1,<0.29",
   "pydantic>=2.11,<3",
   "SQLAlchemy>=2.0.40,<2.1",
@@ -36,7 +37,7 @@ dev = ["ruff>=0.11,<1", "mypy>=1.15,<2", "build>=1.2,<2", "types-jsonschema"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-continuum_agent = ["py.typed", "prompts/*.txt", "migrations/*.json"]
+continuum_agent = ["py.typed", "prompts/*.txt"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

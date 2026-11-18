@@ -74,6 +74,7 @@ class EndpointConfig(FrozenConfig):
     # (``low``, ``medium``, ``high``, ...). It is non-streaming: ``timeout_seconds``
     # bounds the whole generation and ``stream`` is ignored.
     api_style: Literal["chat", "responses"] = "chat"
+    synthetic_tool_calls: Literal["auto", "always", "never"] = "auto"
 
     @model_validator(mode="after")
     def validate_endpoint(self) -> EndpointConfig:
@@ -154,7 +155,7 @@ class AsyncToolConfig(FrozenConfig):
     # Not model-facing. It bounds how long a foreground call waits before the call is
     # answered with a job handle; it never cancels or restarts the execution.
     foreground_yield_after_seconds: float = Field(default=30, gt=0)
-    default_delivery: Literal["automatic", "notifications", "manual"] = "automatic"
+    default_delivery: Literal["automatic", "manual"] = "automatic"
     execution_timeout_seconds: float = Field(default=3600, gt=0)
     # Bounds concurrent executions for one conversation. There is deliberately no
     # process-wide or database-wide cap: the number of calls in one model response
@@ -165,11 +166,6 @@ class AsyncToolConfig(FrozenConfig):
     wait_default_seconds: float = Field(default=30, gt=0)
     wait_max_seconds: float = Field(default=60, gt=0)
     result_preview_chars: int = Field(default=12000, ge=256)
-    # The operational copy is authoritative. An oversized result is stored in full and
-    # reported honestly rather than silently replaced, so this bound throttles *growth*
-    # (new work is refused) instead of truncating existing output.
-    max_result_bytes: int = Field(default=1_000_000, ge=1024)
-    max_retained_result_bytes: int = Field(default=256_000_000, ge=1024)
     # A run that finished its answer while required results are still unread gets this
     # many extra model turns to fetch them before the run pauses explicitly.
     unread_grace_turns: int = Field(default=2, ge=0, le=10)
@@ -193,13 +189,12 @@ class AsyncToolConfig(FrozenConfig):
     cancel_confirm_seconds: float = Field(default=5, gt=0, le=60)
     expose_job_tools: bool = True
     allow_model_cancel: bool = True
-    allow_model_cleanup: bool = True
     heartbeat_seconds: float = Field(default=5, gt=0)
 
     @model_validator(mode="after")
     def validate_async(self) -> AsyncToolConfig:
-        if self.max_result_bytes > self.max_retained_result_bytes:
-            raise ValueError("max_result_bytes cannot exceed max_retained_result_bytes")
+        if self.enabled and self.default_delivery == "automatic" and not self.expose_job_tools:
+            raise ValueError("automatic background delivery requires exposed job tools")
         if self.wait_default_seconds > self.wait_max_seconds:
             raise ValueError("wait_default_seconds cannot exceed wait_max_seconds")
         if self.heartbeat_seconds >= self.execution_timeout_seconds:
@@ -368,7 +363,36 @@ class AttachmentConfig(FrozenConfig):
     pending_grace_seconds: float = Field(default=6 * 3600, gt=0)
 
 
+class ToolResultConfig(FrozenConfig):
+    inline_max_chars: int = Field(default=12000, ge=1024)
+    page_max_chars: int = Field(default=8000, ge=1024)
+    max_bytes: int = Field(default=104857600, ge=1)
+    max_total_bytes_per_owner: int | None = Field(default=None, ge=1)
+    pending_grace_seconds: float = Field(default=21600, gt=0)
+    regex_max_line_chars: int = Field(default=8192, ge=2)
+    regex_overlap_chars: int = Field(default=512, ge=0)
+    regex_scan_seconds: float = Field(default=10, gt=0)
+    regex_max_mem_bytes: int = Field(default=8388608, ge=1024)
+    summarize: bool = False
+    summary_context_turns: int = Field(default=3, ge=1)
+    summary_max_output_tokens: int = Field(default=1500, ge=1)
+    summary_max_chars: int = Field(default=6000, ge=1)
+    summary_max_input_chars: int = Field(default=400000, ge=1)
+    summary_max_requests: int = Field(default=8, ge=1)
+    summary_timeout_seconds: float = Field(default=60, gt=0)
+    summary_endpoint: EndpointConfig | None = None
+
+    @model_validator(mode="after")
+    def validate_results(self) -> ToolResultConfig:
+        if self.regex_overlap_chars >= self.regex_max_line_chars:
+            raise ValueError("regex_overlap_chars must be smaller than regex_max_line_chars")
+        if self.summary_max_chars + 1500 > self.inline_max_chars:
+            raise ValueError("summary_max_chars must leave 1500 characters for the envelope")
+        return self
+
+
 class SDKConfig(FrozenConfig):
+    tool_results: ToolResultConfig = Field(default_factory=ToolResultConfig)
     archive: ArchiveConfig = Field(default_factory=ArchiveConfig)
     attachments: AttachmentConfig = Field(default_factory=AttachmentConfig)
     model_fallbacks: tuple[EndpointConfig, ...] = ()
@@ -382,6 +406,10 @@ class SDKConfig(FrozenConfig):
 
     @model_validator(mode="after")
     def validate_cross_section(self) -> SDKConfig:
+        if self.tool_results.inline_max_chars > self.agent.max_tool_context_chars:
+            raise ValueError("tool_results.inline_max_chars cannot exceed agent.max_tool_context_chars")
+        if self.tool_results.page_max_chars + 1024 > self.agent.max_tool_context_chars:
+            raise ValueError("tool_results.page_max_chars must leave room for the page header")
         # A full round of parallel-safe calls must always fit the per-conversation
         # capacity, otherwise a legitimate response would be refused mid-round.
         if (self.async_tools.max_running_jobs_per_conversation
@@ -396,7 +424,13 @@ class SDKConfig(FrozenConfig):
         """Environment values are read only when explicitly requested, not at import time."""
         key = os.getenv("MODEL_API_KEY")
         embed_key = os.getenv("EMBEDDING_API_KEY")
+        result_values: dict[str, Any] = {}
+        for name in ToolResultConfig.model_fields:
+            raw = os.getenv("TOOL_RESULTS_" + name.upper())
+            if raw is not None and raw.strip():
+                result_values[name] = json.loads(raw) if name == "summary_endpoint" else raw
         return cls(
+            tool_results=ToolResultConfig.model_validate(result_values),
             model_fallbacks=tuple(EndpointConfig.model_validate(value) for value in
                 json.loads(os.getenv("MODEL_FALLBACKS_JSON", "[]"))),
             admission=AdmissionConfig(
@@ -442,6 +476,7 @@ class SDKConfig(FrozenConfig):
                 model=os.getenv("MODEL_NAME", "local-model"),
                 api_key=SecretStr(key) if key else None,
                 api_style=os.getenv("MODEL_API_STYLE", "chat"),  # type: ignore[arg-type]
+                synthetic_tool_calls=os.getenv("MODEL_SYNTHETIC_TOOL_CALLS", "auto"),  # type: ignore[arg-type]
                 input_modalities=frozenset(
                     value.strip() for value in
                     os.getenv("MODEL_INPUT_MODALITIES", "text").split(",")
@@ -519,9 +554,6 @@ class SDKConfig(FrozenConfig):
                 # Operational controls that must match between the CLI and the service.
                 max_queued_jobs=int(os.getenv("ASYNC_MAX_QUEUED_JOBS", "128")),
                 result_preview_chars=int(os.getenv("ASYNC_RESULT_PREVIEW_CHARS", "12000")),
-                max_result_bytes=int(os.getenv("ASYNC_MAX_RESULT_BYTES", "1000000")),
-                max_retained_result_bytes=int(
-                    os.getenv("ASYNC_MAX_RETAINED_RESULT_BYTES", "256000000")),
                 max_retained_jobs_per_conversation=int(
                     os.getenv("ASYNC_MAX_RETAINED_JOBS", "10000")),
                 unread_grace_turns=int(os.getenv("ASYNC_UNREAD_GRACE_TURNS", "2")),
@@ -535,7 +567,5 @@ class SDKConfig(FrozenConfig):
                     os.getenv("ASYNC_CANCEL_CONFIRM_SECONDS", "5")),
                 expose_job_tools=os.getenv("ASYNC_EXPOSE_JOB_TOOLS", "true").lower() == "true",
                 allow_model_cancel=os.getenv("ASYNC_ALLOW_MODEL_CANCEL", "true").lower() == "true",
-                allow_model_cleanup=(
-                    os.getenv("ASYNC_ALLOW_MODEL_CLEANUP", "true").lower() == "true"),
             ),
         )

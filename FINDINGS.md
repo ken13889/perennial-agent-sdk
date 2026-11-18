@@ -1,249 +1,223 @@
-# Continuum local integration — second-round test findings
+# Continuum libraries — test findings (fourth round)
 
-Date: 2026-11-16 (second testing round)
-Environment: Windows, Python 3.13, repository `.venv` (SDK) and `local_testing/.venv`
-(combined SDK + observer + authorization editable installs).
-Scope: the updated `local_testing` application (durable app state, authoritative
-assurance, run-qualified reviews, evidence API, credential pool, phase contract), the
-SDK suite, focused observer and authorization suites, and adversarial probes of
-observation, assurance, authorization and recovery behavior.
+Date: 2026-11-17 (fourth testing round)
+Scope: **continuum-agent-sdk**, **continuum-observer**, **continuum-authorization** library
+logic. `local_testing` is only a harness and is out of scope.
 
-No source code was edited. `FINDINGS.md` is the only file this round adds. Probes
-monkeypatch methods only in their own process; retained runs were not modified except
-through normal app use (one UI-approved offline run) and isolated copies under `%TEMP%`.
+No source code was edited. `FINDINGS.md` is the only change in this working tree.
 
-## Summary
+## Result
 
-| ID | Severity | Area | Finding |
-|---|---|---|---|
-| N1 | **High** | Credential lifecycle | Credential revocation/rotation is broken: `CredentialPool._retire` awaits an `@asynccontextmanager`, so every revoke raises `TypeError`, is swallowed, and is counted as a failure. No key is ever revoked, teardown reports `failed=N, revoked=0`, the "bounded active key" claim is false, and the retired-key list grows without bound. |
-| N2 | Low | Review evidence API | Error responses from the evidence/download routes leak the internal exception class name (e.g. `HTTPStatusError`) in a 409 body. |
+One new library defect found (observer, medium-high). Everything else probed this round
+matched the documented contracts, and all three suites pass on the current tree with
+default pytest temp paths.
 
-Everything else tested this round behaved correctly. In particular, the nine findings
-from the first round are resolved or accepted as correct behavior (see the matrix).
-
-## Verification performed this round
-
-| Check | Result |
-|---|---|
-| SDK offline suite (`pytest tests -q -m "not integration"`) | **890 passed**, 76 deselected, 169.94 s |
-| Local app suite (`pytest local_testing/tests -q`) | **43 passed**, 151.21 s |
-| Authorization focused suites (`test_api`, `test_core_service`, `test_authorization_contracts`, `test_wire_contract`) | **70 passed** |
-| Observer focused suites (`test_exports`, `test_feed`, `test_approvals`, `test_joint_authorization_acceptance`) | **53 passed, 2 skipped** (Opik module / Opik server absent) |
-| HTTP smoke (`http_smoke --simulate-review`) ×3 | **3/3 passed**; assurance `complete`, provenance `self_test` |
-| Browser UI | Offline run started, reviewed, approved; phase `succeeded`, provenance `human`, `physical_effects == 1`; evidence table and deep link render |
-| Historical run copy | Old live run detail/evidence readable after profile migration; 21 evidence artifacts; decision `approved`; no assurance recorded (expected for a pre-format run) |
-
-Skipped integration profiles remain unavailable: `TEST_DATABASE_URL` is unset, so the
-76 PostgreSQL/Qdrant/MinIO/Redis tests were not run. No live provider call was made.
-
-## First-round findings — disposition
-
-| ID | Status | Evidence |
+| Library | Suite | Result |
 |---|---|---|
-| F1 capture failure did not gate review | **Fixed** | Scoped injection of `RecordingService.record_input` for `continuum.effective_request`: comparison became `eligible=false`, assurance `incomplete`, 8 gap events retained, `request_review` returned `not_eligible`, no approval and no deployment. |
-| F2 `job_completed` missing from the feed | **Fixed** | Each offline trial now retains 14 contiguous events including `job_completed`; `publication` is `drained=true, confirmed=true, pending=0, event_cursor=14`. |
-| F3 flaky HTTP smoke on `evaluated` | **Fixed** | Phase contract replaces `state != running`; `http_smoke` passed 3/3. |
-| F4 unrecoverable run after evaluation | **Fixed** | `finalizing_observation` accepts `POST /api/runs/{id}/review` with zero inference and reaches `awaiting_review`; repeat retry is idempotent; explicit generation 2 yields a new run-qualified request ID and the old review stays readable. |
-| F5 shared review request ID | **Fixed** | Two fresh runs produced distinct IDs (`review-f968…` and `review-718e…`); identity is run-qualified. |
-| F6 reviewer could not inspect evidence; dead review URL | **Fixed** | `GET /api/runs/{id}/review` returns action/receipt/policy/evidence pins/assurance (25 evidence artifacts in the probe run); evidence read (200, `content_utf8`) and download (200, 1,274 bytes, attachment disposition) work; `/runs/{id}/review` deep link returns 200; cross-run evidence, unknown artifacts and traversal all return 409; a run with no review returns 404. Tampered artifact bytes make evidence retrieval fail (503) rather than serve altered content. |
-| F7 observer outbox never consumed | **Accepted** | App now reports `exports: {configured:false, reason:"not_configured"}` with the real pending backlog; retained observer rows are documented audit history, not false delivery. |
-| F8 credentials accumulated per stack open | **Replaced by N1** | Reuse now works within capacity (5 keys reused across submit/approve/detail), but revocation is broken, so growth returns once capacity is exceeded. |
-| F9 `simulated` not in the immutable decision | **Fixed** | Provenance is derived from `decided_by`; a simulated denial reports `self_test`, a browser approval reports `human`; flipping a decision remains rejected by the authorization service. |
+| continuum-agent-sdk | `pytest tests -q -m "not integration"` | **890 passed**, 76 deselected |
+| continuum-observer | `pytest tests -q` (own venv, default temp) | **202 passed**, 12 skipped |
+| continuum-authorization | `pytest tests -q --basetemp=C:\ctmp\auth3` | **223 passed**, 3 skipped |
 
-The first-round report is superseded by this one and by
-`docs/audits/2026-11-16-final-remediation.md` / `2026-11-16-remediation-recheck.md`.
+Skips are explicit external profiles (PostgreSQL, Redis, S3/MinIO, Opik server, container
+runtime, POSIX-only locking, non-editable distribution check, Windows symlink privilege).
+None failed.
 
-## N1 — High: credential revocation and rotation silently fail
+The prior round's environment findings are fixed and verified:
 
-**What happens.** `local_testing/review.py` defines `_origin` as an async context
-manager:
+- **E1 fixed** — `continuum-observer/.venv` now resolves SDK **0.1.1**; the full suite
+  passes in that venv.
+- **E2 fixed** — the observer fixture no longer fails on Windows long temp paths; the
+  suite passes with default `pytest` temp roots.
+- **E3 fixed** — missing optional dependencies (`mcp`, `botocore`) now produce skips
+  instead of collection errors.
 
-```python
-@asynccontextmanager
-async def _origin(database_path: str): ...          # line 304-305
-```
+## O1 — Cancelled experiment can enter review from a stale eligible comparison
 
-but `CredentialPool._retire` awaits it as if it were a coroutine:
+**Severity: medium-high.** `ExperimentService.cancel` records `cancel_requested=True`
+and blocks new work, and `compare()` adds an "experiment was cancelled" blocker — but
+the comparison is only evaluated at compare time. Two problems follow:
 
-```python
-async def _retire(self, entry: _Entry) -> bool:     # line 223
-    try:
-        backend, administrator = await _origin(entry.database)   # line 225
-    except Exception:
-        entry.state = "retiring"
-        ...
-        self.failed += 1
-        return False
-```
+1. **Promotion ignores cancellation.** `PromotionService.submit_for_review` reads the
+   stored comparison and checks `eligible`, candidate/baseline/evaluator digests,
+   snapshots and assurance, but never checks the experiment's `cancel_requested`/state.
+   A comparison produced *before* cancellation remains `state="eligible"` and is accepted,
+   so a cancelled experiment can be submitted for human review.
+2. **Re-comparing a cancelled experiment raises `Conflict`.** The comparison identity
+   (`comparison_id`) is built from experiment + baseline/candidate digests + trial
+   (id, digest, state) — it does not include cancellation. Re-running `compare()` after
+   cancelling produces a different report body (the blocker adds `eligible=false`) under
+   the same `comparison_id`, so the store rejects it as an idempotency conflict instead of
+   returning an ineligible report. The stale `eligible` row stays authoritative.
 
-`await` on an `_AsyncGeneratorContextManager` always raises
-`TypeError: object _AsyncGeneratorContextManager can't be used in 'await' expression`.
-The exception is swallowed by the broad `except Exception`, so the failure is only
-visible as `failed`/`retiring` counters. Confirmed directly:
-
-```text
-TypeError: object _AsyncGeneratorContextManager can't be used in 'await' expression
-```
-
-**Consequences.**
-
-1. No process-issued key is ever revoked, on rotation or on teardown.
-2. `revoke_process_credentials` returns `{revoked: 0, failed: N, remaining: N}`; the app
-   calls it on lifespan shutdown, so normal server stop does not clean up.
-3. `_retiring` is an unbounded list; `_enforce_capacity` can never free capacity, so once
-   the pool reaches 16 entries every eviction leaks a live key and forgets its token.
-4. `CredentialPool.stats()["active"]` only counts cached entries and therefore
-   under-reports the real number of live keys.
-5. The README claim that credentials are "revoked in that same store on normal teardown"
-   and the "bounded" active-key bound are not implemented.
-
-**Reproduction A — teardown (single run, default capacity).**
+### Reproduction
 
 ```python
-import asyncio, json, sqlite3, tempfile
+import asyncio, json, tempfile
 from pathlib import Path
-from local_testing.engine import run_experiment
-from local_testing.review import (CREDENTIALS, decide, read_evidence, request_review,
-                                  review_detail, revoke_process_credentials)
-
-def counts(db):
-    con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
-    try: return con.execute("select count(*), coalesce(sum(revoked),0) from api_credentials").fetchone()
-    finally: con.close()
+from continuum_observer.errors import Conflict
+from continuum_observer.experiments.offline import build_fixture, operation
+from continuum_observer.approvals.models import ReviewPackage
+from continuum_observer.approvals.service import PromotionService
+from continuum_observer.approvals.testing import TestApprovalProvider
 
 async def main():
-    run = Path(tempfile.mkdtemp(prefix="continuum-cred-real-")) / "run-aaaaaaaaaaaa"
-    await run_experiment(run, repetitions=1, offline=True)
-    CREDENTIALS.reset()
-    summary = await request_review(run)
-    request_id = summary["approval"]["request_id"]
-    await decide(run, "approved")
-    detail = await review_detail(run, request_id)
-    await read_evidence(run, request_id, detail["action"]["evidence"][0]["artifact_id"])
-    print("teardown:", await revoke_process_credentials())
-    print("pool:", CREDENTIALS.stats())
-    print("db (rows, revoked):", counts(run / "authorization.db"))
+    root = Path(tempfile.mkdtemp(prefix="obs-cancel-"))
+    f = await build_fixture(root, include_test=True)
+    s, c, p = f.service, f.context, f.plan
+    baseline, candidate = f.baseline.candidate_id, f.candidate.candidate_id
+    try:
+        await s.start(operation(c, "e"), p.experiment_id, (baseline, candidate), include_test=True)
+        await f.runner.run_pending(c, p.experiment_id)
+        first = await s.compare(operation(c, "c1"), p.experiment_id, baseline, candidate)
+        print("before cancel:", first.eligible)
+
+        await s.cancel(operation(c, "cancel"), p.experiment_id)
+        row = await s.store.get("comparisons", c.actor.owner_id, first.comparison_id)
+        print("stored after cancel:", row.state, row.data["eligible"])
+
+        try:
+            second = await s.compare(operation(c, "c2"), p.experiment_id, baseline, candidate)
+            print("recompare:", second.eligible, second.reason)
+        except Conflict as exc:
+            print("recompare Conflict:", exc)
+
+        provider = TestApprovalProvider(f.db.store, test_mode=True)
+        promotion = PromotionService(f.db.store, f.artifacts, provider)
+        package = ReviewPackage(
+            candidate_id=candidate, candidate_sha256=first.candidate_sha256,
+            comparison_id=first.comparison_id, baseline_sha256=f.candidate.baseline_sha256,
+            evaluator_sha256=first.evaluator_sha256,
+            evidence=(first.report_artifact,),
+            snapshot_ids=tuple(item.snapshot_id for item in p.baseline.snapshots),
+            target_id="probe-target", target_environment="probe-env",
+            expected_target_revision="rev-1", policy_revision="probe-policy",
+            migration_plan="No migration.",
+            rollback_plan="Retain the prior artifact; rollback needs a separate review.",
+            limitations=("Synthetic probe.",))
+        receipt = await promotion.submit_for_review(c, package)
+        print("submit after cancel:", receipt.state, receipt.request_id)
+    finally:
+        await f.db.dispose()
 
 asyncio.run(main())
 ```
 
 Observed:
 
-```json
-teardown: {"databases": 1, "revoked": 0, "failed": 5, "remaining": 5}
-pool: {"active": 0, "cached": 0, "retiring": 5, "revoked": 0, "failed": 5, ...}
-db (rows, revoked): [5, 0]
+```text
+before cancel: True
+stored after cancel: eligible True
+recompare Conflict: Idempotency key or record identity has different content
+submit after cancel: pending review-fb8fe61b16a2ebde1f67b1f8cc0fea6f72814f9621744144d462fdb45e68d383
 ```
 
-**Reproduction B — capacity rotation with four runs at the default limit of 16.**
-Create four runs, run `request_review` for each in one process (5 credentials per
-store). After the fourth, eviction begins:
+The review action is created and pending after cancellation. A human reviewer is still a
+required gate before any effect, but the system's own "protected eligible comparison"
+precondition no longer reflects the experiment's terminal state.
 
-```json
-{"i": 3, "stats": {"active": 1, "cached": 1, "retiring": 19, "revoked": 0,
-                    "failed": 19, "issued": 20, "capacity": 16},
- "db_rows": [5, 0]}
-```
+### Location
 
-Three prior run databases still contain 5 unrevoked keys each that the pool has
-forgotten. Keys remain valid until `CREDENTIAL_TTL_SECONDS` (3,600 s).
+- `continuum_observer/experiments/service.py` — `compare()` identity and
+  `cancel_requested` blocker; `cancel()`.
+- `continuum_observer/approvals/service.py` — `submit_for_review()` retrieves
+  `experiments` only for `plan.baseline`; it does not check `cancel_requested` or the
+  experiment state.
 
-**Reproduction C — app lifespan.**
+### Suggested direction
 
-```python
-app = create_app(Path("local_testing/data"))
-async with app.router.lifespan_context(app):
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                 base_url="http://testserver") as client:
-        await client.get("/api/runs/run-4633f2b89e8b/review")     # opens a credential stack
-# rows went 20 -> 25, revoked stayed 0; pool: failed 5, remaining 5
-```
+- In `submit_for_review`, reject when the experiment's `cancel_requested` is true or its
+  state is `cancelled` (and, symmetrically, when the comparison row's own state is not
+  `eligible`).
+- Include cancellation in the comparison identity (or treat a cancelled experiment as an
+  explicit non-comparable error) so re-comparison returns a deterministic ineligible
+  result instead of `Conflict`.
+- Add regressions: compare → cancel → compare returns ineligible; compare → cancel →
+  `submit_for_review` is refused; stored comparison row for a cancelled experiment is not
+  reported as eligible.
 
-**Suggested direction.** `async with _origin(entry.database) as (backend, admin):` and
-keep the revoke inside that block; also surface retirement failure in the credential
-inventory and, if a retirement genuinely fails, retain the entry rather than losing its
-token. Add a regression that forces capacity eviction across two databases and asserts
-`revoked` rows in the originating store, plus one that calls the real app lifespan.
+## New probes this round (all passed)
 
-**Why the existing 43 app tests miss it.** They exercise review flows and check that
-credentials are reused, but none asserts durable `revoked` state after teardown or
-forces cross-database eviction, so the swallowed `TypeError` is invisible.
+### continuum-agent-sdk — tool authorization hooks
 
-## N2 — Low: evidence route leaks internal exception class in error body
+| Probe | Result |
+|---|---|
+| `before_tool` denies | handler never runs; model receives `AuthorizationDenied`; `tool.denied` + `tool.failed` events |
+| `before_tool` raises | fail closed; handler never runs; `tool.authorization_failed` |
+| `before_tool` defers | run returns `waiting_authorization`; `list_pending_authorizations` exposes the request |
+| Resolve deferred as `allow` | `resume()` dispatches; handler runs exactly once |
+| Resolve deferred as `deny` | `resume()` completes without dispatch; handler never runs |
+| Repeat the same decision | idempotent, no error |
+| Opposite decision | `AuthorizationConflict`, audited as `tool.authorization_conflict` |
+| Decision recorded once | hook asked once per authority key; prior decision reused |
+| Allow via hook | `tool.authorized`; handler runs |
+| Cancel while awaiting authorization | run becomes `cancelled` without dispatch; later `allow` yields `tool.authorization_late` and still no execution |
 
-`GET /api/runs/{run_id}/review/evidence/{artifact_id}` returns
+### continuum-agent-sdk — cancellation, signals, files, feeds
 
-```json
-{"detail": "HTTPStatusError: evidence is unavailable"}
-```
+| Probe | Result |
+|---|---|
+| Submit signal | receipt `queued`; `signal.received`/`signal.queued` |
+| Duplicate signal | `deduplicated`; no duplicate |
+| Reused `event_id` with new content | `SignalConflict` + `signal.conflict` |
+| Run consumes signal | model sees clearly labelled "EXTERNAL SIGNALS (untrusted external data)"; `signal.consumed`; inbox empty |
+| Upload/read own file | succeeds; listing scoped to owner |
+| Cross-owner read/get | `ValueError`; other owner lists 0 |
+| Per-file limit (`max_bytes_per_file`) | `ValueError` before storing |
+| Owner quota (`max_total_bytes_per_owner`) | refused when exceeded; second owner unaffected |
+| Global feed | complete coverage, unique UIDs; kind filter honoured |
+| Arbitrary partition widening | `ValueError` (only `ALL_PARTITIONS` accepted) |
+| Event read limit clamping | `0` and `1001` accepted and clamped, no error |
+| Conversation listing isolation | owners see only their own |
 
-for a foreign artifact (409), an unknown artifact (409), or tampered bytes (503 behind
-the authorization call). The status codes are correct, but the message exposes the
-internal exception type instead of a stable, content-free reason. Reproduce by
-requesting an evidence artifact belonging to a different run:
+### continuum-observer — artifacts and recording
 
-```powershell
-# with the server running and two runs present
-Invoke-WebRequest "http://127.0.0.1:8768/api/runs/run-4633f2b89e8b/review/evidence/<artifact-from-another-run>"
-# -> 409 {"detail":"HTTPStatusError: evidence is unavailable"}
-```
+| Probe | Result |
+|---|---|
+| Put/get/verify artifact | digest and size verified; identical content deduplicates |
+| Cross-owner get | `NotFound` |
+| Tampered artifact bytes | `get` and `verify` both raise `Conflict` |
+| Oversize put | `InvalidInput` before write |
+| Forged artifact reference | `NotFound` for get and verify |
+| `record_input` + repeat | deduplicated to the same record |
+| Cross-owner recording | `NotFound` |
+| Checkpoint without a durable message boundary | `InvalidInput` |
+| Unknown observation | `NotFound` |
+| Unregistered schema version | `UnsupportedCapability` |
+| Payload value of the wrong type | `InvalidInput` |
 
-**Suggested direction.** Map not-found/foreign artifacts to a fixed message such as
-`"evidence is not bound to this review"` and log the exception type separately.
+### continuum-authorization — holds, expiry, reconciliation
 
-## Behaviors checked and accepted
+| Probe | Result |
+|---|---|
+| Claim after approval | `claimed` |
+| Dispatch | durable fence |
+| Unresolved-effect listing before receipt | 1 item |
+| Report `uncertain`, then terminal | 409 `execution_receipt_conflict` (no silent overwrite) |
+| Operator reconcile with immutable proof | accepted |
+| Reconcile without proof | 422 `invalid_reconciliation` |
+| Execution hold (`active=True`) then claim | refused: "An independent execution hold blocks this action." |
+| Release hold then claim | `claimed` |
+| `expire_due` on a nonexpiring review | expires 0; state/execution preserved |
+| Explicit past `review_deadline` | `expired`, decided by `system:deadline` |
+| Decide expired action | 409 `decision_conflict` |
+| Claim expired action | 409 `not_approved` |
 
-These looked surprising during probing but are correct / documented, so they are not
-blockers:
+Also re-verified from the prior round: idempotency conflicts, stale revision/digest
+rejection, immutable decisions, target-revision CAS, host/grant revocation, reviewer-group
+removal, cross-tenant 404s, evidence binding, credential revocation.
 
-- `POST /api/runs/{id}/decision` on an already-terminal run returns 200 and re-runs the
-  idempotent dispatch; the immutable decision is not changed, and the deployment keeps
-  `physical_effects == 1`. Denying after approval still fails with 409.
-- `can_retry_review` is true for `awaiting_review`; retrying there is idempotent and
-  returns the same run-qualified request ID.
-- A run interrupted between evaluation and review starts as `finalizing_observation`
-  (not `evaluated`), and the retry endpoint moves it to `awaiting_review` with no
-  inference.
-- A pre-format run has no assurance record; it is shown as unproven, and its historical
-  action/decision remains readable and immutable.
-- `flush_events` with a 50 ms deadline and a snapshot delayed by 400 ms returned in
-  0.06 s with `confirmed=false, reason="deadline", pending=-1`. The public operation is
-  now bounded, and no counts are invented.
-- `PublicationEvidence` rejects `drained` with a backlog, negative frontiers,
-  `delayed_count > pending_count`, unavailable observations with counts, and aggregate
-  pending/drained values that disagree with their frontiers.
-- `ExportStatusService` reports per destination (`audit-file` 0 pending/2 delivered,
-  `opik` 1/0), reports the unconfigured destination separately, and returns zeros for a
-  different owner.
-- App-state schema: unsupported version `999`, an extra column, a missing unique index,
-  an extra table, an empty file and a tampered checksum are all rejected read-only with
-  file bytes unchanged. A legacy v1 store upgrades to v2 while preserving its row
-  (`phase=awaiting_review`, `revision=7`, `reason=kept`) and its legacy marker.
-- Lease fencing: a live unexpired operation blocks a second instance; after expiry a
-  new instance recovers with `fence+1`; the stale worker's `transition/release` raise
-  `WorkflowConflict` and `renew` returns false.
-- Review identity is run-qualified; two runs produced distinct request IDs; the exact
-  binding is persisted before submission and an idempotent retry returns the same ID.
+## Coverage limits
 
-## Residual coverage limits
+- PostgreSQL, Redis, S3/MinIO, Opik, container isolation and POSIX-only tests were skipped
+  by explicit configuration, not run.
+- No paid model call was made; SDK inference used the scripted model.
+- Observer optimization/GEPA paths were exercised only through the library suite
+  (POSIX-only checkpoint tests skipped on Windows).
+- The harness app was not re-probed after its two prior fixes beyond confirming library
+  behavior; its own defects remain out of scope.
 
-- PostgreSQL/Qdrant/MinIO/Redis integration profiles were not exercised
-  (`TEST_DATABASE_URL` unset).
-- No paid live model call was made this round; the retained live run was only read
-  (via an isolated copy) and the UI flow used the scripted model.
-- Opik export tests were skipped (`opik` module and test server absent); the local
-  profile correctly reports exports as not configured.
-- The credential bug was verified with the run-local SQLite authorization store, which
-  is what the app uses; the same code path is used for every database in the pool.
+## Suggested follow-ups
 
-## Suggested regression tests (new)
-
-1. Force `_enforce_capacity` across two stores and assert each originating
-   `authorization.db` has the expected `revoked` rows; assert `_retiring` is empty.
-2. Call `revoke_process_credentials()` in a real app lifespan after a review request and
-   assert no uncached, unrevoked key remains.
-3. Assert `CredentialPool.stats()["active"]` equals the number of unexpired, unrevoked
-   keys actually present across cached entries (and, if retained, retiring entries).
-4. Evidence routes: assert foreign/unknown artifacts return a fixed, content-free
-   message and that no internal exception class name appears in any 4xx/5xx body.
+1. Fix O1 in `submit_for_review` (reject cancelled experiments) and make comparison
+   identity deterministic for post-cancellation re-comparison.
+2. Add the two observer regressions listed under O1.

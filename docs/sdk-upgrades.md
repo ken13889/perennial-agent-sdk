@@ -5,52 +5,20 @@ Linux accounts, sandbox networks, Git policy, MCP session ownership and organisa
 authorisation remain host responsibilities. A shared owner is not per-agent access
 control. Never expose an SDK `SystemScope` or service credentials to a model.
 
-## Migration and deployment
+## Schema setup and deployment
 
-The packaged schema head is revision 22. Ordered migrations live in
-`continuum_agent.migrations`; there is one revision authority, `sdk_schema_revision`.
-There is no automatic destructive reset and no compatibility version mirror.
+The packaged schema is revision 23. This development build does not migrate existing
+databases. `manage migrate` creates the current schema on an empty database, or checks
+an already-current database. Every older, newer, unversioned or partial schema is refused
+without modifying it. The refusal names the found revision and current revision and
+states that the database must be dropped and recreated. Stop workers, explicitly drop
+the old database, create an empty database, then run `python -m continuum_agent.manage migrate`.
+PostgreSQL setup serializes with an advisory transaction lock.
 
-1. Stop all workers, archive sweepers and embedding services. Back up SQL and archives.
-2. Run `python -m continuum_agent.manage migrate`. Empty databases are initialized;
-   complete schema-19, schema-20 and schema-21 databases upgrade in place. Unknown, incomplete, newer and
-   unrelated schemas are rejected. PostgreSQL migrators serialize on an advisory
-   transaction lock; SQLite writes use `BEGIN IMMEDIATE`.
-3. For a schema-19 database whose feed is unready, run `python -m continuum_agent.manage bootstrap-events`.
-   This verifies and imports archived and hot events. Missing/corrupt archives fail
-   bootstrap and leave replay unready. If full history is unavailable and intentionally
-   abandoned, `bootstrap-events --from-now` establishes explicitly limited coverage;
-   `GlobalEventPage.coverage` then reports `from_now`.
-4. Start the SDK with the **actual original registration** for each old conversation
-   and explicitly call `sdk.as_system().adopt_conversation(id)`. This is an operator's
-   attestation of prompt, tool/backend versions, endpoint and stored execution identity;
-   the SDK cannot reconstruct the original configuration from schema 19. Do not adopt
-   with an arbitrary replacement registration. Unadopted rows are not scheduled.
-5. Resume normal operation after adoption. A pending tool/authorization and its
-   transcript survive. Existing uncertain effects still require reconciliation.
-
-Schema 20 to 21 preserves conversation/profile records, replay coverage and the feed
-cursor epoch. It clears only the old infrastructure fingerprint so the first worker
-can attest the effective shared service descriptors. Existing schema-20 conversations
-do not need re-adoption or a second feed bootstrap. Verify the shared namespace before
-starting the first worker; all subsequent workers must match it.
-
-Schema 21 to 22 adds durable Responses input inventories and file reservations,
-plus an index for retained usage projection. It preserves conversations, profiles,
-infrastructure attestation, feed coverage and cursor epochs. Existing responses have
-an unknown (`NULL`) input inventory: recovery first binds any already-accepted native
-run by request ID. If no such run exists, it fails with `input_acceptance_unknown`;
-submit a new request. It never silently runs text without possibly missing files.
-
-Migrations are maintenance operations, not rolling upgrades with old live workers.
-Downgrades are unsupported; restore a coordinated backup. After a rollback restore,
-with workers stopped, run `manage rotate-event-epoch` and rebootstrap downstream
-consumers. Also reconcile external operations that may have completed since the backup.
-
-Bootstrap and epoch rotation share a renewable, fenced maintenance lease. A second
-maintenance command fails while the first owns it; it cannot expose a partially
-imported feed. After a crash, retry bootstrap once ownership expires. Stable event
-UIDs make already-imported batches idempotent.
+For backup recovery, retain coordinated SQL and blob backups. After restoring a current
+schema backup, stop workers and run `manage rotate-event-epoch` to invalidate downstream
+consumer cursors. Reconcile external operations that may have completed since the backup.
+Epoch rotation remains protected by a renewable, fenced maintenance lease.
 
 ## Partitions and immutable registrations
 
@@ -72,7 +40,7 @@ a new partition when semantics change. Register the same callbacks in recovering
 workers even when they will initially only receive a pending result.
 
 Default tool selection controls schemas, allow-lists and prompt guidance. Existing
-`AsyncToolConfig.expose_job_tools`, `allow_model_cancel` and `allow_model_cleanup`
+`AsyncToolConfig.expose_job_tools` and `allow_model_cancel`
 continue to control job tools. Unknown default names fail at construction. Tool schemas
 are independent snapshots; changing a returned dictionary cannot change another call
 or SDK instance. Caller-supplied JSON argument contracts are copied at registration.

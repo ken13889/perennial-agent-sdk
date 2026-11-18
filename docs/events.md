@@ -109,8 +109,8 @@ Families that are part of the contract (names are stable within schema `1.0`):
 | Family | Kinds |
 | --- | --- |
 | Run lifecycle | `agent.run.request_queued`, `.request_cancelled`, `.queued`, `.started`, `.resumed`, `.suspend_requested`, `.suspended`, `.waiting_tool`, `.waiting_authorization`, `.paused`, `.cancel_requested`, `.cancel_acknowledged`, `.cancelled`, `.completed`, `.failed`, `.needs_recovery`, `.interrupted` |
-| Tools | `tool.requested`, `.authorized`, `.denied`, `.deferred`, `.authorization_failed`, `.authorization_resolved`, `.authorization_conflict`, `.authorization_late`, `.dispatched`, `.awaiting_completion`, `.result_submitted`, `.result_conflict`, `.result_rejected`, `.result_late`, `.completed`, `.failed`, `.cancelled`, `.requires_recovery`, `.resolved_by_host`, `.hook_failed` |
-| Endpoint routing | `model.endpoint.failover` |
+| Tools | `tool.result_stored`, `.result_summarized`, `.result_summary_failed`, `tool.requested`, `.authorized`, `.denied`, `.deferred`, `.authorization_failed`, `.authorization_resolved`, `.authorization_conflict`, `.authorization_late`, `.dispatched`, `.awaiting_completion`, `.result_submitted`, `.result_conflict`, `.result_rejected`, `.result_late`, `.completed`, `.failed`, `.cancelled`, `.requires_recovery`, `.resolved_by_host`, `.hook_failed` |
+| Endpoint routing | `model.endpoint.failover`, `.synthetic_tool_calls_rejected` |
 | Admission queues | `model.queue.entered`, `.admitted` |
 | Models | `model.generation.deferred`, `model.generation.started`, `.completed`, `.failed`, `model.usage.recorded` |
 | Signals | `signal.received`, `.deduplicated`, `.queued`, `.consumed`, `.conflict` |
@@ -199,3 +199,9 @@ Removing a consumed signal ends its deduplication window, so keep the age longer
 producers' retry horizon.
 
 `history.archived` records `{stream, first_id, last_id, bytes}` after a verified cold segment commits.
+
+Stored-result event payloads contain metadata only: tool.result_stored carries result_id,
+bytes, chars and truncated; tool.result_summarized carries result_id and covered_chars;
+tool.result_summary_failed carries result_id and error (timeout, provider_error, empty,
+cancelled). model.endpoint.synthetic_tool_calls_rejected carries model and api_style.
+The operational background_results_delivered event records the form sent to the provider.

@@ -195,7 +195,7 @@ service can consume either. The SDK reports; it does not bill.
 | `usage_id` | Stable (`usage_` + hash of `generation_id`). Deduplicate on it. |
 | `generation_id` | One **physical attempt** (the model-request ID). |
 | `logical_generation_id` | Stable across retries of the same step. |
-| `conversation_id`, `run_id`, `correlation_id`, `kind`, `purpose`, `attempt`, `step` | `purpose` is `normal`, `summary` or `recovery`. |
+| `conversation_id`, `run_id`, `correlation_id`, `kind`, `purpose`, `attempt`, `step` | `purpose` is `normal`, `summary`, `recovery` or `tool_result_summary`. |
 | `model`, `response_model`, `provider_response_id` | Configured model; what the server reported. |
 | `status`, `model_invoked`, `error_type`, `finish_reason` | `success` / `failure` / `cancelled`. A rejected pre-hook has `model_invoked=False`. |
 | `input_tokens`, `output_tokens`, `total_tokens`, `cached_tokens`, `reasoning_tokens` | **Provider-reported or `None`.** Never invented; `None` is unknown, not zero. |
@@ -218,3 +218,47 @@ Vocabulary:
   whether or not its output was committed.
 
 A failing `usage_sink` or hook never changes the generation's outcome.
+
+## Large tool results
+
+Application outputs of at most `tool_results.inline_max_chars` characters remain in SQL
+and reach the model whole. Larger outputs are stored as UTF-8 in the environment-selected
+blob backend. This applies to foreground/background calls, submitted continuations and
+host resolutions, including run_command and execute_skill. SDK retrieval/job tools are
+exempt to avoid references to pages of other references.
+
+The model receives a JSON envelope with `type: stored_tool_result`, `result_id`, tool
+name, character/line/byte counts, truncation flags, error flag, summary/status and a
+retrieval note. `max_bytes` truncates on a UTF-8 boundary with reason `max_bytes`. An
+owner quota refusal writes no blob and returns a prefix with reason `quota`. Only the
+envelope enters history indexing; the full blob never enters Qdrant.
+
+`read_tool_result(result_id, mode="read", cursor=null, max_chars=null)` returns plain
+text with a character-range header and `next_cursor`. Continue until `next_cursor=none`.
+Pages are limited to `page_max_chars` and remain whole when rendered.
+
+`read_tool_result(result_id, mode="regex", pattern="error", fixed_string=false,
+case_sensitive=true, limit=20, context_lines=2, cursor=null)` uses mandatory RE2.
+Patterns have at most 1000 characters. Backreferences/lookarounds are rejected; literal
+search is available with `fixed_string`. Replies contain line numbers, absolute character
+spans, bounded context, a read_cursor for each hit, scanned_chars, complete and next_cursor.
+Continue with the same query until complete. Long lines use overlapping bounded segments;
+matches exceeding the configured overlap may require an explicit read. Compile memory,
+scan time, hit count and reply size are bounded. Invalid patterns are tool errors.
+
+Opaque cursors bind the result digest, mode and query and carry UTF-8 byte offsets.
+Invalid or cross-result cursors are rejected. Reads require the same owner and the
+producing conversation, or an ancestor result anchored before the caller's branch
+boundary. Unknown and inaccessible IDs share the same error. These tools work with
+history search disabled. A missing blob is a tool error, not a failed run.
+
+Summarization is off by default. Enable `tool_results.summarize` globally or set
+`ToolSpec.summarize_large_results` / `SkillSpec.summarize_large_results` per registration
+(`None` follows the global switch). Only stored outputs are summarized, before settlement.
+The last few assistant turns, readable reasoning and call arguments provide context;
+user messages and previous tool outputs are excluded. Output is treated as untrusted
+data. A capped single pass or bounded map/reduce digest records covered characters.
+Failures leave the reference usable and record a short error code. Digests are generated
+at most once for a reused execution/content pair. Configure summary_endpoint for a
+separate model, otherwise the normal model router applies. Generation hooks and usage
+records identify these requests with kind `tool_result_summary`.

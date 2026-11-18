@@ -66,9 +66,14 @@ class CompactionError(AgentError):
 
 
 class ProviderError(AgentError):
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+    def __init__(self, message: str, *, status_code: int | None = None,
+                 error_type: str | None = None, error_code: str | None = None,
+                 provider_message: str | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.error_type = error_type[:128] if error_type else None
+        self.error_code = error_code[:128] if error_code else None
+        self.provider_message = provider_message[:1000] if provider_message else None
         self.generation_id: str | None = None
 
 

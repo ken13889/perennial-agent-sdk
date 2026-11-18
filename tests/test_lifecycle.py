@@ -142,8 +142,8 @@ def test_tool_argument_hardening(name,args):
         parse_arguments(name,args)
 
 
-def test_tools_exactly_four_and_schema_scoped():
-    assert {tool["function"]["name"] for tool in TOOL_SCHEMAS}=={"search_history","read_history","run_command","execute_skill"}
+def test_tools_are_schema_scoped():
+    assert {tool["function"]["name"] for tool in TOOL_SCHEMAS}=={"search_history","read_history","read_tool_result","run_command","execute_skill"}
     for tool in TOOL_SCHEMAS:
         schema=tool["function"]["parameters"]
         assert "conversation_id" not in schema["properties"]

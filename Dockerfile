@@ -21,6 +21,7 @@ COPY --from=wheels /wheels /wheels
 RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels 'continuum-agent-sdk[test,s3]' && rm -rf /wheels
 COPY --chown=10001:10001 tests /app/tests
 COPY --chown=10001:10001 examples /app/examples
+COPY --chown=10001:10001 scripts /app/scripts
 COPY --chown=10001:10001 docs /app/docs
 COPY --chown=10001:10001 pyproject.toml /app/pyproject.toml
 COPY --chown=10001:10001 vendor /app/vendor
@@ -34,5 +35,6 @@ USER 10001:10001
 # The Redis admission adapter needs `essential-rate-limiter`, which is not published on
 # PyPI and therefore cannot be installed into this image. Those two files are excluded
 # here rather than left to skip silently; docs/operations.md has the separate gate that
-# runs them against a real Redis with the extra installed.
-CMD ["python", "-m", "pytest", "-q", "--cov=continuum_agent", "--cov-fail-under=85", "--cov-report=term-missing", "--junitxml=reports/junit.xml", "--ignore=tests/integration/test_admission_redis.py", "--ignore=tests/integration/test_admission_fair_redis.py"]
+# runs them against a real Redis with the extra installed. The model probe is a
+# separate explicit live gate requiring MODEL_* credentials.
+CMD ["python", "-m", "pytest", "-q", "--cov=continuum_agent", "--cov-fail-under=85", "--cov-report=term-missing", "--junitxml=reports/junit.xml", "--ignore=tests/integration/test_admission_redis.py", "--ignore=tests/integration/test_admission_fair_redis.py", "--ignore=tests/integration/test_synthetic_delivery_live.py"]

@@ -100,6 +100,16 @@ def provider_error_from_body(status_code: int, body: object) -> ProviderError | 
     return None
 
 
+def provider_rejection(status_code: int, body: object) -> ProviderError:
+    payload = _mapping(body)
+    error = _mapping(payload.get("error")) or payload
+    def string(name: str) -> str | None:
+        value = error.get(name)
+        return value if isinstance(value, str) else None
+    return ProviderError("Model endpoint rejected request", status_code=status_code,
+        error_type=string("type"), error_code=string("code"), provider_message=string("message"))
+
+
 def _retry_after_seconds(header: str) -> float | None:
     """Parse ``Retry-After`` (delta-seconds or HTTP-date), capped at 30 s.
 
@@ -176,7 +186,7 @@ class OpenAICompatible:
                             if normalised is not None:
                                 raise normalised
                             if response.status_code not in {408, 425, 429, 500, 502, 503, 504}:
-                                raise ProviderError("Model endpoint rejected request", status_code=response.status_code)
+                                raise provider_rejection(response.status_code, body)
                             retry_after = _retry_after_seconds(response.headers.get("Retry-After", ""))
                             if response.status_code == 429 and self.defer_rate_limits:
                                 raise ProviderRateLimited(retry_after)

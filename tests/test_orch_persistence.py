@@ -44,7 +44,7 @@ async def test_fresh_schema_has_the_orchestration_tables_and_constraints(store):
         assert {"correlation_id", "suspend_requested_at", "cancel_requested_at",
                 "cancel_acknowledged_at", "started_at"} <= run_columns
     await store.call(inspect_schema, write=False)
-    assert HEAD == 22
+    assert HEAD == 23
 
 
 async def test_an_older_schema_is_rejected_with_a_reset_instruction(config):
@@ -54,7 +54,7 @@ async def test_an_older_schema_is_rejected_with_a_reset_instruction(config):
     await first.close()
     second = Store(config.database)
     try:
-        with pytest.raises(ConfigurationError, match="Unsupported"):
+        with pytest.raises(ConfigurationError, match="does not migrate"):
             await second.migrate()
         with pytest.raises(ConfigurationError, match="revision|schema|Unsupported"):
             await second.check_schema()

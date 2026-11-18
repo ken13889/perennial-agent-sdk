@@ -227,7 +227,7 @@ class QueueCancellationReceipt:
 class GlobalEventPage:
     events: list[Event]
     next_cursor: str | None
-    coverage: Literal["complete", "from_now"] = "complete"
+    coverage: Literal["complete"] = "complete"
     blocked_event_age_seconds: float | None = None
 
 

@@ -139,6 +139,8 @@ async def test_postgres_end_to_end_sdk_compaction_and_restart(live):
         "context_window":9000,"max_output_tokens":700,"summary_output_tokens":2000,
         "safety_tokens":100,"compaction_ratio":.6,"max_tool_context_chars":16000,
     })})
+    from continuum_agent import ToolResultConfig
+    config = config.model_copy(update={"tool_results": ToolResultConfig(inline_max_chars=16000)})
     conversation=config.memory.collection + "-sdk"
     model=ScriptedModel([tool_completion("run_command",{"command":"first"},"one"),
                          tool_completion("run_command",{"command":"second"},"two"),Completion("verified")])

@@ -4,7 +4,7 @@ The immutable transcript is the source of truth. Operational tables cover superv
 execution (jobs, delivery ranges, a durable outbox, per-conversation work), the
 per-conversation `history_search` toggle, learned context capacity, and the immutable
 execution identity (tool/skill, backend, handler version, argument contract) that a
-job was authorized with. Schema upgrades use explicit ordered revisions from version 19 onward.
+job was authorized with. Schema changes require a fresh database; existing noncurrent schemas are refused.
 """
 from sqlalchemy import (
     JSON,
@@ -35,8 +35,6 @@ schema_revision = Table("sdk_schema_revision", metadata,
 sdk_state = Table("sdk_state", metadata,
     Column("id", Integer, primary_key=True),
     Column("feed_epoch", String(36), nullable=False),
-    Column("feed_ready", Boolean, nullable=False),
-    Column("feed_origin", String(16), nullable=False),
     Column("infrastructure", String(64)),
     CheckConstraint("id = 1", name="ck_sdk_state_singleton"))
 partition_profiles = Table("partition_profiles", metadata,
@@ -615,3 +613,38 @@ run_request_files = Table("run_request_files", metadata,
                          ["run_requests.conversation_id", "run_requests.request_id"]))
 Index("ix_run_request_files_file", run_request_files.c.file_id)
 Index("ix_pending_external_job", tool_continuations.c.external_job_id)
+
+
+# Immutable application outputs; large text lives in the environment-selected blob store.
+tool_results = Table(
+    "tool_results", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("conversation_id", String, ForeignKey("conversations.id"), nullable=False),
+    Column("owner_id", String, nullable=False),
+    Column("run_id", String),
+    Column("call_id", String(256), nullable=False),
+    Column("execution_key", String(64)),
+    Column("tool_name", String(256), nullable=False),
+    Column("job_id", String),
+    Column("message_id", BigInteger),
+    Column("key", String, nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("byte_size", BigInteger, nullable=False),
+    Column("char_count", BigInteger, nullable=False),
+    Column("line_count", BigInteger, nullable=False),
+    Column("original_byte_size", BigInteger, nullable=False),
+    Column("truncated", Boolean, nullable=False),
+    Column("truncated_reason", String(16)),
+    Column("is_error", Boolean, nullable=False),
+    Column("state", String(16), nullable=False),
+    Column("summary", Text),
+    Column("summary_status", String(16), nullable=False),
+    Column("summary_error", String(64)),
+    Column("summary_covered_chars", BigInteger),
+    Column("created_at", Float, nullable=False),
+)
+Index("ix_results_conversation_created", tool_results.c.conversation_id, tool_results.c.created_at)
+Index("ix_results_state_created", tool_results.c.state, tool_results.c.created_at)
+Index("ix_results_key", tool_results.c.key)
+Index("ix_results_execution", tool_results.c.conversation_id, tool_results.c.execution_key)
+Index("ix_results_job", tool_results.c.job_id)

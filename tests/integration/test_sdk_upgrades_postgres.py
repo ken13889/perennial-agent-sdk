@@ -2,15 +2,11 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 import threading
-import warnings
-from contextlib import closing
-from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import MetaData, create_engine, insert, select
+from sqlalchemy import create_engine, insert, select
 from sqlalchemy.engine import make_url
 
 from continuum_agent import Completion, DatabaseConfig, ExecutionIdentity, ToolPending, ToolSpec
@@ -210,45 +206,24 @@ async def test_postgres_string_metadata_filters_and_keyset_pages(pg_config):
         assert "private-reference" not in str(events)
 
 
-async def test_schema19_adoption_and_concurrent_migration_on_postgres(pg_config, tmp_path):
-    sqlite = tmp_path / "old.db"
-    with closing(sqlite3.connect(sqlite)) as conn:
-        conn.executescript(Path(__file__).parents[1].joinpath("fixtures/schema19.sql").read_text())
-    legacy = create_engine("sqlite:///" + str(sqlite))
-    metadata = MetaData()
-    target = create_engine(pg_config.database.url)
-    try:
-        # Schema 19 declared both a plain and cascading FK for some run_id columns.
-        # SQLite reflection warns about the duplicate endpoint; data/keys are preserved.
-        with warnings.catch_warnings():
-            from sqlalchemy.exc import SAWarning
-            warnings.filterwarnings("ignore", message="WARNING: SQL-parsed foreign key constraint.*", category=SAWarning)
-            metadata.reflect(legacy)
-        # Restore the duplicate endpoint lost by SQLite reflection. Both actions
-        # are present in the frozen schema-19 DDL, and in a real PostgreSQL baseline.
-        from sqlalchemy import ForeignKeyConstraint
-        legacy_state = metadata.tables["run_async_state"]
-        actions = {fk.ondelete for fk in legacy_state.foreign_key_constraints}
-        for action in (None, "CASCADE"):
-            if action not in actions:
-                legacy_state.append_constraint(ForeignKeyConstraint(["run_id"], ["runs.id"], ondelete=action))
-        metadata.create_all(target)
-        with legacy.connect() as source, target.begin() as dest:
-            for table in metadata.sorted_tables:
-                rows = [dict(r) for r in source.execute(select(table)).mappings()]
-                if rows:
-                    dest.execute(insert(table), rows)
-    finally:
-        legacy.dispose()
-        target.dispose()
+async def test_concurrent_empty_schema_setup_on_postgres(pg_config):
     a, b = Store(pg_config.database), Store(pg_config.database)
     try:
         await asyncio.gather(a.migrate(), b.migrate())
         await a.check_schema()
-        assert await a.call(lambda c: c.scalar(select(s.runs.c.status).where(s.runs.c.conversation_id == "legacy"))) == "waiting_tool"
-        await a.feed.bootstrap()
-        events = await a.feed.read(after=None, kinds=None, limit=1000, all_partitions=True)
-        assert events.events and all(e.uid for e in events.events)
+        assert await a.call(lambda c: c.scalar(select(s.schema_revision.c.revision))) == 23
     finally:
         await a.close()
         await b.close()
+
+
+@pytest.mark.parametrize("ddl", [
+    ["CREATE TABLE sdk_schema_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)",
+     "INSERT INTO sdk_schema_revision VALUES (1, 22)"],
+    ["CREATE TABLE schema_versions (version INTEGER)", "INSERT INTO schema_versions VALUES (19)"],
+    ["CREATE TABLE sample (value TEXT)", "INSERT INTO sample VALUES ('unchanged')"],
+    ["CREATE TABLE sdk_schema_revision (partial INTEGER)", "INSERT INTO sdk_schema_revision VALUES (1)"],
+])
+async def test_postgres_noncurrent_schema_is_refused_without_mutation(pg_config, ddl):
+    from tests.test_schema_setup import test_noncurrent_database_is_refused_without_modification
+    await test_noncurrent_database_is_refused_without_modification(pg_config, ddl)

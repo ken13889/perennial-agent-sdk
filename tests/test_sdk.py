@@ -50,7 +50,7 @@ async def test_tool_loop_and_external_executor_contract(config):
         assert (await sdk.as_owner("test-owner").status("c"))["status"] == "completed"
         assert (await sdk.as_owner("test-owner").status("c"))["memory"]["chunks"] == 0
         for request in model.calls:
-            assert {t["function"]["name"] for t in request["tools"]} == {"run_command", "execute_skill", "search_history", "read_history"}
+            assert {t["function"]["name"] for t in request["tools"]} == {"run_command", "execute_skill", "search_history", "read_history", "read_tool_result"}
         events = [event async for event in sdk.as_owner("test-owner").events("c", follow=False)]
         # Publication of durable job events is independent of the run, so the run's own
         # terminal event is not guaranteed to be the newest one. Assert its presence and

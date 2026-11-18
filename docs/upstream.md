@@ -46,7 +46,7 @@ only the summary body and transcript hint enter the next generation's context.
 - Conversation-scoped search/read tools replace editor-specific transcript access.
 - BM25 readiness is a prerequisite to committing a summary; dense embeddings are
   independent durable background jobs.
-- Exactly four tools, no VS Code UI, extension host, telemetry backend, notebook
+- Five built-in tools plus optional job and application tools; no VS Code UI, extension host, telemetry backend, notebook
   tools, provider-specific server compaction, or editor permissions infrastructure.
 - Input/output token reservations are explicit; a configurable tokenizer replaces
   VS Code's endpoint/prompt-tsx token budgeting and priorities.

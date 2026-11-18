@@ -380,28 +380,6 @@ async def test_terminal_staging_cancellation_blocks_late_run_acceptance(config):
         assert (await sdk.as_owner("owner").status("c"))["active_run_id"] is None
 
 
-async def test_schema21_migration_preserves_response_and_feed_state(config):
-    from continuum_agent.store import Store
-    async with make_sdk(config, ScriptedModel([])) as sdk:
-        row = await staged(sdk)
-        before = await sdk.store.call(lambda conn: dict(conn.execute(select(s.sdk_state)).mappings().one()), write=False)
-        def downgrade(conn):
-            conn.exec_driver_sql("DROP TABLE response_input_files")
-            conn.exec_driver_sql("ALTER TABLE responses DROP COLUMN input_files")
-            conn.exec_driver_sql("DROP INDEX ix_event_feed_conversation_kind")
-            conn.execute(update(s.schema_revision).values(revision=21))
-        await sdk.store.call(downgrade)
-    store = Store(config.database)
-    try:
-        await store.migrate()
-        await store.check_schema()
-        restored = await store.responses.get(row["id"])
-        assert restored["input_files"] is None
-        assert restored["input_text"] == "inspect"
-        after = await store.call(lambda conn: dict(conn.execute(select(s.sdk_state)).mappings().one()), write=False)
-        assert before == after
-    finally:
-        await store.close()
 
 async def test_empty_response_cleanup_preserves_signals_and_other_profiles(config):
     from continuum_agent import ExternalSignal

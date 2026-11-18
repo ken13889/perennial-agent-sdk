@@ -8,6 +8,8 @@ overflows the summary it just built, must fail here instead of passing silently.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 from pydantic import ValidationError
 
@@ -240,7 +242,9 @@ async def test_overflow_after_reactive_compaction_still_recovers(config):
     The baseline's ``if compacted: raise`` turned the first rejection into a failed run,
     because by then the cursor had advanced and no legal boundary remained.
     """
-    tuned = sized(config, window=50000)
+    from continuum_agent import ToolResultConfig
+    tuned = sized(config, window=50000, max_tool_context_chars=100000)
+    tuned = tuned.model_copy(update={"tool_results": ToolResultConfig(inline_max_chars=100000)})
     model = MeteredModel([
         tool_completion("run_command", {"command": "one"}, "a"),
         tool_completion("run_command", {"command": "two"}, "b"),
@@ -326,12 +330,14 @@ async def test_oversized_latest_tool_result_uses_a_smaller_preview(config):
         result = await sdk.as_owner("test-owner").run("c", "Implement the task")
         assert result.status == "completed", (result.status, result.reason)
         messages = await sdk.store.read_messages("c")
-        assert any(message.content == big for message in messages), (
-            "the stored result must stay complete even though the preview shrank")
+        stored = next(json.loads(m.content) for m in messages if m.role == "tool")
+        assert stored["type"] == "stored_tool_result"
+        blob = await sdk.tool_results.read("c", result_id=stored["result_id"])
+        assert not blob.is_error
         accepted = [item for item in model.accepted if not item["summarizing"]]
         rendered = json_text(accepted[-1]["messages"])
-        assert "Context preview truncated" in rendered
-        assert "read_history" in rendered or "full transcript retrieval is unavailable" in rendered
+        assert "stored_tool_result" in rendered
+        assert "read_tool_result" in rendered
 
 
 async def test_irreducible_system_prompt_pauses_and_names_the_component(config):
@@ -508,7 +514,8 @@ async def test_automatic_delivery_compaction_honours_disabled_history(config):
         rows, _ = await sdk.store.list_jobs("c", view="all", limit=10)
         assert len(rows) == 2, f"expected two settled job rows, got {len(rows)}"
         lease = await sdk.store.acquire("run:c", 30)
-        await sdk._deliver_automatic(lease, "c", run["id"], rows)
+        await sdk.store.set_run_waiting(lease, run["id"], reason=None, required_jobs=[j["id"] for j in rows])
+        await sdk._deliver_background_results(lease, "c", run["id"])
         await sdk.store.release(lease)
 
         assert captured, "the delivery path never compacted, so this proves nothing"

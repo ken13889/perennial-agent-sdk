@@ -25,7 +25,7 @@ import logging
 import math
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import uuid4
 
@@ -163,6 +163,8 @@ class _Running:
     task: asyncio.Task[None] = field(init=False)
     controller: AsyncJobController | None = None
     done: asyncio.Event = field(default_factory=asyncio.Event)
+    execution_done: asyncio.Event = field(default_factory=asyncio.Event)
+    persistence_task: asyncio.Future[ToolResult] | None = None
     outcome: ToolResult | None = None
     heartbeat: asyncio.Task[None] | None = None
     operation: Any = None
@@ -189,6 +191,7 @@ class ExecutionSupervisor:
         config: AsyncToolConfig,
         agent: AgentConfig,
     ) -> None:
+        self.persist_result: Callable[..., Awaitable[ToolResult]] | None = None
         self.store = store
         self.events = events
         self.config = config
@@ -256,17 +259,8 @@ class ExecutionSupervisor:
         if retained >= self.config.max_retained_jobs_per_conversation:
             return (
                 f"Capacity: {retained} job records are retained for this conversation "
-                f"(limit {self.config.max_retained_jobs_per_conversation}). Read and clean "
-                "up finished jobs before starting more work."
-            )
-        # The result copy is authoritative and never truncated, so storage growth is
-        # bounded by refusing new work rather than by silently dropping output.
-        retained_bytes = await self.store.retained_result_bytes(conversation_id)
-        if retained_bytes >= self.config.max_retained_result_bytes:
-            return (
-                f"Capacity: {retained_bytes} bytes of finished results are retained "
-                f"(limit {self.config.max_retained_result_bytes}). Clean up read results "
-                "before starting more work."
+                f"(limit {self.config.max_retained_jobs_per_conversation}). Finished jobs are "
+                "archived automatically after they are read; retry later."
             )
         return None
 
@@ -399,6 +393,9 @@ class ExecutionSupervisor:
             # is re-executed, and a genuinely unresolved job still pauses the run.
             budget = max(0.1, target.timeout_seconds or self._execution_timeout())
             settled = await _wait_event(running.done, budget + self._settlement_grace())
+            if not settled and running.execution_done.is_set():
+                await running.done.wait()
+                settled = True
             if not settled:
                 # The supervisor is still waiting for settlement (for example a delayed
                 # terminal write). A foreground reply must never invent an outcome, and
@@ -471,8 +468,20 @@ class ExecutionSupervisor:
             # Promotion is impossible, so waiting the threshold would only delay a reply
             # that must be synchronous anyway. The execution deadline still applies.
             return running.done.is_set()
-        return await _wait_event(running.done,
-                                 self.config.foreground_yield_after_seconds)
+        execution_wait = asyncio.create_task(running.execution_done.wait())
+        done_wait = asyncio.create_task(running.done.wait())
+        try:
+            await asyncio.wait({execution_wait, done_wait},
+                timeout=self.config.foreground_yield_after_seconds, return_when=asyncio.FIRST_COMPLETED)
+            if running.execution_done.is_set():
+                # Persistence and summarization are settlement, outside the execution
+                # deadline and the foreground handoff threshold.
+                await running.done.wait()
+            return running.done.is_set()
+        finally:
+            execution_wait.cancel()
+            done_wait.cancel()
+            await asyncio.gather(execution_wait, done_wait, return_exceptions=True)
 
     async def _supervise(self, job: JSON, arguments: JSON, target: ExecutionTarget,
                          running: _Running) -> None:
@@ -539,6 +548,7 @@ class ExecutionSupervisor:
             await self._emit_failure(conversation_id, job_id, exc)
             outcome = ToolResult(f"Execution failed: {type(exc).__name__}", True)
         else:
+            running.execution_done.set()
             running.usage = settlement.usage
             authoritative = await self._settle(job_id, generation, settlement)
             outcome = _job_outcome(authoritative) if authoritative else outcome
@@ -624,6 +634,8 @@ class ExecutionSupervisor:
                         and running.controller is not None:
                     running.controller.request_cancel()
                     self._request_stop(running)
+                    if running.persistence_task is not None:
+                        running.persistence_task.cancel()
                 continue
             # The write raised or exceeded its round-trip budget. Authority is derived
             # from the last *confirmed* renewal; when that window passes, local work stops.
@@ -817,12 +829,26 @@ class ExecutionSupervisor:
                 return None
             await self.events.publish(parked["events"])
             return parked["job"]
-        if len(outcome.content.encode("utf-8")) > self.config.max_result_bytes:
-            outcome = ExecutionOutcome(
-                "ResultTooLarge: output exceeded the configured result limit. "
-                "The execution may have completed; use the backend's durable artifact "
-                "contract to retrieve oversized output.", True, "failed",
-                outcome.side_effects_certain, "ResultTooLarge")
+        if self.persist_result is not None:
+            source = await self.store.execution_job(job_id)
+            if source is not None:
+                running = self._running.get(job_id)
+                task = asyncio.ensure_future(self.persist_result(source, ToolResult(outcome.content, outcome.is_error)))
+                if running is not None:
+                    running.persistence_task = task
+                try:
+                    persisted = await task
+                except asyncio.CancelledError:
+                    if running is not None:
+                        running.persistence_task = None
+                    # The execution already returned its outcome. Cancellation of its
+                    # optional digest must not discard that authoritative result. A
+                    # cancelled summary leaves a ready failed-summary row to reuse.
+                    persisted = await self.persist_result(source, ToolResult(outcome.content, outcome.is_error))
+                finally:
+                    if running is not None:
+                        running.persistence_task = None
+                outcome = replace(outcome, content=persisted.content)
         job = await self.store.settle_job(
             job_id, self.owner, generation,
             state=outcome.state, content=outcome.content, is_error=outcome.is_error,
@@ -919,8 +945,10 @@ class ExecutionSupervisor:
             "elapsed_seconds": self._elapsed(job),
             "progress": job.get("progress") or None,
             "message": (
-                "Execution continues in the background. Continue independent work or read "
-                "the result with get_background_job / wait_for_background_job."
+                "Execution continues in the background. Automatic delivery sends finished results "
+                "as get_background_job outputs. Use list_background_jobs for status, "
+                "get_background_job / wait_for_background_job for explicit reads, and "
+                "read_tool_result for stored output."
             ),
         }
         if job["state"] == "queued":
@@ -974,6 +1002,8 @@ class ExecutionSupervisor:
         running = self._running.get(job_id)
         if running is not None and running.controller is not None:
             running.controller.request_cancel()
+            if running.persistence_task is not None:
+                running.persistence_task.cancel()
             # A terminable adapter is asked immediately rather than waiting for the next
             # heartbeat tick; the confirmation still requires observed termination.
             await self._forward_cancel(

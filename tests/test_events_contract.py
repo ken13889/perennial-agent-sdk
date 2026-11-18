@@ -54,9 +54,9 @@ async def test_envelope_is_versioned_ordered_and_replayable(config):
         assert queued["causation_id"] == submitted["event_id"], "the cause is recorded"
         # Replay from any cursor yields the identical suffix, with the same IDs.
         middle = envelopes[len(envelopes) // 2]["sequence"]
-        replay = (await sdk.as_owner("test-owner").read_events("c", middle, limit=1000)).envelopes()
+        replay = (await sdk.as_owner("test-owner").read_events("c", middle, limit=len(envelopes) - middle)).envelopes()
         assert replay == envelopes[middle:]
-        again = (await sdk.as_owner("test-owner").read_events("c", 0, limit=1000)).envelopes()
+        again = (await sdk.as_owner("test-owner").read_events("c", 0, limit=len(envelopes))).envelopes()
         assert again == envelopes, "reading is repeatable and side-effect free"
         empty = await sdk.as_owner("test-owner").read_events("c", page.next_cursor)
         assert empty.events == [] and empty.next_cursor == page.next_cursor

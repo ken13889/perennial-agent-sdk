@@ -227,3 +227,15 @@ atomic fork identity, richer runnable items, filtered/paginated pending lookups,
 lease-independent queued turns, pinned cancellation/suspension and retained global
 replay. The executable `i_profiles_and_queue.py` example combines these primitives.
 Keep each role's registration immutable; use new partition revisions for changes.
+
+## Background delivery rendering
+
+Automatic delivery stores an assistant get_background_job call and its exact tool output,
+with deterministic call IDs and transactional deduplication per job/result revision.
+The provider form is selected after routing on every request, including replayed history.
+EndpointConfig.synthetic_tool_calls accepts auto (default), always or never. Auto retries
+one qualifying HTTP 400 in notice form; only a successful retry marks the in-process
+(base_url, model, api_style) cache. Notice text names jobs and states but contains no result
+text. Synthetic coverage is ignored when a notice-form completion commits, so the job
+remains unread until an explicit get/wait result reaches the model. Private rendering
+metadata is stripped before adapters and generation hooks. Manual delivery pushes nothing.

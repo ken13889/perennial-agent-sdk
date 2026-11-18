@@ -15,8 +15,8 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
 
 **Agent loop and memory**
 
-- An autonomous tool-calling loop with four default tools: `search_history`,
-  `read_history`, `run_command`, and `execute_skill`. External execution is supplied
+- An autonomous tool-calling loop with five built-in tools: `search_history`,
+  `read_history`, `read_tool_result`, `run_command`, and `execute_skill`. External execution is supplied
   by application callbacks. Opt-in supervised execution adds registered tools/skills,
   agent-selected foreground/background calls, job management, and automatic handoff
   after a configurable 30 seconds. See [the execution API](docs/api.md#supervised-execution-foreground-and-background).
@@ -154,11 +154,14 @@ It does not contact either model endpoint. Services use persistent named volumes
 and bind database ports to localhost. Do not use the development password or
 expose these unauthenticated development services to other machines.
 
-`migrate` initializes empty databases and upgrades complete schema-19/20/21 databases to
-revision 22 without discarding durable data. Stop workers and follow the
-[migration and adoption procedure](docs/sdk-upgrades.md#migration-and-deployment),
-including event bootstrap, before restarting upgraded services. Unsupported or
-incomplete schemas are rejected without mutation.
+`migrate` initializes an empty database at schema revision 23 and validates an already-current
+database. This build does not migrate other schemas: it refuses them without modification.
+Drop and recreate the database after schema changes. See [schema setup](docs/sdk-upgrades.md#schema-setup-and-deployment).
+
+Large tool results use the environment-selected attachment blob backend and remain readable
+through `read_tool_result`, even with history search disabled. `google-re2` is a mandatory
+runtime dependency. Use glibc-based Linux images; Alpine Python images are unsupported
+because the dependency does not publish musllinux wheels.
 
 Install the SDK in your application environment:
 
