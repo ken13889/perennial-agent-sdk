@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import create_engine, insert, select
 from sqlalchemy.engine import make_url
 
-from continuum_agent import Completion, DatabaseConfig, ExecutionIdentity, ToolPending, ToolSpec
+from continuum_agent import Completion, ConfigurationError, DatabaseConfig, ExecutionIdentity, ToolPending, ToolSpec
 from continuum_agent import schema as s
 from continuum_agent.store import Store
 from tests.helpers import ScriptedModel, tool_completion
@@ -217,13 +217,53 @@ async def test_concurrent_empty_schema_setup_on_postgres(pg_config):
         await b.close()
 
 
-@pytest.mark.parametrize("ddl", [
-    ["CREATE TABLE sdk_schema_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)",
-     "INSERT INTO sdk_schema_revision VALUES (1, 22)"],
-    ["CREATE TABLE schema_versions (version INTEGER)", "INSERT INTO schema_versions VALUES (19)"],
-    ["CREATE TABLE sample (value TEXT)", "INSERT INTO sample VALUES ('unchanged')"],
-    ["CREATE TABLE sdk_schema_revision (partial INTEGER)", "INSERT INTO sdk_schema_revision VALUES (1)"],
+def load_postgres_fixture(config, revision: int) -> None:
+    from tests.test_schema_upgrades import FIXTURES
+    engine = create_engine(config.database.url)
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql((FIXTURES / f"schema{revision}.postgres.sql").read_text(encoding="utf-8"))
+    finally:
+        engine.dispose()
+
+
+async def test_postgres_revision_22_database_written_by_that_revision_upgrades(pg_config):
+    from tests.test_schema_upgrades import exercise_upgraded_revision_22
+    load_postgres_fixture(pg_config, 22)
+    await exercise_upgraded_revision_22(pg_config)
+
+
+@pytest.mark.parametrize("damage", [
+    "DROP INDEX ix_pending_external_job",
+    "UPDATE sdk_state SET feed_ready = false, feed_origin = 'pending'",
+    "DROP TABLE run_request_files",
 ])
-async def test_postgres_noncurrent_schema_is_refused_without_mutation(pg_config, ddl):
-    from tests.test_schema_setup import test_noncurrent_database_is_refused_without_modification
-    await test_noncurrent_database_is_refused_without_modification(pg_config, ddl)
+async def test_postgres_damaged_revision_22_upgrade_rolls_back_completely(pg_config, damage):
+    from tests.test_schema_upgrades import snapshot
+    load_postgres_fixture(pg_config, 22)
+    engine = create_engine(pg_config.database.url)
+    try:
+        with engine.begin() as conn:
+            conn.exec_driver_sql(damage)
+    finally:
+        engine.dispose()
+    store = Store(pg_config.database)
+    try:
+        before = await store.call(snapshot, write=False)
+        with pytest.raises(ConfigurationError, match="22 to 23 failed and was rolled back; nothing was changed"):
+            await store.migrate()
+        assert await store.call(snapshot, write=False) == before
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(("ddl", "found"), [
+    (["CREATE TABLE sdk_schema_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)",
+      "INSERT INTO sdk_schema_revision VALUES (1, 21)"], "21"),
+    (["CREATE TABLE schema_versions (version INTEGER)", "INSERT INTO schema_versions VALUES (19)"], "None"),
+    (["CREATE TABLE sample (value TEXT)", "INSERT INTO sample VALUES ('unchanged')"], "None"),
+    (["CREATE TABLE sdk_schema_revision (partial INTEGER)", "INSERT INTO sdk_schema_revision VALUES (1)"], "None"),
+])
+async def test_postgres_unsupported_schema_is_refused_without_mutation(pg_config, ddl, found):
+    from tests.test_schema_upgrades import test_unsupported_database_is_refused_without_modification
+    await test_unsupported_database_is_refused_without_modification(pg_config, ddl, found)

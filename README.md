@@ -154,9 +154,9 @@ It does not contact either model endpoint. Services use persistent named volumes
 and bind database ports to localhost. Do not use the development password or
 expose these unauthenticated development services to other machines.
 
-`migrate` initializes an empty database at schema revision 23 and validates an already-current
-database. This build does not migrate other schemas: it refuses them without modification.
-Drop and recreate the database after schema changes. See [schema setup](docs/sdk-upgrades.md#schema-setup-and-deployment).
+`migrate` initializes an empty database at schema revision 23, validates an already-current
+database, and upgrades revision 22 in place (one transaction; a failure changes nothing).
+After an upgrade, adopt each conversation with its original registration. See [schema setup](docs/sdk-upgrades.md#schema-setup-and-deployment).
 
 Large tool results use the environment-selected attachment blob backend and remain readable
 through `read_tool_result`, even with history search disabled. `google-re2` is a mandatory

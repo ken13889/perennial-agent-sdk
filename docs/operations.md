@@ -12,9 +12,9 @@ SQL databases with overlapping conversation IDs at the same collection.
 Run `python -m continuum_agent.manage initialize` as a deployment step. PostgreSQL
 schema initialization uses an advisory transaction lock. Normal startup defaults to
 `auto_migrate=False` and checks the exact current schema. `manage migrate` initializes
-an empty database at revision 23; this build does not migrate existing schemas. Drop
-and recreate an old database explicitly, then initialize it. Refused databases are
-left unchanged. See [schema setup](sdk-upgrades.md#schema-setup-and-deployment).
+an empty database at revision 23 or upgrades revision 22 in place, with workers
+stopped, then every conversation is adopted. Refused and failed upgrades leave the
+database unchanged. See [schema setup](sdk-upgrades.md#schema-setup-and-deployment).
 
 For local SQLite use `DatabaseConfig(url="sqlite:////absolute/path/agent.db",
 auto_migrate=True)`. Do not use SQLite on a shared/network filesystem, or a shared
@@ -273,8 +273,8 @@ budget is reported as `outbox_backlog_remaining` rather than silently deferred.
   `python -m continuum_agent.manage orchestration prune --older-than-seconds N [--dry-run]` removes
   only closed bookkeeping (see [events](events.md#retention)). The permanent transcript and event
   log are untouched.
-* **Schema:** revision 23 is current. Empty databases are initialized; noncurrent schemas
-  are refused without modification and must be dropped and recreated.
+* **Schema:** revision 23 is current. Empty databases are initialized; revision 22 is
+  upgraded in place in one transaction; other schemas are refused without modification.
 
 ### Retention, backup and upgrade policy for persistent use
 
@@ -383,10 +383,12 @@ immutable digests. No claim of offline-reproducible image builds is made.
 
 ## Schema upgrades and recovery
 
-`manage migrate` creates the current schema on an empty database and checks it on
-subsequent runs. It never upgrades another schema. The refusal identifies the found
-revision and current revision 23, says this build does not migrate, and requires the
-database to be dropped and recreated. Concurrent PostgreSQL initializers serialize.
+`manage migrate` creates the current schema on an empty database, checks it on
+subsequent runs, and upgrades a supported older revision in place in one transaction.
+A refusal or a failed upgrade names the found revision and changes nothing. After an
+upgrade, adopt each conversation with its original registration
+([schema setup](sdk-upgrades.md#schema-setup-and-deployment)). Concurrent PostgreSQL
+initializers serialize.
 
 Execution profiles are immutable registrations: a different profile under the same
 partition name fails at startup, before a recovery attempt. Restore the original

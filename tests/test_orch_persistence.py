@@ -47,14 +47,14 @@ async def test_fresh_schema_has_the_orchestration_tables_and_constraints(store):
     assert HEAD == 23
 
 
-async def test_an_older_schema_is_rejected_with_a_reset_instruction(config):
+async def test_an_unsupported_older_schema_is_rejected_unchanged(config):
     first = Store(config.database)
     await first.migrate()
     await first.call(lambda conn: conn.execute(update(s.schema_revision).values(revision=9)))
     await first.close()
     second = Store(config.database)
     try:
-        with pytest.raises(ConfigurationError, match="does not migrate"):
+        with pytest.raises(ConfigurationError, match="revision 9 cannot be upgraded.*Nothing was changed"):
             await second.migrate()
         with pytest.raises(ConfigurationError, match="revision|schema|Unsupported"):
             await second.check_schema()

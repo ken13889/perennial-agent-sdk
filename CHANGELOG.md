@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased - in-place schema upgrades
+
+- `manage migrate` upgrades revision 22 to 23 in place instead of refusing it. Every step
+  and the structural check share one transaction; a failure changes nothing.
+- Restore `SystemScope.adopt_conversation`: after an upgrade, each conversation is
+  scheduled again only once the host attests its original registration.
+- Add `scripts/freeze_schema_fixture.py`, SQLite and PostgreSQL fixtures written by
+  revision 22, and a schema fingerprint guard that requires an upgrade step for every
+  schema change.
+
 ## Unreleased - schema 23
 
 - Replace database upgrades with empty-database schema creation and non-mutating refusal.

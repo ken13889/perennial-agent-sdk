@@ -24,7 +24,7 @@ HELP = (
     "Usage: python -m continuum_agent.manage "
     "{runs [--state S] [--reason R] [--older-than SECONDS] [--owner ID] [--limit N] [--json] "
     "|queues [--json]|archive [--conversation ID] [--dry-run] [--json]|delete-conversation ID --yes [--json] "
-    "|migrate (create/check current schema; never upgrade)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
+    "|migrate (create, check or upgrade the schema; workers stopped)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
     "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]}"
 )
 

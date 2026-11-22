@@ -4,7 +4,7 @@ The immutable transcript is the source of truth. Operational tables cover superv
 execution (jobs, delivery ranges, a durable outbox, per-conversation work), the
 per-conversation `history_search` toggle, learned context capacity, and the immutable
 execution identity (tool/skill, backend, handler version, argument contract) that a
-job was authorized with. Schema changes require a fresh database; existing noncurrent schemas are refused.
+job was authorized with. Every schema change bumps migrations.HEAD and adds one in-place upgrade step.
 """
 from sqlalchemy import (
     JSON,

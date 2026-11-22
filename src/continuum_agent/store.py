@@ -281,7 +281,7 @@ class Store:
         return _with_remaining(job, self._now(conn), observed_at)
 
     async def migrate(self) -> None:
-        """Create the current schema on an empty database; refuse all noncurrent schemas."""
+        """Create the current schema on an empty database or upgrade a supported older one (one transaction)."""
         await self.call(migrations.migrate)
 
     async def check_schema(self) -> None:

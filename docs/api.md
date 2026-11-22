@@ -597,9 +597,11 @@ not falsely confirm termination or prevent cleanup forever.
 
 ### Schema initialization
 
-`manage migrate` creates revision 23 on an empty database and validates an existing
-current schema. It never upgrades another schema. Old, newer, unversioned and partial
-databases are refused without modification; drop and recreate them explicitly.
+`manage migrate` creates revision 23 on an empty database, validates an existing
+current schema, and upgrades revision 22 in place in one transaction. After an
+upgrade, `as_system().adopt_conversation(id, expected_partition=...)` attests each
+conversation's original registration before it can run again. Newer, unversioned,
+partial and unsupported older databases are refused without modification.
 See [schema setup](sdk-upgrades.md#schema-setup-and-deployment). Event replay starts
 with complete coverage; epoch rotation remains available for backup recovery.
 

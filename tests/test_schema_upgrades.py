@@ -1,0 +1,162 @@
+"""Upgrades of real older databases, refusals that change nothing, and the schema-change guard."""
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from pathlib import Path
+
+import pytest
+from sqlalchemy import inspect, select
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.schema import CreateIndex, CreateTable
+
+from continuum_agent import ALL_PARTITIONS, Completion, ConfigurationError, ToolResult
+from continuum_agent import migrations
+from continuum_agent import schema as s
+from continuum_agent.store import Store
+from tests.helpers import ScriptedModel
+from tests.orch import PendingExecutor, make_sdk
+
+FIXTURES = Path(__file__).parent / "fixtures"
+HEAD_RECORD = Path(__file__).parent / "contracts" / "schema_head.json"
+
+
+def schema_fingerprint() -> dict[str, str]:
+    """Digest of the packaged schema's DDL per dialect, independent of any database."""
+    result = {}
+    for name, dialect in (("sqlite", sqlite.dialect()), ("postgresql", postgresql.dialect())):
+        statements = []
+        for table in s.metadata.sorted_tables:
+            statements.append(str(CreateTable(table).compile(dialect=dialect)).strip())
+            statements.extend(sorted(str(CreateIndex(index).compile(dialect=dialect)) for index in table.indexes))
+        result[name] = hashlib.sha256("\n".join(statements).encode()).hexdigest()
+    return result
+
+
+def load_sqlite_fixture(config, revision: int) -> None:
+    path = config.database.url.removeprefix("sqlite:///")
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript((FIXTURES / f"schema{revision}.sqlite.sql").read_text(encoding="utf-8"))
+    finally:
+        conn.close()
+
+
+def snapshot(conn):
+    names = sorted(inspect(conn).get_table_names())
+    return [(name, [c["name"] for c in inspect(conn).get_columns(name)],
+             sorted(map(tuple, conn.exec_driver_sql('SELECT * FROM "' + name + '"')), key=repr)) for name in names]
+
+
+def test_schema_changes_come_with_a_revision_and_an_upgrade_step():
+    recorded = json.loads(HEAD_RECORD.read_text(encoding="utf-8"))
+    assert recorded == {"revision": migrations.HEAD, **schema_fingerprint()}, (
+        "The packaged schema changed. Freeze tests/fixtures/schema<old>.*.sql from the previous commit "
+        "(scripts/freeze_schema_fixture.py), bump migrations.HEAD, add UPGRADES[HEAD], then record the "
+        "new revision and fingerprint in tests/contracts/schema_head.json.")
+    for revision in range(migrations.OLDEST_UPGRADABLE, migrations.HEAD):
+        for dialect in ("sqlite", "postgres"):
+            assert (FIXTURES / f"schema{revision}.{dialect}.sql").is_file(), (revision, dialect)
+
+
+async def test_revision_22_database_written_by_that_revision_upgrades_and_keeps_working(config):
+    load_sqlite_fixture(config, 22)
+    await exercise_upgraded_revision_22(config)
+
+
+async def exercise_upgraded_revision_22(config):
+    """Shared by the SQLite test and the PostgreSQL integration test."""
+    store = Store(config.database)
+    try:
+        await store.migrate()
+        await store.migrate()
+        await store.check_schema()
+        assert await store.call(lambda c: c.scalar(select(s.schema_revision.c.revision))) == migrations.HEAD
+    finally:
+        await store.close()
+
+    # The conversation waiting on an external build since revision 22 completes once the
+    # host adopts it with its original registration.
+    model = ScriptedModel([Completion("the image is built")])
+    executor = PendingExecutor()
+    async with make_sdk(config, model, partition="builder", run_command=executor) as sdk:
+        owner = sdk.as_owner("fixture-owner")
+        with pytest.raises(ConfigurationError, match="different execution profile"):
+            await owner.list_pending_tools("waiting")
+        with pytest.raises(ConfigurationError, match="Source profile changed"):
+            await sdk.as_system().adopt_conversation("waiting", expected_partition=None)
+        adopted = await sdk.as_system().adopt_conversation("waiting", expected_partition="builder")
+        assert adopted["profile_fingerprint"] == sdk.profile_fingerprint
+        with pytest.raises(ConfigurationError, match="Source profile changed"):
+            await sdk.as_system().adopt_conversation("waiting", expected_partition="builder")
+        pending = await owner.list_pending_tools("waiting")
+        assert [p.external_job_id for p in pending] == ["job-1"]
+        receipt = await owner.submit_tool_result("waiting", execution_key=pending[0].execution_key,
+                                                 result=ToolResult("sha256:abc built\n" + "build log line\n" * 2000),
+                                                 executor_ref="docker-gw", completed_by="build-service")
+        assert receipt.status == "accepted"
+        done = await owner.resume("waiting")
+        assert done.status == "completed" and done.content == "the image is built"
+        assert executor.calls == [], "nothing is dispatched again after the upgrade"
+        assert await sdk.store.call(lambda c: c.scalar(select(s.tool_results.c.tool_name)), write=False) \
+            == "run_command"
+
+    # The finished conversation keeps its history and accepts a new turn.
+    async with make_sdk(config, ScriptedModel([Completion("still here")])) as sdk:
+        owner = sdk.as_owner("fixture-owner")
+        await sdk.as_system().adopt_conversation("done", expected_partition=None)
+        again = await owner.run("done", "are you there?", request_id="after-upgrade")
+        assert again.status == "completed" and again.content == "still here"
+        contents = [m.content for m in await sdk.store.read_messages("done")]
+        assert contents[:2] == ["say hello", "hello from the old revision"]
+        page = await sdk.as_system().read_all_events(after=None, limit=500, partition=ALL_PARTITIONS)
+        assert {e.conversation_id for e in page.events} >= {"done", "waiting"}
+
+
+@pytest.mark.parametrize("damage", [
+    "DROP INDEX ix_pending_external_job",
+    "UPDATE sdk_state SET feed_ready = 0, feed_origin = 'pending'",
+    "DROP TABLE run_request_files",
+])
+async def test_damaged_revision_22_upgrade_rolls_back_completely(config, damage):
+    load_sqlite_fixture(config, 22)
+    path = config.database.url.removeprefix("sqlite:///")
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(damage)
+        conn.commit()
+    finally:
+        conn.close()
+    store = Store(config.database)
+    try:
+        before = await store.call(snapshot, write=False)
+        with pytest.raises(ConfigurationError, match="22 to 23 failed and was rolled back; nothing was changed"):
+            await store.migrate()
+        assert await store.call(snapshot, write=False) == before
+    finally:
+        await store.close()
+
+
+@pytest.mark.parametrize(("ddl", "found"), [
+    (["CREATE TABLE sdk_schema_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)",
+      "INSERT INTO sdk_schema_revision VALUES (1, 21)"], "21"),
+    (["CREATE TABLE sdk_schema_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)",
+      "INSERT INTO sdk_schema_revision VALUES (1, 24)"], "24"),
+    (["CREATE TABLE schema_versions (version INTEGER)", "INSERT INTO schema_versions VALUES (19)"], "None"),
+    (["CREATE TABLE sample (value TEXT)", "INSERT INTO sample VALUES ('unchanged')"], "None"),
+    (["CREATE TABLE sdk_schema_revision (partial INTEGER)", "INSERT INTO sdk_schema_revision VALUES (1)"], "None"),
+])
+async def test_unsupported_database_is_refused_without_modification(config, ddl, found):
+    store = Store(config.database)
+    try:
+        def create(conn):
+            for statement in ddl:
+                conn.exec_driver_sql(statement)
+        await store.call(create)
+        before = await store.call(snapshot, write=False)
+        with pytest.raises(ConfigurationError, match=f"revision {found} cannot be upgraded.*Nothing was changed"):
+            await store.migrate()
+        assert await store.call(snapshot, write=False) == before
+    finally:
+        await store.close()

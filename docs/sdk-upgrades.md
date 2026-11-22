@@ -7,13 +7,32 @@ control. Never expose an SDK `SystemScope` or service credentials to a model.
 
 ## Schema setup and deployment
 
-The packaged schema is revision 23. This development build does not migrate existing
-databases. `manage migrate` creates the current schema on an empty database, or checks
-an already-current database. Every older, newer, unversioned or partial schema is refused
-without modifying it. The refusal names the found revision and current revision and
-states that the database must be dropped and recreated. Stop workers, explicitly drop
-the old database, create an empty database, then run `python -m continuum_agent.manage migrate`.
+The packaged schema is revision 23. `manage migrate` creates it on an empty database,
+checks an already-current database, and upgrades revision 22 in place. Stop workers,
+take a coordinated backup, then run `python -m continuum_agent.manage migrate`.
 PostgreSQL setup serializes with an advisory transaction lock.
+
+An upgrade runs every step from the found revision to the current one and the full
+structural check in one transaction. If anything fails, the transaction rolls back and
+the database is exactly as it was. Older, newer, unversioned and partial schemas are
+refused without modification.
+
+**After an upgrade, adopt every conversation.** Infrastructure and execution-profile
+fingerprints are derived from configuration models that a new revision may change, so
+an upgrade clears them. The first worker of the new revision attests the shared
+infrastructure and its partition again. Each conversation then waits, never
+scheduled, until the host starts an SDK instance with the conversation's original
+registration (partition, profile revision, tools, prompts) and calls
+`sdk.as_system().adopt_conversation(id, expected_partition=...)`. Adoption keeps
+waiting tool calls, pending authorizations and the transcript; the SDK never guesses
+a registration from the stored prompt.
+
+**Adding a schema change.** Freeze the current revision first with
+`scripts/freeze_schema_fixture.py` (SQLite and PostgreSQL fixtures written by that
+revision's own code), then change `schema.py`, bump `migrations.HEAD`, add one step to
+`migrations.UPGRADES` and record the new fingerprint in
+`tests/contracts/schema_head.json`. `tests/test_schema_upgrades.py` fails until each
+part is present, and upgrades every frozen fixture.
 
 For backup recovery, retain coordinated SQL and blob backups. After restoring a current
 schema backup, stop workers and run `manage rotate-event-epoch` to invalidate downstream

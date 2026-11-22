@@ -1,6 +1,13 @@
-"""Create the current schema on an empty database; never upgrade existing data."""
+"""Create the current schema on an empty database, or upgrade a supported older one.
+
+Every schema change bumps HEAD and adds one upgrade step to UPGRADES. A step changes
+the structure and rows of exactly one revision into the next. All steps of one
+`migrate` run share a single transaction with the final structural `check`, so a
+failure leaves the database exactly as it was. Run it with workers stopped.
+"""
 from __future__ import annotations
 
+from collections.abc import Callable
 from uuid import uuid4
 
 from sqlalchemy import (
@@ -11,6 +18,7 @@ from sqlalchemy import (
     inspect,
     select,
     text,
+    update,
 )
 from sqlalchemy.engine import Connection
 
@@ -18,11 +26,42 @@ from .. import schema as s
 from ..errors import ConfigurationError
 
 HEAD = 23
+OLDEST_UPGRADABLE = 22
 
 
 def seed(conn: Connection) -> None:
     conn.execute(insert(s.schema_revision).values(id=1, revision=HEAD))
     conn.execute(insert(s.sdk_state).values(id=1, feed_epoch=str(uuid4())))
+
+
+def _reached(conn: Connection, revision: int) -> None:
+    conn.execute(update(s.schema_revision).where(s.schema_revision.c.id == 1).values(revision=revision))
+
+
+def _upgrade23(conn: Connection) -> None:
+    """Revision 23 dropped the event-feed bootstrap markers and added stored tool results."""
+    state = conn.execute(text("SELECT feed_ready, feed_origin FROM sdk_state WHERE id = 1")).first()
+    if state is None or not state[0] or state[1] != "complete":
+        raise ConfigurationError("its event feed was never completely bootstrapped, which revision 23 requires")
+    conn.exec_driver_sql("ALTER TABLE sdk_state DROP COLUMN feed_ready")
+    conn.exec_driver_sql("ALTER TABLE sdk_state DROP COLUMN feed_origin")
+    s.tool_results.create(conn)
+    _reached(conn, 23)
+
+
+# Key: the revision a step produces from the one before it.
+UPGRADES: dict[int, Callable[[Connection], None]] = {23: _upgrade23}
+if set(UPGRADES) != set(range(OLDEST_UPGRADABLE + 1, HEAD + 1)):
+    raise RuntimeError("every revision after OLDEST_UPGRADABLE up to HEAD needs exactly one upgrade step")
+
+
+def _revision(conn: Connection, tables: set[str]) -> int | None:
+    if "sdk_schema_revision" not in tables:
+        return None
+    columns = {c["name"] for c in inspect(conn).get_columns("sdk_schema_revision")}
+    if not {"id", "revision"} <= columns:
+        return None
+    return conn.scalar(select(s.schema_revision.c.revision).where(s.schema_revision.c.id == 1))
 
 
 def migrate(conn: Connection) -> None:
@@ -34,21 +73,36 @@ def migrate(conn: Connection) -> None:
         seed(conn)
         check(conn)
         return
-    current = None
-    if "sdk_schema_revision" in tables:
-        columns = {c["name"] for c in inspect(conn).get_columns("sdk_schema_revision")}
-        if {"id", "revision"} <= columns:
-            current = conn.scalar(select(s.schema_revision.c.revision).where(s.schema_revision.c.id == 1))
-    if current != HEAD:
+    current = _revision(conn, tables)
+    if current == HEAD:
+        try:
+            check(conn)
+        except ConfigurationError as exc:
+            raise ConfigurationError(
+                f"Database revision {HEAD} is current, but its structure is invalid: {exc}. "
+                "Nothing was changed; restore it from a backup.") from exc
+        return
+    if not isinstance(current, int) or not OLDEST_UPGRADABLE <= current < HEAD:
         raise ConfigurationError(
-            f"Database revision {current!r}; current schema is {HEAD}. This build does not migrate; "
-            "the database must be dropped and recreated.")
+            f"Database revision {current!r} cannot be upgraded: this build upgrades revisions "
+            f"{OLDEST_UPGRADABLE} to {HEAD - 1} to the current revision {HEAD}. Nothing was changed.")
     try:
+        for revision in range(current + 1, HEAD + 1):
+            UPGRADES[revision](conn)
+        # Infrastructure and profile fingerprints are derived from configuration models that
+        # a new revision may change, so none survives an upgrade. Workers are stopped: the
+        # first worker of the new revision attests the infrastructure and its partition
+        # again, and every conversation waits, unscheduled, until the host explicitly adopts
+        # it with the registration it was created with (`adopt_conversation`).
+        conn.execute(update(s.sdk_state).where(s.sdk_state.c.id == 1).values(infrastructure=None))
+        conn.execute(update(s.conversations).values(profile_fingerprint=None))
+        conn.execute(s.partition_profiles.delete())
         check(conn)
-    except ConfigurationError as exc:
+    except Exception as exc:
+        # The caller's transaction rolls back every step on this exception.
         raise ConfigurationError(
-            f"Database revision {current!r}; current schema is {HEAD}, but its structure is invalid. "
-            "This build does not migrate; the database must be dropped and recreated.") from exc
+            f"Upgrade of database revision {current} to {HEAD} failed and was rolled back; "
+            f"nothing was changed: {exc}") from exc
 
 
 def check(conn: Connection) -> None:

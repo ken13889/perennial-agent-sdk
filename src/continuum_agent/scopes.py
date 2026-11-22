@@ -663,6 +663,14 @@ class SystemScope(_Scope):
         return await reconfigure(self._sdk, conversation_id, expected_partition=expected_partition,
                                  expected_fingerprint=expected_fingerprint)
 
+    async def adopt_conversation(self, conversation_id: str, *, expected_partition: str | None = None) -> JSON:
+        """Attest, after a schema upgrade, that this instance carries the conversation's
+        original registration. Until then the conversation is never scheduled."""
+        self._sdk._require_started()
+        from .profiles import reconfigure
+        return await reconfigure(self._sdk, conversation_id, expected_partition=expected_partition,
+                                 expected_fingerprint=None, adopt=True)
+
     async def read_all_events(self, *, after: str | None = None,
                               kinds: Sequence[str] | None = None, limit: int = 500,
                               partition=None) -> GlobalEventPage:
