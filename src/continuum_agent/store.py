@@ -4,7 +4,6 @@ import asyncio
 import contextvars
 import hashlib
 import hmac
-import json
 import logging
 import secrets
 import time
@@ -48,7 +47,7 @@ from .errors import (
 )
 from .lifecycle import TERMINAL_RUN_STATES, check_transition
 from .scopes import validate_owner_id
-from .tool_results import reference_id, stored_byte_size
+from .tool_results import envelope, reference_id
 from .types import (
     JSON,
     TERMINAL_JOB_STATES,
@@ -1396,18 +1395,13 @@ class Store:
         ))
         if pending_before:
             raise ProtocolError("Resolve tool executions in their original order")
+        stored = self._stored_result(conn, result.content, tool["conversation_id"], key)
         message = self._append(conn, tool["conversation_id"], role="tool", content=result.content,
-                               tool_call_id=tool["call_id"], name=tool["name"], raw={"is_error": result.is_error, "result_spans": spans or []}, run_id=tool["run_id"])
-        try:
-            stored = json.loads(result.content)
-        except (ValueError, TypeError):
-            stored = None
-        if isinstance(stored, dict) and stored.get("type") == "stored_tool_result":
-            conn.execute(update(s.tool_results).where(
-                s.tool_results.c.id == stored.get("result_id"),
-                s.tool_results.c.conversation_id == tool["conversation_id"],
-                s.tool_results.c.message_id.is_(None),
-            ).values(message_id=message.id))
+            tool_call_id=tool["call_id"], name=tool["name"], raw={"is_error": result.is_error,
+            "result_spans": spans or [], "stored_result_id": stored["id"] if stored else None}, run_id=tool["run_id"])
+        if stored:
+            conn.execute(update(s.tool_results).where(s.tool_results.c.id == stored["id"],
+                s.tool_results.c.message_id.is_(None)).values(message_id=message.id))
         conn.execute(update(s.tool_executions).where(s.tool_executions.c.key == key).values(status="completed", result_message_id=message.id))
         # The reply and the "applied" mark commit together, so a submitted result can be
         # applied to the transcript at most once however many workers race to resume.
@@ -1462,7 +1456,8 @@ class Store:
             content_digest = hashlib.sha256(result.content.encode()).hexdigest()
             message = self._tool_reply_for_resolution(
                 conn, lease, dict(tool), result, job_row, revision)
-            result_id = reference_id(result.content)
+            stored = self._stored_result(conn, result.content, conversation_id, execution_key)
+            result_id = stored["id"] if stored else None
             if result_id is not None:
                 conn.execute(update(s.tool_results).where(s.tool_results.c.id == result_id,
                     s.tool_results.c.conversation_id == conversation_id,
@@ -1494,7 +1489,7 @@ class Store:
                               now: float) -> int:
         """Apply (or refuse) a host outcome, returning the revision it landed on."""
         state = job["state"]
-        payload = stored_byte_size(result.content)
+        payload = self._result_size(conn, result.content, job["conversation_id"], job["execution_key"])
         digest = hashlib.sha256(result.content.encode()).hexdigest()
         if state in TERMINAL_JOB_STATES:
             # Idempotent only when it agrees. Two different answers for one execution is a
@@ -1591,7 +1586,7 @@ class Store:
                 conn, tool["conversation_id"], role="assistant", run_id=tool["run_id"],
                 content=content,
                 raw={"sdk_generated": "host_reconciliation",
-                     "stored_result_id": reference_id(result.content),
+                     "stored_result_id": (self._stored_result(conn, result.content, tool["conversation_id"], tool["key"]) or {}).get("id"),
                      "job_id": job["id"] if job else None,
                      "tool_execution_key": tool["key"],
                      "revision": revision,
@@ -2216,6 +2211,25 @@ class Store:
             "published_at": None, "created_at": now,
         }))
 
+    def _stored_result(self, conn: Connection, content: str, conversation_id: str,
+                       execution_key: str | None) -> JSON | None:
+        """Authenticate SDK metadata against its producing execution and ready row."""
+        result_id = reference_id(content)
+        if result_id is None or execution_key is None:
+            return None
+        row = conn.execute(select(s.tool_results).where(s.tool_results.c.id == result_id,
+            s.tool_results.c.conversation_id == conversation_id,
+            s.tool_results.c.execution_key == execution_key,
+            s.tool_results.c.state == "ready")).mappings().first()
+        if row is None or content != envelope(dict(row)):
+            return None
+        return dict(row)
+
+    def _result_size(self, conn: Connection, content: str, conversation_id: str,
+                     execution_key: str | None) -> int:
+        row = self._stored_result(conn, content, conversation_id, execution_key)
+        return int(row["byte_size"]) if row is not None else len(content.encode())
+
     async def settle_job(self, job_id: str, owner: str, generation: int | None, *,
                          state: str, content: str = "", is_error: bool = False,
                          side_effects_certain: bool = True,
@@ -2247,13 +2261,7 @@ class Store:
             if generation is not None and int(job["claim_generation"] or 0) != generation:
                 # A successor claimed the job after this attempt expired.
                 return None
-            result_bytes = len(content.encode())
-            try:
-                reference = json.loads(content)
-            except (ValueError, TypeError):
-                reference = None
-            if isinstance(reference, dict) and reference.get("type") == "stored_tool_result":
-                result_bytes = int(reference["bytes"])
+            result_bytes = self._result_size(conn, content, job["conversation_id"], job["execution_key"])
             revision = int(job["result_revision"]) + 1
             payload = {
                 "job_id": job_id, "state": state, "is_error": bool(is_error),
@@ -2439,7 +2447,7 @@ class Store:
             state = "failed" if is_error else "completed"
             conn.execute(update(s.async_jobs).where(
                 s.async_jobs.c.id == job_id, s.async_jobs.c.state == "uncertain",
-            ).values(state=state, result=result, result_bytes=stored_byte_size(result),
+            ).values(state=state, result=result, result_bytes=self._result_size(conn, result, conversation_id, job["execution_key"]),
                      result_revision=revision, is_error=bool(is_error),
                      result_digest=hashlib.sha256(result.encode()).hexdigest(),
                      side_effects_certain=True, finished_at=now,

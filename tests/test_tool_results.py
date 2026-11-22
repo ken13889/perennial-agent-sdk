@@ -10,7 +10,7 @@ from sqlalchemy import select, update
 from continuum_agent import Completion, ToolResultConfig
 from continuum_agent import schema as s
 from continuum_agent.blobstores import FilesystemBlobStore, S3BlobStore
-from continuum_agent.tool_results import DENIED, SummaryContext, ToolResultStore
+from continuum_agent.tool_results import DENIED, EmptySummaryError, SummaryContext, ToolResultStore
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import make_sdk
 
@@ -125,7 +125,7 @@ async def test_truncation_quota_summary_reuse_and_failure(results):
     assert (await persist(results, "y" * 13000, summarize=True, execution_key="once")).result_id == saved.result_id
     assert len(summaries) == 1
     for exc, code in [(TimeoutError(), "timeout"), (RuntimeError(), "provider_error"),
-                      (ValueError(), "empty"), (asyncio.CancelledError(), "cancelled")]:
+                      (EmptySummaryError(), "empty"), (ValueError("invalid context"), "provider_error"), (asyncio.CancelledError(), "cancelled")]:
         async def fail(row, text, context, error=exc):
             raise error
         results.summarizer = fail

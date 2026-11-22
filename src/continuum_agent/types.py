@@ -97,7 +97,7 @@ class Message:
         # results push the rendered prompt past the input budget.
         bounded = self.role == "tool" or bool(self.raw.get("sdk_generated"))
         protected = bool(self.raw.get("stored_result_id")) or self.raw.get("sdk_generated") == "background_delivery" or self.name in {"read_tool_result", "get_background_job", "wait_for_background_job"}
-        if text.startswith(('{"type":"stored_tool_result"', '{"type":"truncated_tool_result"')):
+        if text.startswith('{"type":"truncated_tool_result"'):
             protected = True
         if bounded and not protected and max_tool_chars is not None and len(text) > max_tool_chars:
             text = text[:max_tool_chars] + "\n" + retrieval_hint(self.id, history_search=history_search)

@@ -25,13 +25,17 @@ except ImportError as exc:
 from sqlalchemy import delete, func, insert, select, update
 
 from . import schema as s
-from .blob_lifecycle import remove_unreferenced, write_pending
+from .blob_lifecycle import write_pending
 from .blobstores import BlobStore
 from .config import ToolResultConfig
 from .types import JSON, ToolResult, json_text
 
 logger = logging.getLogger("continuum_agent")
 DENIED = "No such tool result in this conversation."
+
+
+class EmptySummaryError(ValueError):
+    """A summarization request returned no readable digest."""
 
 
 @dataclass(frozen=True)
@@ -64,22 +68,13 @@ def envelope(row: JSON) -> str:
 def reference_id(content: str) -> str | None:
     try:
         value = json.loads(content)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if isinstance(value, dict) and value.get("type") == "stored_tool_result":
         result = value.get("result_id")
-        return result if isinstance(result, str) else None
+        return result if isinstance(result, str) and len(result) == 36 and result.startswith("res_") and all(
+            char in "0123456789abcdef" for char in result[4:]) else None
     return None
-
-
-def stored_byte_size(content: str) -> int:
-    try:
-        value = json.loads(content)
-    except (ValueError, TypeError):
-        value = None
-    if isinstance(value, dict) and value.get("type") == "stored_tool_result":
-        return int(value["bytes"])
-    return len(content.encode())
 
 
 def _cursor(row: JSON, mode: str, char: int, byte: int, *, line: int = 1,
@@ -136,14 +131,15 @@ class ToolResultStore:
         # Serialize reuse and summarization across workers without holding a SQL
         # transaction or worker slot during I/O or generation.
         async def perform(lease: Any) -> Persisted:
-            return await self._persist(**arguments)
+            return await self._persist(**arguments, _lease=lease)
         return await run_leased(self.store, "tool-result:" + identity, 90, perform,
             wait_seconds=self.config.pending_grace_seconds)
 
     async def _persist(self, *, conversation_id: str, owner_id: str, run_id: str | None,
                       call_id: str, execution_key: str | None, tool_name: str,
                       job_id: str | None, content: str, is_error: bool,
-                      summarize: bool, summary_context: SummaryContext | None, force: bool = False) -> Persisted:
+                      summarize: bool, summary_context: SummaryContext | None, force: bool = False,
+                      _lease: Any = None) -> Persisted:
         if len(content) <= self.config.inline_max_chars and not force:
             return Persisted(content)
         original = content.encode("utf-8")
@@ -154,6 +150,8 @@ class ToolResultStore:
             existing = await self.store.call(lambda c: c.execute(select(s.tool_results).where(
                 s.tool_results.c.conversation_id == conversation_id,
                 s.tool_results.c.execution_key == execution_key,
+                s.tool_results.c.is_error == is_error,
+                s.tool_results.c.original_byte_size == len(original),
                 s.tool_results.c.sha256 == digest, s.tool_results.c.state == "ready",
             )).mappings().first(), write=False)
             if existing:
@@ -170,6 +168,8 @@ class ToolResultStore:
             summary_error=None, summary_covered_chars=None, created_at=time.time())
 
         def reserve(conn: Any) -> bool:
+            if _lease is not None:
+                self.store._assert_lease(conn, _lease)
             # Quota reservations include pending uploads, serialized per owner.
             conn.execute(select(s.conversations.c.id).where(
                 s.conversations.c.id == conversation_id).with_for_update()).one()
@@ -181,6 +181,9 @@ class ToolResultStore:
                     s.tool_results.c.owner_id == owner_id))
                 if int(used) + len(data) > quota:
                     return False
+            # Sweeps use the database clock too; process/server clock skew must
+            # not make a new upload appear stale immediately.
+            row["created_at"] = self.store._now(conn)
             conn.execute(insert(s.tool_results).values(**row))
             return True
 
@@ -190,24 +193,29 @@ class ToolResultStore:
                 "text": content[:self.config.inline_max_chars]}))
         async def ready() -> None:
             def commit(conn: Any) -> None:
+                if _lease is not None:
+                    self.store._assert_lease(conn, _lease)
                 updated = conn.execute(update(s.tool_results).where(
                     s.tool_results.c.id == row["id"]).values(state="ready"))
                 if not updated.rowcount:
-                    # A very slow write may outlive the grace sweep. Re-register
-                    # ready bytes before publishing their reference.
-                    conn.execute(insert(s.tool_results).values(**{**row, "state": "ready"}))
+                    raise RuntimeError("Tool result upload reservation expired; retry persistence.")
             await self.store.blob_guard(row["key"], commit)
             row["state"] = "ready"
         async def discard() -> None:
             def remove_row(conn: Any) -> None:
+                current = conn.execute(select(s.tool_results.c.state).where(
+                    s.tool_results.c.id == row["id"]).with_for_update()).first()
+                # A successor can reuse ready rows. Losing ownership must never
+                # allow delayed cleanup to remove its published result. Pending
+                # rows are private to this upload and safe to discard after cancellation.
+                if current is not None and current.state == "ready" and _lease is not None:
+                    self.store._assert_lease(conn, _lease)
                 conn.execute(self.store._insert_ignore(s.archive_gc, {
                     "key": row["key"], "store": "tool_results", "conversation_id": conversation_id,
                     "created_at": self.store._now(conn)}))
                 conn.execute(delete(s.tool_results).where(s.tool_results.c.id == row["id"]))
             await self.store.call(remove_row)
-            await self._remove_unreferenced(row["key"])
-            await self.store.call(lambda c: c.execute(delete(s.archive_gc).where(
-                s.archive_gc.c.key == row["key"], s.archive_gc.c.store == "tool_results")))
+            await self._collect_blob(row["key"])
         await write_pending(write=lambda: self.blobs.put(row["key"], data),
                             ready=ready, discard=discard)
         await self._emit(row, "tool.result_stored", {"result_id": row["id"],
@@ -217,7 +225,7 @@ class ToolResultStore:
                 async with asyncio.timeout(self.config.summary_timeout_seconds):
                     summary, covered = await self.summarizer(row, text, summary_context)
                 if not summary.strip():
-                    raise ValueError("empty")
+                    raise EmptySummaryError("empty")
                 row.update(summary=summary[:self.config.summary_max_chars], summary_status="ready",
                            summary_covered_chars=covered)
                 # JSON escaping can expand even a character-bounded digest (for
@@ -231,22 +239,39 @@ class ToolResultStore:
             except (Exception, asyncio.CancelledError) as exc:
                 code = ("cancelled" if isinstance(exc, asyncio.CancelledError) else
                         "timeout" if isinstance(exc, TimeoutError) else
-                        "empty" if isinstance(exc, ValueError) else "provider_error")
+                        "empty" if isinstance(exc, EmptySummaryError) else "provider_error")
                 row.update(summary_status="failed", summary_error=code)
                 event_kind = "tool.result_summary_failed"
                 event_data = {"result_id": row["id"], "error": code}
-            await self.store.call(lambda c: c.execute(update(s.tool_results).where(
-                s.tool_results.c.id == row["id"]).values(**{k: row[k] for k in (
-                    "summary", "summary_status", "summary_error", "summary_covered_chars")})))
+            def commit_summary(conn: Any) -> None:
+                if _lease is not None:
+                    self.store._assert_lease(conn, _lease)
+                conn.execute(update(s.tool_results).where(s.tool_results.c.id == row["id"]).values(
+                    **{k: row[k] for k in ("summary", "summary_status", "summary_error", "summary_covered_chars")}))
+            await self.store.call(commit_summary)
             await self._emit(row, event_kind, event_data)
         return Persisted(envelope(row), row["id"], row)
 
     async def _emit(self, row: JSON, kind: str, data: JSON) -> None:
         if self.events is not None:
-            await self.events.emit(row["conversation_id"], kind, data, row["run_id"])
+            try:
+                await self.events.emit(row["conversation_id"], kind, data, row["run_id"])
+            except Exception as exc:
+                logger.warning("tool_result_event_failed", extra={
+                    "error_type": type(exc).__name__, "result_id": row["id"], "event_kind": kind})
 
-    async def _remove_unreferenced(self, key: str) -> None:
-        await remove_unreferenced(self.store, self.blobs, s.tool_results, key)
+    async def _collect_blob(self, key: str) -> None:
+        def collect(conn: Any) -> None:
+            intent = (s.archive_gc.c.key == key, s.archive_gc.c.store == "tool_results")
+            if conn.scalar(select(s.archive_gc.c.key).where(*intent).with_for_update()) is None:
+                return
+            referenced = conn.scalar(select(s.tool_results.c.id).where(s.tool_results.c.key == key).limit(1))
+            if referenced is None:
+                self.blobs.delete(key)
+            # Keep the intent locked through the reference check so a subsequent
+            # removal can enqueue fresh cleanup without losing its intent here.
+            conn.execute(delete(s.archive_gc).where(*intent))
+        await self.store.blob_guard(key, collect)
 
     async def sweep(self, limit: int = 100) -> int:
         def collect(conn: Any) -> list[str]:
@@ -255,7 +280,8 @@ class ToolResultStore:
                 s.tool_results.c.created_at < self.store._now(conn) - self.config.pending_grace_seconds,
                 (s.tool_results.c.state == "pending") | (
                     s.tool_results.c.message_id.is_(None) & ~anchored_job),
-            ).limit(limit)).all()
+            ).order_by(s.tool_results.c.created_at, s.tool_results.c.id)
+                .limit(limit).with_for_update(skip_locked=True)).all()
             if rows:
                 for row in rows:
                     conn.execute(self.store._insert_ignore(s.archive_gc, {
@@ -268,9 +294,7 @@ class ToolResultStore:
             s.archive_gc.c.store == "tool_results").limit(limit))), write=False)
         for key in dict.fromkeys([*keys, *queued]):
             try:
-                await self._remove_unreferenced(key)
-                await self.store.call(lambda c, key=key: c.execute(delete(s.archive_gc).where(
-                    s.archive_gc.c.key == key, s.archive_gc.c.store == "tool_results")))
+                await self._collect_blob(key)
             except Exception as exc:
                 logger.warning("tool_result_cleanup_pending", extra={"error_type": type(exc).__name__})
         if keys:
@@ -292,6 +316,9 @@ class ToolResultStore:
         try:
             value = await asyncio.to_thread(self._read, dict(row), arguments)
             return ToolResult(value)
+        except UnicodeError:
+            logger.warning("tool_result_unreadable", extra={"result_id": row["id"]})
+            return ToolResult(f"Stored tool result {row['id']} is unavailable.", True)
         except (ValueError, re2.error) as exc:
             return ToolResult(str(exc), True)
         except Exception:
@@ -300,11 +327,17 @@ class ToolResultStore:
 
     def _chunks(self, key: str, byte: int) -> Generator[str, None, None]:
         decoder = codecs.getincrementaldecoder("utf-8")()
-        for chunk in self.blobs.iter_bytes(key, chunk_size=16384, start=byte):
-            yield decoder.decode(chunk)
-        tail = decoder.decode(b"", final=True)
-        if tail:
-            yield tail
+        chunks = self.blobs.iter_bytes(key, chunk_size=16384, start=byte)
+        try:
+            for chunk in chunks:
+                yield decoder.decode(chunk)
+            tail = decoder.decode(b"", final=True)
+            if tail:
+                yield tail
+        finally:
+            close = getattr(chunks, "close", None)
+            if close is not None:
+                close()
 
     def _read(self, row: JSON, args: JSON) -> str:
         if args.get("mode", "read") == "regex":
@@ -312,7 +345,8 @@ class ToolResultStore:
         char, byte, _ = _position(row, "read", args.get("cursor"))
         if row["char_count"] == 0:
             return f"[read_tool_result {row['id']} characters 0-0 of 0; next_cursor=none]\n"
-        size = min(args.get("max_chars") or self.config.page_max_chars, self.config.page_max_chars)
+        size = min(args.get("max_chars") or self.config.page_max_chars,
+                   self.config.page_max_chars, row["char_count"] - char)
         parts, remaining = [], size
         chunks = self._chunks(row["key"], byte)
         try:
@@ -324,6 +358,8 @@ class ToolResultStore:
         finally:
             chunks.close()
         text = "".join(parts)
+        if len(text) != size:
+            raise OSError("Stored tool result ended before its recorded character count")
         end = char + len(text)
         cursor = _cursor(row, "read", end, byte + len(text.encode())) if end < row["char_count"] else "none"
         return f"[read_tool_result {row['id']} characters {char}-{end} of {row['char_count']}; next_cursor={cursor}]\n{text}"
@@ -367,14 +403,24 @@ class ToolResultStore:
                         total_chars=row["char_count"], complete=complete,
                         next_cursor=None if complete else _cursor(row, "regex", char, byte, line=line, pattern_hash=query, resume=resume_at, line_start=(line_char, line_byte)))
 
+        def fits_answer() -> bool:
+            value = answer(False)
+            # The eventual resume offset can have more digits than the current
+            # segment offset. Budget for the largest valid cursor before adding hits.
+            value["next_cursor"] = _cursor(row, "regex", char, byte, line=line,
+                pattern_hash=query, resume=row["char_count"], line_start=(line_char, line_byte))
+            return len(json_text(value)) <= self.config.page_max_chars
+
         try:
             while True:
-                while len(buffer) < window and "\n" not in buffer and not exhausted:
+                while len(buffer) <= window and "\n" not in buffer and not exhausted:
                     try:
                         buffer += next(chunks)
                     except StopIteration:
                         exhausted = True
                 if not buffer:
+                    if char != row["char_count"]:
+                        raise OSError("Stored tool result character count does not match its metadata")
                     return json_text(answer(True))
                 if time.monotonic() >= deadline:
                     return json_text(answer(False))
@@ -391,35 +437,50 @@ class ToolResultStore:
                 long_line = newline < 0 and (len(buffer) > window or not exhausted)
                 advance = len(segment) - overlap if long_line else len(segment)
                 next_start = char + advance
-                for match in compiled.finditer(segment):
-                    start, end = char + match.start(), char + match.end()
-                    if start < minimum_start or (long_line and match.start() >= advance):
+                # Anchor to real lines, not to artificial long-line segment edges.
+                # Context sentinels are outside the reportable match range.
+                body = segment.removesuffix("\n").removesuffix("\r") if newline >= 0 else segment
+                prefix = "\0" if char > line_char else ""
+                subject = prefix + body + ("\0" if long_line else "")
+                for match in compiled.finditer(subject, len(prefix)):
+                    local_start = match.start() - len(prefix)
+                    local_end = match.end() - len(prefix)
+                    if local_end > len(body):
+                        continue
+                    start, end = char + local_start, char + local_end
+                    if start < minimum_start or (long_line and local_start >= advance):
                         continue
                     # Cursor resumes at the first unreturned match. No hit is lost to
                     # the count or JSON budget, including multiple hits on one line.
+                    excerpt_start = max(0, local_start - 180)
+                    hit_offset = local_start - excerpt_start
                     hit = dict(line=line, start=start, end=end,
-                        text=segment[max(0, match.start() - 180):match.start() + 220].rstrip("\n"),
+                        text=segment[excerpt_start:local_start + 220].rstrip("\n"),
                         context_before=before[-context:] if context else [],
                         context_after=[v[:200] for v in buffer[len(segment):].splitlines()[:context]] if context and newline >= 0 else [],
                         read_cursor=_cursor(row, "read", line_char, line_byte))
                     hits.append(hit)
                     if len(hits) == 1:
-                        while len(json_text(answer(False))) > self.config.page_max_chars:
+                        while not fits_answer():
                             if hit["context_after"]:
                                 hit["context_after"].pop()
                             elif hit["context_before"]:
                                 hit["context_before"].pop(0)
                             elif len(hit["text"]) > 20:
-                                hit["text"] = hit["text"][:len(hit["text"]) // 2]
+                                width = len(hit["text"]) // 2
+                                first = max(0, min(hit_offset - width // 2, len(hit["text"]) - width))
+                                hit["text"] = hit["text"][first:first + width]
+                                hit_offset -= first
                             else:
                                 raise ValueError("page_max_chars is too small for a regex hit")
-                    if len(hits) > limit or len(json_text(answer(False))) > self.config.page_max_chars:
+                    if len(hits) > limit or not fits_answer():
                         hits.pop()
                         # Restart this bounded segment, skipping matches already
                         # returned. This preserves ^ anchors and lookbehind-free RE2
                         # semantics even when several hits share one line.
                         resume_at = start
                         return json_text(answer(False))
+                previous_position = char, byte, line, line_char, line_byte
                 minimum_start = next_start
                 byte += len(segment[:advance].encode())
                 char = next_start
@@ -429,5 +490,12 @@ class ToolResultStore:
                     before = before[-10:]
                     line += segment.count("\n")
                     line_char, line_byte = char, byte
+                if hits and not fits_answer():
+                    # Advancing a segment can enlarge numeric cursor/header fields.
+                    # Resume through the previous segment while skipping its scanned
+                    # prefix, retaining the reply budget used when accepting hits.
+                    resume_at = char
+                    char, byte, line, line_char, line_byte = previous_position
+                    return json_text(answer(False))
         finally:
             chunks.close()

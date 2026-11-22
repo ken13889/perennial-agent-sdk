@@ -516,8 +516,12 @@ class GenerationLifecycle:
             form = "notice"
             logger.warning("synthetic_tool_calls_rejected", extra={"model": endpoint.model})
             if self.delivery_event is not None:
-                await self.delivery_event(conversation_id, "model.endpoint.synthetic_tool_calls_rejected",
-                    {"model": endpoint.model, "api_style": endpoint.api_style}, run_id)
+                try:
+                    await bounded(self.delivery_event(conversation_id, "model.endpoint.synthetic_tool_calls_rejected",
+                        {"model": endpoint.model, "api_style": endpoint.api_style}, run_id),
+                        self.hooks.timeout_seconds if self.hooks is not None else 5.0)
+                except Exception as exc:
+                    logger.warning("synthetic_delivery_event_failed", extra={"error_type": type(exc).__name__})
         if form:
             response = replace(response, raw={**response.raw, "delivery_form": form})
         return response

@@ -25,7 +25,6 @@ from . import isolation
 from . import schema as s
 from .errors import ProtocolError
 from .lifecycle import check_transition
-from .tool_results import stored_byte_size
 from .types import JSON, Event, Lease, PendingToolRecord, ToolPending
 
 if TYPE_CHECKING:
@@ -306,7 +305,7 @@ class ControlRepository:
     async def submit_result(self, conversation_id: str, execution_key: str, *, content: str,
                             is_error: bool, usage: JSON, completed_by: str | None,
                             executor_ref: str | None,
-                            external_job_id: str | None) -> JSON:
+                            external_job_id: str | None, original_digest: str | None = None) -> JSON:
         """Record the final result of a pending tool, at most once.
 
         Returns an ``outcome``: ``accepted``, ``duplicate``, ``late``, or one of the
@@ -314,7 +313,9 @@ class ControlRepository:
         audit trail commits its event before the caller raises, so the rollback of the
         exception can never erase the evidence.
         """
-        digest = _digest(content)
+        # Continuation idempotency compares the submitted text, including any tail
+        # dropped by storage limits. The job digest still describes its stored copy.
+        digest = original_digest if original_digest is not None else _digest(content)
 
         def operation(conn: Connection) -> JSON:
             isolation.require(self.store, conn, conversation_id)
@@ -390,17 +391,18 @@ class ControlRepository:
             if job is not None and job["state"] == "pending":
                 revision = int(job["result_revision"]) + 1
                 job_state = "failed" if is_error else "completed"
+                result_bytes = self.store._result_size(conn, content, conversation_id, execution_key)
                 conn.execute(update(s.async_jobs).where(
                     s.async_jobs.c.id == job["id"], s.async_jobs.c.state == "pending",
-                ).values(state=job_state, result=content, result_bytes=stored_byte_size(content),
-                         result_revision=revision, is_error=is_error, result_digest=digest,
+                ).values(state=job_state, result=content, result_bytes=result_bytes,
+                         result_revision=revision, is_error=is_error, result_digest=_digest(content),
                          side_effects_certain=True, finished_at=now, error_type=None,
                          owner=None, lease_until=0,
                          state_revision=s.async_jobs.c.state_revision + 1))
                 self.store._job_outbox(
                     conn, dict(job), "job_failed" if is_error else "job_completed",
                     {"job_id": job["id"], "state": job_state, "is_error": is_error,
-                     "result_revision": revision, "result_bytes": stored_byte_size(content),
+                     "result_revision": revision, "result_bytes": result_bytes,
                      "side_effects_certain": True}, revision, now)
                 self.store._bump_work(conn, conversation_id, run_id=run_id, now=now)
             events = [audit("tool.result_submitted", {

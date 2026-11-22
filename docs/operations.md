@@ -626,3 +626,24 @@ The old asynchronous byte limits and model cleanup configuration are removed. Jo
 retention and trusted operator/host cleanup remain available.
 
 `MODEL_SYNTHETIC_TOOL_CALLS` configures the primary endpoint form: auto, always or never.
+
+### Result integrity and failure handling
+
+Only a canonical envelope backed by a ready row for the producing conversation and
+execution is treated as SDK metadata. Application text resembling an envelope remains
+ordinary output. Result creation timestamps use the database clock, matching stale sweeps.
+An upload whose pending reservation was collected fails explicitly and must be retried;
+it cannot recreate a ready row or bypass quota validation. Truncated or undecodable stored text
+returns a retrieval error instead of a non-advancing cursor.
+
+Summary reduction accounts only for the input chunks whose digests reach the final
+request. Storage/summary event errors are logged as metadata failures and do not discard
+an already-ready result. A failed synthetic-delivery event cannot discard a successful
+provider response. Cleanup failures preserve the original write/commit exception.
+
+Committed terminal job results, including quota prefixes without a blob row, are
+recognized as already persisted when their foreground replies are committed.
+
+Result coordination fences are checked in the SQL transactions that reserve, publish
+and summarize output. A worker that loses ownership cannot change a successor's ready
+reference; cancellation cleanup can still collect its own private pending upload.

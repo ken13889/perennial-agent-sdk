@@ -32,7 +32,7 @@ def rendered_coverage(messages: list[Message], max_chars: int) -> list[JSON]:
             continue
         bounded = message.role == "tool" or bool(message.raw.get("sdk_generated"))
         protected = bool(message.raw.get("stored_result_id")) or message.raw.get("sdk_generated") == "background_delivery" or message.name in {
-            "get_background_job", "wait_for_background_job", "read_tool_result"} or message.content.startswith('{"type":"stored_tool_result"')
+            "get_background_job", "wait_for_background_job", "read_tool_result"}
         visible = min(len(message.content), max_chars) if bounded and not protected else len(message.content)
         for span in message.raw.get("result_spans", []):
             position = int(span["position"])

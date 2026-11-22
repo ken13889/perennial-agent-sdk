@@ -32,6 +32,7 @@ def pair():
 
 def test_forms_strip_metadata_and_notice_never_contains_output():
     messages = pair()
+    original = copy.deepcopy(messages)
     tool_form, form = prepare_endpoint_messages(messages, notice=False)
     assert form == "tool_call"
     assert all(not key.startswith("_sdk_") for m in tool_form for key in m)
@@ -39,10 +40,10 @@ def test_forms_strip_metadata_and_notice_never_contains_output():
     assert form == "notice" and len(notice) == 1
     assert notice[0]["role"] == "user"
     assert "SECRET RESULT MARKER" not in str(notice)
+    assert messages == original, "preparation must leave caller-owned messages unchanged"
     # A realistic result always makes the notice smaller than the pair.
     messages[1]["content"] *= 100
     assert TestCounter().count(prepare_endpoint_messages(messages, notice=True)[0], None) < TestCounter().count(messages, None)
-    assert messages == messages  # preparation leaves caller-owned messages untouched
 
 
 @pytest.mark.parametrize("mutate", [

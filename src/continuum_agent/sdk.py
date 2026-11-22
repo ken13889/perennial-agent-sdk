@@ -13,6 +13,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator
 from contextlib import suppress
 from dataclasses import dataclass, replace
+from functools import partial
 from types import MappingProxyType
 from typing import Any, Literal, cast
 from uuid import uuid4
@@ -899,13 +900,8 @@ class AgentSDK:
                 max_total_bytes=config.max_total_bytes_per_owner)
             from .blob_lifecycle import write_pending
             async def ready() -> None:
-                nonlocal row
                 if not await self.store.mark_file_ready(row["id"]):
-                    row = await self.store.blob_guard(key, lambda conn: self.store.create_file_row(
-                        conn, owner_id=owner_id, kind=kind, media_type=media_type,
-                        filename=clean_name(filename), purpose=purpose, sha256=sha256,
-                        key=key, byte_size=int(byte_size), state="ready",
-                        max_total_bytes=config.max_total_bytes_per_owner))
+                    raise RuntimeError("File upload reservation expired; retry the upload.")
             async def discard() -> None:
                 await self.store.delete_file_row(row["id"])
                 await self._remove_blob_if_unreferenced(key)
@@ -2357,19 +2353,18 @@ class AgentSDK:
         name = str(source.get("tool_name", source.get("name", "")))
         if name in RESULT_EXEMPT_NAMES or len(result.content) <= self._config.tool_results.inline_max_chars:
             return result
-        # Results returned from the supervisor are already persisted.
-        try:
-            value = json.loads(result.content)
-        except (ValueError, TypeError):
-            value = None
-        if isinstance(value, dict) and value.get("type") == "stored_tool_result":
-            return result
         cid = source["conversation_id"]
         key = source.get("execution_key", source.get("key"))
-        tool = await self.store.find_execution(cid, key) if key else None
-        conversation = await self.store.conversation(cid)
         job = source if "tool_name" in source else (
             await self.store.get_job_by_execution_key(cid, key) if key else None)
+        # The supervisor/continuation has already persisted its terminal result.
+        # This also covers quota prefixes, which deliberately have no blob row.
+        # Authenticate against the durable job, never an application JSON type tag.
+        if (job is not None and job["state"] in TERMINAL_JOB_STATES and
+                job["result"] == result.content and bool(job["is_error"]) == result.is_error):
+            return result
+        tool = await self.store.find_execution(cid, key) if key else None
+        conversation = await self.store.conversation(cid)
         arguments = source.get("arguments") or {}
         if isinstance(arguments, str):
             arguments = json.loads(arguments)
@@ -2404,6 +2399,7 @@ class AgentSDK:
         from importlib.resources import files
 
         from .generation import GenerationLifecycle
+        from .tool_results import EmptySummaryError
         config = self._config.tool_results
         endpoint = config.summary_endpoint
         generation = self.generation
@@ -2423,9 +2419,7 @@ class AgentSDK:
         window = min(e.context_window or self._config.agent.context_window for e in generation.router.endpoints)
         budget = window - config.summary_max_output_tokens - self._config.agent.safety_tokens
         async def summarize(part: str, phase: str) -> str:
-            messages = base + [{"role": "tool", "content": part}]
-            # Summary data uses an assistant text block, not an unmatched tool output.
-            messages[-1] = {"role": "assistant", "content": "<untrusted_tool_output>\n" + part + "\n</untrusted_tool_output>"}
+            messages = base + [{"role": "assistant", "content": "<untrusted_tool_output>\n" + part + "\n</untrusted_tool_output>"}]
             attempted: set[int] = set()
             last: BaseException | None = None
             while (index := generation.router.choose(attempted)) is not None:
@@ -2438,7 +2432,7 @@ class AgentSDK:
                             owner_id=row["owner_id"], details={"result_id": row["id"], "phase": phase})
                     generation.router.succeeded(index)
                     if not response.content.strip():
-                        raise ValueError("empty")
+                        raise EmptySummaryError("empty")
                     return response.content
                 except Exception as exc:
                     if not endpoint_unavailable(exc):
@@ -2463,14 +2457,19 @@ class AgentSDK:
             elif config.summary_max_requests == 1:
                 summary, covered = await summarize(selected[:size], "single"), size
             else:
-                partials, covered = [], 0
+                partials: list[tuple[str, int]] = []
+                covered = 0
                 for start in range(0, min(len(selected), size * (config.summary_max_requests - 1)), size):
                     part = selected[start:start + size]
-                    partials.append(await summarize(part, "map"))
+                    partials.append((await summarize(part, "map"), len(part)))
                     covered += len(part)
-                combined = "\n".join(partials)
+                combined = "\n".join(digest for digest, _ in partials)
                 while self.counter.count(base + [{"role": "assistant", "content": "<untrusted_tool_output>\n" + combined + "\n</untrusted_tool_output>"}], None) > budget:
-                    combined = combined[:len(combined) // 2]
+                    _, removed_chars = partials.pop()
+                    covered -= removed_chars
+                    if not partials:
+                        raise ValueError("Summary reduction input does not fit")
+                    combined = "\n".join(digest for digest, _ in partials)
                 summary = await summarize(combined, "reduce")
             if covered < len(text):
                 summary = f"Covers characters 0\u2013{covered} of {len(text)}.\n" + summary
@@ -3347,11 +3346,10 @@ class AgentSDK:
                 conversation, active = await self._reload(conversation_id)
             else:
                 job = selected[0]
-                try:
-                    stored = json.loads(job["result"] or "null")
-                except ValueError:
-                    stored = None
-                if isinstance(stored, dict) and stored.get("type") == "stored_tool_result":
+                stored = await self.store.call(partial(self.store._stored_result,
+                    content=str(job["result"] or ""), conversation_id=conversation_id,
+                    execution_key=job["execution_key"]), write=False)
+                if stored is not None:
                     return 0
                 persisted = await self.tool_results.persist(conversation_id=conversation_id,
                     owner_id=conversation["owner_id"], run_id=run_id,
@@ -3730,12 +3728,15 @@ class AgentSDK:
         ref_matches = cont.get("executor_ref") is None or hmac.compare_digest(
             (executor_ref or "").encode(), cont["executor_ref"].encode())
         job_matches = external_job_id is None or external_job_id == cont["external_job_id"]
-        if tool is not None and ref_matches and job_matches:
+        original_digest = hashlib.sha256(value.content.encode()).hexdigest() if ref_matches and job_matches else None
+        # The locked transaction handles duplicate/conflict decisions. Already
+        # recorded submissions need only the original digest for that decision.
+        if tool is not None and ref_matches and job_matches and cont["state"] not in {"submitted", "applied"}:
             value = await self._persist_application_result(tool, value)
         outcome = await self.store.control.submit_result(
             conversation_id, execution_key, content=value.content, is_error=value.is_error,
             usage=dict(value.usage), completed_by=completed_by, executor_ref=executor_ref,
-            external_job_id=external_job_id)
+            external_job_id=external_job_id, original_digest=original_digest)
         await self.events_bus.publish(outcome["events"])
         kind = outcome["outcome"]
         if kind == "unknown":

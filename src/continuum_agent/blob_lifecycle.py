@@ -41,7 +41,12 @@ pending row for the grace sweep instead.
         cleanup.add_done_callback(_cleanup_tasks.discard)
         raise
     except Exception:
-        await discard()
+        try:
+            await discard()
+        except Exception as exc:
+            # Preserve the write/commit failure instead of masking it with a
+            # secondary best-effort cleanup error.
+            logger.warning("pending_blob_cleanup_failed", extra={"error_type": type(exc).__name__})
         raise
 
 
