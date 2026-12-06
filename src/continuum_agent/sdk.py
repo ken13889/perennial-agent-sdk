@@ -34,13 +34,10 @@ from .attachments import (
     AttachmentUnavailable,
     FileStore,
     LoadedFile,
-    blob_key,
-    classify,
-    clean_name,
     counting_view,
-    spool,
     token_estimate,
 )
+from .blobcrypt import EncryptedBlobStore, Keyring
 from .blobstores import BlobStore, FilesystemBlobStore, select_attachment_store
 from .compaction import Compactor, render_context, select_boundary
 from .config import SDKConfig
@@ -80,6 +77,7 @@ from .execution import (
     page_result,
     result_from_job,
 )
+from .files import Files
 from .generation import GenerationHooks, GenerationLifecycle, UsageRecord
 from .hooks import (
     CompletionRequest,
@@ -373,14 +371,17 @@ class AgentSDK:
         self._config = config
         self.store = Store(config.database)
         self.store.max_branch_depth = config.agent.max_branch_depth
-        self.archive = ArchiveRepository(self.store, ArchiveReader(
+        # Every blob is sealed at rest with the deployment's keys (see blobcrypt).
+        self.keyring = Keyring.from_env()
+        self.archive = ArchiveRepository(self.store, ArchiveReader(EncryptedBlobStore(
             archive_store if archive_store is not None else FilesystemBlobStore(config.archive.directory),
-            config.archive.cache_max_bytes), config.archive, config.agent.lease_ttl)
+            self.keyring), config.archive.cache_max_bytes), config.archive, config.agent.lease_ttl)
         self.store.archive_reader = self.archive.reader
         # The backend is selected by the deployment environment only. Embedding code
         # cannot choose it, and an unknown/incomplete setting fails at construction.
-        self.attachment_store = FileStore(select_attachment_store(config.attachments.directory),
-                                          config.attachments)
+        sealed = EncryptedBlobStore(select_attachment_store(config.attachments.directory), self.keyring)
+        self.attachment_store = FileStore(sealed, config.attachments)
+        self.files = Files(self.store, sealed, config.attachments)
         self.attachment_handler = attachment_handler
         logger.info("attachment_backend", extra={
             "attachment_backend": type(self.attachment_store.blobs).__name__})
@@ -620,6 +621,8 @@ class AgentSDK:
             if self._config.database.auto_migrate:
                 await self.store.migrate()
             await self.store.check_schema()
+            from .sealing import require_sealed
+            await require_sealed(self.store)
             if self.operator_only:
                 await self.events_bus.start()
                 self._started = True
@@ -857,90 +860,16 @@ class AgentSDK:
                             path: str | None = None,
                             sha256: str | None = None,
                             byte_size: int | None = None) -> JSON:
-        """Spool, classify, store and register one uploaded file.
-
-        Each step is a short database transaction, and the blob itself is written
-        between them with no transaction open and no database worker slot held: a file
-        may be 100 MiB and the store may be a remote object store.
-
-        1. Insert a ``pending`` row (the quota check happens here, under a per-owner
-           lock) so cleanup already sees a reference for this key.
-        2. Write the content-addressed blob outside any transaction. Writing it twice
-           is harmless.
-        3. Mark the row ``ready``. A pending row is invisible to the Files API.
-        """
-        from pathlib import Path
-
-        config = self._config.attachments
-        if not config.enabled:
-            raise ConfigurationError("File uploads are disabled; enable config.attachments")
-        temporary: str | None = None
-        try:
-            if sha256 is None or byte_size is None:
-                temporary, sha256, byte_size = await asyncio.to_thread(spool, data, path)
-                source = temporary
-            else:
-                source = path
-            assert source is not None and sha256 is not None and byte_size is not None
-            if int(byte_size) > config.max_bytes_per_file:
-                raise ValueError(
-                    f"A file may be at most {config.max_bytes_per_file} bytes")
-            if config.max_total_bytes_per_owner is not None:
-                # A cheap rejection before any work; the authoritative check runs in
-                # the insert transaction below.
-                existing = await self.store.owner_total_bytes(owner_id)
-                if existing + int(byte_size) > config.max_total_bytes_per_owner:
-                    raise ValueError("The owner's total upload quota would be exceeded")
-            kind = await asyncio.to_thread(classify, media_type, source, config)
-            key = blob_key(owner_id, sha256)
-            row = await self.store.create_pending_file(
-                owner_id=owner_id, kind=kind, media_type=media_type,
-                filename=clean_name(filename), purpose=purpose, sha256=sha256, key=key,
-                byte_size=int(byte_size),
-                max_total_bytes=config.max_total_bytes_per_owner)
-            from .blob_lifecycle import write_pending
-            async def ready() -> None:
-                if not await self.store.mark_file_ready(row["id"]):
-                    raise RuntimeError("File upload reservation expired; retry the upload.")
-            async def discard() -> None:
-                await self.store.delete_file_row(row["id"])
-                await self._remove_blob_if_unreferenced(key)
-            await write_pending(write=lambda: self.attachment_store.blobs.put_file(key, source),
-                                ready=ready, discard=discard)
-            return {**row, "state": "ready"}
-        finally:
-            if temporary is not None:
-                await asyncio.to_thread(Path(temporary).unlink, missing_ok=True)
+        """Store one upload through the shared encrypted file registry (:class:`Files`)."""
+        return await self.files.store_upload(owner_id, media_type=media_type, filename=filename,
+                                             purpose=purpose, data=data, path=path, sha256=sha256,
+                                             byte_size=byte_size)
 
     async def _remove_blob_if_unreferenced(self, key: str) -> bool:
-        """Delete one blob when no file row references it, atomically per key.
-
-        Called only from cleanup paths. The delete is a single object removal inside a
-        short transaction; no bytes are read or written through it.
-        """
-        from . import schema as s
-        from .blob_lifecycle import remove_unreferenced
-        try:
-            return await remove_unreferenced(self.store, self.attachment_store.blobs, s.files, key)
-        except Exception as exc:
-            logger.warning("file_blob_cleanup_failed",
-                           extra={"error_type": type(exc).__name__})
-            return False
+        return await self.files.remove_if_unreferenced(key)
 
     async def _sweep_stale_uploads(self, limit: int = 100) -> int:
-        """Collect pending rows left behind by a crash, after the configured grace.
-
-        Runs with the maintenance cycle. Each row's blob is removed only when no other
-        row (pending or ready) references the key, so an in-flight upload of the same
-        bytes is unaffected.
-        """
-        grace = self._config.attachments.pending_grace_seconds
-        rows = await self.store.stale_pending_files(grace, limit=limit)
-        removed = 0
-        for row in rows:
-            await self.store.delete_file_row(row["id"])
-            await self._remove_blob_if_unreferenced(row["key"])
-            removed += 1
+        removed = await self.files.sweep_stale_uploads(limit)
         if removed:
             logger.info("stale_uploads_collected", extra={"count": removed})
         return removed

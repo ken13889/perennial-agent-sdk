@@ -36,6 +36,9 @@ sdk_state = Table("sdk_state", metadata,
     Column("id", Integer, primary_key=True),
     Column("feed_epoch", String(36), nullable=False),
     Column("infrastructure", String(64)),
+    # When every stored blob was sealed (blobcrypt). NULL after an upgrade until
+    # `manage seal-blobs` has encrypted the blobs written by earlier revisions.
+    Column("blobs_sealed_at", Float),
     CheckConstraint("id = 1", name="ck_sdk_state_singleton"))
 partition_profiles = Table("partition_profiles", metadata,
     Column("partition_key", String(134), primary_key=True),
@@ -662,6 +665,14 @@ timelines = Table(
     Column("conversation_id", String(128)),
     Column("parent_id", ForeignKey("timelines.id")),
     Column("parent_seq", BigInteger),
+    # How this timeline hangs from its parent: "session" (a call; one beat in the parent
+    # stands for it) or "branch" (it continues the parent's beats up to parent_seq).
+    Column("link", String(16)),
+    # The conversation's root timeline, for every branch. Branches share the root's
+    # revision counter, so a reader's cursor works across the whole lineage.
+    Column("root_id", String(128)),
+    # On a root: the timeline new beats go to (NULL: the root itself).
+    Column("head_id", String(128)),
     Column("title", String(200)),
     Column("state", String(16), nullable=False),
     Column("settings", JSON, nullable=False),
@@ -674,6 +685,7 @@ timelines = Table(
 )
 Index("ix_timelines_owner_created", timelines.c.owner_id, timelines.c.created_at, timelines.c.id)
 Index("ix_timelines_parent", timelines.c.parent_id)
+Index("ix_timelines_root", timelines.c.root_id)
 timeline_beats = Table(
     "timeline_beats", metadata,
     Column("timeline_id", ForeignKey("timelines.id", ondelete="CASCADE"), primary_key=True),
@@ -685,6 +697,12 @@ timeline_beats = Table(
     Column("relations", JSON, nullable=False),
     # Plain text of the text parts, for bounded search and compact rendering.
     Column("text", Text, nullable=False),
+    # "pending" (waiting for its text), "complete" or "failed". Complete and failed are final.
+    Column("state", String(16), nullable=False),
+    # Why a failed beat failed: a short safe code, never provider text.
+    Column("error", String(200)),
+    # The host's own small metadata about the beat (its source, display hints), set once.
+    Column("meta", JSON),
     Column("client_ref", String(128)),
     Column("message_id", BigInteger),
     Column("occurred_at", Float, nullable=False),
@@ -693,6 +711,8 @@ timeline_beats = Table(
     UniqueConstraint("timeline_id", "client_ref", name="uq_timeline_beat_client_ref"),
 )
 Index("ix_timeline_beats_revision", timeline_beats.c.timeline_id, timeline_beats.c.revision)
+# A host sweeps requests that stayed pending (Timelines.stale_pending).
+Index("ix_timeline_beats_state", timeline_beats.c.state, timeline_beats.c.created_at)
 timeline_derivations = Table(
     "timeline_derivations", metadata,
     Column("timeline_id", ForeignKey("timelines.id", ondelete="CASCADE"), primary_key=True),

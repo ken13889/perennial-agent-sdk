@@ -576,7 +576,9 @@ async def test_a_refused_upload_and_a_concurrent_upload_of_the_same_bytes_are_sa
             payload, filename="a.bin", media_type="application/octet-stream")
         await task
         key = (await sdk.store.get_file(uploaded["id"], "owner"))["key"]
-        assert key.endswith(hashlib.sha256(payload).hexdigest())
+        from continuum_agent.attachments import owner_prefix
+        digest = hashlib.sha256(payload).hexdigest()
+        assert key == sdk.files.keyring.blob_name(owner_prefix("owner"), digest) and digest not in key
         await sdk._delete_uploaded_files([uploaded["id"]])
         assert await sdk.store.key_referenced(key) is True
         assert sdk.attachment_store.blobs.get(key) == payload
@@ -764,13 +766,13 @@ async def test_a_crashed_pending_upload_is_collected_after_the_grace_period(conf
     from sqlalchemy import update
 
     from continuum_agent import schema as s
-    from continuum_agent.attachments import blob_key
+    from continuum_agent.attachments import owner_prefix
 
     model = ScriptedModel([])
     cfg = attached_config(config, tmp_path, pending_grace_seconds=60)
     async with sdk_for(cfg, model) as sdk:
         sha = "a" * 64
-        key = blob_key("owner", sha)
+        key = sdk.files.keyring.blob_name(owner_prefix("owner"), sha)
         crashed = await sdk.store.create_pending_file(
             owner_id="owner", kind="other", media_type="application/zip",
             filename="crashed.bin", purpose="user_data", sha256=sha, key=key,

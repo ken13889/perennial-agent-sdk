@@ -204,7 +204,7 @@ def render_beat(beat: Beat, card: ModelCard, derivations: dict[tuple[int, int, s
                 "application/pdf", "text/plain", "text/markdown"}:
             media.append(MediaRef(part.ref or "", part.media_type or "", "document", part.name))
             continue
-        kind = {"audio": "transcript", "image": "description"}.get(part.type)
+        kind = {"audio": "transcript", "image": "description", "file": "extraction"}.get(part.type)
         derived = derivations.get((beat.seq, index, kind)) if kind else None
         texts.append(render_part_text(part, derived.text if derived and derived.text else None))
     text = " ".join(t for t in texts if t).strip()

@@ -732,7 +732,8 @@ class Store:
     def create_file_row(self, conn: Connection, *, owner_id: str, kind: str,
                         media_type: str, filename: str | None, purpose: str,
                         sha256: str, key: str, byte_size: int, state: str = "pending",
-                        max_total_bytes: int | None = None) -> JSON:
+                        max_total_bytes: int | None = None, file_id: str | None = None,
+                        created_at: float | None = None) -> JSON:
         """Insert one file row inside the caller's transaction.
 
         The quota is checked under a per-owner advisory lock, so concurrent uploads
@@ -748,23 +749,26 @@ class Store:
                 s.files.c.owner_id == owner_id))
             if int(total or 0) + int(byte_size) > max_total_bytes:
                 raise ValueError("The owner's total upload quota would be exceeded")
-        identifier = "file_" + secrets.token_hex(16)
+        identifier = file_id or "file_" + secrets.token_hex(16)
         row: JSON = dict(
             id=identifier, owner_id=owner_id, sha256=sha256, key=key,
             byte_size=int(byte_size), media_type=media_type, filename=filename,
-            kind=kind, purpose=purpose, state=state, created_at=self._now(conn))
+            kind=kind, purpose=purpose, state=state,
+            created_at=self._now(conn) if created_at is None else float(created_at))
         conn.execute(insert(s.files).values(**row))
         return row
 
     async def create_pending_file(self, *, owner_id: str, kind: str, media_type: str,
                                   filename: str | None, purpose: str, sha256: str,
                                   key: str, byte_size: int,
-                                  max_total_bytes: int | None = None) -> JSON:
+                                  max_total_bytes: int | None = None, file_id: str | None = None,
+                                  created_at: float | None = None) -> JSON:
         """Insert a ``pending`` file row. Its blob is written after this commits."""
         return await self.call(lambda conn: self.create_file_row(
             conn, owner_id=owner_id, kind=kind, media_type=media_type, filename=filename,
             purpose=purpose, sha256=sha256, key=key, byte_size=byte_size,
-            state="pending", max_total_bytes=max_total_bytes))
+            state="pending", max_total_bytes=max_total_bytes, file_id=file_id,
+            created_at=created_at))
 
     async def mark_file_ready(self, file_id: str) -> bool:
         """Mark a pending row ready. ``False`` means the row no longer exists."""

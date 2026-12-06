@@ -28,15 +28,26 @@ if TYPE_CHECKING:
 TimelineKind = Literal["text", "speech", "multi"]
 ActorType = Literal["user", "model", "system", "tool"]
 BeatKind = Literal["message", "session", "tool", "notice"]
-DerivationKind = Literal["transcript", "description", "summary_short", "summary_detailed", "briefing"]
+DerivationKind = Literal["transcript", "description", "extraction", "speech", "summary_short", "summary_detailed",
+                         "briefing"]
+BeatState = Literal["pending", "complete", "failed"]
 
 TIMELINE_KINDS = frozenset({"text", "speech", "multi"})
 ACTOR_TYPES = frozenset({"user", "model", "system", "tool"})
 BEAT_KINDS = frozenset({"message", "session", "tool", "notice"})
 PART_TYPES = frozenset({"text", "audio", "image", "file", "data"})
 MEDIA_PARTS = frozenset({"audio", "image", "file"})
-RELATION_TYPES = frozenset({"reply_to", "references", "session"})
-DERIVATION_KINDS = frozenset({"transcript", "description", "summary_short", "summary_detailed", "briefing"})
+RELATION_TYPES = frozenset({"reply_to", "references", "session", "refers"})
+# "speech" is a spoken rendering of a beat (for example text to speech): data names the file.
+DERIVATION_KINDS = frozenset({"transcript", "description", "extraction", "speech", "summary_short",
+                              "summary_detailed", "briefing"})
+BEAT_STATES = frozenset({"pending", "complete", "failed"})
+# Files whose text a host can extract (PDF, plain and structured text, Office documents).
+EXTRACTABLE = re.compile(r"^(application/pdf|text/[a-z0-9.+-]+|application/(json|xml|rtf)"
+                         r"|application/vnd\.openxmlformats-officedocument\.[a-z.]+"
+                         r"|application/vnd\.oasis\.opendocument\.[a-z.]+)$")
+# Whole-timeline derivations of a conversation live on its root, whatever the head.
+CONVERSATION_DERIVATIONS = frozenset({"briefing"})
 DERIVATION_STATES = frozenset({"pending", "running", "ready", "failed"})
 # Derivations a closed session needs. Its transcript is assembled without a model.
 SESSION_SUMMARIES = ("summary_short", "summary_detailed")
@@ -44,10 +55,16 @@ SESSION_SUMMARIES = ("summary_short", "summary_detailed")
 MAX_PARTS = 32
 MAX_TEXT_CHARS = 200_000
 MAX_DATA_CHARS = 20_000
+MAX_META_CHARS = 4_000
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 # A host-owned media reference, for bytes kept by the application (for example in its own
 # encrypted object store). Only the reference is stored; the host resolves it.
 _URI = re.compile(r"^[a-z][a-z0-9+.-]{0,31}:[^\s]{1,480}$")
+# A reference to a record the SDK does not own, such as authorization:<id> or task:<id>.
+_REF = re.compile(r"^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9._:@/-]{1,200}$")
+# A failed beat's error: a short code, optionally with a safe message for people.
+_ERROR = re.compile(r"^[a-z][a-z0-9_]{0,63}(: [^\x00-\x1f]{1,130})?$")
+MAX_LINEAGE = 10_000
 MEDIA_TYPE = re.compile(r"^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$")
 
 
@@ -57,6 +74,10 @@ class UnknownTimeline(LookupError):
 
 class TimelineClosed(RuntimeError):
     """A closed timeline accepts no new beats."""
+
+
+class BeatStateError(ValueError):
+    """The beat is not in a state that allows this change."""
 
 
 def _check_id(value: str, what: str) -> str:
@@ -172,12 +193,14 @@ def _unpack(stored: list[JSON], text: str) -> tuple[Part, ...]:
 
 @dataclass(frozen=True, slots=True)
 class Relation:
-    """``reply_to`` a beat of this timeline, ``references`` a beat of another timeline of
-    the same owner, or ``session``: the child timeline a session beat stands for."""
+    """``reply_to`` a beat of this conversation, ``references`` a beat of another timeline
+    of the same owner, ``session``: the child timeline a session beat stands for, or
+    ``refers``: a record the SDK does not own (``ref``, such as ``authorization:<id>``)."""
 
     type: str
     timeline_id: str | None = None
     seq: int | None = None
+    ref: str | None = None
 
     def __post_init__(self) -> None:
         if self.type not in RELATION_TYPES:
@@ -186,14 +209,21 @@ class Relation:
             raise ValueError("reply_to names a seq of the same timeline")
         if self.type in {"references", "session"} and self.timeline_id is None:
             raise ValueError(f"{self.type} names a timeline")
+        if self.type == "refers":
+            if self.timeline_id is not None or self.seq is not None:
+                raise ValueError("refers names only a ref")
+            if not isinstance(self.ref, str) or not _REF.match(self.ref):
+                raise ValueError("refers needs a ref like kind:id")
+        elif self.ref is not None:
+            raise ValueError("Only refers has a ref")
 
     def to_json(self) -> JSON:
         return {key: value for key, value in (("type", self.type), ("timeline_id", self.timeline_id),
-                                              ("seq", self.seq)) if value is not None}
+                                              ("seq", self.seq), ("ref", self.ref)) if value is not None}
 
     @classmethod
     def from_json(cls, value: JSON) -> Relation:
-        return cls(value["type"], value.get("timeline_id"), value.get("seq"))
+        return cls(value["type"], value.get("timeline_id"), value.get("seq"), value.get("ref"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +241,9 @@ class Beat:
     occurred_at: float
     created_at: float
     revision: int
+    state: str = "complete"
+    error: str | None = None
+    meta: JSON = field(default_factory=dict)
 
     @classmethod
     def from_row(cls, row: Any) -> Beat:
@@ -218,7 +251,8 @@ class Beat:
                    _unpack(row["parts"], row["text"]),
                    tuple(Relation.from_json(r) for r in row["relations"]), row["text"],
                    row["client_ref"], row["message_id"], float(row["occurred_at"]),
-                   float(row["created_at"]), int(row["revision"]))
+                   float(row["created_at"]), int(row["revision"]), row["state"], row["error"],
+                   dict(row.get("meta") or {}))
 
     @property
     def session_id(self) -> str | None:
@@ -267,13 +301,22 @@ class TimelineInfo:
     revision: int
     created_at: float
     closed_at: float | None
+    link: str | None = None
+    root_id: str | None = None
+    head_id: str | None = None
 
     @classmethod
     def from_row(cls, row: Any) -> TimelineInfo:
         return cls(row["id"], row["owner_id"], row["kind"], row["conversation_id"], row["parent_id"],
                    row["parent_seq"], row["title"], row["state"], dict(row["settings"] or {}),
                    int(row["next_seq"]), int(row["revision"]), float(row["created_at"]),
-                   None if row["closed_at"] is None else float(row["closed_at"]))
+                   None if row["closed_at"] is None else float(row["closed_at"]),
+                   row.get("link"), row.get("root_id"), row.get("head_id"))
+
+    @property
+    def head(self) -> str:
+        """The timeline a conversation's new beats go to."""
+        return self.head_id or self.id
 
     @property
     def retain_audio(self) -> bool:
@@ -303,6 +346,9 @@ class Changes:
     derivations: tuple[Derivation, ...]
     sessions: dict[str, SessionView]
     more: bool
+    # The conversation's current head. When it differs from the head a reader saw last,
+    # a retry has replaced the end of the conversation: re-read it instead of applying.
+    head: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,6 +408,54 @@ def _snippet(text: str, query: str, width: int = 160) -> str:
     return ("…" if start else "") + piece + ("…" if start + width < len(text) else "")
 
 
+def _row(conn: Connection, timeline_id: str) -> Any:
+    return conn.execute(select(s.timelines).where(s.timelines.c.id == timeline_id)).mappings().first()
+
+
+@dataclass(frozen=True, slots=True)
+class _Segment:
+    id: str
+    first: int          # the first seq this timeline holds itself
+    last: int | None    # the last seq the lineage keeps from it (None: all of them)
+
+
+def _segments(conn: Connection, row: Any) -> list[_Segment]:
+    """The lineage of a timeline, newest first: the timeline itself, then each timeline it
+    branched from with the last seq it keeps. Seq numbers never repeat along a lineage."""
+    segments: list[_Segment] = []
+    last: int | None = None
+    seen: set[str] = set()
+    while True:
+        branch = row["link"] == "branch" and row["parent_id"] is not None
+        segments.append(_Segment(row["id"], int(row["parent_seq"]) + 1 if branch else 1, last))
+        if not branch:
+            return segments
+        last = int(row["parent_seq"]) if last is None else min(last, int(row["parent_seq"]))
+        seen.add(row["id"])
+        row = _row(conn, row["parent_id"])
+        if row is None or row["id"] in seen or len(segments) >= MAX_LINEAGE:
+            raise RuntimeError("A timeline lineage is damaged")
+
+
+def _lineage(timeline_column: Any, seq_column: Any, segments: Sequence[_Segment]) -> Any:
+    return or_(*[timeline_column == x.id if x.last is None else and_(timeline_column == x.id, seq_column <= x.last)
+                 for x in segments])
+
+
+def _holder(segments: Sequence[_Segment], seq: int) -> _Segment | None:
+    for x in segments:
+        if x.first <= seq and (x.last is None or seq <= x.last):
+            return x
+    return None
+
+
+def _check_error(error: str) -> str:
+    if not isinstance(error, str) or not _ERROR.match(error):
+        raise ValueError("A beat error is a short code such as provider_unavailable, optionally "
+                         "followed by ': ' and a safe message of at most 130 characters")
+    return error
+
+
 class Timelines:
     """Access to timelines stored in an SDK database. Use :meth:`as_owner` for every call
     made on behalf of a user; :meth:`claim` and friends serve the derivation worker."""
@@ -381,22 +475,28 @@ class Timelines:
         return self.store._now(conn)
 
     def _lock_timeline(self, conn: Connection, timeline_id: str) -> None:
-        """Every writer locks the timeline row before its derivation rows (one lock order)."""
+        """Every writer locks a timeline row before its root's row and its derivation rows
+        (one lock order)."""
         if not self.store.sqlite:
             conn.execute(select(s.timelines.c.id).where(s.timelines.c.id == timeline_id).with_for_update())
 
     @staticmethod
     def _bump(conn: Connection, timeline_id: str) -> int:
-        row = conn.execute(update(s.timelines).where(s.timelines.c.id == timeline_id)
+        """The next revision of the timeline's conversation: branches count on their root."""
+        found = conn.execute(select(s.timelines.c.root_id).where(s.timelines.c.id == timeline_id)).first()
+        if found is None:
+            raise UnknownTimeline(timeline_id)
+        counter = found[0] or timeline_id
+        row = conn.execute(update(s.timelines).where(s.timelines.c.id == counter)
                            .values(revision=s.timelines.c.revision + 1)
                            .returning(s.timelines.c.revision)).first()
         if row is None:
-            raise UnknownTimeline(timeline_id)
+            raise UnknownTimeline(counter)
         return int(row[0])
 
     def _touch_parent(self, conn: Connection, child: Any) -> None:
         """Mark the parent's session beat changed so the parent's readers re-read it."""
-        if child["parent_id"] is None or child["parent_seq"] is None:
+        if child["parent_id"] is None or child["parent_seq"] is None or child["link"] != "session":
             return
         revision = self._bump(conn, child["parent_id"])
         conn.execute(update(s.timeline_beats).where(
@@ -424,7 +524,7 @@ class Timelines:
                 last_error=None, revision=revision, updated_at=now))
 
     def _store_ready(self, conn: Connection, timeline_id: str, seq: int, part: int, kind: str, *,
-                     text: str, producer: str, version: str | None, through_seq: int, now: float,
+                     text: str | None, producer: str, version: str | None, through_seq: int, now: float,
                      data: JSON | None = None) -> int:
         revision = self._bump(conn, timeline_id)
         key = and_(s.timeline_derivations.c.timeline_id == timeline_id, s.timeline_derivations.c.seq == seq,
@@ -437,6 +537,49 @@ class Timelines:
                 timeline_id=timeline_id, seq=seq, part=part, kind=kind, attempts=0, retry_at=0,
                 created_at=now, **values))
         return revision
+
+    def _finish_beat(self, conn: Connection, timeline_id: str, seq: int, state: str,
+                     error: str | None) -> Beat:
+        """pending -> complete or failed. Repeating the same change returns the beat."""
+        b = s.timeline_beats
+        key = and_(b.c.timeline_id == timeline_id, b.c.seq == seq)
+        row = conn.execute(select(b).where(key)).mappings().first()
+        if row is None:
+            raise LookupError(f"No beat {seq}")
+        if row["state"] == state and (state == "complete" or row["error"] == error):
+            return Beat.from_row(row)
+        if row["state"] != "pending":
+            raise BeatStateError(f"Beat {seq} is {row['state']}; only a pending beat can become {state}")
+        revision = self._bump(conn, timeline_id)
+        conn.execute(update(b).where(key).values(state=state, error=error, revision=revision))
+        return Beat.from_row({**row, "state": state, "error": error, "revision": revision})
+
+    def _transcript_into_beat(self, conn: Connection, timeline_id: str, seq: int, part: int, text: str, *,
+                              producer: str, version: str | None, now: float) -> bool:
+        """A transcript of a pending beat becomes the beat's own spoken text: it is the
+        message itself, stored once. An empty transcript fails the beat (``no_speech``)."""
+        b = s.timeline_beats
+        key = and_(b.c.timeline_id == timeline_id, b.c.seq == seq)
+        row = conn.execute(select(b).where(key)).mappings().first()
+        if row is None or row["state"] != "pending":
+            return False
+        beat = Beat.from_row(row)
+        self._store_ready(conn, timeline_id, seq, part, "transcript", text=None, producer=producer,
+                          version=version, through_seq=0, now=now, data={"into_beat": True})
+        spoken = text.strip()
+        if not spoken:
+            if sum(1 for p in beat.parts if p.type == "audio") == 1 \
+                    and not any(p.type == "text" and p.spoken for p in beat.parts):
+                self._finish_beat(conn, timeline_id, seq, "failed", "no_speech")
+            return True
+        parts = beat.parts + (Part.of_text(spoken, spoken=True),)
+        if len(parts) > MAX_PARTS or sum(len(p.text or "") for p in parts) > MAX_TEXT_CHARS:
+            self._finish_beat(conn, timeline_id, seq, "failed", "transcript_too_long")
+            return True
+        stored, plain = _pack(parts)
+        revision = self._bump(conn, timeline_id)
+        conn.execute(update(b).where(key).values(parts=stored, text=plain, revision=revision))
+        return True
 
     # ------------------------------------------------------------- worker API
     async def claim(self, kinds: Iterable[str], *, worker: str, limit: int = 1) -> list[ClaimedDerivation]:
@@ -477,8 +620,7 @@ class Timelines:
                 current = conn.execute(select(d).where(
                     d.c.timeline_id == row["timeline_id"], d.c.seq == row["seq"], d.c.part == row["part"],
                     d.c.kind == row["kind"])).mappings().one()
-                timeline = conn.execute(select(s.timelines).where(
-                    s.timelines.c.id == row["timeline_id"])).mappings().one()
+                timeline = _row(conn, row["timeline_id"])
                 beat = None
                 if row["seq"]:
                     beat_row = conn.execute(select(s.timeline_beats).where(
@@ -493,7 +635,10 @@ class Timelines:
     async def complete(self, claimed: ClaimedDerivation, *, text: str, producer: str,
                        version: str | None = None, through_seq: int | None = None,
                        data: JSON | None = None) -> bool:
-        """Store a produced text. ``False`` means the lease was lost and nothing changed."""
+        """Store a produced text. ``False`` means the lease was lost and nothing changed.
+
+        A transcript of a pending beat is written into the beat itself (see
+        :meth:`OwnerTimelines.append` with ``pending=True``)."""
         item = claimed.derivation
         if not isinstance(text, str) or len(text) > MAX_TEXT_CHARS:
             raise ValueError(f"A derivation text must be at most {MAX_TEXT_CHARS} characters")
@@ -507,18 +652,20 @@ class Timelines:
             if held is None:
                 return False
             now = self._now(conn)
+            if item.kind == "transcript" and item.seq and self._transcript_into_beat(
+                    conn, item.timeline_id, item.seq, item.part, text, producer=producer, version=version, now=now):
+                return True
             self._store_ready(conn, item.timeline_id, item.seq, item.part, item.kind, text=text,
                               producer=producer, version=version, now=now, data=data,
                               through_seq=item.through_seq if through_seq is None else through_seq)
             if item.seq == 0:
-                timeline = conn.execute(select(s.timelines).where(
-                    s.timelines.c.id == item.timeline_id)).mappings().one()
-                self._touch_parent(conn, timeline)
+                self._touch_parent(conn, _row(conn, item.timeline_id))
             return True
         return await self.store.call(operation)
 
     async def fail(self, claimed: ClaimedDerivation, error: str) -> bool:
-        """Record a failed attempt: retried with backoff until ``max_attempts``."""
+        """Record a failed attempt: retried with backoff until ``max_attempts``. A pending
+        beat whose transcript finally fails becomes failed (``transcript_failed``)."""
         item = claimed.derivation
         code = (error or "failed")[:200]
 
@@ -541,24 +688,50 @@ class Timelines:
                 state="failed" if final else "pending", lease_owner=None, lease_until=0,
                 retry_at=now + (0 if final else delay), last_error=code, revision=revision,
                 updated_at=now))
+            if final and item.kind == "transcript" and item.seq:
+                beat = conn.execute(select(s.timeline_beats.c.state).where(
+                    s.timeline_beats.c.timeline_id == item.timeline_id,
+                    s.timeline_beats.c.seq == item.seq)).first()
+                if beat is not None and beat[0] == "pending":
+                    self._finish_beat(conn, item.timeline_id, item.seq, "failed", "transcript_failed")
             return True
         return await self.store.call(operation)
 
     async def read_for_worker(self, timeline_id: str, *, after_seq: int = 0,
                               limit: int = 500) -> tuple[list[Beat], dict[tuple[int, int, str], Derivation]]:
-        """Beats after ``after_seq`` and their derivations, for a producer that holds a lease."""
+        """Beats after ``after_seq`` and their derivations, for a producer that holds a
+        lease. A conversation is read along its current lineage."""
         def operation(conn: Connection):
-            beats = [Beat.from_row(r) for r in conn.execute(select(s.timeline_beats).where(
-                s.timeline_beats.c.timeline_id == timeline_id, s.timeline_beats.c.seq > after_seq,
-            ).order_by(s.timeline_beats.c.seq).limit(limit)).mappings()]
+            row = _row(conn, timeline_id)
+            if row is None:
+                raise UnknownTimeline(timeline_id)
+            head = _row(conn, row["head_id"]) if row["head_id"] else row
+            segments = _segments(conn, head)
+            b, d = s.timeline_beats, s.timeline_derivations
+            beats = [Beat.from_row(r) for r in conn.execute(select(b).where(
+                _lineage(b.c.timeline_id, b.c.seq, segments), b.c.seq > after_seq,
+            ).order_by(b.c.seq).limit(limit)).mappings()]
             derivations = {}
             if beats:
-                for r in conn.execute(select(s.timeline_derivations).where(
-                        s.timeline_derivations.c.timeline_id == timeline_id,
-                        s.timeline_derivations.c.seq.between(beats[0].seq, beats[-1].seq))).mappings():
+                for r in conn.execute(select(d).where(
+                        _lineage(d.c.timeline_id, d.c.seq, segments),
+                        d.c.seq.between(beats[0].seq, beats[-1].seq))).mappings():
                     item = Derivation.from_row(r)
                     derivations[(item.seq, item.part, item.kind)] = item
             return beats, derivations
+        return await self.store.call(operation, write=False)
+
+    async def stale_pending(self, *, older_than: float, limit: int = 100) -> list[tuple[str, Beat]]:
+        """Beats still ``pending`` that were recorded at least ``older_than`` seconds ago,
+        oldest first, each with its timeline's owner: for the host's sweep of requests that
+        were never handled (failing them with :meth:`OwnerTimelines.fail_beat`)."""
+        def operation(conn: Connection) -> list[tuple[str, Beat]]:
+            b, t = s.timeline_beats, s.timelines
+            cutoff = self._now(conn) - max(0.0, float(older_than))
+            rows = conn.execute(select(b, t.c.owner_id.label("_owner")).join(t, t.c.id == b.c.timeline_id).where(
+                b.c.state == "pending", b.c.created_at <= cutoff).order_by(b.c.created_at)
+                .limit(max(1, min(int(limit), 500)))).mappings().all()
+            return [(row["_owner"], Beat.from_row(row)) for row in rows]
         return await self.store.call(operation, write=False)
 
     async def sessions_of(self, timeline_ids: Sequence[str]) -> dict[str, SessionView]:
@@ -585,7 +758,14 @@ class Timelines:
 
 
 class OwnerTimelines:
-    """Timeline operations authorized against one authenticated owner."""
+    """Timeline operations authorized against one authenticated owner.
+
+    A conversation is addressed by its root timeline id. After a retry its newest beats
+    live in a branch (the conversation's *head*); every read and write through the root id
+    follows the head's lineage, so callers never handle branch ids. A branch or the root
+    can still be read on its own with ``follow_head=False``, for example to analyse the
+    failure a retry left behind.
+    """
 
     def __init__(self, timelines: Timelines, owner_id: str) -> None:
         self._t = timelines
@@ -604,6 +784,37 @@ class OwnerTimelines:
             raise UnknownTimeline(timeline_id)
         return row
 
+    def _view(self, conn: Connection, timeline_id: str, *, follow_head: bool = True) -> tuple[Any, Any, list[_Segment]]:
+        """(the timeline asked for, the timeline its reads start from, that one's lineage)."""
+        row = self._require(conn, timeline_id)
+        head = _row(conn, row["head_id"]) if follow_head and row["head_id"] else row
+        return row, head, _segments(conn, head)
+
+    def _root(self, conn: Connection, row: Any) -> Any:
+        return row if row["root_id"] is None else self._require(conn, row["root_id"])
+
+    def _write_target(self, conn: Connection, timeline_id: str) -> Any:
+        """The locked timeline new beats of ``timeline_id`` go to: its head. Writing to a
+        branch a retry has since replaced is refused."""
+        for _ in range(5):
+            row = self._require(conn, timeline_id)
+            root = self._root(conn, row)
+            head_id = root["head_id"] or root["id"]
+            if row["id"] not in {head_id, root["id"]}:
+                raise BeatStateError(f"Timeline {timeline_id} was replaced by a retry; write to {root['id']}")
+            head = self._require(conn, head_id, lock=True)
+            if self.store.sqlite or (_row(conn, root["id"])["head_id"] or root["id"]) == head_id:
+                return head
+        raise RuntimeError("The conversation head kept moving")
+
+    def _locate(self, conn: Connection, timeline_id: str, seq: int, *, follow_head: bool = True) -> str:
+        """The timeline that holds beat ``seq`` of this timeline's lineage."""
+        _, _, segments = self._view(conn, timeline_id, follow_head=follow_head)
+        holder = _holder(segments, int(seq))
+        if holder is None:
+            raise LookupError(f"No beat {seq}")
+        return holder.id
+
     # ------------------------------------------------------------- timelines
     async def create(self, timeline_id: str, kind: TimelineKind, *, conversation_id: str | None = None,
                      title: str | None = None, settings: JSON | None = None) -> TimelineInfo:
@@ -612,8 +823,7 @@ class OwnerTimelines:
                                   settings=settings)
 
     async def _create(self, timeline_id: str, kind: str, *, conversation_id: str | None, title: str | None,
-                      settings: JSON | None, parent: tuple[str, int] | None = None,
-                      conn: Connection | None = None) -> TimelineInfo:
+                      settings: JSON | None, conn: Connection | None = None) -> TimelineInfo:
         _check_id(timeline_id, "timeline_id")
         if kind not in TIMELINE_KINDS:
             raise ValueError(f"Timeline kind must be one of {sorted(TIMELINE_KINDS)}")
@@ -624,15 +834,15 @@ class OwnerTimelines:
             raise ValueError("settings.retain_audio must be a boolean")
 
         def operation(conn: Connection) -> TimelineInfo:
-            row = conn.execute(select(s.timelines).where(s.timelines.c.id == timeline_id)).mappings().first()
+            row = _row(conn, timeline_id)
             if row is not None:
                 if row["owner_id"] != self.owner_id:
                     raise UnknownTimeline(timeline_id)
-                if (row["kind"], row["conversation_id"]) != (kind, conversation_id):
+                if (row["kind"], row["conversation_id"], row["link"]) != (kind, conversation_id, None):
                     raise ValueError("A timeline with this id already exists with a different kind or conversation")
                 return TimelineInfo.from_row(row)
             values = dict(id=timeline_id, owner_id=self.owner_id, kind=kind, conversation_id=conversation_id,
-                          parent_id=parent[0] if parent else None, parent_seq=parent[1] if parent else None,
+                          parent_id=None, parent_seq=None, link=None, root_id=None, head_id=None,
                           title=title, state="open", settings=settings, next_seq=1, revision=1,
                           created_at=self._t._now(conn), closed_at=None)
             conn.execute(insert(s.timelines).values(**values))
@@ -647,18 +857,21 @@ class OwnerTimelines:
 
     async def list_timelines(self, *, limit: int = 50, kind: str | None = None, parent_id: str | None = None,
                              before: str | None = None) -> TimelinePage:
-        """This owner's timelines, newest first; ``parent_id`` lists the sessions of one
-        timeline. Pass ``next_before`` back as ``before`` for the next page."""
+        """This owner's conversations and sessions (not branches), newest first;
+        ``parent_id`` lists the sessions of one timeline. Pass ``next_before`` back as
+        ``before`` for the next page."""
         limit = max(1, min(int(limit), 500))
         cursor = _decode_cursor(before) if before else None
 
         def operation(conn: Connection) -> TimelinePage:
             t = s.timelines
-            statement = select(t).where(t.c.owner_id == self.owner_id)
+            statement = select(t).where(t.c.owner_id == self.owner_id, t.c.root_id.is_(None))
             if kind is not None:
                 statement = statement.where(t.c.kind == kind)
             if parent_id is not None:
-                statement = statement.where(t.c.parent_id == parent_id)
+                row = self._require(conn, parent_id)
+                ids = [x.id for x in _segments(conn, _row(conn, row["head_id"]) if row["head_id"] else row)]
+                statement = statement.where(t.c.parent_id.in_(ids), t.c.link == "session")
             if cursor is not None:
                 statement = statement.where(or_(t.c.created_at < cursor[0],
                                                 and_(t.c.created_at == cursor[0], t.c.id < cursor[1])))
@@ -675,24 +888,31 @@ class OwnerTimelines:
             raise ValueError("retain_audio must be a boolean")
 
         def operation(conn: Connection) -> TimelineInfo:
-            row = self._require(conn, timeline_id, lock=True)
+            row = self._require(conn, timeline_id)
+            ids = [row["head_id"], row["id"]] if row["head_id"] else [row["id"]]
+            for identifier in ids:
+                self._require(conn, identifier, lock=True)
             merged = {**dict(row["settings"] or {}), **settings}
             revision = self._t._bump(conn, timeline_id)
-            conn.execute(update(s.timelines).where(s.timelines.c.id == timeline_id).values(settings=merged))
+            conn.execute(update(s.timelines).where(s.timelines.c.id.in_(ids)).values(settings=merged))
             return TimelineInfo.from_row({**row, "settings": merged, "revision": revision})
         return await self.store.call(operation)
 
     async def delete(self, timeline_id: str) -> int:
-        """Delete a timeline, its sessions, beats and derivations. Files are not deleted:
-        they belong to the owner's file store. Returns the number of timelines removed."""
+        """Delete a timeline with its branches, sessions, beats and derivations. Files are
+        not deleted: they belong to the owner's file store. Returns the number of
+        timelines removed."""
         def operation(conn: Connection) -> int:
             root = self._require(conn, timeline_id, lock=True)
+            if root["root_id"] is not None:
+                raise ValueError("Delete the conversation, not one of its branches")
             order, frontier = [root["id"]], [root["id"]]
             while frontier:
                 children = [r[0] for r in conn.execute(select(s.timelines.c.id).where(
                     s.timelines.c.parent_id.in_(frontier)))]
                 order.extend(children)
                 frontier = children
+            conn.execute(update(s.timelines).where(s.timelines.c.id == root["id"]).values(head_id=None))
             for identifier in reversed(order):
                 conn.execute(delete(s.timeline_derivations).where(s.timeline_derivations.c.timeline_id == identifier))
                 conn.execute(delete(s.timeline_beats).where(s.timeline_beats.c.timeline_id == identifier))
@@ -704,21 +924,33 @@ class OwnerTimelines:
     async def append(self, timeline_id: str, actor_type: ActorType, parts: Sequence[Part], *,
                      actor_id: str | None = None, kind: BeatKind = "message",
                      relations: Sequence[Relation] = (), client_ref: str | None = None,
-                     message_id: int | None = None, occurred_at: float | None = None) -> Beat:
+                     message_id: int | None = None, occurred_at: float | None = None,
+                     pending: bool = False, meta: JSON | None = None) -> Beat:
         """Append one beat. Repeating a ``client_ref`` returns the stored beat unchanged.
 
         Media parts must name a ready file of this owner. An audio part gets a pending
         ``transcript`` unless the beat also has a spoken text part; an image gets a
-        pending ``description``.
+        pending ``description``; a document file (PDF, text, Office) a pending
+        ``extraction``.
+
+        ``meta`` is the host's own small JSON object about the beat (at most
+        4,000 characters), stored as given and never interpreted.
+
+        ``pending=True`` records a message the host is still handling, such as a request
+        waiting for its answer: finish it with :meth:`complete_beat` or :meth:`fail_beat`.
+        The transcript of a pending voice beat becomes the beat's own spoken text.
         """
         parts = tuple(parts)
         relations = tuple(relations)
         self._validate_beat(actor_type, kind, parts, relations, client_ref, actor_id)
+        if meta is not None and (not isinstance(meta, dict) or len(
+                json.dumps(meta, ensure_ascii=False, default=str)) > MAX_META_CHARS):
+            raise ValueError(f"meta is a JSON object of at most {MAX_META_CHARS} characters")
 
         def operation(conn: Connection) -> Beat:
             return self._append(conn, timeline_id, actor_type, parts, actor_id=actor_id, kind=kind,
                                 relations=relations, client_ref=client_ref, message_id=message_id,
-                                occurred_at=occurred_at)
+                                occurred_at=occurred_at, pending=pending, meta=meta)
         try:
             return await self.store.call(operation)
         except IntegrityError:
@@ -758,12 +990,15 @@ class OwnerTimelines:
 
     def _append(self, conn: Connection, timeline_id: str, actor_type: str, parts: tuple[Part, ...], *,
                 actor_id: str | None, kind: str, relations: tuple[Relation, ...], client_ref: str | None,
-                message_id: int | None, occurred_at: float | None) -> Beat:
-        timeline = self._require(conn, timeline_id, lock=True)
+                message_id: int | None, occurred_at: float | None, pending: bool = False,
+                meta: JSON | None = None) -> Beat:
+        timeline = self._write_target(conn, timeline_id)
+        target = timeline["id"]
+        b = s.timeline_beats
         if client_ref is not None:
-            existing = conn.execute(select(s.timeline_beats).where(
-                s.timeline_beats.c.timeline_id == timeline_id,
-                s.timeline_beats.c.client_ref == client_ref)).mappings().first()
+            existing = conn.execute(select(b).where(
+                _lineage(b.c.timeline_id, b.c.seq, _segments(conn, timeline)),
+                b.c.client_ref == client_ref)).mappings().first()
             if existing is not None:
                 return Beat.from_row(existing)
         if timeline["state"] != "open":
@@ -773,24 +1008,27 @@ class OwnerTimelines:
             if relation.type in {"references", "session"}:
                 self._require(conn, relation.timeline_id or "")
             if relation.type == "reply_to" and not 0 < int(relation.seq or 0) < int(timeline["next_seq"]):
-                raise ValueError("reply_to names an existing beat of this timeline")
+                raise ValueError("reply_to names an existing beat of this conversation")
         now = self._t._now(conn)
         seq = int(timeline["next_seq"])
-        revision = self._t._bump(conn, timeline_id)
-        conn.execute(update(s.timelines).where(s.timelines.c.id == timeline_id).values(next_seq=seq + 1))
+        revision = self._t._bump(conn, target)
+        conn.execute(update(s.timelines).where(s.timelines.c.id == target).values(next_seq=seq + 1))
         stored, text = _pack(parts)
-        values = dict(timeline_id=timeline_id, seq=seq, kind=kind, actor_type=actor_type, actor_id=actor_id,
+        values = dict(timeline_id=target, seq=seq, kind=kind, actor_type=actor_type, actor_id=actor_id,
                       parts=stored, relations=[r.to_json() for r in relations],
                       text=text, client_ref=client_ref, message_id=message_id,
                       occurred_at=now if occurred_at is None else float(occurred_at),
-                      created_at=now, revision=revision)
-        conn.execute(insert(s.timeline_beats).values(**values))
+                      created_at=now, revision=revision, state="pending" if pending else "complete",
+                      error=None, meta=meta or None)
+        conn.execute(insert(b).values(**values))
         spoken = any(p.type == "text" and p.spoken for p in parts)
         for index, part in enumerate(parts):
             if part.type == "audio" and not spoken:
-                self._t._enqueue(conn, timeline_id, seq, index, "transcript", now=now, revision=revision)
+                self._t._enqueue(conn, target, seq, index, "transcript", now=now, revision=revision)
             elif part.type == "image":
-                self._t._enqueue(conn, timeline_id, seq, index, "description", now=now, revision=revision)
+                self._t._enqueue(conn, target, seq, index, "description", now=now, revision=revision)
+            elif part.type == "file" and EXTRACTABLE.match(part.media_type or ""):
+                self._t._enqueue(conn, target, seq, index, "extraction", now=now, revision=revision)
         return Beat.from_row(values)
 
     def _resolve_media(self, conn: Connection, parts: tuple[Part, ...]) -> tuple[Part, ...]:
@@ -819,33 +1057,39 @@ class OwnerTimelines:
             resolved.append(part)
         return tuple(resolved)
 
-    async def by_client_ref(self, timeline_id: str, client_ref: str) -> Beat | None:
+    async def by_client_ref(self, timeline_id: str, client_ref: str, *, follow_head: bool = True) -> Beat | None:
         def operation(conn: Connection) -> Beat | None:
-            self._require(conn, timeline_id)
-            row = conn.execute(select(s.timeline_beats).where(
-                s.timeline_beats.c.timeline_id == timeline_id,
-                s.timeline_beats.c.client_ref == client_ref)).mappings().first()
+            _, _, segments = self._view(conn, timeline_id, follow_head=follow_head)
+            b = s.timeline_beats
+            row = conn.execute(select(b).where(_lineage(b.c.timeline_id, b.c.seq, segments),
+                                               b.c.client_ref == client_ref)).mappings().first()
             return Beat.from_row(row) if row else None
         return await self.store.call(operation, write=False)
 
-    async def beat(self, timeline_id: str, seq: int) -> Beat | None:
+    async def beat(self, timeline_id: str, seq: int, *, follow_head: bool = True) -> Beat | None:
         def operation(conn: Connection) -> Beat | None:
-            self._require(conn, timeline_id)
+            try:
+                holder = self._locate(conn, timeline_id, seq, follow_head=follow_head)
+            except LookupError as error:
+                if isinstance(error, UnknownTimeline):
+                    raise
+                return None
             row = conn.execute(select(s.timeline_beats).where(
-                s.timeline_beats.c.timeline_id == timeline_id, s.timeline_beats.c.seq == seq)).mappings().first()
+                s.timeline_beats.c.timeline_id == holder, s.timeline_beats.c.seq == seq)).mappings().first()
             return Beat.from_row(row) if row else None
         return await self.store.call(operation, write=False)
 
     async def beats(self, timeline_id: str, *, after_seq: int | None = None, before_seq: int | None = None,
-                    limit: int = 100) -> list[Beat]:
-        """Beats in ``seq`` order. ``before_seq`` pages backwards (the newest first page
-        is ``before_seq=None, after_seq=None``: the latest ``limit`` beats)."""
+                    limit: int = 100, follow_head: bool = True) -> list[Beat]:
+        """Beats in ``seq`` order along the conversation's lineage. ``before_seq`` pages
+        backwards (the newest first page is ``before_seq=None, after_seq=None``: the latest
+        ``limit`` beats)."""
         limit = max(1, min(int(limit), 500))
 
         def operation(conn: Connection) -> list[Beat]:
-            self._require(conn, timeline_id)
+            _, _, segments = self._view(conn, timeline_id, follow_head=follow_head)
             b = s.timeline_beats
-            statement = select(b).where(b.c.timeline_id == timeline_id)
+            statement = select(b).where(_lineage(b.c.timeline_id, b.c.seq, segments))
             if after_seq is not None:
                 rows = conn.execute(statement.where(b.c.seq > after_seq).order_by(b.c.seq).limit(limit)).mappings()
                 return [Beat.from_row(r) for r in rows]
@@ -858,15 +1102,102 @@ class OwnerTimelines:
     async def link_message(self, timeline_id: str, seq: int, message_id: int) -> Beat:
         """Record which LLM transcript message carries this beat."""
         def operation(conn: Connection) -> Beat:
-            self._require(conn, timeline_id, lock=True)
-            revision = self._t._bump(conn, timeline_id)
+            holder = self._locate(conn, timeline_id, seq)
+            self._require(conn, holder, lock=True)
+            revision = self._t._bump(conn, holder)
             b = s.timeline_beats
-            if conn.execute(update(b).where(b.c.timeline_id == timeline_id, b.c.seq == seq).values(
+            if conn.execute(update(b).where(b.c.timeline_id == holder, b.c.seq == seq).values(
                     message_id=message_id, revision=revision)).rowcount == 0:
                 raise LookupError(f"No beat {seq}")
             return Beat.from_row(conn.execute(select(b).where(
-                b.c.timeline_id == timeline_id, b.c.seq == seq)).mappings().one())
+                b.c.timeline_id == holder, b.c.seq == seq)).mappings().one())
         return await self.store.call(operation)
+
+    async def complete_beat(self, timeline_id: str, seq: int) -> Beat:
+        """A pending beat was handled. Final: a complete beat never changes state again."""
+        return await self._finish(timeline_id, seq, "complete", None)
+
+    async def fail_beat(self, timeline_id: str, seq: int, error: str) -> Beat:
+        """A pending beat could not be handled. ``error`` is a short safe code such as
+        ``provider_unavailable``, optionally ``code: message for people``. The failure is
+        kept for analysis; :meth:`retry` continues the conversation in a branch."""
+        return await self._finish(timeline_id, seq, "failed", _check_error(error))
+
+    async def _finish(self, timeline_id: str, seq: int, state: str, error: str | None) -> Beat:
+        def operation(conn: Connection) -> Beat:
+            holder = self._locate(conn, timeline_id, seq)
+            self._require(conn, holder, lock=True)
+            return self._t._finish_beat(conn, holder, seq, state, error)
+        return await self.store.call(operation)
+
+    async def retry(self, timeline_id: str, seq: int, *, branch_id: str | None = None) -> tuple[TimelineInfo, Beat]:
+        """Retry the failed last beat of a conversation.
+
+        The conversation continues in a new branch that keeps every beat before ``seq``
+        and holds a pending copy of the failed beat (same parts, actor and ``client_ref``);
+        the branch becomes the conversation's head. The failed beat stays where it was,
+        with its error, for analysis. Only the last beat can be retried. Repeating a call
+        with the same ``branch_id`` returns the same branch and beat.
+        """
+        branch_id = _check_id(branch_id or "branch-" + secrets.token_hex(12), "branch_id")
+        seq = int(seq)
+
+        def operation(conn: Connection) -> tuple[TimelineInfo, Beat]:
+            asked = self._require(conn, timeline_id)
+            root = self._root(conn, asked)
+            existing = _row(conn, branch_id)
+            if existing is not None:
+                if existing["owner_id"] != self.owner_id or existing["root_id"] != root["id"] \
+                        or existing["parent_seq"] != seq - 1:
+                    raise ValueError("branch_id is already used by another timeline")
+                beat_row = conn.execute(select(s.timeline_beats).where(
+                    s.timeline_beats.c.timeline_id == branch_id, s.timeline_beats.c.seq == seq)).mappings().one()
+                return TimelineInfo.from_row(existing), Beat.from_row(beat_row)
+            if root["link"] == "session":
+                raise ValueError("Retry a beat of a conversation, not of a session")
+            head = self._write_target(conn, root["id"])
+            if head["state"] != "open":
+                raise TimelineClosed(root["id"])
+            if seq != int(head["next_seq"]) - 1:
+                raise BeatStateError("Only the last beat of a conversation can be retried")
+            segments = _segments(conn, head)
+            holder = _holder(segments, seq)
+            if holder is None:
+                raise LookupError(f"No beat {seq}")
+            failed = Beat.from_row(conn.execute(select(s.timeline_beats).where(
+                s.timeline_beats.c.timeline_id == holder.id, s.timeline_beats.c.seq == seq)).mappings().one())
+            if failed.state != "failed":
+                raise BeatStateError(f"Beat {seq} is {failed.state}; only a failed beat can be retried")
+            keep = _holder(segments, seq - 1) if seq > 1 else None
+            parent = keep.id if keep is not None else segments[-1].id
+            now = self._t._now(conn)
+            conn.execute(insert(s.timelines).values(
+                id=branch_id, owner_id=self.owner_id, kind=root["kind"], conversation_id=root["conversation_id"],
+                parent_id=parent, parent_seq=seq - 1, link="branch", root_id=root["id"], head_id=None,
+                title=None, state="open", settings=dict(head["settings"] or {}), next_seq=seq, revision=1,
+                created_at=now, closed_at=None))
+            conn.execute(update(s.timelines).where(s.timelines.c.id == root["id"]).values(head_id=branch_id))
+            beat = self._append(conn, branch_id, failed.actor_type, failed.parts, actor_id=failed.actor_id,
+                                kind=failed.kind, relations=failed.relations, client_ref=failed.client_ref,
+                                message_id=None, occurred_at=failed.occurred_at, pending=True,
+                                meta=failed.meta)
+            return TimelineInfo.from_row(_row(conn, branch_id)), beat
+        return await self.store.call(operation)
+
+    async def lineage(self, timeline_id: str) -> list[TimelineInfo]:
+        """The timelines the conversation's current view is made of, newest first."""
+        def operation(conn: Connection) -> list[TimelineInfo]:
+            _, _, segments = self._view(conn, timeline_id)
+            return [TimelineInfo.from_row(_row(conn, x.id)) for x in segments]
+        return await self.store.call(operation, write=False)
+
+    async def branches(self, timeline_id: str) -> list[TimelineInfo]:
+        """Every branch of a conversation, oldest first, including replaced ones."""
+        def operation(conn: Connection) -> list[TimelineInfo]:
+            root = self._root(conn, self._require(conn, timeline_id))
+            return [TimelineInfo.from_row(r) for r in conn.execute(select(s.timelines).where(
+                s.timelines.c.root_id == root["id"]).order_by(s.timelines.c.created_at, s.timelines.c.id)).mappings()]
+        return await self.store.call(operation, write=False)
 
     # -------------------------------------------------------------- sessions
     async def open_session(self, parent_id: str, session_id: str, *, kind: TimelineKind = "speech",
@@ -881,52 +1212,59 @@ class OwnerTimelines:
         _check_id(session_id, "session_id")
 
         def operation(conn: Connection) -> tuple[TimelineInfo, Beat | None]:
-            parent = self._require(conn, parent_id, lock=True)
-            inherited = {**dict(parent["settings"] or {}), **dict(settings or {})}
-            existing = conn.execute(select(s.timelines).where(s.timelines.c.id == session_id)).mappings().first()
+            existing = _row(conn, session_id)
             if existing is not None:
-                if existing["owner_id"] != self.owner_id or existing["parent_id"] not in {None, parent_id}:
+                asked = self._require(conn, parent_id)
+                root = self._root(conn, asked)
+                family = {asked["id"], root["id"], root["head_id"]}
+                if existing["owner_id"] != self.owner_id or existing["link"] != "session" \
+                        or existing["parent_id"] not in family and existing["parent_id"] not in {
+                            r[0] for r in conn.execute(select(s.timelines.c.id).where(
+                                s.timelines.c.root_id == root["id"]))}:
                     raise UnknownTimeline(session_id)
                 beat = None
                 if existing["parent_seq"] is not None:
                     beat = Beat.from_row(conn.execute(select(s.timeline_beats).where(
-                        s.timeline_beats.c.timeline_id == parent_id,
+                        s.timeline_beats.c.timeline_id == existing["parent_id"],
                         s.timeline_beats.c.seq == existing["parent_seq"])).mappings().one())
                 return TimelineInfo.from_row(existing), beat
+            parent = self._write_target(conn, parent_id)
+            inherited = {**dict(parent["settings"] or {}), **dict(settings or {})}
             # Create the child first: the session relation must name an existing timeline.
             conn.execute(insert(s.timelines).values(
-                id=session_id, owner_id=self.owner_id, kind=kind, conversation_id=None, parent_id=parent_id,
-                parent_seq=None, title=title, state="open", settings=inherited, next_seq=1, revision=1,
-                created_at=self._t._now(conn), closed_at=None))
+                id=session_id, owner_id=self.owner_id, kind=kind, conversation_id=None, parent_id=parent["id"],
+                parent_seq=None, link="session", root_id=None, head_id=None, title=title, state="open",
+                settings=inherited, next_seq=1, revision=1, created_at=self._t._now(conn), closed_at=None))
             beat = None
             if merge:
-                beat = self._append(conn, parent_id, "system",
+                beat = self._append(conn, parent["id"], "system",
                                     (Part("data", data={"session": session_id, "kind": kind}),),
                                     actor_id=actor_id, kind="session",
                                     relations=(Relation("session", session_id),), client_ref=client_ref,
                                     message_id=None, occurred_at=None)
                 conn.execute(update(s.timelines).where(s.timelines.c.id == session_id).values(parent_seq=beat.seq))
-            row = conn.execute(select(s.timelines).where(s.timelines.c.id == session_id)).mappings().one()
-            return TimelineInfo.from_row(row), beat
+            return TimelineInfo.from_row(_row(conn, session_id)), beat
         return await self.store.call(operation)
 
     async def close(self, timeline_id: str, *, summarize: bool = True) -> TimelineInfo:
         """Close a timeline. A closed session queues its short and detailed summaries (its
         transcript is rendered from its beats on demand). Closing again changes nothing."""
         def operation(conn: Connection) -> TimelineInfo:
-            row = self._require(conn, timeline_id, lock=True)
+            row = self._require(conn, timeline_id)
+            ids = [row["head_id"], row["id"]] if row["head_id"] else [row["id"]]
+            head = self._require(conn, ids[0], lock=True)
+            row = self._require(conn, row["id"], lock=True)
             if row["state"] == "closed":
                 return TimelineInfo.from_row(row)
             now = self._t._now(conn)
-            conn.execute(update(s.timelines).where(s.timelines.c.id == timeline_id).values(
-                state="closed", closed_at=now))
-            last = int(row["next_seq"]) - 1
-            if summarize and last > 0 and (row["parent_id"] is not None or row["kind"] == "speech"):
+            conn.execute(update(s.timelines).where(s.timelines.c.id.in_(ids)).values(state="closed", closed_at=now))
+            last = int(head["next_seq"]) - 1
+            if summarize and last > 0 and (row["link"] == "session" or row["kind"] == "speech"):
                 for kind in SESSION_SUMMARIES:
                     self._t._enqueue(conn, timeline_id, 0, 0, kind, now=now)
             else:
                 self._t._bump(conn, timeline_id)
-            fresh = conn.execute(select(s.timelines).where(s.timelines.c.id == timeline_id)).mappings().one()
+            fresh = _row(conn, timeline_id)
             self._t._touch_parent(conn, fresh)
             return TimelineInfo.from_row(fresh)
         return await self.store.call(operation)
@@ -934,15 +1272,16 @@ class OwnerTimelines:
     # ----------------------------------------------------------- derivations
     async def derivations(self, timeline_id: str, *, seq: int | None = None,
                           kinds: Iterable[str] | None = None, after_seq: int = -1,
-                          limit: int = 500) -> list[Derivation]:
-        """Derivations in (seq, part, kind) order. Page with ``after_seq`` = the last seq
-        returned: a full page never ends in the middle of one beat's derivations."""
+                          limit: int = 500, follow_head: bool = True) -> list[Derivation]:
+        """Derivations in (seq, part, kind) order along the conversation's lineage. Page
+        with ``after_seq`` = the last seq returned: a full page never ends in the middle of
+        one beat's derivations."""
         limit = max(1, min(int(limit), 1000))
 
         def operation(conn: Connection) -> list[Derivation]:
-            self._require(conn, timeline_id)
+            _, _, segments = self._view(conn, timeline_id, follow_head=follow_head)
             d = s.timeline_derivations
-            statement = select(d).where(d.c.timeline_id == timeline_id, d.c.seq > after_seq)
+            statement = select(d).where(_lineage(d.c.timeline_id, d.c.seq, segments), d.c.seq > after_seq)
             if seq is not None:
                 statement = statement.where(d.c.seq == seq)
             if kinds is not None:
@@ -967,7 +1306,7 @@ class OwnerTimelines:
                 break
             derived = {(d.seq, d.part): d.text or "" for d in await self.derivations(
                 timeline_id, after_seq=after, limit=1000) if d.state == "ready" and d.seq <= beats[-1].seq
-                and d.kind in {"transcript", "description"}}
+                and d.kind in {"transcript", "description", "extraction"} and d.text}
             for beat in beats:
                 line = f"{speaker(beat)}: {render_beat_text(beat, derived)}"
                 lines.append(line)
@@ -977,20 +1316,28 @@ class OwnerTimelines:
             after = beats[-1].seq
         return "\n".join(lines)[-max_chars:]
 
+    def _derivation_target(self, conn: Connection, timeline_id: str, seq: int) -> Any:
+        """The locked timeline a derivation of ``seq`` belongs to: the one holding the beat,
+        or for seq 0 (the whole timeline) the conversation's root."""
+        if seq:
+            return self._require(conn, self._locate(conn, timeline_id, seq), lock=True)
+        row = self._require(conn, timeline_id)
+        return self._require(conn, row["root_id"] or row["id"], lock=True)
+
     async def request(self, timeline_id: str, kind: DerivationKind, *, seq: int = 0, part: int = 0) -> Derivation:
         """Queue (or refresh) a derivation. A refresh keeps the previous text readable."""
         def operation(conn: Connection) -> Derivation:
-            self._require(conn, timeline_id, lock=True)
+            target = self._derivation_target(conn, timeline_id, seq)["id"]
             if seq:
                 beat = conn.execute(select(s.timeline_beats.c.parts).where(
-                    s.timeline_beats.c.timeline_id == timeline_id, s.timeline_beats.c.seq == seq)).first()
+                    s.timeline_beats.c.timeline_id == target, s.timeline_beats.c.seq == seq)).first()
                 if beat is None or not 0 <= part < len(beat[0]):
                     raise LookupError(f"No beat {seq} part {part}")
             elif part:
                 raise ValueError("A whole-timeline derivation has part 0")
-            self._t._enqueue(conn, timeline_id, seq, part, kind, now=self._t._now(conn))
+            self._t._enqueue(conn, target, seq, part, kind, now=self._t._now(conn))
             return Derivation.from_row(conn.execute(select(s.timeline_derivations).where(
-                s.timeline_derivations.c.timeline_id == timeline_id, s.timeline_derivations.c.seq == seq,
+                s.timeline_derivations.c.timeline_id == target, s.timeline_derivations.c.seq == seq,
                 s.timeline_derivations.c.part == part, s.timeline_derivations.c.kind == kind)).mappings().one())
         return await self.store.call(operation)
 
@@ -998,40 +1345,73 @@ class OwnerTimelines:
                              seq: int = 0, part: int = 0, version: str | None = None,
                              through_seq: int = 0, data: JSON | None = None) -> Derivation:
         """Store a derivation produced outside the worker, for example a transcript that a
-        speech model or the phone already made."""
+        speech model or the phone already made. A transcript of a pending beat is written
+        into the beat itself."""
         if not isinstance(text, str) or len(text) > MAX_TEXT_CHARS:
             raise ValueError(f"A derivation text must be at most {MAX_TEXT_CHARS} characters")
+        if kind not in DERIVATION_KINDS:
+            raise ValueError(f"Unknown derivation kind {kind!r}")
 
         def operation(conn: Connection) -> Derivation:
-            row = self._require(conn, timeline_id, lock=True)
-            if kind not in DERIVATION_KINDS:
-                raise ValueError(f"Unknown derivation kind {kind!r}")
+            row = self._derivation_target(conn, timeline_id, seq)
+            target = row["id"]
             if seq and conn.execute(select(s.timeline_beats.c.seq).where(
-                    s.timeline_beats.c.timeline_id == timeline_id, s.timeline_beats.c.seq == seq)).first() is None:
+                    s.timeline_beats.c.timeline_id == target, s.timeline_beats.c.seq == seq)).first() is None:
                 raise LookupError(f"No beat {seq}")
-            self._t._store_ready(conn, timeline_id, seq, part, kind, text=text, producer=producer,
-                                 version=version, through_seq=through_seq, now=self._t._now(conn), data=data)
+            now = self._t._now(conn)
+            if not (kind == "transcript" and seq and self._t._transcript_into_beat(
+                    conn, target, seq, part, text, producer=producer, version=version, now=now)):
+                self._t._store_ready(conn, target, seq, part, kind, text=text, producer=producer,
+                                     version=version, through_seq=through_seq, now=now, data=data)
             if seq == 0:
                 self._t._touch_parent(conn, row)
             return Derivation.from_row(conn.execute(select(s.timeline_derivations).where(
-                s.timeline_derivations.c.timeline_id == timeline_id, s.timeline_derivations.c.seq == seq,
+                s.timeline_derivations.c.timeline_id == target, s.timeline_derivations.c.seq == seq,
                 s.timeline_derivations.c.part == part, s.timeline_derivations.c.kind == kind)).mappings().one())
+        return await self.store.call(operation)
+
+    async def fail_derivation(self, timeline_id: str, kind: DerivationKind, error: str, *, seq: int = 0,
+                              part: int = 0) -> Derivation:
+        """Record that a derivation produced outside the worker failed for good (for example
+        text to speech run by the host). A previous text stays readable."""
+        code = _check_error(error)
+        if kind not in DERIVATION_KINDS:
+            raise ValueError(f"Unknown derivation kind {kind!r}")
+
+        def operation(conn: Connection) -> Derivation:
+            target = self._derivation_target(conn, timeline_id, seq)["id"]
+            d = s.timeline_derivations
+            key = and_(d.c.timeline_id == target, d.c.seq == seq, d.c.part == part, d.c.kind == kind)
+            now = self._t._now(conn)
+            revision = self._t._bump(conn, target)
+            values = dict(state="failed", lease_owner=None, lease_until=0, last_error=code, revision=revision,
+                          updated_at=now)
+            if conn.execute(update(d).where(key).values(**values)).rowcount == 0:
+                if seq and conn.execute(select(s.timeline_beats.c.seq).where(
+                        s.timeline_beats.c.timeline_id == target, s.timeline_beats.c.seq == seq)).first() is None:
+                    raise LookupError(f"No beat {seq}")
+                conn.execute(insert(d).values(timeline_id=target, seq=seq, part=part, kind=kind, through_seq=0,
+                                              attempts=0, retry_at=0, created_at=now, **values))
+            return Derivation.from_row(conn.execute(select(d).where(key)).mappings().one())
         return await self.store.call(operation)
 
     # ---------------------------------------------------------------- reading
     async def changes(self, timeline_id: str, *, after: int = 0, limit: int = 200) -> Changes:
-        """Beats and derivations changed after revision ``after``, with the sessions their
-        session beats stand for. When ``more`` is true, call again with ``revision``."""
+        """Beats and derivations of the conversation's current lineage changed after
+        revision ``after``, with the sessions their session beats stand for. When ``more``
+        is true, call again with ``revision``. When ``head`` differs from the one seen
+        before, a retry replaced the end of the conversation: read it again."""
         limit = max(1, min(int(limit), 1000))
 
         def operation(conn: Connection) -> Changes:
-            row = self._require(conn, timeline_id)
+            row, head, segments = self._view(conn, timeline_id)
+            counter = self._root(conn, row)
             b, d = s.timeline_beats, s.timeline_derivations
             beats = [Beat.from_row(r) for r in conn.execute(select(b).where(
-                b.c.timeline_id == timeline_id, b.c.revision > after).order_by(b.c.revision, b.c.seq)
-                .limit(limit + 1)).mappings()]
+                _lineage(b.c.timeline_id, b.c.seq, segments), b.c.revision > after)
+                .order_by(b.c.revision, b.c.seq).limit(limit + 1)).mappings()]
             derivations = [Derivation.from_row(r) for r in conn.execute(select(d).where(
-                d.c.timeline_id == timeline_id, d.c.revision > after).order_by(d.c.revision)
+                _lineage(d.c.timeline_id, d.c.seq, segments), d.c.revision > after).order_by(d.c.revision)
                 .limit(limit + 1)).mappings()]
             # Return whole revisions in order. A list that hit its fetch limit may hide
             # later items, so nothing at or after its last fetched revision is returned yet.
@@ -1048,15 +1428,16 @@ class OwnerTimelines:
                 derivations = [item[2] for item in chosen if isinstance(item[2], Derivation)]
                 revision = max(item[0] for item in chosen)
             else:
-                revision = int(row["revision"])
+                revision = int(counter["revision"])
             sessions = Timelines._sessions(conn, [x.session_id for x in beats if x.session_id])
-            return Changes(TimelineInfo.from_row(row), revision, tuple(beats), tuple(derivations), sessions, more)
+            return Changes(TimelineInfo.from_row(row), revision, tuple(beats), tuple(derivations), sessions, more,
+                           head["id"])
         return await self.store.call(operation, write=False)
 
     async def search(self, timeline_id: str, query: str, *, limit: int = 8,
                      include_sessions: bool = True) -> list[SearchHit]:
-        """Bounded case-insensitive text match over beats and ready derivations, newest
-        first. Sessions of this timeline are searched too. Needs no search index."""
+        """Bounded case-insensitive text match over the conversation's beats and ready
+        derivations, newest first. Sessions are searched too. Needs no search index."""
         query = " ".join(str(query).split())[:200]
         if len(query) < 2:
             raise ValueError("Search for at least two characters")
@@ -1064,44 +1445,51 @@ class OwnerTimelines:
         pattern = "%" + _escape_like(query.lower()) + "%"
 
         def operation(conn: Connection) -> list[SearchHit]:
-            self._require(conn, timeline_id)
-            ids = [timeline_id]
-            if include_sessions:
-                ids += [r[0] for r in conn.execute(select(s.timelines.c.id).where(
-                    s.timelines.c.parent_id == timeline_id, s.timelines.c.owner_id == self.owner_id))]
+            _, _, segments = self._view(conn, timeline_id)
             b, d = s.timeline_beats, s.timeline_derivations
+            beat_scope = _lineage(b.c.timeline_id, b.c.seq, segments)
+            derivation_scope = _lineage(d.c.timeline_id, d.c.seq, segments)
+            if include_sessions:
+                sessions = [r[0] for r in conn.execute(select(s.timelines.c.id).where(
+                    s.timelines.c.parent_id.in_([x.id for x in segments]), s.timelines.c.link == "session",
+                    s.timelines.c.owner_id == self.owner_id))]
+                if sessions:
+                    beat_scope = or_(beat_scope, b.c.timeline_id.in_(sessions))
+                    derivation_scope = or_(derivation_scope, d.c.timeline_id.in_(sessions))
             hits = [SearchHit(r[0], int(r[1]), "beat", _snippet(r[2], query)) for r in conn.execute(
                 select(b.c.timeline_id, b.c.seq, b.c.text).where(
-                    b.c.timeline_id.in_(ids), func.lower(b.c.text).like(pattern, escape="\\"))
+                    beat_scope, func.lower(b.c.text).like(pattern, escape="\\"))
                 .order_by(b.c.created_at.desc()).limit(limit))]
             hits += [SearchHit(r[0], int(r[1]), r[3], _snippet(r[2] or "", query)) for r in conn.execute(
                 select(d.c.timeline_id, d.c.seq, d.c.text, d.c.kind).where(
-                    d.c.timeline_id.in_(ids), d.c.state == "ready", d.c.kind != "briefing",
+                    derivation_scope, d.c.state == "ready", d.c.kind != "briefing",
                     func.lower(d.c.text).like(pattern, escape="\\"))
                 .order_by(d.c.updated_at.desc()).limit(limit))]
             return hits[:limit]
         return await self.store.call(operation, write=False)
 
     async def window(self, timeline_id: str, *, before_seq: int | None = None, limit: int = 100):
-        """A page of beats (newest first page by default) with their derivations and the
-        sessions their session beats stand for. Used by projections."""
+        """A page of the conversation's beats (newest first page by default) with their
+        derivations, the briefing and the sessions their session beats stand for. Used by
+        projections."""
         limit = max(1, min(int(limit), 500))
 
         def operation(conn: Connection):
-            row = self._require(conn, timeline_id)
+            row, _, segments = self._view(conn, timeline_id)
+            root = self._root(conn, row)
             b, d = s.timeline_beats, s.timeline_derivations
-            statement = select(b).where(b.c.timeline_id == timeline_id)
+            statement = select(b).where(_lineage(b.c.timeline_id, b.c.seq, segments))
             if before_seq is not None:
                 statement = statement.where(b.c.seq < before_seq)
             beats = [Beat.from_row(r) for r in conn.execute(statement.order_by(b.c.seq.desc()).limit(limit)).mappings()]
             derivations: dict[tuple[int, int, str], Derivation] = {}
             if beats:
                 low, high = beats[-1].seq, beats[0].seq
-                for r in conn.execute(select(d).where(d.c.timeline_id == timeline_id,
+                for r in conn.execute(select(d).where(_lineage(d.c.timeline_id, d.c.seq, segments),
                                                       d.c.seq.between(low, high))).mappings():
                     item = Derivation.from_row(r)
                     derivations[(item.seq, item.part, item.kind)] = item
-            briefing = conn.execute(select(d).where(d.c.timeline_id == timeline_id, d.c.seq == 0,
+            briefing = conn.execute(select(d).where(d.c.timeline_id == root["id"], d.c.seq == 0,
                                                     d.c.kind == "briefing")).mappings().first()
             sessions = Timelines._sessions(conn, [x.session_id for x in beats if x.session_id])
             return (TimelineInfo.from_row(row), beats, derivations,
@@ -1128,7 +1516,7 @@ def render_part_text(part: Part, derived: str | None) -> str:
         return f"[voice: {derived}]" if derived else "[voice message; transcript not available yet]"
     if part.type == "image":
         return f"[image {label}: {derived}]" if derived else f"[image {label}; no description yet]"
-    return f"[file {label}]"
+    return f"[file {label}]\n{derived}" if derived else f"[file {label}]"
 
 
 def render_beat_text(beat: Beat, derived: dict[tuple[int, int], str]) -> str:

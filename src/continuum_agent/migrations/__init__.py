@@ -7,6 +7,7 @@ failure leaves the database exactly as it was. Run it with workers stopped.
 """
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from uuid import uuid4
 
@@ -25,13 +26,14 @@ from sqlalchemy.engine import Connection
 from .. import schema as s
 from ..errors import ConfigurationError
 
-HEAD = 24
+HEAD = 25
 OLDEST_UPGRADABLE = 22
 
 
 def seed(conn: Connection) -> None:
     conn.execute(insert(s.schema_revision).values(id=1, revision=HEAD))
-    conn.execute(insert(s.sdk_state).values(id=1, feed_epoch=str(uuid4())))
+    # A new database holds no blobs yet: everything it stores is sealed from the start.
+    conn.execute(insert(s.sdk_state).values(id=1, feed_epoch=str(uuid4()), blobs_sealed_at=time.time()))
 
 
 def _reached(conn: Connection, revision: int) -> None:
@@ -51,13 +53,41 @@ def _upgrade23(conn: Connection) -> None:
 
 def _upgrade24(conn: Connection) -> None:
     """Revision 24 added multimodal timelines; no existing row changes."""
-    for table in (s.timelines, s.timeline_beats, s.timeline_derivations):
+    from . import revision24
+    for table in (revision24.timelines, revision24.timeline_beats, revision24.timeline_derivations):
         table.create(conn)
     _reached(conn, 24)
 
 
+def _upgrade25(conn: Connection) -> None:
+    """Revision 25: beat state and error, branches and conversation heads, sealed blobs.
+
+    Every existing beat is complete. Blobs written by earlier revisions are not encrypted:
+    ``blobs_sealed_at`` stays NULL until ``manage seal-blobs`` has sealed them, and until
+    then the SDK refuses to start.
+    """
+    postgres = conn.dialect.name == "postgresql"
+    conn.exec_driver_sql("ALTER TABLE timeline_beats ADD COLUMN state VARCHAR(16) DEFAULT 'complete' NOT NULL")
+    if postgres:
+        # The packaged schema has no server default: new beats always name their state.
+        conn.exec_driver_sql("ALTER TABLE timeline_beats ALTER COLUMN state DROP DEFAULT")
+    conn.exec_driver_sql("ALTER TABLE timeline_beats ADD COLUMN error VARCHAR(200)")
+    conn.exec_driver_sql("ALTER TABLE timeline_beats ADD COLUMN meta JSON")
+    for column in ("link VARCHAR(16)", "root_id VARCHAR(128)", "head_id VARCHAR(128)"):
+        conn.exec_driver_sql("ALTER TABLE timelines ADD COLUMN " + column)
+    conn.execute(update(s.timelines).where(s.timelines.c.parent_id.is_not(None)).values(link="session"))
+    next(index for index in s.timelines.indexes if index.name == "ix_timelines_root").create(conn)
+    next(index for index in s.timeline_beats.indexes if index.name == "ix_timeline_beats_state").create(conn)
+    conn.exec_driver_sql("ALTER TABLE sdk_state ADD COLUMN blobs_sealed_at " + ("DOUBLE PRECISION" if postgres else "FLOAT"))
+    stored = any(conn.execute(select(table.c.key).limit(1)).first() is not None
+                 for table in (s.files, s.tool_results, s.archive_segments))
+    if not stored:
+        conn.execute(update(s.sdk_state).where(s.sdk_state.c.id == 1).values(blobs_sealed_at=time.time()))
+    _reached(conn, 25)
+
+
 # Key: the revision a step produces from the one before it.
-UPGRADES: dict[int, Callable[[Connection], None]] = {23: _upgrade23, 24: _upgrade24}
+UPGRADES: dict[int, Callable[[Connection], None]] = {23: _upgrade23, 24: _upgrade24, 25: _upgrade25}
 if set(UPGRADES) != set(range(OLDEST_UPGRADABLE + 1, HEAD + 1)):
     raise RuntimeError("every revision after OLDEST_UPGRADABLE up to HEAD needs exactly one upgrade step")
 

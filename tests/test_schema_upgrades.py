@@ -59,7 +59,7 @@ def test_schema_changes_come_with_a_revision_and_an_upgrade_step():
             assert (FIXTURES / f"schema{revision}.{dialect}.sql").is_file(), (revision, dialect)
 
 
-@pytest.mark.parametrize("revision", [22, 23])
+@pytest.mark.parametrize("revision", [22, 23, 24])
 async def test_older_database_written_by_that_revision_upgrades_and_keeps_working(config, revision):
     load_sqlite_fixture(config, revision)
     await exercise_upgraded_database(config)
@@ -77,11 +77,14 @@ async def exercise_upgraded_database(config):
     finally:
         await store.close()
 
-    # Timelines (revision 24) are empty and usable next to the upgraded conversations.
     store = Store(config.database)
     try:
         from continuum_agent import Part, Timelines
         mine = Timelines(store).as_owner("fixture-owner")
+        upgraded = await store.call(lambda c: c.scalar(select(s.timelines.c.id).where(
+            s.timelines.c.id == "conv-fixture")), write=False)
+        if upgraded:
+            await exercise_upgraded_timelines(config, store, mine)
         await mine.create("after-upgrade", "multi", conversation_id="done")
         assert (await mine.append("after-upgrade", "user", [Part.of_text("hi")])).seq == 1
     finally:
@@ -123,6 +126,44 @@ async def exercise_upgraded_database(config):
         assert contents[:2] == ["say hello", "hello from the old revision"]
         page = await sdk.as_system().read_all_events(after=None, limit=500, partition=ALL_PARTITIONS)
         assert {e.conversation_id for e in page.events} >= {"done", "waiting"}
+
+
+async def exercise_upgraded_timelines(config, store, mine):
+    """Revision 24 fixtures: the conversation keeps its beats (now complete), the call its
+    summaries, and the image file is sealed by the one-time pass before the SDK starts."""
+    from continuum_agent.blobcrypt import EncryptedBlobStore, Keyring, is_sealed
+    from continuum_agent.blobstores import FilesystemBlobStore
+    from continuum_agent.files import Files
+    from continuum_agent.sealing import blobs_sealed, seal_blobs
+    from scripts.freeze_schema_fixture import FIXTURE_IMAGE
+
+    beats = await mine.beats("conv-fixture")
+    assert [(b.client_ref, b.state, b.error) for b in beats] == [
+        ("m:1", "complete", None), ("m:2", "complete", None), ("m:3", "complete", None), ("call:1", "complete", None)]
+    call = await mine.get("call-fixture")
+    assert call.link == "session" and call.parent_id == "conv-fixture" and call.root_id is None
+    described = await mine.derivations("conv-fixture", seq=2)
+    assert [(d.kind, d.text) for d in described] == [("description", "one white pixel")]
+
+    # The dump holds no blobs: put the plaintext file back where revision 24 wrote it.
+    row = await store.call(lambda c: c.execute(select(s.files)).mappings().one(), write=False)
+    inner = FilesystemBlobStore(config.attachments.directory)
+    inner.put(row["key"], FIXTURE_IMAGE)
+    assert not await blobs_sealed(store)
+    with pytest.raises(ConfigurationError, match="seal-blobs"):
+        async with make_sdk(config, ScriptedModel([])):
+            pass
+    keyring = Keyring.from_env()
+    attachments = EncryptedBlobStore(inner, keyring)
+    report = await seal_blobs(store, attachments=attachments,
+                              archive=EncryptedBlobStore(FilesystemBlobStore(config.archive.directory), keyring))
+    assert (report.files, report.missing) == (1, []) and await blobs_sealed(store)
+    sealed = await store.call(lambda c: c.execute(select(s.files)).mappings().one(), write=False)
+    assert sealed["key"] != row["key"] and "/v1-" in sealed["key"] and row["sha256"] not in sealed["key"]
+    assert is_sealed(inner.get(sealed["key"])) and not (inner.root / row["key"]).exists()
+    files = Files(store, attachments, config.attachments)
+    assert await files.as_owner("fixture-owner").read(row["id"]) == FIXTURE_IMAGE
+    assert (await seal_blobs(store, attachments=attachments, archive=attachments)).as_dict()["done"]
 
 
 @pytest.mark.parametrize("damage", [

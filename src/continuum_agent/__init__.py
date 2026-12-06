@@ -36,7 +36,6 @@ from .derivations import (
     FileStore,
     OpenAITranscriber,
     Produced,
-    SDKFiles,
 )
 from .errors import (
     AgentError,
@@ -74,6 +73,7 @@ from .errors import (
     UnknownConversation,
     UnknownExecution,
 )
+from .files import Files, OwnerFiles
 from .generation import (
     AfterGenerationFailure,
     AfterGenerationSuccess,
@@ -138,6 +138,7 @@ from .sdk import AgentSDK
 from .signals import ExternalSignal, SignalReceipt
 from .timeline import (
     Beat,
+    BeatStateError,
     Changes,
     Derivation,
     OwnerTimelines,
@@ -238,6 +239,10 @@ __all__ += ["ALL_PARTITIONS", "GlobalEventPage", "PendingToolPage", "QueueCancel
 __all__ += ["Timelines", "OwnerTimelines", "TimelineInfo", "Beat", "Part", "Relation", "Derivation",
             "Changes", "SessionView", "SearchHit", "UnknownTimeline", "TimelineClosed", "TimelinePage",
             "ModelCard", "ModelRegistry", "Projection", "ContextItem", "MediaRef", "project", "render_text",
-            "to_chat_messages", "DerivationWorker", "DerivationJob", "Produced", "FileStore", "SDKFiles",
+            "to_chat_messages", "DerivationWorker", "DerivationJob", "Produced", "FileStore",
             "ChatSummarizer", "ChatDescriber", "OpenAITranscriber", "RealtimeSession", "RealtimeSetup",
             "RealtimeEvent", "OpenAIRealtimeSession", "RealtimeCall", "ConversationDelegate"]
+
+# The conversation record (docs/conversation-record.md): beat states, retry branches and
+# the encrypted file registry.
+__all__ += ["BeatStateError", "Files", "OwnerFiles"]

@@ -1,5 +1,37 @@
 # Changelog
 
+## Unreleased - one conversation record (schema revision 25)
+
+- Beats have a `state` (`pending`, `complete`, `failed`) and a safe `error` code.
+  `append(pending=True)`, `complete_beat` and `fail_beat`; final states never change.
+- `retry` continues a conversation after its failed last beat in a branch timeline that
+  becomes the conversation's head; the failure is kept. Reads through the conversation id
+  follow the head's lineage, writes go to the head, and branches share the root's revision
+  counter (`Changes.head` signals a new head). New: `lineage`, `branches`,
+  `BeatStateError`, `follow_head=` on reads. `Timelines.stale_pending` lists requests
+  that stayed pending, for the host to fail.
+- The transcript of a pending voice beat becomes the beat's spoken text; an empty or
+  finally failed transcript fails the beat (`no_speech`, `transcript_failed`).
+- New relation `refers` (`ref="authorization:<id>"`, `"task:<id>"`), derivation kinds
+  `extraction` (queued for PDF, text and Office file parts; rendered in projections) and
+  `speech` (a spoken rendering of a beat, such as text to speech; `data` names the file),
+  and `append(meta=)`: the host's own small JSON about a beat, set once.
+- Every blob (files, tool results, archive segments) is encrypted at rest
+  (`blobcrypt`, AES-256-GCM, chunked, name-bound). Keys come from `CONTINUUM_BLOB_KEYS` /
+  `CONTINUUM_BLOB_KEY_ACTIVE`; they are required. File blobs get keyed names. Upgraded
+  databases that hold blobs must run `continuum-agent manage seal-blobs` once; the SDK
+  refuses to start until then. Breaking: `attachments.blob_key` is removed.
+- `Files` / `OwnerFiles`: the encrypted file registry without an `AgentSDK`
+  (content-checked media types, host validator, range streaming; `adopt` keeps the id of
+  a file moved in from another record). `AgentSDK.files` is the
+  SDK's instance and the derivation worker's `FileStore`. Breaking: `SDKFiles` is removed;
+  pass `sdk.files`.
+- `record_archive.export_record` / `import_record` export and import the conversation
+  record with digest-checked file bytes.
+- Schema revision 25: `timeline_beats.state`, `error`, `meta` (index `ix_timeline_beats_state`); `timelines.link`, `root_id`,
+  `head_id`; `sdk_state.blobs_sealed_at`. Revisions 22-24 upgrade in place; the
+  revision-24 fixtures are frozen. New dependency: `cryptography`.
+
 ## Unreleased - multimodal timelines and realtime calls (schema revision 24)
 
 - Add timelines: owner-scoped, append-only records whose beats hold text, audio, image,

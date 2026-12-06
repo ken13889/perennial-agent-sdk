@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -7,6 +8,9 @@ import pytest
 import pytest_asyncio
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+# Blobs are always sealed at rest; tests use a fixed synthetic key unless one is set.
+os.environ.setdefault("CONTINUUM_BLOB_KEYS", "test:" + "A" * 43)
 
 from continuum_agent import AgentConfig, DatabaseConfig, EmbeddingConfig, MemoryConfig, SDKConfig
 from continuum_agent.events import EventBus

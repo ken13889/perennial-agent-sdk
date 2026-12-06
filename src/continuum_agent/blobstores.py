@@ -102,6 +102,10 @@ class _KeyedLocks:
                         self._entries[key] = (held_lock, held_count - 1)
 
 
+# Backslash, colon and NUL never appear in a blob key.
+BAD_KEY_CHARS = frozenset("\\:" + chr(0))
+
+
 class FilesystemBlobStore:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).resolve()
@@ -117,10 +121,13 @@ class FilesystemBlobStore:
         return len(self._locks)
 
     def _path(self, key: str) -> Path:
-        path = (self.root / key).resolve()
-        if not key or path == self.root or not path.is_relative_to(self.root):
+        # Validate the key's components instead of resolving the destination: resolving a
+        # file another writer is replacing at that moment can fail on Windows, and a colon
+        # would name an NTFS alternate data stream.
+        names = key.split("/") if isinstance(key, str) else []
+        if not names or any(name in {"", ".", ".."} or not BAD_KEY_CHARS.isdisjoint(name) for name in names):
             raise ValueError("Blob key escapes root")
-        return path
+        return self.root.joinpath(*names)
 
     def _write_atomic(self, key: str, write: Callable[[Any], None]) -> None:
         """Write to a unique temporary file, fsync, then atomically replace.

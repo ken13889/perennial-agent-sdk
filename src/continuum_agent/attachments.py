@@ -92,11 +92,6 @@ def owner_prefix(owner_id: str) -> str:
     return hashlib.sha256(owner_id.encode()).hexdigest()[:32]
 
 
-def blob_key(owner_id: str, sha256: str) -> str:
-    """A deterministic key derived only from stored values, never from caller input."""
-    return f"{owner_prefix(owner_id)}/{sha256}"
-
-
 def classify(media_type: str, path: str | Path, config: AttachmentConfig) -> str:
     """Return the kind from content; never reject on type."""
     lowered = media_type.split(";", 1)[0].strip().lower()

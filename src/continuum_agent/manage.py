@@ -24,7 +24,7 @@ HELP = (
     "Usage: python -m continuum_agent.manage "
     "{runs [--state S] [--reason R] [--older-than SECONDS] [--owner ID] [--limit N] [--json] "
     "|queues [--json]|archive [--conversation ID] [--dry-run] [--json]|delete-conversation ID --yes [--json] "
-    "|migrate (create, check or upgrade the schema; workers stopped)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
+    "|migrate (create, check or upgrade the schema; workers stopped)|seal-blobs (once after upgrading to revision 25; SDK stopped)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
     "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]}"
 )
 
@@ -296,15 +296,37 @@ async def main(arguments: list[str] | None = None) -> int:
         if len(arguments) != 1:
             raise ValueError("Invalid feed-maintenance arguments")
         from .archive import ArchiveReader
+        from .blobcrypt import EncryptedBlobStore, Keyring
         from .blobstores import FilesystemBlobStore
         config = SDKConfig.from_env()
         store = Store(config.database)
-        store.archive_reader = ArchiveReader(FilesystemBlobStore(config.archive.directory), config.archive.cache_max_bytes)
+        store.archive_reader = ArchiveReader(EncryptedBlobStore(FilesystemBlobStore(config.archive.directory),
+                                                                Keyring.from_env()), config.archive.cache_max_bytes)
         try:
             await store.check_schema()
+            from .sealing import require_sealed
+            await require_sealed(store)
             print(await store.feed.rotate_epoch())
         finally:
             await store.close()
+        return 0
+    if command == "seal-blobs":
+        if len(arguments) != 1:
+            raise ValueError("seal-blobs takes no arguments")
+        from .blobcrypt import EncryptedBlobStore, Keyring
+        from .blobstores import FilesystemBlobStore, select_attachment_store
+        from .sealing import seal_blobs
+        config = SDKConfig.from_env()
+        keyring = Keyring.from_env()
+        store = Store(config.database)
+        try:
+            await store.check_schema()
+            report = await seal_blobs(
+                store, attachments=EncryptedBlobStore(select_attachment_store(config.attachments.directory), keyring),
+                archive=EncryptedBlobStore(FilesystemBlobStore(config.archive.directory), keyring))
+        finally:
+            await store.close()
+        print(json.dumps({"command": command, **report.as_dict()}))
         return 0
     if command == "jobs":
         config = SDKConfig.from_env()

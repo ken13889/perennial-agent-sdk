@@ -19,7 +19,6 @@ import httpx
 from .types import JSON, ChatModel
 
 if TYPE_CHECKING:
-    from .sdk import AgentSDK
     from .timeline import Beat, ClaimedDerivation, Derivation, Timelines
 
 logger = logging.getLogger("continuum_agent.derivations")
@@ -27,26 +26,12 @@ logger = logging.getLogger("continuum_agent.derivations")
 
 class FileStore(Protocol):
     """Owner-scoped media access. ``ref`` is an SDK file id or a host ``scheme:`` URI, as
-    stored in :attr:`Part.ref`; ``upload`` returns either. :class:`SDKFiles` uses the SDK
-    Files API; a host that keeps its own encrypted storage implements both with URIs."""
+    stored in :attr:`Part.ref`; ``upload`` returns either. :class:`~continuum_agent.Files`
+    (``sdk.files`` or ``Files.open``) implements it for SDK files."""
 
     async def read(self, owner_id: str, ref: str) -> bytes: ...
 
     async def upload(self, owner_id: str, data: bytes, *, media_type: str, filename: str | None) -> str: ...
-
-
-class SDKFiles:
-    """:class:`FileStore` backed by an open :class:`AgentSDK`'s Files API."""
-
-    def __init__(self, sdk: AgentSDK) -> None:
-        self.sdk = sdk
-
-    async def read(self, owner_id: str, ref: str) -> bytes:
-        return await self.sdk.as_owner(owner_id).read_file(ref)
-
-    async def upload(self, owner_id: str, data: bytes, *, media_type: str, filename: str | None) -> str:
-        row = await self.sdk.as_owner(owner_id).upload_file(data, filename=filename, media_type=media_type)
-        return str(row["id"])
 
 
 @dataclass(frozen=True, slots=True)

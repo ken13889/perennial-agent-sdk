@@ -1,7 +1,7 @@
 # One conversation record: the timeline owns history and files
 
-Status: **accepted design** (decisions recorded at the end). Revision 25 and the Relay
-cut-over come first, then revision 26. It builds on
+Status: **accepted design** (decisions recorded at the end). **Revision 25 is
+implemented**; the Relay cut-over follows, then revision 26. It builds on
 [multimodal-conversations.md](multimodal-conversations.md) (schema revision 24).
 
 ## Goal
@@ -170,14 +170,19 @@ Two revisions, so a host can stop holding history before the SDK's run engine ch
 **Revision 25: the record and the files.** This is enough for Relay to drop its own
 tables, because Relay does not use SDK runs today.
 
-- Beat `state` and `error`; relations `branch` and `refers`; the conversation head and
-  `retry`; reads that follow a head's lineage.
-- File encryption, keyed blob names, intake checks, the `extraction` derivation and
-  derived text files.
-- `export` / `import`.
-- Upgrade step: existing beats become `complete`; existing blobs stay readable as
-  "unencrypted, version 0" until a re-encryption pass rewrites them. The pass is
-  resumable and is part of the upgrade, so no unencrypted blob remains afterwards.
+- Beat `state` and `error`; the `refers` relation; branches (`timelines.link = 'branch'`,
+  `root_id`), the conversation head (`head_id`) and `retry`; reads that follow a head's
+  lineage. A branch is a timeline link, not a beat relation.
+- File encryption for every blob (files, tool results, archive segments), keyed blob
+  names, intake checks (`Files`, usable without `AgentSDK`) and the `extraction`
+  derivation. Derived text keeps the 200,000-character derivation limit; storing larger
+  derived text as a file is left for later.
+- `record_archive.export_record` / `import_record`.
+- Upgrade step: existing beats become `complete`; existing sessions get
+  `link = 'session'`. A database that already holds blobs records
+  `blobs_sealed_at = NULL`, and the SDK refuses to start until `manage seal-blobs` has
+  sealed every blob (repeatable; file blobs move to keyed names). Nothing reads plaintext
+  blobs at run time, so there is no "version 0" read path.
 
 **Revision 26: runs on the timeline.**
 

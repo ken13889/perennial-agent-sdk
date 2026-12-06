@@ -162,9 +162,11 @@ state, created_at)` is the owner-scoped registry; `state` is `pending` or `ready
 note_attempts, created_at)` is the per-conversation link; `messages.attachments` is an
 ordered list of file IDs.
 
-Blob key: `sha256(owner_id)[:32] + "/" + sha256(content)`. Identical bytes uploaded twice
-by one owner are one blob and two file rows, so each upload keeps its own name. Bytes are
-never shared across owners.
+Blob key: `sha256(owner_id)[:32] + "/v1-" + HMAC(name key, owner prefix | sha256(content))`.
+The name key is derived from the active blob key, so the storage provider cannot test
+whether a known file is stored. Identical bytes uploaded twice by one owner are one blob
+and two file rows, so each upload keeps its own name. Bytes are never shared across
+owners.
 
 `start_run`'s `input_hash` covers the ordered content digests, not the file IDs, so a
 replay with re-uploaded identical bytes is the same request. When `start_run` returns an
@@ -186,8 +188,30 @@ silently sending the turn without its file.
 
 ## Security and backups
 
-- Blobs are not encrypted by the SDK. Back up the attachment directory (or bucket) with
-  the database; restoring only SQL leaves references to missing blobs.
+- Every blob the SDK stores (files, tool results, archive segments) is sealed at rest
+  (`blobcrypt.py`, format `CAE1`): AES-256-GCM in 64 KiB chunks under a per-blob key
+  derived from a master key, with the blob name and header authenticated, so a blob cannot
+  be altered, truncated, reordered or moved to another name unnoticed, and a byte range
+  can be read without decrypting the whole blob.
+- Master keys come from the environment only: `CONTINUUM_BLOB_KEYS="id:base64url,..."`
+  (32-byte keys; `Keyring.generate_key()` makes one) and optionally
+  `CONTINUUM_BLOB_KEY_ACTIVE` (default: the first id). The active key seals new blobs;
+  every listed key opens blobs sealed with it, so a key is rotated by adding a new id,
+  making it active, and keeping the old one. Losing every key makes the blobs unreadable.
+  Keep the keys out of the database and out of backups of the blob store.
+- A database upgraded to revision 25 that already holds blobs records
+  `blobs_sealed_at = NULL`, and the SDK refuses to start until
+  `continuum-agent manage seal-blobs` has sealed them (file blobs also move to keyed
+  names). Stop every SDK process first; the pass can be repeated. Nothing ever reads a
+  plaintext blob at run time.
+- `Files` (`continuum_agent.files`) is the same registry without an `AgentSDK`:
+  `Files.open(store, config).as_owner(owner)` uploads (content-checked media type, an
+  optional host `validator`), reads, streams byte ranges and lists files. `sdk.files` is
+  the instance the SDK uses; it also serves the derivation worker as its `FileStore`.
+- Back up the attachment directory (or bucket) with the database; restoring only SQL
+  leaves references to missing blobs. `record_archive.export_record` / `import_record`
+  export the conversation record with decrypted, digest-checked file bytes, for a host
+  that seals its own backups.
 - File IDs are owner-scoped and only resolve through a conversation link (or its
   lineage). Another owner's file is indistinguishable from a missing one.
 - `GET /v1/files/{id}/content` serves `application/octet-stream` with

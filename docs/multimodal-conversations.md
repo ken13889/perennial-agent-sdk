@@ -26,9 +26,9 @@ its tools, its approvals or its storage.
 | **Timeline** | An append-only, owner-scoped record of one conversation. Its `kind` is `text` (text to text), `speech` (speech to speech, one call) or `multi` (several sources and models; can reference other timelines). | Matrix room |
 | **Beat** | One entry: an actor, ordered **parts** and **relations**. `seq` is the canonical order. `occurred_at` is when it happened at the source, for example when an offline phone recorded it. | Matrix event, A2A message |
 | **Part** | `text`, `audio`, `image`, `file` or `data`. A media part references either a ready SDK file of the owner (`file_id`) or bytes the host keeps itself (`uri`, such as `relay-artifact:<id>`, with its media type). Bytes never go into SQL. | A2A parts |
-| **Relation** | `reply_to`, `references` (another timeline's beat) or `session` (a child timeline). | Matrix `m.relates_to` |
+| **Relation** | `reply_to`, `references` (another timeline's beat), `session` (a child timeline) or `refers` (a record the SDK does not own, `ref="authorization:<id>"` or `"task:<id>"`). | Matrix `m.relates_to` |
 | **Session** | A call is a child timeline of kind `speech`. If the call is **merged**, the parent gets exactly one `session` beat that points at the child. The child's beats are not copied into the parent. | Matrix threads |
-| **Derivation** | Text made from a beat or a timeline, for models and people that cannot use the original: `transcript`, `description`, `summary_short`, `summary_detailed`, `briefing`. Each records its producer, version and state. | |
+| **Derivation** | Text made from a beat or a timeline, for models and people that cannot use the original: `transcript`, `description`, `extraction` (text of a PDF, text or Office file), `speech` (a spoken rendering of a beat; `data` names the audio file), `summary_short`, `summary_detailed`, `briefing`. Each records its producer, version and state. | |
 | **Model card** | What a model accepts and how much: modalities, context tokens, maximum images, tools. Every model in a multi-source timeline can read the list. | A2A Agent Card |
 | **Projection** | A view of a timeline for one reader, within that reader's limits. Readers are an LLM, a realtime model or the phone UI. | |
 
@@ -40,6 +40,34 @@ its tools, its approvals or its storage.
 - Every change bumps the timeline's `revision`: a new beat, or a derivation changing state
   or text. Beats and derivations carry the revision that last changed them.
   `changes(after=revision)` returns exactly what changed. This is the phone's delta sync.
+
+## Beat states and retries (revision 25)
+
+A beat may carry `meta`: the host's own small JSON object (at most 4,000 characters,
+for example its source or display hints), stored as given at append and never changed.
+
+A beat is `complete` unless the host appends it with `pending=True`: a request still being
+handled, such as a question waiting for its answer or a voice note waiting for its
+transcript. The host finishes it with `complete_beat` or `fail_beat(error)`. Both states
+are final; nothing is edited or deleted. `error` is a short safe code
+(`provider_unavailable`, optionally `code: message for people`), never provider text.
+
+- The transcript of a **pending** voice beat becomes the beat's own spoken text part (the
+  derivation keeps no copy: `data={"into_beat": true}`). An empty transcript fails the
+  beat with `no_speech`; a transcript that finally fails fails it with
+  `transcript_failed`. A complete voice beat keeps its transcript as a derivation.
+- `retry(conversation, seq)` retries the failed **last** beat. The conversation continues
+  in a new branch timeline that keeps every beat before `seq` and holds a pending copy of
+  the failed beat (same parts, actor and `client_ref`). The branch becomes the
+  conversation's head; the failed beat stays where it was, with its error, for analysis.
+  A `branch_id` makes the call idempotent.
+- Callers keep using the conversation id. Reads (`beats`, `beat`, `by_client_ref`,
+  `derivations`, `changes`, `window`, `search`, `transcript`, projections) follow the
+  head's lineage; writes go to the head. Seq numbers never repeat along a lineage, and
+  branches count revisions on the root, so a `changes` cursor works across a retry.
+  `Changes.head` names the head: when it differs from the one a reader saw, re-read.
+  `follow_head=False` reads a timeline on its own; `lineage` and `branches` list them.
+  Writing to a branch a retry has replaced raises `BeatStateError`.
 
 ## Derivations are durable jobs
 

@@ -795,14 +795,19 @@ The design and its storage are described in
 
 | Object | Methods |
 | --- | --- |
-| `Timelines(store, lease_seconds=120, max_attempts=5, retry_base_seconds=5)` | `as_owner(owner_id)`; worker side: `claim`, `complete`, `fail`, `read_for_worker`, `sessions_of` |
-| `OwnerTimelines` | `create`, `get`, `list_timelines`, `configure`, `delete`, `append`, `by_client_ref`, `beat`, `beats`, `link_message`, `open_session`, `close`, `derivations`, `transcript`, `request`, `put_derivation`, `changes`, `search`, `window` |
+| `Timelines(store, lease_seconds=120, max_attempts=5, retry_base_seconds=5)` | `as_owner(owner_id)`; worker side: `claim`, `complete`, `fail`, `read_for_worker`, `sessions_of`; host sweep: `stale_pending(older_than=, limit=)` |
+| `OwnerTimelines` | `create`, `get`, `list_timelines`, `configure`, `delete`, `append(..., pending=)`, `complete_beat`, `fail_beat`, `retry(timeline_id, seq, branch_id=)`, `lineage`, `branches`, `by_client_ref`, `beat`, `beats`, `link_message`, `open_session`, `close`, `derivations`, `transcript`, `request`, `put_derivation`, `fail_derivation`, `changes`, `search`, `window`; reads take `follow_head=` where a single timeline may be wanted |
 | `DerivationWorker(timelines, producers, files=, worker_id=, timeout_seconds=, on_complete=, on_failed=)` | `run_once(limit)`, `run_forever(stop)` |
 | Producers | `ChatSummarizer(model)`, `ChatDescriber(model)`, `OpenAITranscriber(base_url, model=)`; any object with `name`, `version` and `async __call__(job) -> Produced` |
-| `FileStore` | `read(owner_id, ref)`, `upload(owner_id, data, media_type=, filename=)`; `SDKFiles(sdk)` uses the SDK Files API |
+| `FileStore` | `read(owner_id, ref)`, `upload(owner_id, data, media_type=, filename=)`; `sdk.files` or `Files.open(store, config)` implements it for SDK files |
+| `Files(store, blobs, attachment_config, validator=)` / `Files.open(store, config)` | `as_owner(owner_id)` → `upload(data or path=, media_type=, filename=)`, `adopt(data, file_id=, media_type=, filename=, created_at=)` (keeps an existing id when a record moves in), `get`, `read`, `stream(file_id, start=)`, `list`; `sweep_stale_uploads` |
+| `record_archive` | `export_record(store, files, write, owner_id=)`, `import_record(store, files, read, names)` |
+| `sealing` | `seal_blobs(store, attachments=, archive=)`, `blobs_sealed`, `require_sealed`; CLI `continuum-agent manage seal-blobs` |
 | Projection | `ModelCard`, `ModelRegistry`, `project(...)`, `render_text(...)`, `to_chat_messages(...)` |
 | Realtime | `OpenAIRealtimeSession`, `RealtimeCall`, `ConversationDelegate` |
 
-Errors: `UnknownTimeline` for a timeline the owner cannot see, and `TimelineClosed` for an
-append to a closed one. `ValueError` reports invalid parts, ids and limits.
+Errors: `UnknownTimeline` for a timeline the owner cannot see, `TimelineClosed` for an
+append to a closed one, and `BeatStateError` for a state change a beat does not allow
+(finishing a final beat, retrying a beat that is not the failed last one, writing to a
+branch a retry replaced). `ValueError` reports invalid parts, ids and limits.
 

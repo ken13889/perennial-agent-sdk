@@ -8,6 +8,9 @@ from .qdrant import QdrantIndex
 
 
 def describe(service, declared: str | None = None):
+    from .blobcrypt import EncryptedBlobStore
+    if isinstance(service, EncryptedBlobStore):
+        return {**describe(service.inner, declared), "sealed": "v1"}
     if isinstance(service, FilesystemBlobStore):
         return {"kind": "filesystem", "root": str(service.root)}
     if isinstance(service, S3BlobStore):

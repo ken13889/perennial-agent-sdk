@@ -266,13 +266,16 @@
     "actor_type": "str",
     "client_ref": "str | None",
     "created_at": "float",
+    "error": "str | None",
     "kind": "str",
     "message_id": "int | None",
+    "meta": "JSON",
     "occurred_at": "float",
     "parts": "tuple[Part, ...]",
     "relations": "tuple[Relation, ...]",
     "revision": "int",
     "seq": "int",
+    "state": "str",
     "text": "str",
     "timeline_id": "str"
    },
@@ -280,6 +283,9 @@
    "methods": {
     "from_row": "(cls, row: 'Any') -> 'Beat'"
    }
+  },
+  "BeatStateError": {
+   "kind": "class"
   },
   "BeforeGeneration": {
    "kind": "_CallableGenericAlias"
@@ -312,6 +318,7 @@
    "fields": {
     "beats": "tuple[Beat, ...]",
     "derivations": "tuple[Derivation, ...]",
+    "head": "str",
     "more": "bool",
     "revision": "int",
     "sessions": "dict[str, SessionView]",
@@ -609,6 +616,20 @@
     "upload": "async (self, owner_id: 'str', data: 'bytes', *, media_type: 'str', filename: 'str | None') -> 'str'"
    }
   },
+  "Files": {
+   "kind": "class",
+   "methods": {
+    "as_owner": "(self, owner_id: 'str') -> 'OwnerFiles'",
+    "open": "(cls, store: 'Store', config: 'SDKConfig', *, keyring: 'Keyring | None' = None, inner: 'BlobStore | None' = None, validator: 'Validator | None' = None) -> 'Files'",
+    "read": "async (self, owner_id: 'str', ref: 'str') -> 'bytes'",
+    "read_row": "async (self, row: 'JSON') -> 'bytes'",
+    "remove_if_unreferenced": "async (self, key: 'str') -> 'bool'",
+    "store_upload": "async (self, owner_id: 'str', *, media_type: 'str', filename: 'str | None', purpose: 'str', data: 'bytes | None' = None, path: 'str | None' = None, sha256: 'str | None' = None, byte_size: 'int | None' = None, file_id: 'str | None' = None, created_at: 'float | None' = None) -> 'JSON'",
+    "stream_row": "(self, row: 'JSON', *, start: 'int' = 0, chunk_size: 'int' = 262144) -> 'AsyncIterator[bytes]'",
+    "sweep_stale_uploads": "async (self, limit: 'int' = 100) -> 'int'",
+    "upload": "async (self, owner_id: 'str', data: 'bytes', *, media_type: 'str', filename: 'str | None') -> 'str'"
+   }
+  },
   "FilesystemBlobStore": {
    "kind": "class",
    "methods": {
@@ -873,6 +894,17 @@
     "transcribe": "async (self, data: 'bytes', media_type: 'str') -> 'str'"
    }
   },
+  "OwnerFiles": {
+   "kind": "class",
+   "methods": {
+    "adopt": "async (self, data: 'bytes', *, file_id: 'str', media_type: 'str', filename: 'str | None' = None, created_at: 'float | None' = None, purpose: 'str' = 'user_data') -> 'JSON'",
+    "get": "async (self, file_id: 'str') -> 'JSON'",
+    "list": "async (self, *, limit: 'int' = 20, after: 'str | None' = None, order: 'str' = 'desc') -> 'list[JSON]'",
+    "read": "async (self, file_id: 'str') -> 'bytes'",
+    "stream": "(self, file_id: 'str', *, start: 'int' = 0, chunk_size: 'int' = 262144) -> 'AsyncIterator[bytes]'",
+    "upload": "async (self, data: 'bytes | None' = None, *, path: 'str | None' = None, media_type: 'str', filename: 'str | None' = None, purpose: 'str' = 'user_data') -> 'JSON'"
+   }
+  },
   "OwnerScope": {
    "kind": "class",
    "methods": {
@@ -921,22 +953,28 @@
   "OwnerTimelines": {
    "kind": "class",
    "methods": {
-    "append": "async (self, timeline_id: 'str', actor_type: 'ActorType', parts: 'Sequence[Part]', *, actor_id: 'str | None' = None, kind: 'BeatKind' = 'message', relations: 'Sequence[Relation]' = (), client_ref: 'str | None' = None, message_id: 'int | None' = None, occurred_at: 'float | None' = None) -> 'Beat'",
-    "beat": "async (self, timeline_id: 'str', seq: 'int') -> 'Beat | None'",
-    "beats": "async (self, timeline_id: 'str', *, after_seq: 'int | None' = None, before_seq: 'int | None' = None, limit: 'int' = 100) -> 'list[Beat]'",
-    "by_client_ref": "async (self, timeline_id: 'str', client_ref: 'str') -> 'Beat | None'",
+    "append": "async (self, timeline_id: 'str', actor_type: 'ActorType', parts: 'Sequence[Part]', *, actor_id: 'str | None' = None, kind: 'BeatKind' = 'message', relations: 'Sequence[Relation]' = (), client_ref: 'str | None' = None, message_id: 'int | None' = None, occurred_at: 'float | None' = None, pending: 'bool' = False, meta: 'JSON | None' = None) -> 'Beat'",
+    "beat": "async (self, timeline_id: 'str', seq: 'int', *, follow_head: 'bool' = True) -> 'Beat | None'",
+    "beats": "async (self, timeline_id: 'str', *, after_seq: 'int | None' = None, before_seq: 'int | None' = None, limit: 'int' = 100, follow_head: 'bool' = True) -> 'list[Beat]'",
+    "branches": "async (self, timeline_id: 'str') -> 'list[TimelineInfo]'",
+    "by_client_ref": "async (self, timeline_id: 'str', client_ref: 'str', *, follow_head: 'bool' = True) -> 'Beat | None'",
     "changes": "async (self, timeline_id: 'str', *, after: 'int' = 0, limit: 'int' = 200) -> 'Changes'",
     "close": "async (self, timeline_id: 'str', *, summarize: 'bool' = True) -> 'TimelineInfo'",
+    "complete_beat": "async (self, timeline_id: 'str', seq: 'int') -> 'Beat'",
     "configure": "async (self, timeline_id: 'str', **settings: 'Any') -> 'TimelineInfo'",
     "create": "async (self, timeline_id: 'str', kind: 'TimelineKind', *, conversation_id: 'str | None' = None, title: 'str | None' = None, settings: 'JSON | None' = None) -> 'TimelineInfo'",
     "delete": "async (self, timeline_id: 'str') -> 'int'",
-    "derivations": "async (self, timeline_id: 'str', *, seq: 'int | None' = None, kinds: 'Iterable[str] | None' = None, after_seq: 'int' = -1, limit: 'int' = 500) -> 'list[Derivation]'",
+    "derivations": "async (self, timeline_id: 'str', *, seq: 'int | None' = None, kinds: 'Iterable[str] | None' = None, after_seq: 'int' = -1, limit: 'int' = 500, follow_head: 'bool' = True) -> 'list[Derivation]'",
+    "fail_beat": "async (self, timeline_id: 'str', seq: 'int', error: 'str') -> 'Beat'",
+    "fail_derivation": "async (self, timeline_id: 'str', kind: 'DerivationKind', error: 'str', *, seq: 'int' = 0, part: 'int' = 0) -> 'Derivation'",
     "get": "async (self, timeline_id: 'str') -> 'TimelineInfo'",
+    "lineage": "async (self, timeline_id: 'str') -> 'list[TimelineInfo]'",
     "link_message": "async (self, timeline_id: 'str', seq: 'int', message_id: 'int') -> 'Beat'",
     "list_timelines": "async (self, *, limit: 'int' = 50, kind: 'str | None' = None, parent_id: 'str | None' = None, before: 'str | None' = None) -> 'TimelinePage'",
     "open_session": "async (self, parent_id: 'str', session_id: 'str', *, kind: 'TimelineKind' = 'speech', merge: 'bool' = True, title: 'str | None' = None, actor_id: 'str | None' = None, settings: 'JSON | None' = None, client_ref: 'str | None' = None) -> 'tuple[TimelineInfo, Beat | None]'",
     "put_derivation": "async (self, timeline_id: 'str', kind: 'DerivationKind', text: 'str', *, producer: 'str', seq: 'int' = 0, part: 'int' = 0, version: 'str | None' = None, through_seq: 'int' = 0, data: 'JSON | None' = None) -> 'Derivation'",
     "request": "async (self, timeline_id: 'str', kind: 'DerivationKind', *, seq: 'int' = 0, part: 'int' = 0) -> 'Derivation'",
+    "retry": "async (self, timeline_id: 'str', seq: 'int', *, branch_id: 'str | None' = None) -> 'tuple[TimelineInfo, Beat]'",
     "search": "async (self, timeline_id: 'str', query: 'str', *, limit: 'int' = 8, include_sessions: 'bool' = True) -> 'list[SearchHit]'",
     "transcript": "async (self, timeline_id: 'str', *, max_chars: 'int' = 200000, page: 'int' = 500) -> 'str'",
     "window": "async (self, timeline_id: 'str', *, before_seq: 'int | None' = None, limit: 'int' = 100)"
@@ -1189,6 +1227,7 @@
   },
   "Relation": {
    "fields": {
+    "ref": "str | None",
     "seq": "int | None",
     "timeline_id": "str | None",
     "type": "str"
@@ -1264,13 +1303,6 @@
    "methods": {
     "from_env": "(cls) -> 'SDKConfig'",
     "validate_cross_section": "(self) -> 'SDKConfig'"
-   }
-  },
-  "SDKFiles": {
-   "kind": "class",
-   "methods": {
-    "read": "async (self, owner_id: 'str', ref: 'str') -> 'bytes'",
-    "upload": "async (self, owner_id: 'str', data: 'bytes', *, media_type: 'str', filename: 'str | None') -> 'str'"
    }
   },
   "SearchHit": {
@@ -1400,13 +1432,16 @@
     "closed_at": "float | None",
     "conversation_id": "str | None",
     "created_at": "float",
+    "head_id": "str | None",
     "id": "str",
     "kind": "str",
+    "link": "str | None",
     "next_seq": "int",
     "owner_id": "str",
     "parent_id": "str | None",
     "parent_seq": "int | None",
     "revision": "int",
+    "root_id": "str | None",
     "settings": "JSON",
     "state": "str",
     "title": "str | None"
@@ -1431,7 +1466,8 @@
     "complete": "async (self, claimed: 'ClaimedDerivation', *, text: 'str', producer: 'str', version: 'str | None' = None, through_seq: 'int | None' = None, data: 'JSON | None' = None) -> 'bool'",
     "fail": "async (self, claimed: 'ClaimedDerivation', error: 'str') -> 'bool'",
     "read_for_worker": "async (self, timeline_id: 'str', *, after_seq: 'int' = 0, limit: 'int' = 500) -> 'tuple[list[Beat], dict[tuple[int, int, str], Derivation]]'",
-    "sessions_of": "async (self, timeline_ids: 'Sequence[str]') -> 'dict[str, SessionView]'"
+    "sessions_of": "async (self, timeline_ids: 'Sequence[str]') -> 'dict[str, SessionView]'",
+    "stale_pending": "async (self, *, older_than: 'float', limit: 'int' = 100) -> 'list[tuple[str, Beat]]'"
    }
   },
   "ToolCompleted": {
