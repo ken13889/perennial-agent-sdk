@@ -11,8 +11,7 @@ from sqlalchemy import inspect, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from continuum_agent import ALL_PARTITIONS, Completion, ConfigurationError, ToolResult
-from continuum_agent import migrations
+from continuum_agent import ALL_PARTITIONS, Completion, ConfigurationError, ToolResult, migrations
 from continuum_agent import schema as s
 from continuum_agent.store import Store
 from tests.helpers import ScriptedModel
@@ -60,13 +59,15 @@ def test_schema_changes_come_with_a_revision_and_an_upgrade_step():
             assert (FIXTURES / f"schema{revision}.{dialect}.sql").is_file(), (revision, dialect)
 
 
-async def test_revision_22_database_written_by_that_revision_upgrades_and_keeps_working(config):
-    load_sqlite_fixture(config, 22)
-    await exercise_upgraded_revision_22(config)
+@pytest.mark.parametrize("revision", [22, 23])
+async def test_older_database_written_by_that_revision_upgrades_and_keeps_working(config, revision):
+    load_sqlite_fixture(config, revision)
+    await exercise_upgraded_database(config)
 
 
-async def exercise_upgraded_revision_22(config):
-    """Shared by the SQLite test and the PostgreSQL integration test."""
+async def exercise_upgraded_database(config):
+    """Shared by the SQLite test and the PostgreSQL integration test. Every fixture holds
+    the same scenario: a finished conversation and one waiting on an external build."""
     store = Store(config.database)
     try:
         await store.migrate()
@@ -76,7 +77,17 @@ async def exercise_upgraded_revision_22(config):
     finally:
         await store.close()
 
-    # The conversation waiting on an external build since revision 22 completes once the
+    # Timelines (revision 24) are empty and usable next to the upgraded conversations.
+    store = Store(config.database)
+    try:
+        from continuum_agent import Part, Timelines
+        mine = Timelines(store).as_owner("fixture-owner")
+        await mine.create("after-upgrade", "multi", conversation_id="done")
+        assert (await mine.append("after-upgrade", "user", [Part.of_text("hi")])).seq == 1
+    finally:
+        await store.close()
+
+    # The conversation waiting on an external build since the old revision completes once the
     # host adopts it with its original registration.
     model = ScriptedModel([Completion("the image is built")])
     executor = PendingExecutor()
@@ -131,7 +142,7 @@ async def test_damaged_revision_22_upgrade_rolls_back_completely(config, damage)
     store = Store(config.database)
     try:
         before = await store.call(snapshot, write=False)
-        with pytest.raises(ConfigurationError, match="22 to 23 failed and was rolled back; nothing was changed"):
+        with pytest.raises(ConfigurationError, match=f"22 to {migrations.HEAD} failed and was rolled back; nothing was changed"):
             await store.migrate()
         assert await store.call(snapshot, write=False) == before
     finally:
@@ -142,7 +153,7 @@ async def test_damaged_revision_22_upgrade_rolls_back_completely(config, damage)
     (["CREATE TABLE sdk_schema_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)",
       "INSERT INTO sdk_schema_revision VALUES (1, 21)"], "21"),
     (["CREATE TABLE sdk_schema_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)",
-      "INSERT INTO sdk_schema_revision VALUES (1, 24)"], "24"),
+      f"INSERT INTO sdk_schema_revision VALUES (1, {migrations.HEAD + 1})"], str(migrations.HEAD + 1)),
     (["CREATE TABLE schema_versions (version INTEGER)", "INSERT INTO schema_versions VALUES (19)"], "None"),
     (["CREATE TABLE sample (value TEXT)", "INSERT INTO sample VALUES ('unchanged')"], "None"),
     (["CREATE TABLE sdk_schema_revision (partial INTEGER)", "INSERT INTO sdk_schema_revision VALUES (1)"], "None"),

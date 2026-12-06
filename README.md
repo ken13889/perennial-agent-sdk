@@ -99,7 +99,23 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
 - Optional OpenTelemetry spans and metrics, and operator commands for stuck runs,
   queues, archives, and conversation deletion.
 
-There is no manual compaction command, speculative/background summarization,
+**Multimodal timelines and realtime calls** ([design](docs/multimodal-conversations.md))
+
+- Timelines: one chronological, owner-scoped record per conversation. Its beats hold text,
+  audio, image, file and data parts. Appends are idempotent by `client_ref`. Delta sync
+  uses a revision cursor, and every read is keyset-paginated. Media are SDK file ids or
+  host URIs; bytes never enter the timeline tables.
+- Derivations as a durable queue: voice transcripts, image descriptions, short and
+  detailed call summaries, and a rolling briefing. A leased `DerivationWorker` runs
+  host-registered producers with bounded retries.
+- Model cards and projections: each reader gets the timeline within its modalities,
+  image limit and context budget, with the briefing in place of older beats.
+- Realtime calls: `OpenAIRealtimeSession` (OpenAI Realtime dialect, for example LFM3 on
+  llama.cpp or a remote service) and `RealtimeCall`, which records turns as a session,
+  takes screenshots mid-call and delegates work with effects to an ordinary run.
+
+There is no manual compaction command, speculative/background summarization of the LLM
+transcript,
 implicit skill registry, sandbox, local shell runner, or hidden MCP server. Skills
 are supplied by your application. Their instructions are read on demand through
 your command executor. An MCP-backed executor can be added without changing the
@@ -154,8 +170,8 @@ It does not contact either model endpoint. Services use persistent named volumes
 and bind database ports to localhost. Do not use the development password or
 expose these unauthenticated development services to other machines.
 
-`migrate` initializes an empty database at schema revision 23, validates an already-current
-database, and upgrades revision 22 in place (one transaction; a failure changes nothing).
+`migrate` initializes an empty database at schema revision 24, validates an already-current
+database, and upgrades revisions 22 and 23 in place (one transaction; a failure changes nothing).
 After an upgrade, adopt each conversation with its original registration. See [schema setup](docs/sdk-upgrades.md#schema-setup-and-deployment).
 
 Large tool results use the environment-selected attachment blob backend and remain readable
@@ -478,6 +494,29 @@ a run or job is unfinished (cancel or resolve those first) and while another con
 branches from it (`ConversationHasBranches`); it resumes on its own if interrupted.
 Archived segments shared with a branch are kept until no conversation references them.
 
+## Timelines and realtime calls
+
+```python
+from continuum_agent import ChatSummarizer, DerivationWorker, Part, Timelines
+
+timelines = Timelines(sdk.store)
+mine = timelines.as_owner("user-123")
+await mine.create("chat-42", "multi", conversation_id="conv-42")
+await mine.append("chat-42", "user", [Part.of_text("Look at this"),
+                                      Part.media("image", file_id, media_type="image/png")],
+                  client_ref="phone:7f3a")          # retry-safe
+page = await mine.beats("chat-42", after_seq=0, limit=100)
+delta = await mine.changes("chat-42", after=last_revision)
+
+worker = DerivationWorker(timelines, {"summary_short": ChatSummarizer(model),
+                                      "summary_detailed": ChatSummarizer(model),
+                                      "briefing": ChatSummarizer(model)})
+await worker.run_once()
+```
+
+See [multimodal conversations](docs/multimodal-conversations.md) for sessions, projections,
+realtime calls, storage and pagination.
+
 ## Orchestrating agents from an external scheduler
 
 The application supplies routing, sandboxing and authorization policy. The SDK
@@ -601,6 +640,7 @@ supported release interface.
 | [Events and signals](docs/events.md) | The event log and the external signal inbox |
 | [Admission](docs/admission.md) | Queues, rate limits, fair ordering, sizing guidance |
 | [Attachments](docs/attachments.md) | Files of any type, storage, handler, token estimates |
+| [Multimodal conversations](docs/multimodal-conversations.md) | Timelines, derivations, projections, realtime calls |
 | [Observability](docs/observability.md) | Span and metric catalog |
 | [Responses endpoint](docs/responses-api.md) | The OpenAI-compatible HTTP surface |
 | [Upstream provenance](docs/upstream.md) | How the implementation maps to Copilot |

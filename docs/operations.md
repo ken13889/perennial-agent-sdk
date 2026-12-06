@@ -12,7 +12,7 @@ SQL databases with overlapping conversation IDs at the same collection.
 Run `python -m continuum_agent.manage initialize` as a deployment step. PostgreSQL
 schema initialization uses an advisory transaction lock. Normal startup defaults to
 `auto_migrate=False` and checks the exact current schema. `manage migrate` initializes
-an empty database at revision 23 or upgrades revision 22 in place, with workers
+an empty database at revision 24 or upgrades revision 22 or 23 in place, with workers
 stopped, then every conversation is adopted. Refused and failed upgrades leave the
 database unchanged. See [schema setup](sdk-upgrades.md#schema-setup-and-deployment).
 
@@ -273,7 +273,7 @@ budget is reported as `outbox_backlog_remaining` rather than silently deferred.
   `python -m continuum_agent.manage orchestration prune --older-than-seconds N [--dry-run]` removes
   only closed bookkeeping (see [events](events.md#retention)). The permanent transcript and event
   log are untouched.
-* **Schema:** revision 23 is current. Empty databases are initialized; revision 22 is
+* **Schema:** revision 24 is current. Empty databases are initialized; revisions 22 and 23 are
   upgraded in place in one transaction; other schemas are refused without modification.
 
 ### Retention, backup and upgrade policy for persistent use

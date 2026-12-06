@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased - multimodal timelines and realtime calls (schema revision 24)
+
+- Add timelines: owner-scoped, append-only records whose beats hold text, audio, image,
+  file and data parts in one order, with idempotent `client_ref` appends and a revision
+  cursor for delta sync. Calls are child sessions, represented in the parent by one beat.
+- Add durable derivations (transcript, image description, short and detailed session
+  summaries, rolling briefing) with a leased `DerivationWorker` (`SKIP LOCKED` claims,
+  `on_complete` / `on_failed` observers) and the producers `ChatSummarizer`,
+  `ChatDescriber` and `OpenAITranscriber`.
+- Media parts reference an SDK file or a host URI (for example `relay-artifact:<id>`).
+  Beat text is stored once; session transcripts are rendered on demand. Every list is
+  keyset-paginated (`TimelinePage`, `beats`, `derivations`, `changes`).
+- Add model cards, a model registry and per-model projections that respect modalities,
+  image limits and context budgets, replacing older beats with the briefing.
+- Add `OpenAIRealtimeSession` (OpenAI Realtime dialect: local LFM3 via llama.cpp or remote
+  services) and `RealtimeCall`. A call can take screenshots mid-call and has read-only
+  history tools. Work with effects is delegated through `ConversationDelegate` to an
+  ordinary run, so approvals stay with `before_tool` / continuum-authorization. Raw call
+  audio is stored only when `retain_audio` is enabled.
+- Schema revision 24 adds `timelines`, `timeline_beats` and `timeline_derivations`;
+  revisions 22 and 23 upgrade in place. New optional extra: `realtime` (websockets).
+  See docs/multimodal-conversations.md.
+
 ## Unreleased - in-place schema upgrades
 
 - `manage migrate` upgrades revision 22 to 23 in place instead of refusing it. Every step

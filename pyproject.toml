@@ -31,6 +31,8 @@ responses = ["uvicorn>=0.30,<1", "python-multipart>=0.0.9,<1"]
 # Optional S3/MinIO storage for uploaded files. The backend is selected by the process
 # environment (CONTINUUM_ATTACHMENTS_BACKEND=s3), never by SDK configuration.
 s3 = ["boto3>=1.34,<2"]
+# Default WebSocket transport for OpenAIRealtimeSession; a host may pass its own connector.
+realtime = ["websockets>=13,<16"]
 dev = ["ruff>=0.11,<1", "mypy>=1.15,<2", "build>=1.2,<2", "types-jsonschema"]
 
 [tool.setuptools.packages.find]
@@ -69,5 +71,5 @@ check_untyped_defs = true
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-module = ["transformers", "jsonschema", "jsonschema.*", "essential_rate_limiter", "essential_rate_limiter.*", "boto3", "boto3.*"]
+module = ["websockets", "websockets.*", "transformers", "jsonschema", "jsonschema.*", "essential_rate_limiter", "essential_rate_limiter.*", "boto3", "boto3.*"]
 ignore_missing_imports = true

@@ -597,8 +597,8 @@ not falsely confirm termination or prevent cleanup forever.
 
 ### Schema initialization
 
-`manage migrate` creates revision 23 on an empty database, validates an existing
-current schema, and upgrades revision 22 in place in one transaction. After an
+`manage migrate` creates revision 24 on an empty database, validates an existing
+current schema, and upgrades revisions 22 and 23 in place in one transaction. After an
 upgrade, `as_system().adopt_conversation(id, expected_partition=...)` attests each
 conversation's original registration before it can run again. Newer, unversioned,
 partial and unsupported older databases are refused without modification.
@@ -787,3 +787,22 @@ maintenance sequence and breaking changes. Tool/skill context uses explicit
 without taking a live runner's lease; control retries can pin `run_id`; and the global
 feed survives conversation archival/deletion. Partitions isolate execution profiles,
 while the host remains responsible for agent-level resource authorisation.
+
+## Timelines, derivations and realtime calls
+
+The design and its storage are described in
+[multimodal conversations](multimodal-conversations.md). The surface:
+
+| Object | Methods |
+| --- | --- |
+| `Timelines(store, lease_seconds=120, max_attempts=5, retry_base_seconds=5)` | `as_owner(owner_id)`; worker side: `claim`, `complete`, `fail`, `read_for_worker`, `sessions_of` |
+| `OwnerTimelines` | `create`, `get`, `list_timelines`, `configure`, `delete`, `append`, `by_client_ref`, `beat`, `beats`, `link_message`, `open_session`, `close`, `derivations`, `transcript`, `request`, `put_derivation`, `changes`, `search`, `window` |
+| `DerivationWorker(timelines, producers, files=, worker_id=, timeout_seconds=, on_complete=, on_failed=)` | `run_once(limit)`, `run_forever(stop)` |
+| Producers | `ChatSummarizer(model)`, `ChatDescriber(model)`, `OpenAITranscriber(base_url, model=)`; any object with `name`, `version` and `async __call__(job) -> Produced` |
+| `FileStore` | `read(owner_id, ref)`, `upload(owner_id, data, media_type=, filename=)`; `SDKFiles(sdk)` uses the SDK Files API |
+| Projection | `ModelCard`, `ModelRegistry`, `project(...)`, `render_text(...)`, `to_chat_messages(...)` |
+| Realtime | `OpenAIRealtimeSession`, `RealtimeCall`, `ConversationDelegate` |
+
+Errors: `UnknownTimeline` for a timeline the owner cannot see, and `TimelineClosed` for an
+append to a closed one. `ValueError` reports invalid parts, ids and limits.
+

@@ -28,6 +28,16 @@ from .config import (
     SDKConfig,
     ToolResultConfig,
 )
+from .derivations import (
+    ChatDescriber,
+    ChatSummarizer,
+    DerivationJob,
+    DerivationWorker,
+    FileStore,
+    OpenAITranscriber,
+    Produced,
+    SDKFiles,
+)
 from .errors import (
     AgentError,
     ArchiveUnavailable,
@@ -98,6 +108,16 @@ from .lifecycle import (
     SuspendReceipt,
     ToolResultReceipt,
 )
+from .projection import (
+    ContextItem,
+    MediaRef,
+    ModelCard,
+    ModelRegistry,
+    Projection,
+    project,
+    render_text,
+    to_chat_messages,
+)
 from .providers import (
     ConservativeTokenCounter,
     HuggingFaceTokenCounter,
@@ -105,9 +125,32 @@ from .providers import (
     OpenAIResponses,
     build_chat_model,
 )
+from .realtime import (
+    ConversationDelegate,
+    OpenAIRealtimeSession,
+    RealtimeCall,
+    RealtimeEvent,
+    RealtimeSession,
+    RealtimeSetup,
+)
 from .scopes import OwnerScope, SystemScope
 from .sdk import AgentSDK
 from .signals import ExternalSignal, SignalReceipt
+from .timeline import (
+    Beat,
+    Changes,
+    Derivation,
+    OwnerTimelines,
+    Part,
+    Relation,
+    SearchHit,
+    SessionView,
+    TimelineClosed,
+    TimelineInfo,
+    TimelinePage,
+    Timelines,
+    UnknownTimeline,
+)
 from .tools import (
     JOB_TOOL_SCHEMAS,
     TOOL_SCHEMAS,
@@ -190,3 +233,11 @@ from .lifecycle import (
 
 __all__ += ["ALL_PARTITIONS", "GlobalEventPage", "PendingToolPage", "QueueCancellationReceipt",
             "QueuedRequestPage", "QueuedRequestReceipt", "EventCursorExpired", "RequestQueueFull"]
+
+# Multimodal timelines, derivations and realtime calls (docs/multimodal-conversations.md).
+__all__ += ["Timelines", "OwnerTimelines", "TimelineInfo", "Beat", "Part", "Relation", "Derivation",
+            "Changes", "SessionView", "SearchHit", "UnknownTimeline", "TimelineClosed", "TimelinePage",
+            "ModelCard", "ModelRegistry", "Projection", "ContextItem", "MediaRef", "project", "render_text",
+            "to_chat_messages", "DerivationWorker", "DerivationJob", "Produced", "FileStore", "SDKFiles",
+            "ChatSummarizer", "ChatDescriber", "OpenAITranscriber", "RealtimeSession", "RealtimeSetup",
+            "RealtimeEvent", "OpenAIRealtimeSession", "RealtimeCall", "ConversationDelegate"]

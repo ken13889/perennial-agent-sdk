@@ -260,6 +260,27 @@
    },
    "kind": "class"
   },
+  "Beat": {
+   "fields": {
+    "actor_id": "str | None",
+    "actor_type": "str",
+    "client_ref": "str | None",
+    "created_at": "float",
+    "kind": "str",
+    "message_id": "int | None",
+    "occurred_at": "float",
+    "parts": "tuple[Part, ...]",
+    "relations": "tuple[Relation, ...]",
+    "revision": "int",
+    "seq": "int",
+    "text": "str",
+    "timeline_id": "str"
+   },
+   "kind": "class",
+   "methods": {
+    "from_row": "(cls, row: 'Any') -> 'Beat'"
+   }
+  },
   "BeforeGeneration": {
    "kind": "_CallableGenericAlias"
   },
@@ -285,6 +306,29 @@
    "kind": "class",
    "methods": {
     "cancel": "async (self, operation: 'RemoteOperation') -> 'AdapterStatus | None'"
+   }
+  },
+  "Changes": {
+   "fields": {
+    "beats": "tuple[Beat, ...]",
+    "derivations": "tuple[Derivation, ...]",
+    "more": "bool",
+    "revision": "int",
+    "sessions": "dict[str, SessionView]",
+    "timeline": "TimelineInfo"
+   },
+   "kind": "class"
+  },
+  "ChatDescriber": {
+   "kind": "class",
+   "methods": {
+    "__call__": "async (self, job: 'DerivationJob') -> 'Produced'"
+   }
+  },
+  "ChatSummarizer": {
+   "kind": "class",
+   "methods": {
+    "__call__": "async (self, job: 'DerivationJob') -> 'Produced'"
    }
   },
   "CompactionError": {
@@ -333,8 +377,24 @@
   "ContextBudgetExceeded": {
    "kind": "class"
   },
+  "ContextItem": {
+   "fields": {
+    "media": "tuple[MediaRef, ...]",
+    "role": "str",
+    "seq": "int",
+    "text": "str"
+   },
+   "kind": "class"
+  },
   "ConversationBusy": {
    "kind": "class"
+  },
+  "ConversationDelegate": {
+   "kind": "class",
+   "methods": {
+    "aclose": "async (self) -> 'None'",
+    "start": "async (self, task: 'str', *, call: 'RealtimeCall', ticket: 'str') -> 'None'"
+   }
   },
   "ConversationHasBranches": {
    "kind": "class"
@@ -348,6 +408,47 @@
     "workers": "<class 'int'>"
    },
    "kind": "class"
+  },
+  "Derivation": {
+   "fields": {
+    "attempts": "int",
+    "data": "JSON | None",
+    "kind": "str",
+    "last_error": "str | None",
+    "part": "int",
+    "producer": "str | None",
+    "revision": "int",
+    "seq": "int",
+    "state": "str",
+    "text": "str | None",
+    "through_seq": "int",
+    "timeline_id": "str",
+    "updated_at": "float",
+    "version": "str | None"
+   },
+   "kind": "class",
+   "methods": {
+    "from_row": "(cls, row: 'Any') -> 'Derivation'"
+   }
+  },
+  "DerivationJob": {
+   "fields": {
+    "claimed": "ClaimedDerivation",
+    "files": "FileStore | None",
+    "timelines": "Timelines"
+   },
+   "kind": "class",
+   "methods": {
+    "media": "async (self) -> 'tuple[bytes, str]'",
+    "whole_text": "async (self, max_chars: 'int' = 200000) -> 'str'"
+   }
+  },
+  "DerivationWorker": {
+   "kind": "class",
+   "methods": {
+    "run_forever": "async (self, stop: 'asyncio.Event', *, idle_seconds: 'float' = 2.0, limit: 'int' = 4) -> 'None'",
+    "run_once": "async (self, limit: 'int' = 4) -> 'int'"
+   }
   },
   "EVENT_SCHEMA_VERSION": {
    "kind": "str"
@@ -501,6 +602,13 @@
    },
    "kind": "class"
   },
+  "FileStore": {
+   "kind": "class",
+   "methods": {
+    "read": "async (self, owner_id: 'str', ref: 'str') -> 'bytes'",
+    "upload": "async (self, owner_id: 'str', data: 'bytes', *, media_type: 'str', filename: 'str | None') -> 'str'"
+   }
+  },
   "FilesystemBlobStore": {
    "kind": "class",
    "methods": {
@@ -643,6 +751,15 @@
    },
    "kind": "class"
   },
+  "MediaRef": {
+   "fields": {
+    "kind": "str",
+    "media_type": "str",
+    "name": "str | None",
+    "ref": "str"
+   },
+   "kind": "class"
+  },
   "MemoryConfig": {
    "fields": {
     "chunk_chars": "<class 'int'>",
@@ -688,6 +805,38 @@
     "wire": "(self, *, max_tool_chars: 'int | None' = None, reasoning_field: 'str | None' = None, history_search: 'bool' = True) -> 'JSON'"
    }
   },
+  "ModelCard": {
+   "fields": {
+    "context_tokens": "int",
+    "description": "str",
+    "id": "str",
+    "image_tokens": "int",
+    "input_modalities": "frozenset[str]",
+    "kind": "str",
+    "max_audio_seconds": "int",
+    "max_images": "int",
+    "media_tokens": "int",
+    "output_modalities": "frozenset[str]",
+    "reserved_tokens": "int",
+    "tools": "bool"
+   },
+   "kind": "class",
+   "methods": {
+    "accepts": "(self, modality: 'str') -> 'bool'",
+    "describe": "(self) -> 'str'",
+    "from_endpoint": "(cls, model_id: 'str', endpoint: 'EndpointConfig', *, kind: 'str' = 'llm', max_images: 'int | None' = None, reserved_tokens: 'int' = 4096, tools: 'bool' = True, description: 'str' = '') -> 'ModelCard'"
+   }
+  },
+  "ModelRegistry": {
+   "kind": "class",
+   "methods": {
+    "add": "(self, card: 'ModelCard') -> 'None'",
+    "all": "(self) -> 'list[ModelCard]'",
+    "as_json": "(self) -> 'list[JSON]'",
+    "describe": "(self) -> 'str'",
+    "get": "(self, model_id: 'str') -> 'ModelCard'"
+   }
+  },
   "OpenAICompatible": {
    "kind": "class",
    "methods": {
@@ -696,10 +845,32 @@
     "embed": "async (self, texts: 'list[str]') -> 'list[list[float]]'"
    }
   },
+  "OpenAIRealtimeSession": {
+   "kind": "class",
+   "methods": {
+    "cancel_response": "async (self) -> 'None'",
+    "close": "async (self) -> 'None'",
+    "commit_audio": "async (self) -> 'None'",
+    "events": "(self) -> 'AsyncIterator[RealtimeEvent]'",
+    "respond": "async (self) -> 'None'",
+    "send_audio": "async (self, pcm: 'bytes') -> 'None'",
+    "send_image": "async (self, data: 'bytes', media_type: 'str') -> 'None'",
+    "send_text": "async (self, text: 'str', *, role: 'str' = 'user') -> 'None'",
+    "send_tool_result": "async (self, call_id: 'str', output: 'JSON') -> 'None'",
+    "start": "async (self, setup: 'RealtimeSetup') -> 'None'"
+   }
+  },
   "OpenAIResponses": {
    "kind": "class",
    "methods": {
     "complete": "async (self, messages: 'list[JSON]', *, tools: 'list[JSON] | None' = None, max_output_tokens: 'int', summarizing: 'bool' = False) -> 'Completion'"
+   }
+  },
+  "OpenAITranscriber": {
+   "kind": "class",
+   "methods": {
+    "__call__": "async (self, job: 'DerivationJob') -> 'Produced'",
+    "transcribe": "async (self, data: 'bytes', media_type: 'str') -> 'str'"
    }
   },
   "OwnerScope": {
@@ -745,6 +916,51 @@
     "suspend": "async (self, conversation_id: 'str', *, reason: 'str | None' = None, run_id: 'str | None' = None) -> 'SuspendReceipt'",
     "upload_file": "async (self, content: 'bytes | str', *, filename: 'str | None', media_type: 'str', purpose: 'str' = 'user_data') -> 'JSON'",
     "wait_for_job": "async (self, conversation_id: 'str', job_id: 'str', timeout_seconds: 'float | None' = None) -> 'JSON | None'"
+   }
+  },
+  "OwnerTimelines": {
+   "kind": "class",
+   "methods": {
+    "append": "async (self, timeline_id: 'str', actor_type: 'ActorType', parts: 'Sequence[Part]', *, actor_id: 'str | None' = None, kind: 'BeatKind' = 'message', relations: 'Sequence[Relation]' = (), client_ref: 'str | None' = None, message_id: 'int | None' = None, occurred_at: 'float | None' = None) -> 'Beat'",
+    "beat": "async (self, timeline_id: 'str', seq: 'int') -> 'Beat | None'",
+    "beats": "async (self, timeline_id: 'str', *, after_seq: 'int | None' = None, before_seq: 'int | None' = None, limit: 'int' = 100) -> 'list[Beat]'",
+    "by_client_ref": "async (self, timeline_id: 'str', client_ref: 'str') -> 'Beat | None'",
+    "changes": "async (self, timeline_id: 'str', *, after: 'int' = 0, limit: 'int' = 200) -> 'Changes'",
+    "close": "async (self, timeline_id: 'str', *, summarize: 'bool' = True) -> 'TimelineInfo'",
+    "configure": "async (self, timeline_id: 'str', **settings: 'Any') -> 'TimelineInfo'",
+    "create": "async (self, timeline_id: 'str', kind: 'TimelineKind', *, conversation_id: 'str | None' = None, title: 'str | None' = None, settings: 'JSON | None' = None) -> 'TimelineInfo'",
+    "delete": "async (self, timeline_id: 'str') -> 'int'",
+    "derivations": "async (self, timeline_id: 'str', *, seq: 'int | None' = None, kinds: 'Iterable[str] | None' = None, after_seq: 'int' = -1, limit: 'int' = 500) -> 'list[Derivation]'",
+    "get": "async (self, timeline_id: 'str') -> 'TimelineInfo'",
+    "link_message": "async (self, timeline_id: 'str', seq: 'int', message_id: 'int') -> 'Beat'",
+    "list_timelines": "async (self, *, limit: 'int' = 50, kind: 'str | None' = None, parent_id: 'str | None' = None, before: 'str | None' = None) -> 'TimelinePage'",
+    "open_session": "async (self, parent_id: 'str', session_id: 'str', *, kind: 'TimelineKind' = 'speech', merge: 'bool' = True, title: 'str | None' = None, actor_id: 'str | None' = None, settings: 'JSON | None' = None, client_ref: 'str | None' = None) -> 'tuple[TimelineInfo, Beat | None]'",
+    "put_derivation": "async (self, timeline_id: 'str', kind: 'DerivationKind', text: 'str', *, producer: 'str', seq: 'int' = 0, part: 'int' = 0, version: 'str | None' = None, through_seq: 'int' = 0, data: 'JSON | None' = None) -> 'Derivation'",
+    "request": "async (self, timeline_id: 'str', kind: 'DerivationKind', *, seq: 'int' = 0, part: 'int' = 0) -> 'Derivation'",
+    "search": "async (self, timeline_id: 'str', query: 'str', *, limit: 'int' = 8, include_sessions: 'bool' = True) -> 'list[SearchHit]'",
+    "transcript": "async (self, timeline_id: 'str', *, max_chars: 'int' = 200000, page: 'int' = 500) -> 'str'",
+    "window": "async (self, timeline_id: 'str', *, before_seq: 'int | None' = None, limit: 'int' = 100)"
+   }
+  },
+  "Part": {
+   "fields": {
+    "data": "JSON | None",
+    "duration_ms": "int | None",
+    "file_id": "str | None",
+    "media_type": "str | None",
+    "name": "str | None",
+    "size": "int | None",
+    "spoken": "bool",
+    "text": "str | None",
+    "type": "str",
+    "uri": "str | None"
+   },
+   "kind": "class",
+   "methods": {
+    "from_json": "(cls, value: 'JSON', text: 'str | None' = None) -> 'Part'",
+    "media": "(cls, type: 'str', ref: 'str', *, media_type: 'str | None' = None, name: 'str | None' = None, size: 'int | None' = None, duration_ms: 'int | None' = None) -> 'Part'",
+    "of_text": "(cls, text: 'str', *, spoken: 'bool' = False) -> 'Part'",
+    "to_json": "(self) -> 'JSON'"
    }
   },
   "PendingAuthorization": {
@@ -804,6 +1020,30 @@
     "suspend_requested": "bool",
     "uncertain_executions": "tuple[str, ...]",
     "waiting_tools": "tuple[PendingToolRecord, ...]"
+   },
+   "kind": "class"
+  },
+  "Produced": {
+   "fields": {
+    "data": "JSON | None",
+    "text": "str",
+    "through_seq": "int | None"
+   },
+   "kind": "class"
+  },
+  "Projection": {
+   "fields": {
+    "briefing": "str | None",
+    "briefing_stale": "bool",
+    "card_id": "str",
+    "first_seq": "int | None",
+    "images": "int",
+    "items": "tuple[ContextItem, ...]",
+    "models": "str | None",
+    "notes": "tuple[str, ...]",
+    "omitted_beats": "int",
+    "timeline_id": "str",
+    "tokens": "int"
    },
    "kind": "class"
   },
@@ -876,6 +1116,60 @@
   "RUN_TRANSITIONS": {
    "kind": "dict"
   },
+  "RealtimeCall": {
+   "kind": "class",
+   "methods": {
+    "close": "async (self) -> 'TimelineInfo'",
+    "commit": "async (self) -> 'None'",
+    "interrupt": "async (self) -> 'None'",
+    "notify": "async (self, ticket: 'str', state: 'TaskState', text: 'str' = '') -> 'None'",
+    "open": "async (cls, timelines: 'OwnerTimelines', session: 'RealtimeSession', card: 'ModelCard', *, call_id: 'str', instructions: 'str', parent_id: 'str | None' = None, merge: 'bool' = True, title: 'str | None' = None, files: 'FileStore | None' = None, delegate: 'Delegate | None' = None, registry: 'ModelRegistry | None' = None, transcriber: 'Transcribe | None' = None, retain_audio: 'bool | None' = None, history_tokens: 'int | None' = None, input_sample_rate: 'int' = 24000, on_event: 'EventSink | None' = None, tool_timeout: 'float' = 20.0, setup: 'JSON | None' = None) -> 'RealtimeCall'",
+    "push_audio": "async (self, pcm: 'bytes') -> 'None'",
+    "say": "async (self, text: 'str') -> 'Beat'",
+    "share_image": "async (self, data: 'bytes', media_type: 'str', *, name: 'str | None' = None) -> 'Beat'"
+   }
+  },
+  "RealtimeEvent": {
+   "fields": {
+    "arguments": "JSON | None",
+    "call_id": "str | None",
+    "data": "bytes | None",
+    "detail": "JSON",
+    "name": "str | None",
+    "sample_rate": "int | None",
+    "text": "str | None",
+    "type": "RealtimeEventType"
+   },
+   "kind": "class"
+  },
+  "RealtimeSession": {
+   "kind": "class",
+   "methods": {
+    "cancel_response": "async (self) -> 'None'",
+    "close": "async (self) -> 'None'",
+    "commit_audio": "async (self) -> 'None'",
+    "events": "(self) -> 'AsyncIterator[RealtimeEvent]'",
+    "respond": "async (self) -> 'None'",
+    "send_audio": "async (self, pcm: 'bytes') -> 'None'",
+    "send_image": "async (self, data: 'bytes', media_type: 'str') -> 'None'",
+    "send_text": "async (self, text: 'str', *, role: 'str' = 'user') -> 'None'",
+    "send_tool_result": "async (self, call_id: 'str', output: 'JSON') -> 'None'",
+    "start": "async (self, setup: 'RealtimeSetup') -> 'None'"
+   }
+  },
+  "RealtimeSetup": {
+   "fields": {
+    "extra": "JSON",
+    "input_sample_rate": "int",
+    "instructions": "str",
+    "max_output_tokens": "int",
+    "output_modalities": "tuple[str, ...]",
+    "tools": "list[JSON]",
+    "turn_detection": "bool | None",
+    "voice": "str | None"
+   },
+   "kind": "class"
+  },
   "ReconnectableExecutionAdapter": {
    "kind": "class",
    "methods": {
@@ -891,6 +1185,18 @@
     "aclose": "async (self) -> 'None'",
     "acquire": "async (self, request: 'AdmissionRequest', on_wait: 'Callable[[AdmissionEstimate], None]') -> '_RedisAdmissionLease'",
     "stats": "async (self, queue_key: 'str') -> 'QueueStats'"
+   }
+  },
+  "Relation": {
+   "fields": {
+    "seq": "int | None",
+    "timeline_id": "str | None",
+    "type": "str"
+   },
+   "kind": "class",
+   "methods": {
+    "from_json": "(cls, value: 'JSON') -> 'Relation'",
+    "to_json": "(self) -> 'JSON'"
    }
   },
   "RemoteOperation": {
@@ -959,6 +1265,34 @@
     "from_env": "(cls) -> 'SDKConfig'",
     "validate_cross_section": "(self) -> 'SDKConfig'"
    }
+  },
+  "SDKFiles": {
+   "kind": "class",
+   "methods": {
+    "read": "async (self, owner_id: 'str', ref: 'str') -> 'bytes'",
+    "upload": "async (self, owner_id: 'str', data: 'bytes', *, media_type: 'str', filename: 'str | None') -> 'str'"
+   }
+  },
+  "SearchHit": {
+   "fields": {
+    "seq": "int",
+    "snippet": "str",
+    "source": "str",
+    "timeline_id": "str"
+   },
+   "kind": "class"
+  },
+  "SessionView": {
+   "fields": {
+    "closed_at": "float | None",
+    "created_at": "float",
+    "state": "str",
+    "summary_detailed": "str | None",
+    "summary_short": "str | None",
+    "timeline_id": "str",
+    "title": "str | None"
+   },
+   "kind": "class"
   },
   "SignalConflict": {
    "kind": "class"
@@ -1057,6 +1391,48 @@
   },
   "TOOL_SCHEMAS": {
    "kind": "list"
+  },
+  "TimelineClosed": {
+   "kind": "class"
+  },
+  "TimelineInfo": {
+   "fields": {
+    "closed_at": "float | None",
+    "conversation_id": "str | None",
+    "created_at": "float",
+    "id": "str",
+    "kind": "str",
+    "next_seq": "int",
+    "owner_id": "str",
+    "parent_id": "str | None",
+    "parent_seq": "int | None",
+    "revision": "int",
+    "settings": "JSON",
+    "state": "str",
+    "title": "str | None"
+   },
+   "kind": "class",
+   "methods": {
+    "from_row": "(cls, row: 'Any') -> 'TimelineInfo'"
+   }
+  },
+  "TimelinePage": {
+   "fields": {
+    "items": "tuple[TimelineInfo, ...]",
+    "next_before": "str | None"
+   },
+   "kind": "class"
+  },
+  "Timelines": {
+   "kind": "class",
+   "methods": {
+    "as_owner": "(self, owner_id: 'str') -> 'OwnerTimelines'",
+    "claim": "async (self, kinds: 'Iterable[str]', *, worker: 'str', limit: 'int' = 1) -> 'list[ClaimedDerivation]'",
+    "complete": "async (self, claimed: 'ClaimedDerivation', *, text: 'str', producer: 'str', version: 'str | None' = None, through_seq: 'int | None' = None, data: 'JSON | None' = None) -> 'bool'",
+    "fail": "async (self, claimed: 'ClaimedDerivation', error: 'str') -> 'bool'",
+    "read_for_worker": "async (self, timeline_id: 'str', *, after_seq: 'int' = 0, limit: 'int' = 500) -> 'tuple[list[Beat], dict[tuple[int, int, str], Derivation]]'",
+    "sessions_of": "async (self, timeline_ids: 'Sequence[str]') -> 'dict[str, SessionView]'"
+   }
   },
   "ToolCompleted": {
    "fields": {
@@ -1254,6 +1630,9 @@
   "UnknownExecution": {
    "kind": "class"
   },
+  "UnknownTimeline": {
+   "kind": "class"
+  },
   "UsageRecord": {
    "fields": {
     "attempt": "int",
@@ -1294,6 +1673,18 @@
   "build_chat_model": {
    "kind": "function",
    "signature": "(endpoint: 'EndpointConfig', *, error_normalizer: 'ErrorNormalizer | None' = None, defer_rate_limits: 'bool' = False) -> 'OpenAICompatible'"
+  },
+  "project": {
+   "kind": "function",
+   "signature": "(timelines: 'OwnerTimelines', timeline_id: 'str', card: 'ModelCard', *, budget_tokens: 'int | None' = None, counter: 'TokenCounter | None' = None, audience: 'Audience' = 'model', registry: 'ModelRegistry | None' = None, max_beats: 'int' = 2000, page: 'int' = 200) -> 'Projection'"
+  },
+  "render_text": {
+   "kind": "function",
+   "signature": "(projection: 'Projection', *, header: 'str' = '') -> 'str'"
+  },
+  "to_chat_messages": {
+   "kind": "function",
+   "signature": "(projection: 'Projection', load: 'MediaLoader | None' = None, *, system: 'str | None' = None) -> 'list[JSON]'"
   }
  },
  "responses": {

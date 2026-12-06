@@ -25,7 +25,7 @@ from sqlalchemy.engine import Connection
 from .. import schema as s
 from ..errors import ConfigurationError
 
-HEAD = 23
+HEAD = 24
 OLDEST_UPGRADABLE = 22
 
 
@@ -49,8 +49,15 @@ def _upgrade23(conn: Connection) -> None:
     _reached(conn, 23)
 
 
+def _upgrade24(conn: Connection) -> None:
+    """Revision 24 added multimodal timelines; no existing row changes."""
+    for table in (s.timelines, s.timeline_beats, s.timeline_derivations):
+        table.create(conn)
+    _reached(conn, 24)
+
+
 # Key: the revision a step produces from the one before it.
-UPGRADES: dict[int, Callable[[Connection], None]] = {23: _upgrade23}
+UPGRADES: dict[int, Callable[[Connection], None]] = {23: _upgrade23, 24: _upgrade24}
 if set(UPGRADES) != set(range(OLDEST_UPGRADABLE + 1, HEAD + 1)):
     raise RuntimeError("every revision after OLDEST_UPGRADABLE up to HEAD needs exactly one upgrade step")
 

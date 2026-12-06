@@ -648,3 +648,73 @@ Index("ix_results_state_created", tool_results.c.state, tool_results.c.created_a
 Index("ix_results_key", tool_results.c.key)
 Index("ix_results_execution", tool_results.c.conversation_id, tool_results.c.execution_key)
 Index("ix_results_job", tool_results.c.job_id)
+
+
+# --- revision 24: multimodal timelines (docs/multimodal-conversations.md) --- #
+# A timeline is the chronological, multimodal record of one conversation. It is separate
+# from the LLM transcript (`messages`), which a beat may link to. Media bytes stay in the
+# files table and blob store; a part only references a ready file of the same owner.
+timelines = Table(
+    "timelines", metadata,
+    Column("id", String(128), primary_key=True),
+    Column("owner_id", String(128), nullable=False),
+    Column("kind", String(16), nullable=False),
+    Column("conversation_id", String(128)),
+    Column("parent_id", ForeignKey("timelines.id")),
+    Column("parent_seq", BigInteger),
+    Column("title", String(200)),
+    Column("state", String(16), nullable=False),
+    Column("settings", JSON, nullable=False),
+    Column("next_seq", BigInteger, nullable=False, default=1),
+    # Every change to the timeline (a beat, a derivation, a child session) takes the next
+    # revision, so a reader can fetch exactly what changed since its cursor.
+    Column("revision", BigInteger, nullable=False, default=0),
+    Column("created_at", Float, nullable=False),
+    Column("closed_at", Float),
+)
+Index("ix_timelines_owner_created", timelines.c.owner_id, timelines.c.created_at, timelines.c.id)
+Index("ix_timelines_parent", timelines.c.parent_id)
+timeline_beats = Table(
+    "timeline_beats", metadata,
+    Column("timeline_id", ForeignKey("timelines.id", ondelete="CASCADE"), primary_key=True),
+    Column("seq", BigInteger, primary_key=True),
+    Column("kind", String(16), nullable=False),
+    Column("actor_type", String(16), nullable=False),
+    Column("actor_id", String(128)),
+    Column("parts", JSON, nullable=False),
+    Column("relations", JSON, nullable=False),
+    # Plain text of the text parts, for bounded search and compact rendering.
+    Column("text", Text, nullable=False),
+    Column("client_ref", String(128)),
+    Column("message_id", BigInteger),
+    Column("occurred_at", Float, nullable=False),
+    Column("created_at", Float, nullable=False),
+    Column("revision", BigInteger, nullable=False),
+    UniqueConstraint("timeline_id", "client_ref", name="uq_timeline_beat_client_ref"),
+)
+Index("ix_timeline_beats_revision", timeline_beats.c.timeline_id, timeline_beats.c.revision)
+timeline_derivations = Table(
+    "timeline_derivations", metadata,
+    Column("timeline_id", ForeignKey("timelines.id", ondelete="CASCADE"), primary_key=True),
+    # seq 0 and part 0 address the whole timeline (summaries, transcript, briefing).
+    Column("seq", BigInteger, primary_key=True),
+    Column("part", Integer, primary_key=True),
+    Column("kind", String(32), primary_key=True),
+    Column("state", String(16), nullable=False),
+    Column("text", Text),
+    Column("data", JSON),
+    Column("producer", String(128)),
+    Column("version", String(64)),
+    Column("through_seq", BigInteger, nullable=False, default=0),
+    Column("attempts", Integer, nullable=False, default=0),
+    Column("lease_owner", String(36)),
+    Column("lease_until", Float, nullable=False, default=0),
+    Column("retry_at", Float, nullable=False, default=0),
+    Column("last_error", String(200)),
+    Column("revision", BigInteger, nullable=False),
+    Column("created_at", Float, nullable=False),
+    Column("updated_at", Float, nullable=False),
+)
+Index("ix_timeline_derivations_claim", timeline_derivations.c.state, timeline_derivations.c.retry_at,
+      timeline_derivations.c.lease_until)
+Index("ix_timeline_derivations_revision", timeline_derivations.c.timeline_id, timeline_derivations.c.revision)

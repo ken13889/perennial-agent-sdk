@@ -9,7 +9,15 @@ import pytest
 from sqlalchemy import create_engine, insert, select
 from sqlalchemy.engine import make_url
 
-from continuum_agent import Completion, ConfigurationError, DatabaseConfig, ExecutionIdentity, ToolPending, ToolSpec
+from continuum_agent import (
+    Completion,
+    ConfigurationError,
+    DatabaseConfig,
+    ExecutionIdentity,
+    ToolPending,
+    ToolSpec,
+    migrations,
+)
 from continuum_agent import schema as s
 from continuum_agent.store import Store
 from tests.helpers import ScriptedModel, tool_completion
@@ -211,7 +219,7 @@ async def test_concurrent_empty_schema_setup_on_postgres(pg_config):
     try:
         await asyncio.gather(a.migrate(), b.migrate())
         await a.check_schema()
-        assert await a.call(lambda c: c.scalar(select(s.schema_revision.c.revision))) == 23
+        assert await a.call(lambda c: c.scalar(select(s.schema_revision.c.revision))) == migrations.HEAD
     finally:
         await a.close()
         await b.close()
@@ -227,10 +235,11 @@ def load_postgres_fixture(config, revision: int) -> None:
         engine.dispose()
 
 
-async def test_postgres_revision_22_database_written_by_that_revision_upgrades(pg_config):
-    from tests.test_schema_upgrades import exercise_upgraded_revision_22
-    load_postgres_fixture(pg_config, 22)
-    await exercise_upgraded_revision_22(pg_config)
+@pytest.mark.parametrize("revision", [22, 23])
+async def test_postgres_older_database_written_by_that_revision_upgrades(pg_config, revision):
+    from tests.test_schema_upgrades import exercise_upgraded_database
+    load_postgres_fixture(pg_config, revision)
+    await exercise_upgraded_database(pg_config)
 
 
 @pytest.mark.parametrize("damage", [
@@ -250,7 +259,7 @@ async def test_postgres_damaged_revision_22_upgrade_rolls_back_completely(pg_con
     store = Store(pg_config.database)
     try:
         before = await store.call(snapshot, write=False)
-        with pytest.raises(ConfigurationError, match="22 to 23 failed and was rolled back; nothing was changed"):
+        with pytest.raises(ConfigurationError, match=f"22 to {migrations.HEAD} failed and was rolled back; nothing was changed"):
             await store.migrate()
         assert await store.call(snapshot, write=False) == before
     finally:
