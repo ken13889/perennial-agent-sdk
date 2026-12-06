@@ -29,7 +29,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, make_url
 
 from . import isolation, migrations
 from . import schema as s
@@ -145,10 +145,16 @@ class Store:
             # itself carries hard deadlines. Without these a hung statement holds a slot
             # (and shutdown wait) indefinitely.
             statement_ms = int(config.statement_timeout_seconds * 1000)
+            # libpq takes a single `options` string, and connect_args replaces the URL's.
+            # Keep the URL's own options (a host's `-csearch_path=...` for example) and
+            # append the deadlines, so the configured timeouts still win.
+            url_options = make_url(config.url).query.get("options", ())
+            if isinstance(url_options, str):
+                url_options = (url_options,)
             options["connect_args"] = {
                 "connect_timeout": max(1, int(config.connect_timeout_seconds)),
-                "options": (f"-c statement_timeout={statement_ms} "
-                            f"-c lock_timeout={statement_ms}"),
+                "options": " ".join([*url_options, f"-c statement_timeout={statement_ms}",
+                                     f"-c lock_timeout={statement_ms}"]),
             }
         self.engine = create_engine(config.url, **options)
         if self.sqlite:

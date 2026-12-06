@@ -22,6 +22,9 @@
 - Schema revision 24 adds `timelines`, `timeline_beats` and `timeline_derivations`;
   revisions 22 and 23 upgrade in place. New optional extra: `realtime` (websockets).
   See docs/multimodal-conversations.md.
+- Fix: PostgreSQL `options` in `DatabaseConfig.url` (for example `-csearch_path=...`)
+  were replaced by the store's own deadline options. They are now kept, with the
+  deadlines appended, so the SDK tables can live in a host-chosen schema.
 
 ## Unreleased - in-place schema upgrades
 

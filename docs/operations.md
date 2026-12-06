@@ -24,7 +24,10 @@ PostgreSQL connections carry `connect_timeout_seconds` (default 10) and
 `statement_timeout_seconds` (default 30, also used as `lock_timeout`) from
 `DATABASE_CONNECT_TIMEOUT_SECONDS` / `DATABASE_STATEMENT_TIMEOUT_SECONDS`. A bounded
 Python wait cannot terminate a database thread, so these engine-level deadlines are
-what actually bound a hung statement. SQLite keeps its 30 s busy timeout and WAL.
+what actually bound a hung statement. Options already in the URL are kept and the
+deadlines are appended: a host can place the SDK tables in its own schema with
+`postgresql+psycopg://.../db?options=-csearch_path%3Dmy_schema` (create the schema
+first). SQLite keeps its 30 s busy timeout and WAL.
 
 Environment settings are explicitly loaded with `SDKConfig.from_env()`. Advanced
 options use validated config constructors:
