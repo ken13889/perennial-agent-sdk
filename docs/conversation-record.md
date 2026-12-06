@@ -1,0 +1,213 @@
+# One conversation record: the timeline owns history and files
+
+Status: **proposed design**, for review. Nothing here is implemented yet. It builds on
+[multimodal-conversations.md](multimodal-conversations.md) (schema revision 24).
+
+## Goal
+
+A host such as Relay should keep no conversation history and no files of its own. The SDK
+stores each conversation once: what was said, by whom, in which order, with which files,
+and what state each entry is in. Hosts and models read that one record through bounded
+views. Nothing is stored twice.
+
+The rule, in two parts:
+
+1. **Source data is stored once.** A message, a file, a voice note or a call turn has
+   exactly one row (and, for media, one encrypted blob).
+2. **Derived data is allowed when it is labelled and can be rebuilt.** Transcripts,
+   descriptions, extracted text, summaries, the briefing and search indexes are
+   derivations or indexes. They name their source and are never read as the source.
+
+## Where the same data is stored more than once today
+
+| Data | Stored in | Why it is a copy |
+| --- | --- | --- |
+| A user's text message (SDK run) | `run_requests.text`, `messages.content`, and a beat's `text` if the host also keeps a timeline | The request, the LLM transcript and the timeline each keep the text. |
+| An assistant answer (SDK run) | `messages.content`, and a beat's `text` | Same as above. |
+| A file's meaning for the model | `attachments.note` and a `description` derivation | Two mechanisms for the same thing. |
+| Relay messages (3.21) | Relay `messages.text` and `timeline_beats.text` | The timeline mirrors Relay's table. |
+| Relay files (3.21) | Relay `artifacts` (metadata, description, extracted text) and blobs; beats hold references | The SDK `files` registry exists but is unused. |
+| Relay branches | Up to 1,000 parent messages copied into the branch, artifact rows cloned | Branching is implemented by copying. |
+
+Search chunks (`history_chunks.text`) are an index and may stay, as long as they are
+rebuilt from the record and never read as the record.
+
+## Target model
+
+### The timeline is the conversation
+
+Every conversation is a timeline. Each thing that happens in it is one beat: a typed
+message, a voice note, a call (as a session beat), a shared file, an assistant answer, a
+tool step the user should see, a reference to an approval. The LLM no longer has its own
+copy of the conversation; it reads a projection of the timeline (see "Model runs").
+
+### Beat lifecycle
+
+Beats stay ordered and idempotent (`seq`, `client_ref`). They gain a controlled state, so
+a host does not need its own message table to track progress:
+
+| Field | Values | Meaning |
+| --- | --- | --- |
+| `state` | `pending`, `complete`, `failed`, `redacted` | `pending`: waiting for its text (a voice note before its transcript, an answer being generated). |
+| `error` | short code and safe message | Why it failed, for example `no_speech`. Never provider text. |
+
+Allowed changes, each bumping the beat's `revision` so the change feed carries it:
+
+- `pending` → `complete`, setting the text once (a transcript or the final answer). A
+  transcript filled this way is the beat's text, not a derivation copy: the derivation
+  records only that it produced it.
+- `pending` → `failed`, with an error.
+- any state → `redacted`: text and parts removed, files released, `seq` kept as a
+  tombstone. This is how a single message or file is deleted.
+
+There is no free editing. Editing a user turn is a branch with a replacement beat (below).
+
+### Relations instead of copies
+
+| Relation | Use |
+| --- | --- |
+| `reply_to` | An answer to a beat (exists). |
+| `session` | A call's child timeline (exists). |
+| `branch` (new) | A timeline created as `branch_of(parent, through_seq)`. It reads the parent's beats up to `through_seq` through the relation and appends its own after them. Nothing is copied. The optional replacement for the branch point is the branch's first beat. |
+| `refers` (new) | A link to a record the SDK does not own: `authorization:<id>` (an approval in continuum-authorization), `task:<id>`, `form:<id>`. The beat holds the reference; the record stays where it is. |
+
+### Files: one registry, encrypted
+
+The SDK `files` registry and blob store become the only file storage. Beats reference
+files by `file_id`. The host URI form (`relay-artifact:<id>`) remains for hosts that keep
+their own storage, but a host following this design does not use it.
+
+| Capability | Today | Proposed |
+| --- | --- | --- |
+| Encryption at rest | None ("Blobs are not encrypted by the SDK") | AES-256-GCM per object. The data key comes from a host-supplied master key by key id. The blob carries a versioned header with that key id, so keys can rotate. The file id and owner are bound as associated data, so a blob cannot be swapped for another. |
+| Blob names | `sha256(owner)/sha256(content)` | With encryption on, `HMAC(owner key, content)` replaces the plain content hash, so the storage provider cannot test whether a known file is present. Deduplication within one owner keeps working. |
+| Intake checks | Size limits, per-owner quota | Plus content sniffing against the declared media type, and an optional host validator (for example "decode the image") that runs before the file is `ready`. |
+| Model-facing meaning | `attachments.note` | `description` and a new `extraction` derivation (PDF and document text). `attachments.note` is removed. |
+| Large derived text | n/a | Extraction output above a threshold (proposed 200,000 characters) is stored as a derived text file, and the derivation references it, so no large text goes into SQL. |
+| Deletion | Conversation deletion removes unreferenced files | Unchanged, plus redaction of one beat releases its files. |
+
+Files that belong to no conversation, such as a knowledge collection's documents, use
+the same registry. The registry is the single file store; a conversation link is only
+one of the ways a file is used.
+
+### Model runs read the timeline
+
+This is the largest change inside the SDK. Today a run keeps an LLM transcript
+(`messages`) that is the conversation as the model saw it. In this design:
+
+- A run starts from a beat (the user's turn) instead of a request text. Its input is a
+  projection of the timeline for the model's card: older beats as summaries or the
+  briefing, recent beats in full, files as parts within the model's limits.
+- The assistant's answer is written as a beat (`pending`, then `complete`). Tool steps
+  the user should see are beats with a `data` part.
+- The run keeps only execution detail that is not conversation: provider items
+  (reasoning, encrypted state), tool calls and results (`tool_executions`,
+  `tool_results`), and usage. These rows point at beats by `(timeline_id, seq)`.
+- `run_requests` keeps the idempotency key and hash, not the text.
+- Summaries, compaction checkpoints, archive segments and `history_chunks` are keyed by
+  beats instead of message ids. Search covers beats and ready derivations, with the
+  existing lexical and optional dense index.
+
+After this change the `messages` and `attachments` tables no longer exist. The
+OpenAI-compatible `responses` store must be checked under the same rule: it may keep
+response ids and provider state, but its input and output text must be the beats.
+
+### Change feed and pagination
+
+Unchanged in principle: every list is keyset-paginated and the revision feed covers beats
+(including state changes and redactions) and derivations. A host builds its phone sync
+on `changes(after=revision)` and needs no event table of its own for conversation data.
+
+### Export and import
+
+A backup must hold the record and its files together. The SDK provides a streaming
+`export(owner=None)` that writes rows and the blobs they reference, with a manifest of
+counts and digests. `import` restores into an empty store and verifies every digest. A
+host backs up its own tables next to it. Encrypted blobs are exported as stored. The
+master keys are not in the export and must be kept separately.
+
+## What the host keeps
+
+| Kept by the host | Why |
+| --- | --- |
+| Accounts, sessions, MFA, phone pairing and device grants | Identity and access to the host itself, not conversation data. |
+| Approval policy and decisions | In continuum-authorization. Beats refer to them. |
+| Tasks, agents, schedules, tool connections, notifications | The host's own domain. Beats refer to tasks. |
+| Runtime coordination (conversation locks, "call in progress") | Short-lived state, not history. |
+| Conversation settings that are not history (title, pinned model) | Optional: the title can live on the timeline instead. |
+
+For Relay this removes the `messages` and `artifacts` tables, the branch copies, the
+`timeline_sync` cursor and the event-to-timeline sync. `knowledge_chunks` point at SDK
+files instead of artifacts.
+
+## Schema plan
+
+Two revisions, so a host can stop holding history before the SDK's run engine changes.
+
+**Revision 25: the record and the files.** This is enough for Relay to drop its own
+tables, because Relay does not use SDK runs today.
+
+- Beat `state`, `error`, redaction; relations `branch` and `refers`.
+- File encryption, keyed blob names, intake checks, the `extraction` derivation and
+  derived text files.
+- `export` / `import`.
+- Upgrade step: existing beats become `complete`; existing blobs stay readable as
+  "unencrypted, version 0" until a re-encryption pass rewrites them. The pass is
+  resumable and is part of the upgrade, so no unencrypted blob remains afterwards.
+
+**Revision 26: runs on the timeline.**
+
+- Runs start from beats and write answer beats; provider items and tool steps point at
+  beats; `messages`, `attachments` and the request text are removed.
+- Summaries, checkpoints, archive segments and search chunks are re-keyed to beats.
+- Upgrade step: each existing conversation's transcript becomes a timeline. User and
+  assistant messages become beats; tool calls, results and provider items stay as run
+  detail linked to those beats; waiting tool calls and authorizations are preserved.
+  Fixtures for revisions 24 and 25 are frozen first, as AGENTS.md requires.
+
+## Relay cut-over (after revision 25)
+
+One migration, no period with two writable copies:
+
+1. Back up, and verify the backup.
+2. With Relay stopped, move each artifact's bytes into SDK files (decrypt with Relay's
+   key, encrypt with the SDK's), check that the SHA-256 is unchanged, and point beats,
+   tasks and knowledge chunks at the new file ids.
+3. Bring each beat to its final state from the Relay message (`status`, `error`,
+   `audio_artifact_id`, approvals, tasks), and turn branches into `branch` relations,
+   dropping the copied rows.
+4. Switch every reader and writer to the SDK: the web workspace, the phone snapshot and
+   `/sync`, search, the LLM context, voice notes, calls, backup and restore.
+5. Drop `messages`, `artifacts` and `conversation_branches`.
+
+Acceptance before step 5: message and file counts match; every file's digest matches;
+the phone, the web UI and a call show the same conversation as before; backup and
+restore of the SDK store and Relay's remaining tables round-trip.
+
+## Not in scope
+
+- Free editing of past messages (a branch replaces it).
+- End-to-end encryption, or encrypting text columns. Text is protected by the database,
+  as today; files are encrypted by the SDK.
+- Moving Relay's accounts, devices or tasks into the SDK.
+
+## Risks
+
+| Risk | Mitigation |
+| --- | --- |
+| Revision 26 touches the core LLM loop (context, compaction, archive, search). | It ships separately, after revision 25 is in use, with the existing loop tests re-run on timeline-based runs. |
+| Re-encrypting existing blobs takes time on large stores. | Resumable pass with progress, run during the upgrade window; reads accept version 0 only until the pass finishes. |
+| A lost master key makes every file unreadable. | Key ids, rotation, and documented key backup; `export` refuses to run without confirming the key is backed up. |
+| Relay's migration is large (22 of 72 backend modules use its message or artifact models). | Rehearsed on a restored copy of the acceptance stack before the real cut-over. |
+
+## Decisions needed
+
+1. **Master key.** Derive the SDK master key from the host's existing key (for Relay,
+   `STORAGE_ENCRYPTION_KEY`), or have a separate SDK key? A separate key is cleaner;
+   reusing it avoids a new secret.
+2. **Knowledge files.** Move knowledge collections' documents into the SDK registry too
+   (proposed), or keep them in Relay?
+3. **Redaction.** Is per-message deletion (tombstone that keeps the order) the right
+   behavior, or must a deleted message leave no trace?
+4. **Order of work.** Revision 25 and the Relay cut-over first, then revision 26
+   (proposed), or both SDK revisions before touching Relay?
