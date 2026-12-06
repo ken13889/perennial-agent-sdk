@@ -1,6 +1,7 @@
 # One conversation record: the timeline owns history and files
 
-Status: **proposed design**, for review. Nothing here is implemented yet. It builds on
+Status: **accepted design** (decisions recorded at the end). Revision 25 and the Relay
+cut-over come first, then revision 26. It builds on
 [multimodal-conversations.md](multimodal-conversations.md) (schema revision 24).
 
 ## Goal
@@ -59,8 +60,25 @@ Allowed changes, each bumping the beat's `revision` so the change feed carries i
 - `pending` → `failed`, with an error.
 
 A complete or failed beat never changes again. Messages are neither edited nor deleted;
-a conversation is removed only as a whole, by the existing operator action. Editing a
-user turn, where a host offers it, is a branch with a replacement beat (below).
+a conversation is removed only as a whole, by the existing operator action.
+
+### Retry continues in a branch
+
+A failed beat is never rewritten: it stays in its timeline with its error, for later
+analysis. Retrying it continues the conversation in a branch:
+
+- `retry(timeline_id, seq)` creates `branch_of(timeline_id, through_seq=seq - 1)` and
+  appends the retried beat there: the same parts and file references, state `pending`.
+  For a failed voice note the transcript is requested again; for a failed answer the
+  host starts a new answer after the same user turn.
+- A conversation has one **head**: the timeline new beats go to. Retrying moves the head
+  to the branch. Reading the head follows its lineage (each ancestor up to the branch
+  point, then the branch's own beats), so the history is complete without copies.
+- Retry is allowed only while nothing has been said after the failed beat (no later
+  complete user or assistant beat in the head). Otherwise the branch would leave the later
+  messages behind. An older failure stays logged and the user simply sends again.
+- Hosts list conversations by their root timeline and read the head. A host need not show
+  branches at all; Relay does not.
 
 ### Relations instead of copies
 
@@ -68,7 +86,7 @@ user turn, where a host offers it, is a branch with a replacement beat (below).
 | --- | --- |
 | `reply_to` | An answer to a beat (exists). |
 | `session` | A call's child timeline (exists). |
-| `branch` (new) | A timeline created as `branch_of(parent, through_seq)`. It reads the parent's beats up to `through_seq` through the relation and appends its own after them. Nothing is copied. The optional replacement for the branch point is the branch's first beat. An SDK capability for hosts that offer branching; Relay does not. |
+| `branch` (new) | A timeline created as `branch_of(parent, through_seq)`. It reads the parent's beats up to `through_seq` through the relation and appends its own after them. Nothing is copied. Used by retry; a host may also offer branching to its users (Relay does not). |
 | `refers` (new) | A link to a record the SDK does not own: `authorization:<id>` (an approval in continuum-authorization), `task:<id>`, `form:<id>`. The beat holds the reference; the record stays where it is. |
 
 ### Files: one registry, encrypted
@@ -86,10 +104,12 @@ their own storage, but a host following this design does not use it.
 | Large derived text | n/a | Extraction output above a threshold (proposed 200,000 characters) is stored as a derived text file, and the derivation references it, so no large text goes into SQL. |
 | Deletion | Conversation deletion removes unreferenced files | Unchanged. Single files are not deleted on their own. |
 
-The registry is the single file store. A Relay knowledge collection is not a separate
-file store: it is a named set of files already shared in the conversation, plus a search
-index over their text. After the cut-over the collection lists SDK file ids, and its
-chunks and embeddings are an index rebuilt from those files.
+The registry is the single file store.
+
+**Knowledge (to do in the SDK).** Searchable collections of documents belong in the SDK,
+built on this registry: a collection is a list of file ids plus a rebuildable lexical and
+dense index over their extracted text. It is designed separately later. Relay's current
+knowledge collections are removed at the cut-over and are not migrated.
 
 ### Model runs read the timeline
 
@@ -136,10 +156,11 @@ master keys are not in the export and must be kept separately.
 | Tasks, agents, schedules, tool connections, notifications | The host's own domain. Beats refer to tasks. |
 | Runtime coordination (conversation locks, "call in progress") | Short-lived state, not history. |
 | Conversation settings that are not history (title, pinned model) | Optional: the title can live on the timeline instead. |
-| Knowledge collections and their search index | A list of SDK file ids and a rebuildable index; no file bytes or text of record. |
 
 For Relay this removes the `messages` and `artifacts` tables, the `timeline_sync` cursor
-and the event-to-timeline sync. Relay also drops branching (the branch route and
+and the event-to-timeline sync. Relay's knowledge collections (`knowledge_collections`,
+`knowledge_chunks`, `chunk_embeddings`, `embedding_runs`, the `search_knowledge` tool and
+its routes) are removed until the SDK provides knowledge. Relay also drops branching (the branch route and
 `conversation_branches`): a Relay conversation is one linear timeline.
 
 ## Schema plan
@@ -149,7 +170,8 @@ Two revisions, so a host can stop holding history before the SDK's run engine ch
 **Revision 25: the record and the files.** This is enough for Relay to drop its own
 tables, because Relay does not use SDK runs today.
 
-- Beat `state` and `error`; relations `branch` and `refers`.
+- Beat `state` and `error`; relations `branch` and `refers`; the conversation head and
+  `retry`; reads that follow a head's lineage.
 - File encryption, keyed blob names, intake checks, the `extraction` derivation and
   derived text files.
 - `export` / `import`.
@@ -176,7 +198,7 @@ One migration, no period with two writable copies:
    key, encrypt with the SDK's), check that the SHA-256 is unchanged, and point beats,
    tasks and knowledge chunks at the new file ids.
 3. Bring each beat to its final state from the Relay message (`status`, `error`,
-   `audio_artifact_id`, approvals, tasks). Conversations that were created as branches
+   `audio_artifact_id`, approvals, tasks). Knowledge collections are dropped. Conversations that were created as branches
    become ordinary conversations: their copied messages are their own history from then on.
 4. Switch every reader and writer to the SDK: the web workspace, the phone snapshot and
    `/sync`, search, the LLM context, voice notes, calls, backup and restore.
@@ -205,10 +227,12 @@ restore of the SDK store and Relay's remaining tables round-trip.
 | Relay branch conversations already hold copied messages. | They become independent conversations at the cut-over; no new copies are made afterwards. |
 | Relay's migration is large (22 of 72 backend modules use its message or artifact models). | Rehearsed on a restored copy of the acceptance stack before the real cut-over. |
 
-## Decisions needed
+## Decisions
 
-1. **Master key.** Derive the SDK master key from the host's existing key (for Relay,
-   `STORAGE_ENCRYPTION_KEY`), or have a separate SDK key? A separate key is cleaner;
-   reusing it avoids a new secret.
-2. **Order of work.** Revision 25 and the Relay cut-over first, then revision 26
-   (proposed), or both SDK revisions before touching Relay?
+1. **Master key.** The SDK has its own master key, separate from any host key. Relay gets
+   a new secret for it; Relay's `STORAGE_ENCRYPTION_KEY` is needed only to read the old
+   artifacts during the cut-over.
+2. **Order of work.** Revision 25 and the Relay cut-over first, then revision 26.
+3. **Deletion.** Messages and files are never deleted on their own.
+4. **Branching.** An SDK capability used by retry. Relay shows one linear conversation.
+5. **Knowledge.** Removed from Relay; an SDK feature to design later.
