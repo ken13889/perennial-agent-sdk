@@ -62,23 +62,21 @@ Allowed changes, each bumping the beat's `revision` so the change feed carries i
 A complete or failed beat never changes again. Messages are neither edited nor deleted;
 a conversation is removed only as a whole, by the existing operator action.
 
-### Retry continues in a branch
+### Retry in place (revision 27)
 
-A failed beat is never rewritten: it stays in its timeline with its error, for later
-analysis. Retrying it continues the conversation in a branch:
+A failed beat keeps its error until it is retried. Retrying continues in place:
 
-- `retry(timeline_id, seq)` creates `branch_of(timeline_id, through_seq=seq - 1)` and
-  appends the retried beat there: the same parts and file references, state `pending`.
-  For a failed voice note the transcript is requested again; for a failed answer the
-  host starts a new answer after the same user turn.
-- A conversation has one **head**: the timeline new beats go to. Retrying moves the head
-  to the branch. Reading the head follows its lineage (each ancestor up to the branch
-  point, then the branch's own beats), so the history is complete without copies.
-- Retry is allowed only while nothing has been said after the failed beat (no later
-  complete user or assistant beat in the head). Otherwise the branch would leave the later
-  messages behind. An older failure stays logged and the user simply sends again.
-- Hosts list conversations by their root timeline and read the head. A host need not show
-  branches at all; Relay does not.
+- `retry(timeline_id, seq)` accepts only the **last** beat of the conversation. A failed
+  beat becomes `pending` again, with the same parts and file references, and its error
+  is cleared. A pending beat is returned unchanged. For a failed voice note the
+  transcript is requested again; for a failed answer the host starts a new answer after
+  the same user turn.
+- The failure becomes an operational fact: the SDK logs `beat_retried` (timeline, seq,
+  error code) and counts `continuum.timeline.beat_retries` by error code. Hosts export
+  their own counters to their monitoring (Relay: Prometheus and Grafana).
+- No branch is created and the head does not move, so the run engine and every reader
+  keep using one timeline. Retry branches written by revision 25 or 26 are still read
+  through their head.
 
 ### Relations instead of copies
 
@@ -86,7 +84,7 @@ analysis. Retrying it continues the conversation in a branch:
 | --- | --- |
 | `reply_to` | An answer to a beat (exists). |
 | `session` | A call's child timeline (exists). |
-| `branch` (new) | A timeline created as `branch_of(parent, through_seq)`. It reads the parent's beats up to `through_seq` through the relation and appends its own after them. Nothing is copied. Used by retry; a host may also offer branching to its users (Relay does not). |
+| `branch` (new) | A timeline created as `branch_of(parent, through_seq)`. It reads the parent's beats up to `through_seq` through the relation and appends its own after them. Nothing is copied. Written by retry before revision 27; a host may offer branching to its users (Relay does not). |
 | `refers` (new) | A link to a record the SDK does not own: `authorization:<id>` (an approval in continuum-authorization), `task:<id>`, `form:<id>`. The beat holds the reference; the record stays where it is. |
 
 ### Files: one registry, encrypted

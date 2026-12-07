@@ -56,18 +56,18 @@ are final; nothing is edited or deleted. `error` is a short safe code
   derivation keeps no copy: `data={"into_beat": true}`). An empty transcript fails the
   beat with `no_speech`; a transcript that finally fails fails it with
   `transcript_failed`. A complete voice beat keeps its transcript as a derivation.
-- `retry(conversation, seq)` retries the failed **last** beat. The conversation continues
-  in a new branch timeline that keeps every beat before `seq` and holds a pending copy of
-  the failed beat (same parts, actor and `client_ref`). The branch becomes the
-  conversation's head; the failed beat stays where it was, with its error, for analysis.
-  A `branch_id` makes the call idempotent.
+- `retry(conversation, seq)` retries the failed **last** beat in place: it becomes
+  `pending` again and its error is cleared (a revision bump, so `changes` sees it). A
+  pending beat is returned unchanged, so the call is idempotent. The failure is not kept
+  in the record: it is logged (`beat_retried`, with the error code) and counted
+  (`continuum.timeline.beat_retries`), for observability.
 - Callers keep using the conversation id. Reads (`beats`, `beat`, `by_client_ref`,
   `derivations`, `changes`, `window`, `search`, `transcript`, projections) follow the
   head's lineage; writes go to the head. Seq numbers never repeat along a lineage, and
   branches count revisions on the root, so a `changes` cursor works across a retry.
   `Changes.head` names the head: when it differs from the one a reader saw, re-read.
-  `follow_head=False` reads a timeline on its own; `lineage` and `branches` list them.
-  Writing to a branch a retry has replaced raises `BeatStateError`.
+  `follow_head=False` reads a timeline on its own; `lineage` lists them. Retry branches
+  written before revision 27 are still read through their head; retry creates none.
 
 ## Derivations are durable jobs
 

@@ -230,10 +230,11 @@
             "type": "string",
             "enum": [
               "foreground",
-              "background"
+              "background",
+              "detached"
             ],
             "default": "foreground",
-            "description": "foreground waits for the result (default). background returns a job handle immediately. Finished results are delivered automatically in automatic mode; use get_background_job or wait_for_background_job for explicit reads."
+            "description": "foreground waits for the result (default). background returns a job handle immediately; collect the result before your final answer. detached returns a job handle and lets you finish without waiting: when the job is done you are started again with its result. Finished results are delivered automatically in automatic mode; use get_background_job or wait_for_background_job for explicit reads."
           }
         },
         "required": [
@@ -267,10 +268,11 @@
             "type": "string",
             "enum": [
               "foreground",
-              "background"
+              "background",
+              "detached"
             ],
             "default": "foreground",
-            "description": "foreground waits for the result (default). background returns a job handle immediately. Finished results are delivered automatically in automatic mode; use get_background_job or wait_for_background_job for explicit reads."
+            "description": "foreground waits for the result (default). background returns a job handle immediately; collect the result before your final answer. detached returns a job handle and lets you finish without waiting: when the job is done you are started again with its result. Finished results are delivered automatically in automatic mode; use get_background_job or wait_for_background_job for explicit reads."
           }
         },
         "required": [

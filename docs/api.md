@@ -355,7 +355,7 @@ bounded wait, a terminal outcome, and fencing. The tool contract always carries 
 reserved argument:
 
 ```json
-{"execution_mode": "foreground" | "background"}
+{"execution_mode": "foreground" | "background" | "detached"}
 ```
 
 Background execution is the only capability that `SDKConfig.async_tools.enabled = True`
@@ -371,7 +371,31 @@ and never applies a late result.
 | omitted / `foreground` | Wait up to `foreground_yield_after_seconds` (default 30). A fast call returns its result in the normal tool reply. |
 | same, but slow (background enabled) | At the threshold the call is answered with a **job envelope**; the execution keeps running. |
 | same, but slow (background disabled) | The call stays synchronous up to its execution timeout, then settles uncertain. |
-| `background` | Answer with a job envelope immediately, after durable registration. |
+| `background` | Answer with a job envelope immediately, after durable registration. The run does not complete while the job runs: it pauses (`awaiting_background_jobs`) and resumes with the result. |
+| `detached` | Answer with a job envelope immediately, like `background`, but the run may complete without it. When the job finishes, the result is delivered at the next boundary of a running turn or, if the conversation is idle, by a **wake run** of its own (below). |
+
+**Detached work and wake runs (revision 27).** Detached jobs belong to the conversation,
+not to the run that started them. A failed run keeps them: it can be resumed later (for
+example once provider credit is restored) and receives their results then; no wake run
+starts while a run is unfinished. Cancelling a run leaves detached jobs running (they
+stop only through `cancel_background_job` or a job cancel). When a detached job finishes
+and the conversation has no active run, the scheduler starts a wake run: its input is an
+SDK notice (`raw.sdk_generated = "background_wake"`, not a user turn and not a beat), the
+result is delivered as usual, and the model answers. Its `request_id` is
+`wake-<digest of the delivered jobs>`, so a repeated wakeup starts nothing. The event
+`background_wakeup` is emitted. Manual delivery mode never wakes a conversation.
+
+**Forks and detached results.** A conversation forked after a detached call was made
+holds that call in its history. Where the result goes is the tool's choice:
+`ToolSpec(fork_delivery="origin" | "follow")` / `SkillSpec(...)`, defaulting to
+`AsyncToolConfig.fork_delivery` (`ASYNC_FORK_DELIVERY`, default `origin`).
+
+- `origin`: only the conversation that made the call receives the result.
+- `follow`: every fork whose history holds the call (forked at or after the call's tool
+  reply) also receives it, as its own delivery, and is woken when idle. A follower reads
+  the job with `get_background_job` / `wait_for_background_job`. The job cannot be
+  archived (`followers_pending`) until each follower has received it. Forks created after
+  the job finished do not receive it.
 
 The threshold is application configuration, never a model argument, and crossing it
 never cancels or restarts the work. Only tools registered with
@@ -856,7 +880,7 @@ The design and its storage are described in
 | Object | Methods |
 | --- | --- |
 | `Timelines(store, lease_seconds=120, max_attempts=5, retry_base_seconds=5)` | `as_owner(owner_id)`; worker side: `claim`, `complete`, `fail`, `read_for_worker`, `sessions_of`; host sweep: `stale_pending(older_than=, limit=)` |
-| `OwnerTimelines` | `create`, `get`, `list_timelines`, `configure`, `delete`, `append(..., pending=)`, `complete_beat`, `fail_beat`, `retry(timeline_id, seq, branch_id=)`, `lineage`, `branches`, `by_client_ref`, `beat`, `beats`, `open_session`, `close`, `derivations`, `transcript`, `request`, `put_derivation`, `fail_derivation`, `changes`, `search`, `window`; reads take `follow_head=` where a single timeline may be wanted |
+| `OwnerTimelines` | `create`, `get`, `list_timelines`, `configure`, `delete`, `append(..., pending=)`, `complete_beat`, `fail_beat`, `retry(timeline_id, seq)`, `lineage`, `by_client_ref`, `beat`, `beats`, `open_session`, `close`, `derivations`, `transcript`, `request`, `put_derivation`, `fail_derivation`, `changes`, `search`, `window`; reads take `follow_head=` where a single timeline may be wanted |
 | `DerivationWorker(timelines, producers, files=, worker_id=, timeout_seconds=, on_complete=, on_failed=)` | `run_once(limit)`, `run_forever(stop)` |
 | Producers | `ChatSummarizer(model)`, `ChatDescriber(model)`, `OpenAITranscriber(base_url, model=)`; any object with `name`, `version` and `async __call__(job) -> Produced` |
 | `FileStore` | `read(owner_id, ref)`, `upload(owner_id, data, media_type=, filename=)`; `sdk.files` or `Files.open(store, config)` implements it for SDK files |

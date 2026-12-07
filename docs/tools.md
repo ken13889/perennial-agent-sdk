@@ -14,7 +14,7 @@ call behaves, and the agent's `execution_mode` argument decides whether the mode
 | Behaviour | Executor returns | The model... |
 | --- | --- | --- |
 | **A. Immediate** | `ToolResult` / `str` / dict (or `ToolCompleted`) | gets the result and continues. |
-| **B. Detached background** | anything, with `execution_mode="background"` | gets a job handle at once and continues; the job is read later. If the executor returns `ToolPending`, the job stays `pending` until `submit_tool_result()`, and the SDK's own wake-up resumes the run. Existing foreground→background handoff is unchanged. |
+| **B. Background** | anything, with `execution_mode="background"` or `"detached"` | gets a job handle at once and continues. With `background` the run waits for the job before it completes; with `detached` the run may complete, and the result wakes the conversation later (see `api.md`, *Detached work and wake runs*). If the executor returns `ToolPending`, the job stays `pending` until `submit_tool_result()`, and the SDK's own wake-up resumes the run. Existing foreground→background handoff is unchanged. |
 | **C. Blocking asynchronous** | `ToolPending(...)` for a foreground call | waits. The run goes to `waiting_tool`, the lease is released, and **no process is needed** until the result is submitted. |
 
 ### Parallel execution of one model response

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import math
 import re
 import secrets
@@ -20,8 +21,11 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 
 from . import schema as s
+from . import telemetry
 from .scopes import validate_owner_id
 from .types import JSON
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .store import Store
@@ -1119,29 +1123,19 @@ class OwnerTimelines:
             return self._t._finish_beat(conn, holder, seq, state, error)
         return await self.store.call(operation)
 
-    async def retry(self, timeline_id: str, seq: int, *, branch_id: str | None = None) -> tuple[TimelineInfo, Beat]:
-        """Retry the failed last beat of a conversation.
+    async def retry(self, timeline_id: str, seq: int) -> Beat:
+        """Retry the failed last beat of a conversation, in place.
 
-        The conversation continues in a new branch that keeps every beat before ``seq``
-        and holds a pending copy of the failed beat (same parts, actor and ``client_ref``);
-        the branch becomes the conversation's head. The failed beat stays where it was,
-        with its error, for analysis. Only the last beat can be retried. Repeating a call
-        with the same ``branch_id`` returns the same branch and beat.
+        The beat becomes ``pending`` again, with its parts, actor and ``client_ref``; its
+        error is cleared. No branch is made: the failure is not part of the record but an
+        operational fact, logged as ``beat_retried`` with its error code and counted in
+        ``continuum.timeline.beat_retries``, for the host's observability stack. Only the
+        last beat can be retried. Retrying a beat that is already pending returns it.
         """
-        branch_id = _check_id(branch_id or "branch-" + secrets.token_hex(12), "branch_id")
         seq = int(seq)
 
-        def operation(conn: Connection) -> tuple[TimelineInfo, Beat]:
-            asked = self._require(conn, timeline_id)
-            root = self._root(conn, asked)
-            existing = _row(conn, branch_id)
-            if existing is not None:
-                if existing["owner_id"] != self.owner_id or existing["root_id"] != root["id"] \
-                        or existing["parent_seq"] != seq - 1:
-                    raise ValueError("branch_id is already used by another timeline")
-                beat_row = conn.execute(select(s.timeline_beats).where(
-                    s.timeline_beats.c.timeline_id == branch_id, s.timeline_beats.c.seq == seq)).mappings().one()
-                return TimelineInfo.from_row(existing), Beat.from_row(beat_row)
+        def operation(conn: Connection) -> tuple[Beat, str | None]:
+            root = self._root(conn, self._require(conn, timeline_id))
             if root["link"] == "session":
                 raise ValueError("Retry a beat of a conversation, not of a session")
             head = self._write_target(conn, root["id"])
@@ -1149,43 +1143,35 @@ class OwnerTimelines:
                 raise TimelineClosed(root["id"])
             if seq != int(head["next_seq"]) - 1:
                 raise BeatStateError("Only the last beat of a conversation can be retried")
-            segments = _segments(conn, head)
-            holder = _holder(segments, seq)
+            holder = _holder(_segments(conn, head), seq)
             if holder is None:
                 raise LookupError(f"No beat {seq}")
-            failed = Beat.from_row(conn.execute(select(s.timeline_beats).where(
-                s.timeline_beats.c.timeline_id == holder.id, s.timeline_beats.c.seq == seq)).mappings().one())
-            if failed.state != "failed":
-                raise BeatStateError(f"Beat {seq} is {failed.state}; only a failed beat can be retried")
-            keep = _holder(segments, seq - 1) if seq > 1 else None
-            parent = keep.id if keep is not None else segments[-1].id
-            now = self._t._now(conn)
-            conn.execute(insert(s.timelines).values(
-                id=branch_id, owner_id=self.owner_id, kind=root["kind"], conversation_id=root["conversation_id"],
-                parent_id=parent, parent_seq=seq - 1, link="branch", root_id=root["id"], head_id=None,
-                title=None, state="open", settings=dict(head["settings"] or {}), next_seq=seq, revision=1,
-                created_at=now, closed_at=None))
-            conn.execute(update(s.timelines).where(s.timelines.c.id == root["id"]).values(head_id=branch_id))
-            beat = self._append(conn, branch_id, failed.actor_type, failed.parts, actor_id=failed.actor_id,
-                                kind=failed.kind, relations=failed.relations, client_ref=failed.client_ref,
-                                occurred_at=failed.occurred_at, pending=True,
-                                meta=failed.meta)
-            return TimelineInfo.from_row(_row(conn, branch_id)), beat
-        return await self.store.call(operation)
+            b = s.timeline_beats
+            key = and_(b.c.timeline_id == holder.id, b.c.seq == seq)
+            row = conn.execute(select(b).where(key).with_for_update()).mappings().first()
+            if row is None:
+                raise LookupError(f"No beat {seq}")
+            if row["state"] == "pending":
+                return Beat.from_row(row), None
+            if row["state"] != "failed":
+                raise BeatStateError(f"Beat {seq} is {row['state']}; only a failed beat can be retried")
+            revision = self._t._bump(conn, holder.id)
+            conn.execute(update(b).where(key).values(state="pending", error=None, revision=revision))
+            return Beat.from_row({**row, "state": "pending", "error": None, "revision": revision}), row["error"]
+
+        beat, error = await self.store.call(operation)
+        if error is not None:
+            code = error.split(":", 1)[0].strip()[:60] or "unknown"
+            logger.warning("beat_retried", extra={"agent_event": {
+                "timeline_id": beat.timeline_id, "seq": beat.seq, "error_code": code}})
+            telemetry.count("continuum.timeline.beat_retries", error_code=code)
+        return beat
 
     async def lineage(self, timeline_id: str) -> list[TimelineInfo]:
         """The timelines the conversation's current view is made of, newest first."""
         def operation(conn: Connection) -> list[TimelineInfo]:
             _, _, segments = self._view(conn, timeline_id)
             return [TimelineInfo.from_row(_row(conn, x.id)) for x in segments]
-        return await self.store.call(operation, write=False)
-
-    async def branches(self, timeline_id: str) -> list[TimelineInfo]:
-        """Every branch of a conversation, oldest first, including replaced ones."""
-        def operation(conn: Connection) -> list[TimelineInfo]:
-            root = self._root(conn, self._require(conn, timeline_id))
-            return [TimelineInfo.from_row(r) for r in conn.execute(select(s.timelines).where(
-                s.timelines.c.root_id == root["id"]).order_by(s.timelines.c.created_at, s.timelines.c.id)).mappings()]
         return await self.store.call(operation, write=False)
 
     # -------------------------------------------------------------- sessions

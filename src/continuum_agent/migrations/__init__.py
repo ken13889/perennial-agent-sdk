@@ -26,7 +26,7 @@ from sqlalchemy.engine import Connection
 from .. import schema as s
 from ..errors import ConfigurationError
 
-HEAD = 26
+HEAD = 27
 OLDEST_UPGRADABLE = 22
 
 
@@ -108,9 +108,20 @@ def _upgrade26(conn: Connection) -> None:
     _reached(conn, 26)
 
 
+def _upgrade27(conn: Connection) -> None:
+    """Revision 27: a job records where its result goes after a fork. Every existing job
+    was made before detached calls existed, so it stays with the conversation that made
+    it (``origin``)."""
+    conn.exec_driver_sql("ALTER TABLE async_jobs ADD COLUMN delivery VARCHAR(16) DEFAULT 'origin' NOT NULL")
+    if conn.dialect.name == "postgresql":
+        # The packaged schema has no server default: new jobs always name their delivery.
+        conn.exec_driver_sql("ALTER TABLE async_jobs ALTER COLUMN delivery DROP DEFAULT")
+    _reached(conn, 27)
+
+
 # Key: the revision a step produces from the one before it.
 UPGRADES: dict[int, Callable[[Connection], None]] = {
-    23: _upgrade23, 24: _upgrade24, 25: _upgrade25, 26: _upgrade26}
+    23: _upgrade23, 24: _upgrade24, 25: _upgrade25, 26: _upgrade26, 27: _upgrade27}
 if set(UPGRADES) != set(range(OLDEST_UPGRADABLE + 1, HEAD + 1)):
     raise RuntimeError("every revision after OLDEST_UPGRADABLE up to HEAD needs exactly one upgrade step")
 

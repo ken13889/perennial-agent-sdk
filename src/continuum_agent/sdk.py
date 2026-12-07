@@ -164,6 +164,10 @@ INTERNAL_TOOL_NAMES = HISTORY_TOOL_NAMES | {"read_tool_result"}
 RESULT_EXEMPT_NAMES = INTERNAL_TOOL_NAMES | JOB_TOOL_NAMES
 # Runs that may be resumed automatically. Anything else (user input, recovery,
 # exhausted budgets) waits for the host.
+# The input of a run started by finished detached work. It carries no result text: the
+# results follow as synthetic get_background_job calls and their outputs.
+WAKE_NOTICE = ("Background work you started earlier has finished; its results follow. "
+               "Tell the user what they mean for their request.")
 RESUMABLE_WAIT_REASONS = frozenset({"awaiting_background_jobs", "awaiting_generation_gate"})
 # Pause reasons produced by context recovery. They are deliberately *not* resumable: the
 # limit is a deployment property, so an automatic retry would repeat the same rejection.
@@ -1184,7 +1188,8 @@ class AgentSDK:
                            expected_run_id: str | None = None,
                            correlation_id: str | None = None,
                            attachments: list[JSON] | None = None,
-                           created_file_ids: list[str] | None = None) -> RunResult:
+                           created_file_ids: list[str] | None = None,
+                           wake: bool = False) -> RunResult:
         # A host call must not fail merely because this SDK's own scheduler is already
         # driving that conversation: the collision is internal, so reporting
         # ConversationBusy would push an implementation detail onto the caller. Waiting
@@ -1210,7 +1215,7 @@ class AgentSDK:
                                              automatic=automatic, expected_run_id=expected_run_id,
                                              correlation_id=correlation_id,
                                              attachments=attachments,
-                                             created_file_ids=created_file_ids)
+                                             created_file_ids=created_file_ids, wake=wake)
             result = await run_leased(self.store, "run:" + conversation_id,
                                       self._config.agent.lease_ttl, operation)
             if tracked is not None and not tracked.done():
@@ -1232,14 +1237,15 @@ class AgentSDK:
                          expected_run_id: str | None = None,
                          correlation_id: str | None = None,
                          attachments: list[JSON] | None = None,
-                         created_file_ids: list[str] | None = None) -> RunResult:
+                         created_file_ids: list[str] | None = None,
+                         wake: bool = False) -> RunResult:
         run: JSON | None = None
         try:
             if user_message is not None:
                 run = await self.store.start_run(lease, conversation_id, user_message,
                                                  request_id or str(uuid4()),
                                                  correlation_id=correlation_id,
-                                                 attachments=attachments)
+                                                 attachments=attachments, wake=wake)
                 if not run.get("_created", True):
                     # The request replay found its original run; uploads made just above
                     # are referenced by nothing and would never be collected.
@@ -2958,7 +2964,7 @@ class AgentSDK:
             tool["_error_type"] = "DispatchRefused"
             return ToolResult(message, True)
 
-        if mode == "background" and not self._config.async_tools.enabled:
+        if mode != "foreground" and not self._config.async_tools.enabled:
             return refuse("Background execution is disabled in this deployment. "
                           "Retry with execution_mode='foreground'.")
 
@@ -2979,7 +2985,10 @@ class AgentSDK:
             tool["_external_job_id"] = outcome.pending.external_job_id
             return outcome.pending
         if outcome.envelope is not None:
-            await self._record_required_job(lease, run_id, outcome.job_id)
+            if mode != "detached":
+                # The run collects this result before its final answer. A detached call
+                # is not waited for: its result starts a later run (see _wake_for_results).
+                await self._record_required_job(lease, run_id, outcome.job_id)
             return ToolResult(json_text(outcome.envelope))
         answer = outcome.result or ToolResult("Execution produced no result.", True)
         if outcome.usage:
@@ -3019,6 +3028,7 @@ class AgentSDK:
             timeout_seconds=spec.execution_timeout_seconds,
             background_supported=spec.background_supported, handler_version=spec.version,
             arguments_contract=_arguments_contract(spec.arguments),
+            fork_delivery=spec.fork_delivery or self._config.async_tools.fork_delivery,
         )
 
     def _execution_target(self, name: str, business: JSON, mode: str,
@@ -3035,11 +3045,12 @@ class AgentSDK:
                 # An external executor owns its own lifetime, so it may hand off when
                 # this deployment permits background execution.
                 background_supported=self._config.async_tools.enabled,
+                fork_delivery=self._config.async_tools.fork_delivery,
             )
         if name == "execute_skill":
             skill_name = str(business.get("skill") or "")
             spec = self._skill_index.get(skill_name)
-            if mode == "background" and (spec is None or not spec.background_supported):
+            if mode != "foreground" and (spec is None or not spec.background_supported):
                 reason = (spec.foreground_only_reason if spec
                           else "this skill has no registered executable capability")
                 return ToolResult(
@@ -3063,11 +3074,13 @@ class AgentSDK:
                 background_supported=(self._config.async_tools.enabled
                                       and (spec.background_supported if spec is not None
                                            else False)),
+                fork_delivery=(spec.fork_delivery if spec is not None and spec.fork_delivery
+                               else self._config.async_tools.fork_delivery),
             )
         tool_spec = self._tool_index.get(name)
         if tool_spec is None:
             return None
-        if mode == "background" and not tool_spec.background_supported:
+        if mode != "foreground" and not tool_spec.background_supported:
             return ToolResult(
                 f"Tool {name!r} is registered as foreground-only. "
                 "Retry with execution_mode='foreground'.",
@@ -3084,6 +3097,7 @@ class AgentSDK:
                 timeout_seconds=static.timeout_seconds,
                 arguments_contract=static.arguments_contract,
                 background_supported=False,
+                fork_delivery=static.fork_delivery,
             )
         return replace(static,
             handler=_registered_handler(static.handler, context, tool_spec.pass_context) if static.handler else None,
@@ -3112,7 +3126,8 @@ class AgentSDK:
             result = ToolResult(json_text(self.supervisor.envelope(job)))
         else:
             raise RecoveryRequired(tool["key"])
-        await self._record_required_job(lease, run_id, job["id"])
+        if job["requested_mode"] != "detached":
+            await self._record_required_job(lease, run_id, job["id"])
         message = await self._finish(lease, tool, result, tool["name"], spans=spans,
                                      extra={"recovered_from_job": job["id"], "via": via})
         if job["state"] in TERMINAL_JOB_STATES:
@@ -3189,7 +3204,7 @@ class AgentSDK:
                 "view": view,
             }))
         if name == "get_background_job":
-            job = await self.store.get_job(conversation_id, arguments["job_id"])
+            job = await self.store.readable_job(conversation_id, arguments["job_id"])
             if job is None:
                 historical = await self.store.historical_job(conversation_id, arguments["job_id"])
                 if historical and arguments.get("view") == "logs":
@@ -3209,6 +3224,9 @@ class AgentSDK:
             timeout = min(float(arguments.get("timeout_seconds") or config.wait_default_seconds),
                           config.wait_max_seconds)
             job = await self.supervisor.wait_for_job(conversation_id, arguments["job_id"], timeout)
+            if job is None:
+                # A fork that follows a detached job reads it once it has finished.
+                job = await self.store.readable_job(conversation_id, arguments["job_id"])
             if job is None:
                 return ToolResult("No such background job in this conversation.", True)
             payload = self._job_payload(job)
@@ -3321,6 +3339,11 @@ class AgentSDK:
             if any(row["kind"] == "synthetic" and row["result_revision"] == job["result_revision"] for row in seen):
                 continue
             pending.append(job)
+        # Detached results are not the run's to wait for, but a run that is active when
+        # they finish receives them at its next safe boundary like its own.
+        taken = {job["id"] for job in pending}
+        pending += [job for job in await self.store.detached_results(conversation_id)
+                    if job["id"] not in taken]
         if not pending:
             return 0
         from .delivery import synthetic_messages
@@ -3347,6 +3370,20 @@ class AgentSDK:
                 await self._compact_context(lease, conversation_id, run_id, conversation, active,
                     budget, schemas=schemas, history_search=history_search)
                 conversation, active = await self._reload(conversation_id)
+            elif selected[0]["conversation_id"] != conversation_id:
+                # A fork's copy of a result too large for its context: stored for this
+                # conversation; the job itself stays as its own conversation left it.
+                job = selected[0]
+                if job.get("_stored"):
+                    return 0
+                persisted = await self.tool_results.persist(conversation_id=conversation_id,
+                    owner_id=conversation["owner_id"], run_id=run_id,
+                    call_id="delivery", execution_key=job["execution_key"], tool_name=job["tool_name"],
+                    job_id=job["id"], content=str(job["result"] or ""), is_error=job["is_error"],
+                    summarize=False, summary_context=None, force=True)
+                if persisted.result_id is None:
+                    return 0
+                selected = [{**job, "result": persisted.text, "_stored": True}]
             else:
                 job = selected[0]
                 stored = await self.store.call(partial(self.store._stored_result,
@@ -3489,10 +3526,12 @@ class AgentSDK:
     async def _resume_claimed_work(self, conversation_id: str, run_id: str | None,
                                    revision: int, generation: int) -> None:
         conversation = await self.store.conversation(conversation_id)
-        run_id = run_id or conversation.get("active_run_id")
-        if not run_id:
+        if not conversation.get("active_run_id"):
+            # An idle conversation: finished detached work starts a run of its own.
+            await self._wake_for_results(conversation_id)
             await self.store.ack_work(conversation_id, revision, generation)
             return
+        run_id = run_id or conversation.get("active_run_id")
         if conversation.get("active_run_id") != run_id:
             await self.store.ack_work(conversation_id, revision, generation)
             return
@@ -3544,6 +3583,30 @@ class AgentSDK:
             retry_in=(max(0.05, 10 * self._config.async_tools.scheduler_poll_seconds)
                       if fast else max(1.0, self._config.async_tools.scheduler_poll_seconds)),
             generation=generation, revision=revision)
+
+    async def _wake_for_results(self, conversation_id: str) -> RunResult | None:
+        """Start a run for finished detached results while the conversation is idle.
+
+        The run's input is an SDK notice, not a user turn: the results themselves arrive
+        through the usual synthetic delivery at the run's first boundary. The request ID
+        names the results, so a repeated wakeup finds the same run. A conversation that
+        has an unfinished run (for example one that failed and waits to be resumed) is
+        not woken: that run receives the results when it continues.
+        """
+        if self._config.async_tools.default_delivery == "manual":
+            return None
+        results = await self.store.detached_results(conversation_id)
+        if not results:
+            return None
+        names = sorted(f"{job['id']}:{job['result_revision']}" for job in results)
+        request_id = "wake-" + hashlib.sha256(",".join(names).encode()).hexdigest()[:40]
+        await self.events_bus.emit(conversation_id, "background_wakeup", {
+            "jobs": [job["id"] for job in results], "detached": True}, None)
+        try:
+            return await self._with_runner(conversation_id, WAKE_NOTICE, request_id, wake=True)
+        except (PendingRun, ConversationBusy):
+            # A run started in the meantime; it receives the results at a boundary.
+            return None
 
     async def _pause_for_background(self, lease: Lease, conversation_id: str, run_id: str,
                                     draft: Message | None, *,

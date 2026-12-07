@@ -80,6 +80,8 @@ class ExecutionTarget:
     # A foreground-only capability must never be handed off: the caller was promised a
     # bounded synchronous call, so exceeding the threshold waits instead of promoting.
     background_supported: bool = True
+    # Where a detached call's result goes after a fork: ``origin`` or ``follow``.
+    fork_delivery: str = "origin"
 
     @property
     def identity_hash(self) -> str:
@@ -289,7 +291,9 @@ class ExecutionSupervisor:
             # A capacity refusal is decided before any side effect.
             return DispatchOutcome(result=ToolResult(refusal, True))
 
-        explicit_background = mode == "background"
+        # A detached call answers with a job handle like a background one; the run does
+        # not wait for it (see AgentSDK._dispatch_external).
+        explicit_background = mode in {"background", "detached"}
         try:
             job = await self.store.register_execution(
                 lease, conversation_id,
@@ -303,6 +307,7 @@ class ExecutionSupervisor:
                 handler_version=target.handler_version,
                 identity_hash=target.identity_hash,
                 background_visible=explicit_background,
+                delivery=target.fork_delivery,
                 timeout_seconds=target.timeout_seconds or self._execution_timeout(),
                 limits=self.config,
             )

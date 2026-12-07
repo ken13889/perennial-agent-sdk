@@ -59,7 +59,7 @@ def test_schema_changes_come_with_a_revision_and_an_upgrade_step():
             assert (FIXTURES / f"schema{revision}.{dialect}.sql").is_file(), (revision, dialect)
 
 
-@pytest.mark.parametrize("revision", [22, 23, 24, 25])
+@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26])
 async def test_older_database_written_by_that_revision_upgrades_and_keeps_working(config, revision):
     load_sqlite_fixture(config, revision)
     await exercise_upgraded_database(config, revision)
@@ -77,7 +77,7 @@ async def exercise_upgraded_database(config, revision):
     finally:
         await store.close()
     if revision >= 25:
-        config = await migrate_archived_history(config)
+        config = await migrate_archived_history(config, revision)
 
     store = Store(config.database)
     try:
@@ -142,9 +142,10 @@ async def exercise_upgraded_database(config, revision):
         await exercise_revision25(config)
 
 
-async def migrate_archived_history(config):
-    """Revision 25 fixtures hold an archived message range. Restore its segments (a dump
-    holds no blobs) and write its beats, which the SDK requires before it starts."""
+async def migrate_archived_history(config, revision):
+    """Revision 25 and 26 fixtures hold an archived message range. Restore its segments
+    (a dump holds no blobs); from revision 25, write its beats, which the SDK requires
+    before it starts."""
     import shutil
     import tempfile
 
@@ -154,13 +155,14 @@ async def migrate_archived_history(config):
     dialect = "sqlite" if config.database.url.startswith("sqlite") else "postgres"
     work = Path(tempfile.mkdtemp())
     directory = work / "archive"
-    shutil.copytree(FIXTURES / f"schema25.{dialect}.archive", directory)
+    shutil.copytree(FIXTURES / f"schema{revision}.{dialect}.archive", directory)
     config = config.model_copy(update={
         "archive": config.archive.model_copy(update={"directory": str(directory)}),
         "attachments": config.attachments.model_copy(update={"directory": str(work / "files")})})
-    with pytest.raises(ConfigurationError, match="migrate-history"):
-        async with make_sdk(config, ScriptedModel([])):
-            pass
+    if revision == 25:
+        with pytest.raises(ConfigurationError, match="migrate-history"):
+            async with make_sdk(config, ScriptedModel([])):
+                pass
     store = Store(config.database)
     store.archive_reader = ArchiveReader(EncryptedBlobStore(FilesystemBlobStore(str(directory)), Keyring.from_env()),
                                          1024 * 1024)
@@ -170,9 +172,10 @@ async def migrate_archived_history(config):
                                write=False)
         EncryptedBlobStore(FilesystemBlobStore(str(work / "files")), Keyring.from_env()).put(
             key, b"release notes: synthetic")
-        report = await migrate_history(store)
-        assert report.as_dict() == {"conversations": 1, "beats": 1, "done": True}
-        assert (await migrate_history(store)).beats == 0, "the pass can be repeated"
+        if revision == 25:
+            report = await migrate_history(store)
+            assert report.as_dict() == {"conversations": 1, "beats": 1, "done": True}
+            assert (await migrate_history(store)).beats == 0, "the pass can be repeated"
     finally:
         await store.close()
     return config
@@ -180,7 +183,7 @@ async def migrate_archived_history(config):
 
 async def exercise_revision25(config):
     """Forks, archived history, a deferred authorization with a queued request carrying a
-    file, and stored Responses all keep working after the upgrade to 26."""
+    file, and stored Responses all keep working after the upgrade."""
     from continuum_agent import Timelines
     from continuum_agent.responses import Principal, ResponsesService
     async with make_sdk(config, ScriptedModel([Completion("fork goes on")])) as sdk:

@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased - detached calls and retry in place (schema revision 27)
+
+- `execution_mode="detached"`: the call answers with a job envelope at once and the run
+  may complete without it. A finished detached job is delivered at the next boundary of a
+  running turn, or starts a **wake run** when the conversation is idle (an SDK notice as
+  input, `request_id` `wake-<digest>`, event `background_wakeup`). Detached work is never
+  cancelled by a failed or cancelled run: a failed run is resumed later and receives the
+  results then. `background` is unchanged (the run waits for the job).
+- `ToolSpec` / `SkillSpec(fork_delivery="origin" | "follow")`, default
+  `AsyncToolConfig.fork_delivery` (`ASYNC_FORK_DELIVERY`, `origin`). With `follow`, each
+  fork whose history holds the call also receives the result and can read the job; the
+  job is not archived (`followers_pending`) until every follower has it.
+- `Timelines.retry(timeline_id, seq)` retries the failed last beat in place and returns
+  the `Beat`; no branch is created. The failure is logged (`beat_retried`) and counted
+  (`continuum.timeline.beat_retries`). `branch_id=` and `branches()` are removed; retry
+  branches already stored are still read through their head.
+- Schema revision 27: `async_jobs.delivery`. Revision 26 upgrades in place; its fixtures
+  (SQLite and PostgreSQL, with archived history) are frozen.
+
 ## Unreleased - history on the timeline (schema revision 26)
 
 - An SDK conversation's history lives on its timeline (`conversations.timeline_id`,

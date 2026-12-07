@@ -1,5 +1,6 @@
-"""Revision 25: beat states, retry branches, transcripts into pending beats, references,
-extraction and the encrypted file registry (docs/conversation-record.md)."""
+"""Beat states, retry in place (revision 27; revision 25 retried into branches, which are
+still read), transcripts into pending beats, references, extraction and the encrypted
+file registry (docs/conversation-record.md)."""
 from __future__ import annotations
 
 import pytest
@@ -46,7 +47,8 @@ async def test_beat_states_are_final_and_errors_are_safe_codes(timelines):
     assert (await mine.complete_beat("c", done.seq)).state == "complete"
 
 
-async def test_retry_continues_in_a_branch_and_keeps_the_failure(timelines):
+async def test_retry_continues_in_place_and_logs_the_failure(timelines, caplog):
+    import logging
     mine = timelines.as_owner(OWNER)
     await mine.create("c", "multi")
     await mine.append("c", "user", [Part.of_text("hello")], client_ref="m:1")
@@ -56,71 +58,89 @@ async def test_retry_continues_in_a_branch_and_keeps_the_failure(timelines):
                               meta={"source": "mobile", "client_id": "phone-7"})
     with pytest.raises(ValueError, match="meta"):
         await mine.append("c", "user", [Part.of_text("x")], meta={"big": "x" * 5000})
+    failed = await mine.fail_beat("c", asked.seq, "provider_timeout: the model did not answer")
     before = await mine.changes("c")
-    assert before.head == "c"
-    await mine.fail_beat("c", asked.seq, "provider_timeout")
 
     with pytest.raises(BeatStateError, match="Only the last beat"):
         await mine.retry("c", 2)
-    branch, again = await mine.retry("c", 3, branch_id="c-retry-1")
-    assert (branch.link, branch.root_id, branch.parent_id, branch.parent_seq) == ("branch", "c", "c", 2)
-    assert (again.timeline_id, again.seq, again.state, again.client_ref) == ("c-retry-1", 3, "pending", "m:3")
+    with caplog.at_level(logging.WARNING, logger="continuum_agent.timeline"):
+        again = await mine.retry("c", 3)
+    assert (again.timeline_id, again.seq, again.state, again.error, again.client_ref) == (
+        "c", 3, "pending", None, "m:3")
     assert again.text == "plan my day" and again.relations == asked.relations and again.meta == asked.meta
-    assert (await mine.beat("c", 1)).meta == {}
-    assert await mine.retry("c", 3, branch_id="c-retry-1") == (branch, again), "idempotent"
-    with pytest.raises(BeatStateError, match="only a failed beat"):
-        await mine.retry("c", 3, branch_id="c-retry-2")
+    assert again.revision > failed.revision
+    # The failure is an operational fact: logged with its code, not kept in the record.
+    logged = [r for r in caplog.records if r.getMessage() == "beat_retried"]
+    assert [r.agent_event for r in logged] == [{"timeline_id": "c", "seq": 3, "error_code": "provider_timeout"}]
+    assert await mine.retry("c", 3) == again, "a pending beat is returned as it is"
+    assert len([r for r in caplog.records if r.getMessage() == "beat_retried"]) == 1
 
-    # Reads through the conversation id follow the head; the failure stays for analysis.
-    view = await mine.beats("c")
-    assert [(b.timeline_id, b.seq, b.state) for b in view] == [("c", 1, "complete"), ("c", 2, "complete"),
-                                                               ("c-retry-1", 3, "pending")]
-    old = await mine.beats("c", follow_head=False)
-    assert [(b.seq, b.state, b.error) for b in old][-1] == (3, "failed", "provider_timeout")
-    assert (await mine.by_client_ref("c", "m:3")).timeline_id == "c-retry-1"
-    assert (await mine.beat("c", 3)).state == "pending"
+    assert [(b.timeline_id, b.seq, b.state) for b in await mine.beats("c")] == [
+        ("c", 1, "complete"), ("c", 2, "complete"), ("c", 3, "pending")]
     changes = await mine.changes("c", after=before.revision)
-    assert changes.head == "c-retry-1" and [b.seq for b in changes.beats] == [3]
-    assert changes.beats[0].timeline_id == "c-retry-1"
+    assert changes.head == "c" and [(b.seq, b.state) for b in changes.beats] == [(3, "pending")]
 
-    # New beats go to the head; a client_ref already in the lineage is not repeated.
     answer = await mine.append("c", "model", [Part.of_text("here is your plan")], client_ref="m:4")
-    assert (answer.timeline_id, answer.seq) == ("c-retry-1", 4)
-    assert (await mine.append("c", "user", [Part.of_text("dup")], client_ref="m:1")).seq == 1
+    assert (answer.timeline_id, answer.seq) == ("c", 4)
     await mine.complete_beat("c", 3)
     assert [b.text for b in await mine.beats("c")] == ["hello", "hi", "plan my day", "here is your plan"]
-    assert "here is your plan" in await mine.transcript("c")
-    assert [hit.seq for hit in await mine.search("c", "plan")] == [4, 3]
     with pytest.raises(BeatStateError, match="Only the last beat"):
         await mine.retry("c", 3)
+    with pytest.raises(BeatStateError, match="only a failed beat"):
+        await mine.retry("c", 4)
 
-    # A second failure later is retried from the branch; the lineage stays short.
+    # A later failure is retried the same way, as often as needed; the conversation stays one line.
     late = await mine.append("c", "user", [Part.of_text("and tomorrow?")], pending=True)
-    await mine.fail_beat("c", late.seq, "provider_unavailable")
-    second, copy = await mine.retry("c", late.seq, branch_id="c-retry-2")
-    assert (second.parent_id, second.parent_seq, copy.seq) == ("c-retry-1", 4, 5)
-    again_failed = await mine.fail_beat("c", 5, "provider_unavailable")
-    third, _ = await mine.retry("c", again_failed.seq, branch_id="c-retry-3")
-    assert third.parent_id == "c-retry-1", "a retry of a retry hangs from the beat it keeps"
-    assert [t.id for t in await mine.lineage("c")] == ["c-retry-3", "c-retry-1", "c"]
-    assert [t.id for t in await mine.branches("c")] == ["c-retry-1", "c-retry-2", "c-retry-3"]
-    assert [t.id for t in (await mine.list_timelines()).items] == ["c"], "branches are not conversations"
-    window = await mine.window("c")
-    assert [b.seq for b in window[1]] == [5, 4, 3, 2, 1], "newest first"
-    with pytest.raises(BeatStateError, match="replaced by a retry"):
-        await mine.append("c-retry-2", "user", [Part.of_text("stale writer")])
-    assert await mine.delete("c") == 4
+    for _ in range(2):
+        await mine.fail_beat("c", late.seq, "provider_unavailable")
+        assert (await mine.retry("c", late.seq)).state == "pending"
+    assert [t.id for t in await mine.lineage("c")] == ["c"]
+    assert [t.id for t in (await mine.list_timelines()).items] == ["c"]
+    assert await mine.delete("c") == 1
 
 
-async def test_sessions_and_the_briefing_follow_the_conversation_across_branches(timelines):
+async def test_a_retry_branch_written_by_revision_25_is_still_read_through_its_head(timelines):
+    """Revisions 25 and 26 retried a failed beat into a branch that became the
+    conversation's head. Upgraded databases keep those rows; reads still follow them."""
+    from sqlalchemy import insert, update
+
+    from continuum_agent import schema as s
+    mine = timelines.as_owner(OWNER)
+    await mine.create("c", "multi")
+    await mine.append("c", "user", [Part.of_text("hello")])
+    asked = await mine.append("c", "user", [Part.of_text("plan my day")], pending=True)
+    await mine.fail_beat("c", asked.seq, "provider_timeout")
+    root = await mine.get("c")
+
+    def legacy_branch(conn):
+        conn.execute(insert(s.timelines).values(
+            id="c-retry-1", owner_id=OWNER, kind=root.kind, conversation_id=None, parent_id="c",
+            parent_seq=1, link="branch", root_id="c", head_id=None, title=None, state="open",
+            settings={}, next_seq=3, revision=1, created_at=1.0, closed_at=None))
+        conn.execute(insert(s.timeline_beats).values(
+            timeline_id="c-retry-1", seq=2, actor_type="user", actor_id=None, kind="message",
+            parts=[{"type": "text", "text": "plan my day"}], text="plan my day", relations=[],
+            client_ref=None, occurred_at=1.0, created_at=1.0, revision=1, state="complete",
+            error=None, meta={}))
+        conn.execute(update(s.timelines).where(s.timelines.c.id == "c").values(head_id="c-retry-1"))
+    await timelines.store.call(legacy_branch)
+
+    assert [(b.timeline_id, b.seq, b.state) for b in await mine.beats("c")] == [
+        ("c", 1, "complete"), ("c-retry-1", 2, "complete")]
+    assert [t.id for t in await mine.lineage("c")] == ["c-retry-1", "c"]
+    answer = await mine.append("c", "model", [Part.of_text("here is your plan")])
+    assert (answer.timeline_id, answer.seq) == ("c-retry-1", 3)
+
+
+async def test_sessions_and_the_briefing_follow_the_conversation(timelines):
     mine = timelines.as_owner(OWNER)
     await mine.create("c", "multi")
     failed = await mine.append("c", "user", [Part.of_text("call me")], pending=True)
     await mine.fail_beat("c", failed.seq, "provider_unavailable")
-    await mine.retry("c", 1, branch_id="b1")
+    await mine.retry("c", 1)
     await mine.complete_beat("c", 1)
     call, beat = await mine.open_session("c", "call-1")
-    assert (call.parent_id, call.link, beat.timeline_id) == ("b1", "session", "b1")
+    assert (call.parent_id, call.link, beat.timeline_id) == ("c", "session", "c")
     assert await mine.open_session("c", "call-1") == (call, beat)
     await mine.append("call-1", "user", [Part.of_text("spoken words", spoken=True)])
     await mine.close("call-1")
@@ -238,7 +258,7 @@ async def test_intake_checks_content_and_runs_the_host_validator(store, config, 
         Files(store, FilesystemBlobStore(tmp_path / "plain"), config.attachments)
 
 
-async def test_export_and_import_keep_ids_branches_and_file_bytes(timelines, files, tmp_path, config):
+async def test_export_and_import_keep_ids_and_file_bytes(timelines, files, tmp_path, config):
     from continuum_agent import DatabaseConfig
     from continuum_agent.record_archive import export_record, import_record
     from continuum_agent.store import Store
@@ -250,7 +270,7 @@ async def test_export_and_import_keep_ids_branches_and_file_bytes(timelines, fil
     await mine.put_derivation("c", "description", "a picture", producer="test", seq=1, part=1)
     failed = await mine.append("c", "user", [Part.of_text("again")], pending=True)
     await mine.fail_beat("c", failed.seq, "provider_unavailable")
-    await mine.retry("c", failed.seq, branch_id="c-b1")
+    await mine.retry("c", failed.seq)
     await mine.open_session("c", "call-1")
     other = timelines.as_owner("someone-else")
     await other.create("theirs", "text")
@@ -258,7 +278,7 @@ async def test_export_and_import_keep_ids_branches_and_file_bytes(timelines, fil
 
     members: dict[str, bytes] = {}
     counts = await export_record(timelines.store, files, members.__setitem__, owner_id=OWNER)
-    assert counts == {"timelines": 3, "timeline_beats": 4, "timeline_derivations": 1, "files": 1, "blobs": 1}
+    assert counts == {"timelines": 2, "timeline_beats": 3, "timeline_derivations": 1, "files": 1, "blobs": 1}
     assert not any(b"not exported" in data for data in members.values())
 
     target = Store(DatabaseConfig(url="sqlite:///" + str(tmp_path / "imported.db"), auto_migrate=True))
@@ -268,11 +288,10 @@ async def test_export_and_import_keep_ids_branches_and_file_bytes(timelines, fil
         imported_files = Files(target, EncryptedBlobStore(FilesystemBlobStore(tmp_path / "imported"), keyring),
                                config.attachments)
         result = await import_record(target, imported_files, members.__getitem__, members)
-        assert result["timelines"] == 3 and result["blobs"] == 1
+        assert result["timelines"] == 2 and result["blobs"] == 1
         copy = Timelines(target).as_owner(OWNER)
         assert [(b.timeline_id, b.seq, b.state) for b in await copy.beats("c")] == [
-            ("c", 1, "complete"), ("c-b1", 2, "pending"), ("c-b1", 3, "complete")]
-        assert (await copy.get("c")).head_id == "c-b1"
+            ("c", 1, "complete"), ("c", 2, "pending"), ("c", 3, "complete")]
         assert await imported_files.as_owner(OWNER).read(image["id"]) == PNG
         with pytest.raises(ValueError, match="not empty"):
             await import_record(target, imported_files, members.__getitem__, members)

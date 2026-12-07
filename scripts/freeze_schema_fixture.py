@@ -46,7 +46,14 @@ async def populate(url: str, work: Path) -> int:
 
 
 async def _populate(url: str) -> int:
-    from continuum_agent import AgentConfig, Completion, DatabaseConfig, EmbeddingConfig, MemoryConfig, SDKConfig
+    from continuum_agent import (
+        AgentConfig,
+        Completion,
+        DatabaseConfig,
+        EmbeddingConfig,
+        MemoryConfig,
+        SDKConfig,
+    )
     from continuum_agent.migrations import HEAD
     from tests.helpers import ScriptedModel
     from tests.orch import PendingExecutor, build_then_answer, make_sdk
@@ -133,6 +140,9 @@ async def populate_revision25(config) -> None:
     model = ScriptedModel([
         tool_completion("run_command", {"command": "first"}, "a", reasoning="an early thought"),
         tool_completion("run_command", {"command": "second"}, "b"),
+        tool_completion("run_command", {"command": "third"}, "c"),
+        tool_completion("run_command", {"command": "fourth"}, "d"),
+        tool_completion("run_command", {"command": "fifth"}, "e"),
         Completion("all done")])
     async with make_sdk(compacting, model, partition="compacting", run_command=execute) as sdk:
         long = await sdk.as_owner("fixture-owner").run("long", "Implement and verify the task",
@@ -140,10 +150,12 @@ async def populate_revision25(config) -> None:
         assert long.status == "completed", long
         status = await sdk.as_owner("fixture-owner").status("long")
         assert status["summary_until"], status
-        await sdk.store.call(lambda c: c.execute(update(s.messages).where(
-            s.messages.c.conversation_id == "long").values(created_at=1)))
+        # Archived: what the second-last summary covers (revision 26), so two compactions.
+        for table in (s.run_items, s.events):
+            await sdk.store.call(lambda c, table=table: c.execute(update(table).where(
+                table.c.conversation_id == "long").values(created_at=1)))
         archived = await sdk.as_system().archive("long")
-        assert any(r.get("stream") == "messages" for r in archived) or archived, archived
+        assert any(r.get("stream") == "messages" for r in archived), archived
 
     # A run waiting on an authorization, and a queued request with a file behind it.
     async def defer(request):

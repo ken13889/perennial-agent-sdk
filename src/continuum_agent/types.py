@@ -504,7 +504,7 @@ class TokenCounter(Protocol):
 
 ToolCallback = Callable[[JSON, ToolContext], Awaitable[ToolResult | str | JSON]]
 EventCallback = Callable[[Event], Awaitable[None]]
-ExecutionMode = Literal["foreground", "background"]
+ExecutionMode = Literal["foreground", "background", "detached"]
 JobState = Literal[
     "queued", "running", "awaiting_external", "pending", "completed", "failed", "cancelled",
     "uncertain",

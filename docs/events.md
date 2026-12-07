@@ -205,3 +205,5 @@ bytes, chars and truncated; tool.result_summarized carries result_id and covered
 tool.result_summary_failed carries result_id and error (timeout, provider_error, empty,
 cancelled). model.endpoint.synthetic_tool_calls_rejected carries model and api_style.
 The operational background_results_delivered event records the form sent to the provider.
+The operational background_wakeup event records `{run_id, revision}` when a paused run resumes,
+and `{jobs, detached: true}` when finished detached jobs start a wake run in an idle conversation.

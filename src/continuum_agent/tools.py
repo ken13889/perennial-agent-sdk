@@ -173,21 +173,33 @@ JOB_TOOL_DESCRIPTIONS = {
 }
 
 
+EXECUTION_MODES = ("foreground", "background", "detached")
+EXECUTION_MODE_SCHEMA: JSON = {
+    "type": "string",
+    "enum": list(EXECUTION_MODES),
+    "default": "foreground",
+    "description": (
+        "foreground waits for the result (default). background returns a job handle "
+        "immediately; collect the result before your final answer. detached returns a job "
+        "handle and lets you finish without waiting: when the job is done you are started "
+        "again with its result. Finished results are delivered automatically in automatic "
+        "mode; use get_background_job or wait_for_background_job for explicit reads."
+    ),
+}
+FORK_DELIVERIES = ("origin", "follow")
+
+
+def _check_fork_delivery(owner: str, value: str | None) -> None:
+    if value is not None and value not in FORK_DELIVERIES:
+        raise ValueError(f"{owner}.fork_delivery must be 'origin' or 'follow'")
+
+
 def _schema(name: str, model: type[BaseModel], description: str, *,
             execution_mode: bool = False) -> JSON:
     parameters = model.model_json_schema()
     if execution_mode:
         parameters = {**parameters, "properties": dict(parameters.get("properties") or {})}
-        parameters["properties"][EXECUTION_MODE_FIELD] = {
-            "type": "string",
-            "enum": ["foreground", "background"],
-            "default": "foreground",
-            "description": (
-                "foreground waits for the result (default). background returns a job handle "
-                "immediately. Finished results are delivered automatically in automatic mode; "
-                "use get_background_job or wait_for_background_job for explicit reads."
-            ),
-        }
+        parameters["properties"][EXECUTION_MODE_FIELD] = dict(EXECUTION_MODE_SCHEMA)
     return {"type": "function", "function": {"name": name, "description": description,
                                              "parameters": parameters}}
 
@@ -242,9 +254,14 @@ class ToolSpec:
     parallel_safe: bool = False
     pass_context: bool = False
     summarize_large_results: bool | None = None
+    # Where a detached call's result goes when the conversation was forked after the
+    # call: ``origin`` only to the conversation that made it, ``follow`` also to every
+    # fork whose history holds the call. None uses ``AsyncToolConfig.fork_delivery``.
+    fork_delivery: str | None = None
 
     def __post_init__(self) -> None:
         _validate_context_handler(self.handler, self.pass_context)
+        _check_fork_delivery("ToolSpec", self.fork_delivery)
         if self.summarize_large_results is not None and not isinstance(self.summarize_large_results, bool):
             raise ValueError("summarize_large_results must be boolean or None")
         # Provider-facing names are restricted: a Unicode or overlong identifier is
@@ -291,8 +308,7 @@ class ToolSpec:
             import copy
             parameters = copy.deepcopy(self.arguments)
             if self.background_supported:
-                parameters.setdefault("properties", {})[EXECUTION_MODE_FIELD] = {
-                    "type": "string", "enum": ["foreground", "background"], "default": "foreground"}
+                parameters.setdefault("properties", {})[EXECUTION_MODE_FIELD] = dict(EXECUTION_MODE_SCHEMA)
             return {"type": "function", "function": {"name": self.name,
                     "description": self.description, "parameters": parameters}}
         return _schema(self.name, self.arguments, self.description,
@@ -321,9 +337,14 @@ class SkillSpec:
     parallel_safe: bool = False
     pass_context: bool = False
     summarize_large_results: bool | None = None
+    # Where a detached call's result goes when the conversation was forked after the
+    # call: ``origin`` only to the conversation that made it, ``follow`` also to every
+    # fork whose history holds the call. None uses ``AsyncToolConfig.fork_delivery``.
+    fork_delivery: str | None = None
 
     def __post_init__(self) -> None:
         _validate_context_handler(self.handler, self.pass_context)
+        _check_fork_delivery("SkillSpec", self.fork_delivery)
         if self.summarize_large_results is not None and not isinstance(self.summarize_large_results, bool):
             raise ValueError("summarize_large_results must be boolean or None")
         if not self.name or not self.name.strip():
@@ -367,8 +388,8 @@ def extract_execution_mode(name: str, payload: JSON) -> tuple[JSON, str]:
         return payload, "foreground"
     remaining = dict(payload)
     mode = remaining.pop(EXECUTION_MODE_FIELD)
-    if mode not in {"foreground", "background"}:
-        raise ValueError(f"Invalid {EXECUTION_MODE_FIELD}: must be 'foreground' or 'background'")
+    if mode not in EXECUTION_MODES:
+        raise ValueError(f"Invalid {EXECUTION_MODE_FIELD}: must be 'foreground', 'background' or 'detached'")
     # Mirrors the nested shape used by execute_skill: the mode stays top-level and the
     # business payload keeps its own fields untouched.
     return remaining, str(mode)

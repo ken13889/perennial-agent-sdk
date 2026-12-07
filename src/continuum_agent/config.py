@@ -156,6 +156,10 @@ class AsyncToolConfig(FrozenConfig):
     # answered with a job handle; it never cancels or restarts the execution.
     foreground_yield_after_seconds: float = Field(default=30, gt=0)
     default_delivery: Literal["automatic", "manual"] = "automatic"
+    # Where a detached call's result goes when its conversation was forked after the
+    # call, for tools that do not choose: ``origin`` (only the conversation that made
+    # the call) or ``follow`` (also every fork whose history holds the call).
+    fork_delivery: Literal["origin", "follow"] = "origin"
     execution_timeout_seconds: float = Field(default=3600, gt=0)
     # Bounds concurrent executions for one conversation. There is deliberately no
     # process-wide or database-wide cap: the number of calls in one model response
@@ -545,6 +549,7 @@ class SDKConfig(FrozenConfig):
                 foreground_yield_after_seconds=float(
                     os.getenv("ASYNC_FOREGROUND_YIELD_SECONDS", "30")),
                 default_delivery=os.getenv("ASYNC_DEFAULT_DELIVERY", "automatic"),  # type: ignore[arg-type]
+                fork_delivery=os.getenv("ASYNC_FORK_DELIVERY", "origin"),  # type: ignore[arg-type]
                 execution_timeout_seconds=float(os.getenv("ASYNC_EXECUTION_TIMEOUT_SECONDS", "3600")),
                 max_running_jobs_per_conversation=int(
                     os.getenv("ASYNC_MAX_RUNNING_PER_CONVERSATION", "16")),

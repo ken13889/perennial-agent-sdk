@@ -263,6 +263,9 @@ async_jobs = Table(
     Column("handler_version", String(64), nullable=False, default="1"),
     Column("arguments", JSON, nullable=False),
     Column("requested_mode", String(16), nullable=False),
+    # Where a detached job's result goes when its conversation was forked after the
+    # call: ``origin`` or ``follow`` (also every fork whose history holds the call).
+    Column("delivery", String(16), nullable=False),
     Column("background_visible", Boolean, nullable=False, default=False),
     Column("background_reason", String(48)),
     Column("state", String(24), nullable=False, default="queued"),
