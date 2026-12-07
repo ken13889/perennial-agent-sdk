@@ -46,6 +46,34 @@ Unaffected: `tool_authorizations`, `tool_continuations` and async jobs are keyed
 Waiting tool calls and authorizations therefore survive by construction, as long as
 `tool_executions` is re-keyed consistently.
 
+## Implementation design (revised while implementing, 7 December 2026)
+
+Reading the engine closely changed three points of the target model below. Where they
+disagree, this section wins.
+
+1. **Run detail takes positions on the timeline.** A run item (an assistant turn with
+   tool calls, a tool result, an SDK-generated data message, the provider detail of an
+   answer) is stored in `run_items`, keyed by `(timeline_id, seq)`, and takes its `seq`
+   from the same counter as beats. Every former message id is therefore a timeline
+   position, one to one: compaction coverage (including mid-run), checkpoints, archive
+   watermarks and segments, the search index, `tool_executions` and `read_history`
+   ranges keep their meaning, and only their storage changes. Beats are still only what
+   a user sees: the user's turns and the final answers. Beat seqs are not consecutive
+   when a run used tools; every timeline read is keyset-based and does not assume they
+   are.
+2. **SDK forks are root timelines with a `fork` link.** A retry branch moves its root's
+   head; a fork must not, because the source conversation goes on. A fork timeline has
+   its own root (and its own head for later retries), `parent_id` and `parent_seq`, and
+   inherits its parent's positions up to `parent_seq`, like a branch.
+3. **A queued request keeps its text until it is promoted.** Appending its user beat at
+   acceptance would place it inside the positions of the run that is still active. The
+   request's text and files are input waiting for its turn, not history; promotion
+   appends the beat and clears them.
+
+An answer beat is written when the answer is final (`complete`), or as `failed` when a run
+ends without one. No `pending` answer beat is written at run start: hosts follow a run
+through its events.
+
 ## Target model
 
 ### One timeline per SDK conversation
