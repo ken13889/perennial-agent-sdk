@@ -65,7 +65,7 @@ Waiting tool calls and authorizations therefore survive by construction, as long
 | --- | --- |
 | User turn (text, files) | A `message` beat by the user, `complete`, with file parts. |
 | Final assistant answer | A `message` beat by the agent: `pending` when the run starts, `complete` with the text, or `failed` with a safe code. |
-| A tool step the user should see | Optional `data` beat, only when the host asks for visible steps (`RunOptions.visible_tools`). |
+| The tool steps the user follows | Live: run items with the model's reason (see "Tool steps"). Final: one `steps` data part on the answer beat. |
 | Assistant items with tool calls, reasoning, provider `raw` | New table `run_items`. |
 | Tool results | `run_items`. Large results stay in `tool_results` and are referenced by key, as today. |
 
@@ -84,6 +84,29 @@ run_items
   `assistant_message_id`, and to `result_ordinal` instead of `result_message_id`.
 - `runs.input_message_id` and `final_message_id` become `input_seq` and `answer_seq`,
   on the conversation's timeline.
+
+### Tool steps (decision D4)
+
+Every tool offered to a model gets one reserved argument, `continuum_step_reason`: the end
+of the sentence "I'm calling <tool> to …", written by the model with the call it already
+makes. The name is prefixed so that it cannot meet a tool's own argument; registering a
+tool that defines it is refused.
+
+- The reason is removed before the tool runs: it never reaches the tool, the argument
+  validation, `tool_executions.arguments` or the execution key. A missing or unusable
+  reason never fails the call; the step then reads "Using <tool>".
+- It is cleaned (one line, control and direction characters removed, at most 120
+  characters) and stored on the call's run item, with the step's state (running, done,
+  failed). Changes reach hosts through the run's events while it works.
+- When the answer is complete, a compact list of the steps (tool, sentence, outcome) is
+  written once, as a `steps` data part of the answer beat, so a phone keeps it offline.
+  A run's dozens of tool calls never become separate beats.
+- The text is the model's own claim, shown as plain text. It never describes or
+  authorizes an operation: approvals keep showing the exact reviewed arguments.
+- On by default (`AgentConfig.tool_reasons`); a host decides how to show the steps.
+
+Relay 3.22 already does this in its own tool loop (`relay/steps.py`): live steps while the
+answer is prepared, collapsed under the answer afterwards.
 
 ### Context for a model request
 
@@ -112,8 +135,8 @@ The compaction summary becomes a timeline derivation, kind `summary`, at seq 0, 
 - `summaries` and `summary_attempts` are replaced by the derivation row and its attempts.
   The attempt's raw provider output stays as run detail of the summary run.
 - `conversations.summary_until` and `summary_id` are removed.
-- Relay's `briefing` is the same idea, made for the speech model. Whether the two merge
-  is decision D2.
+- Relay's `briefing` is the same idea, made for the speech model. They stay two kinds
+  (decision D2): each is sized and worded for its reader.
 
 ### Forks
 
@@ -136,12 +159,25 @@ mechanism revision 25 added for retry.
 - The `read_history` tool and `search_history` results address beats as `seq`. Tool
   schemas and prompts change accordingly.
 
-### Cold archive
+### Cold archive (decision D3)
 
-Beats are the record and are **not archived**; they stay hot and are exported by
-`record_archive`. The archive keeps its value for the bulky parts: run items and events.
-It gains a stream `run_items` that replaces `messages`, with the same segment manifests,
-watermarks, sealing and GC (decision D3).
+Once a rolling summary covers the start of a conversation, the model never reads those
+beats again, and a phone already holds its own copy. So archiving them is standard
+behaviour: the archive moves to cold segments every beat that
+
+1. is covered by the timeline's rolling summaries (the archive watermark is the oldest
+   `through_seq` of the timeline's `summary` and `briefing` derivations, so none of them
+   needs a cold read for its next refresh);
+2. is final (`complete` or `failed`), and is not a session beat of an open call;
+3. has no derivation still pending.
+
+The beats' derivations (transcripts, descriptions, extractions) and the search index stay
+hot: they are small, and they are what search and the model use. Cold beats stay
+readable: `beats`, `window` and `by_client_ref` read through the archive transparently,
+as `_history_rows` does for messages today, so an older page, an export or a branch read
+still works. Those reads are rare by design (a newly paired phone paging back, an export).
+The archive also takes the run items and events of archived beats. Its stream for beats
+uses the same segment manifests, watermarks, sealing and GC as today's message stream.
 
 ### Requests and the Responses store
 
@@ -229,7 +265,7 @@ done. Revision 26 does the same:
 | 0. Prerequisites | Land the job-log work (uncommitted in the main checkout). Merge `schema-25` into `main` (a fast-forward). Freeze the revision 25 fixtures. | `main` holds 25 and the job logs; fixtures committed. |
 | 1. Schema | `run_items`; `conversations.timeline_id`; the `runs` and `tool_executions` columns; removals. `HEAD = 26`. | `check_schema` passes on a fresh database. |
 | 2. Write path | Requests append the user beat; runs write the pending answer beat and run items; failure states map to beat codes. | The loop tests pass with beats as the only conversation output. |
-| 3. Read path | Projection with run items; compaction as a derivation; checkpoints by seq; search re-keyed; archive stream `run_items`. | The context, compaction, archive and search tests pass; reads stay bounded (keyset, indexed). |
+| 3. Read path | Projection with run items; compaction as a derivation; checkpoints by seq; search re-keyed; the archive takes summarized beats with their run items, and reads through it transparently; tool-step reasons. | The context, compaction, archive and search tests pass; reads stay bounded (keyset, indexed). |
 | 4. Forks and Responses | Branch timelines for forks; the Responses store on beats. | The Responses conformance tests pass, including concurrent continuation. |
 | 5. Upgrade | The SQL step and `manage migrate-history`; verification. | Upgrades from 24 and 25 fixtures produce the same rendered history; waiting tool calls and authorizations resume. |
 | 6. Whole suite | All 66 test modules, on PostgreSQL and SQLite; a timing check of history reads and of the upgrade on a large synthetic store. | Green on both databases; reads stay keyset-bounded. |
@@ -242,20 +278,14 @@ done. Revision 26 does the same:
 | The core loop changes under every feature: compaction, overflow recovery, tools, the Responses API. | Phases 2–4 keep the existing loop tests as the oracle. No test is rewritten to fit; only addresses (message id → seq) change. |
 | The upgrade loses a waiting tool call or an authorization. | Fixtures with both; step 7 verifies that every `tool_executions` row resolves; an end-to-end test resumes a waiting call after the upgrade. |
 | Cold history needs blob access during the upgrade. | A separate, repeatable `manage` pass, and a refusal to run on conversations that are not migrated. This is the revision 25 pattern. |
-| Run items grow faster than beats. | They are archived; beats are not. |
+| A long conversation keeps growing in SQL. | Beats a summary covers, and their run items and events, move to cold segments; reads past the watermark are rare and transparent. |
 | Conflicts with uncommitted work in the main checkout. | Phase 0 lands that work first. |
 
-## Decisions needed
+## Decisions (7 December 2026)
 
-- **D1. Earlier tool steps in context.** Today the model sees earlier runs' tool calls
-  and results verbatim until compaction. *Recommended:* keep that (include the items of
-  runs whose answers are in the verbatim window), so model behaviour does not change.
-  The alternative, answers only, saves tokens but changes behaviour.
-- **D2. One rolling summary or two.** The compaction `summary` (for the agent model) and
-  Relay's `briefing` (for the speech model) are both rolling summaries of older beats.
-  *Recommended:* keep two kinds. They are sized and worded for different models, and
-  each is rebuilt only when its reader needs it.
-- **D3. Archive beats too?** *Recommended:* no. Beats are small text rows and are the
-  record. Archiving them would make every history read depend on blob access.
-- **D4. Visible tool steps.** *Recommended:* off by default; a host opts in per run.
-  Relay shows its own task and approval cards and does not need them.
+- **D1. Earlier tool steps in context: kept.** The model sees earlier runs' tool calls
+  and results verbatim until compaction, as today.
+- **D2. Two rolling summaries.** The compaction `summary` (agent model) and the
+  `briefing` (speech model) stay separate kinds.
+- **D3. Beats a summary covers are archived**, as standard behaviour (see "Cold archive").
+- **D4. Tool steps with the model's reason**, on by default (see "Tool steps").
