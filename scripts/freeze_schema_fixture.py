@@ -9,20 +9,43 @@ Run it against the checkout of the revision being frozen, before the schema chan
         --postgres-url postgresql+psycopg://user:pass@host/empty_db
     pg_dump --inserts --no-owner --no-privileges empty_db > tests/fixtures/schema<N>.postgres.sql
 
+pg_dump 17.6 and later write psql-only lines (backslash-restrict and -unrestrict); remove
+them, since the tests run the dump through the driver, not psql.
+
 The data is written by that revision's own public API: one finished conversation, one
-conversation waiting on an external tool result, and the events both produced.
+conversation waiting on an external tool result, and the events both produced. Later
+revisions add the timeline record (24) and, from 25, a fork, a compacted conversation
+whose summarized messages are archived, a run waiting on an authorization with a queued
+request carrying a file, and stored Responses with a branch. A SQL dump holds no blobs:
+pass ``--archive-out`` to keep the archive segments (sealed with the test key).
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import os
+import shutil
 import sqlite3
 import sys
 import tempfile
 from pathlib import Path
 
+# The key the SDK's tests use (tests/conftest.py): archive segments are sealed with it.
+os.environ.setdefault("CONTINUUM_BLOB_KEYS", "test:" + "A" * 43)
 
-async def populate(url: str) -> int:
+
+async def populate(url: str, work: Path) -> int:
+    # Files and archive segments go to the default relative directories, under `work`:
+    # the infrastructure identity recorded in the database stays the one the tests use.
+    home = Path.cwd()
+    os.chdir(work)
+    try:
+        return await _populate(url)
+    finally:
+        os.chdir(home)
+
+
+async def _populate(url: str) -> int:
     from continuum_agent import AgentConfig, Completion, DatabaseConfig, EmbeddingConfig, MemoryConfig, SDKConfig
     from continuum_agent.migrations import HEAD
     from tests.helpers import ScriptedModel
@@ -43,6 +66,8 @@ async def populate(url: str) -> int:
         assert waiting.status == "waiting_tool", waiting
         if HEAD >= 24:
             await populate_timelines(sdk, config)
+    if HEAD >= 25:
+        await populate_revision25(config)
     return HEAD
 
 
@@ -79,21 +104,115 @@ async def populate_timelines(sdk, config) -> None:
         await store.close()
 
 
+async def populate_revision25(config) -> None:
+    """Revision 25 and later: everything an upgrade must carry beyond plain turns."""
+    from sqlalchemy import update
+
+    from continuum_agent import Completion, FileRef, ToolDecision, ToolHooks
+    from continuum_agent import schema as s
+    from continuum_agent.responses import Principal, ResponsesService
+    from tests.helpers import ScriptedModel, tool_completion
+    from tests.orch import make_sdk
+
+    # A fork of the finished conversation, with a turn of its own.
+    async with make_sdk(config, ScriptedModel([Completion("the fork answers")])) as sdk:
+        owner = sdk.as_owner("fixture-owner")
+        await owner.fork_conversation("done", "forked")
+        forked = await owner.run("forked", "continue on the fork", request_id="fixture-r3")
+        assert forked.status == "completed", forked
+
+    # A conversation compacted mid-run, whose summarized messages are then archived (its
+    # messages are aged; its events stay hot).
+    compacting = config.model_copy(update={"agent": config.agent.model_copy(update={
+        "context_window": 9000, "compaction_ratio": 0.6, "summary_output_tokens": 1800})})
+    rounds = {"n": 0}
+
+    async def execute(arguments, context):
+        rounds["n"] += 1
+        return ("zircon-first-result " if rounds["n"] == 1 else "latest-round-content ") * 550
+    model = ScriptedModel([
+        tool_completion("run_command", {"command": "first"}, "a", reasoning="an early thought"),
+        tool_completion("run_command", {"command": "second"}, "b"),
+        Completion("all done")])
+    async with make_sdk(compacting, model, partition="compacting", run_command=execute) as sdk:
+        long = await sdk.as_owner("fixture-owner").run("long", "Implement and verify the task",
+                                                       request_id="fixture-r4")
+        assert long.status == "completed", long
+        status = await sdk.as_owner("fixture-owner").status("long")
+        assert status["summary_until"], status
+        await sdk.store.call(lambda c: c.execute(update(s.messages).where(
+            s.messages.c.conversation_id == "long").values(created_at=1)))
+        archived = await sdk.as_system().archive("long")
+        assert any(r.get("stream") == "messages" for r in archived) or archived, archived
+
+    # A run waiting on an authorization, and a queued request with a file behind it.
+    async def defer(request):
+        return ToolDecision.defer("approval needed")
+    async with make_sdk(config, ScriptedModel([tool_completion("run_command", {"command": "deploy"}, "deploy")]),
+                        partition="guarded", run_command=lambda a, c: "deployed",
+                        tool_hooks=ToolHooks(before_tool=defer)) as sdk:
+        owner = sdk.as_owner("fixture-owner")
+        guarded = await owner.run("guarded", "deploy the site", request_id="fixture-r5")
+        assert guarded.status == "waiting_authorization", guarded
+        notes = await owner.upload_file(b"release notes: synthetic", filename="notes.txt", media_type="text/plain")
+        await owner.enqueue("guarded", "then summarize the notes", request_id="fixture-r6",
+                            attachments=[FileRef(notes["id"])], when_busy="queue")
+
+    # Stored Responses: a chain, and a branch from its first response.
+    async with make_sdk(config, ScriptedModel([Completion("first response"), Completion("second response"),
+                                               Completion("branch response")])) as sdk:
+        service = ResponsesService(sdk)
+        try:
+            principal = Principal("fixture-owner")
+            first = await service.create(principal, {"model": "continuum-local", "input": "first question"})
+            await service.create(principal, {"model": "continuum-local", "input": "second question",
+                                             "previous_response_id": first["id"]})
+            await service.create(principal, {"model": "continuum-local", "input": "branch question",
+                                             "previous_response_id": first["id"]})
+        finally:
+            await service.close()
+
+    # The infrastructure identity names this machine's blob directories. A fixture is
+    # loaded on other machines, where it binds on first start like a new database.
+    from continuum_agent.store import Store
+    store = Store(config.database)
+    try:
+        await store.call(lambda c: c.execute(update(s.sdk_state).values(infrastructure=None)))
+    finally:
+        await store.close()
+
+
+def keep_archive(work: Path, out: Path | None) -> None:
+    if out is None:
+        return
+    if out.exists():
+        shutil.rmtree(out)
+    source = work / "archive"
+    if source.exists():
+        shutil.copytree(source, out)
+    else:
+        out.mkdir(parents=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--sdk-root", required=True, type=Path, help="Checkout of the revision to freeze.")
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--sqlite-out", type=Path, help="Write a SQLite SQL dump here.")
     target.add_argument("--postgres-url", help="Populate this empty PostgreSQL database; dump it with pg_dump.")
+    parser.add_argument("--archive-out", type=Path, help="Copy the archive segments (revision 25 and later) here.")
     args = parser.parse_args()
     root = args.sdk_root.resolve()
     sys.path[:0] = [str(root / "src"), str(root)]
     if args.postgres_url:
-        print("revision", asyncio.run(populate(args.postgres_url)))
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
+            print("revision", asyncio.run(populate(args.postgres_url, Path(directory))))
+            keep_archive(Path(directory), args.archive_out)
         return 0
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as directory:
         database = Path(directory) / "fixture.db"
-        revision = asyncio.run(populate("sqlite:///" + database.as_posix()))
+        revision = asyncio.run(populate("sqlite:///" + database.as_posix(), Path(directory)))
+        keep_archive(Path(directory), args.archive_out)
         conn = sqlite3.connect(database)
         try:
             dump = "\n".join(conn.iterdump()) + "\n"

@@ -59,13 +59,13 @@ def test_schema_changes_come_with_a_revision_and_an_upgrade_step():
             assert (FIXTURES / f"schema{revision}.{dialect}.sql").is_file(), (revision, dialect)
 
 
-@pytest.mark.parametrize("revision", [22, 23, 24])
+@pytest.mark.parametrize("revision", [22, 23, 24, 25])
 async def test_older_database_written_by_that_revision_upgrades_and_keeps_working(config, revision):
     load_sqlite_fixture(config, revision)
-    await exercise_upgraded_database(config)
+    await exercise_upgraded_database(config, revision)
 
 
-async def exercise_upgraded_database(config):
+async def exercise_upgraded_database(config, revision):
     """Shared by the SQLite test and the PostgreSQL integration test. Every fixture holds
     the same scenario: a finished conversation and one waiting on an external build."""
     store = Store(config.database)
@@ -84,7 +84,7 @@ async def exercise_upgraded_database(config):
         upgraded = await store.call(lambda c: c.scalar(select(s.timelines.c.id).where(
             s.timelines.c.id == "conv-fixture")), write=False)
         if upgraded:
-            await exercise_upgraded_timelines(config, store, mine)
+            await exercise_upgraded_timelines(config, store, mine, revision)
         await mine.create("after-upgrade", "multi", conversation_id="done")
         assert (await mine.append("after-upgrade", "user", [Part.of_text("hi")])).seq == 1
     finally:
@@ -96,14 +96,16 @@ async def exercise_upgraded_database(config):
     executor = PendingExecutor()
     async with make_sdk(config, model, partition="builder", run_command=executor) as sdk:
         owner = sdk.as_owner("fixture-owner")
-        with pytest.raises(ConfigurationError, match="different execution profile"):
-            await owner.list_pending_tools("waiting")
-        with pytest.raises(ConfigurationError, match="Source profile changed"):
-            await sdk.as_system().adopt_conversation("waiting", expected_partition=None)
-        adopted = await sdk.as_system().adopt_conversation("waiting", expected_partition="builder")
-        assert adopted["profile_fingerprint"] == sdk.profile_fingerprint
-        with pytest.raises(ConfigurationError, match="Source profile changed"):
-            await sdk.as_system().adopt_conversation("waiting", expected_partition="builder")
+        if revision < migrations.HEAD:
+            # The execution profile changed with the revision: the host adopts explicitly.
+            with pytest.raises(ConfigurationError, match="different execution profile"):
+                await owner.list_pending_tools("waiting")
+            with pytest.raises(ConfigurationError, match="Source profile changed"):
+                await sdk.as_system().adopt_conversation("waiting", expected_partition=None)
+            adopted = await sdk.as_system().adopt_conversation("waiting", expected_partition="builder")
+            assert adopted["profile_fingerprint"] == sdk.profile_fingerprint
+            with pytest.raises(ConfigurationError, match="Source profile changed"):
+                await sdk.as_system().adopt_conversation("waiting", expected_partition="builder")
         pending = await owner.list_pending_tools("waiting")
         assert [p.external_job_id for p in pending] == ["job-1"]
         receipt = await owner.submit_tool_result("waiting", execution_key=pending[0].execution_key,
@@ -119,7 +121,8 @@ async def exercise_upgraded_database(config):
     # The finished conversation keeps its history and accepts a new turn.
     async with make_sdk(config, ScriptedModel([Completion("still here")])) as sdk:
         owner = sdk.as_owner("fixture-owner")
-        await sdk.as_system().adopt_conversation("done", expected_partition=None)
+        if revision < migrations.HEAD:
+            await sdk.as_system().adopt_conversation("done", expected_partition=None)
         again = await owner.run("done", "are you there?", request_id="after-upgrade")
         assert again.status == "completed" and again.content == "still here"
         contents = [m.content for m in await sdk.store.read_messages("done")]
@@ -128,9 +131,10 @@ async def exercise_upgraded_database(config):
         assert {e.conversation_id for e in page.events} >= {"done", "waiting"}
 
 
-async def exercise_upgraded_timelines(config, store, mine):
-    """Revision 24 fixtures: the conversation keeps its beats (now complete), the call its
-    summaries, and the image file is sealed by the one-time pass before the SDK starts."""
+async def exercise_upgraded_timelines(config, store, mine, revision):
+    """Revision 24 and later: the conversation keeps its beats (now complete) and the call
+    its summaries. From revision 24, the image file is sealed by the one-time pass before
+    the SDK starts; revision 25 wrote it sealed."""
     from continuum_agent.blobcrypt import EncryptedBlobStore, Keyring, is_sealed
     from continuum_agent.blobstores import FilesystemBlobStore
     from continuum_agent.files import Files
@@ -144,6 +148,8 @@ async def exercise_upgraded_timelines(config, store, mine):
     assert call.link == "session" and call.parent_id == "conv-fixture" and call.root_id is None
     described = await mine.derivations("conv-fixture", seq=2)
     assert [(d.kind, d.text) for d in described] == [("description", "one white pixel")]
+    if revision >= 25:
+        return
 
     # The dump holds no blobs: put the plaintext file back where revision 24 wrote it.
     row = await store.call(lambda c: c.execute(select(s.files)).mappings().one(), write=False)
