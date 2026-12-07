@@ -32,7 +32,6 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, make_url
 
 from . import history, isolation, migrations
-from .steps import take_reason
 from . import schema as s
 from .async_utils import bounded
 from .config import AsyncToolConfig, DatabaseConfig
@@ -48,6 +47,7 @@ from .errors import (
 )
 from .lifecycle import TERMINAL_RUN_STATES, check_transition
 from .scopes import validate_owner_id
+from .steps import take_reason
 from .tool_results import envelope, reference_id
 from .types import (
     JSON,

@@ -6,12 +6,12 @@ else is indistinguishable from one that does not exist.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import math
 import re
 import secrets
 from collections.abc import Iterable, Sequence
-import dataclasses
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 

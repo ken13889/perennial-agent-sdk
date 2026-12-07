@@ -7,7 +7,7 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from continuum_agent import Completion, ConfigurationError, ToolResult, ToolSpec, Timelines
+from continuum_agent import Completion, ConfigurationError, Timelines, ToolResult, ToolSpec
 from continuum_agent import schema as s
 from continuum_agent.steps import REASON_FIELD, clean, take_reason
 from tests.helpers import ScriptedModel, tool_completion
