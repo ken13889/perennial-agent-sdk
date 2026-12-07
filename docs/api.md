@@ -472,7 +472,7 @@ never reuses that `tool_call_id`; later results arrive on the background channel
 
 ### Job tools (only when enabled)
 
-`list_background_jobs(state?, cursor?, limit<=100)`, `get_background_job(job_id)`,
+`list_background_jobs(state?, cursor?, limit<=100)`, `get_background_job(job_id, view?, cursor?, tail_lines?)`,
 `wait_for_background_job(job_id, timeout_seconds<=60)` and
 `cancel_background_job(job_id, reason?)`. Cancel can be withheld with `allow_model_cancel`.
 The SDK always exposes `read_tool_result` for stored application output. Cleanup belongs
@@ -507,6 +507,65 @@ inline result or its stored-result envelope. `read_tool_result(result_id, mode="
 returns UTF-8 pages; `mode="regex"` searches with RE2. See [tools](tools.md#large-tool-results).
 The host `get_job` API retains pagination of the operational inline text or envelope.
 Host-only consumers can explicitly acknowledge a read with `acknowledge_job_result`.
+While the job record is retained, list, get, and wait include `elapsed_seconds`.
+It is zero before execution starts, excludes queue time, and stops at `finished_at`.
+
+### Live job logs
+
+`get_background_job(job_id, view="logs", tail_lines=100)` returns the job state and a
+bounded diagnostic tail. Pass `logs.next_cursor` as `cursor` to read from that position.
+The logs view leaves final-result acknowledgement to the existing result view. Pages
+from the log reader enter the conversation as untrusted tool output on request.
+
+| `logs.status` | Meaning |
+| --- | --- |
+| `ok` | A page of diagnostic output is available. |
+| `empty` | The reader has no bytes to show at this position yet. |
+| `unavailable` | The executor has no reader, no accessible output for the job, or the job record expired. |
+| `read_failed` | Lookup failed, exceeded the five-second budget, or returned an invalid page. The job state is still available. |
+| `invalid_cursor` | Request a fresh tail or use the cursor returned for this job. |
+
+For a successful page, `stream_closed` indicates that the executor expects no more output.
+`truncated` indicates that output before the returned page was lost or evicted.
+A closed stream can still have more pages. Keep reading while the cursor advances.
+
+**Tool author integration.** An execution adapter may implement the following optional method.
+For a callback or registered tool handler, register an async function with the same signature
+under its tool name using `AgentSDK(..., job_log_readers={"run_command": read_logs})`.
+
+```python
+from continuum_agent import JobLogPage, RemoteOperation
+
+async def read_logs(operation: RemoteOperation | None, *, job_id: str,
+                    cursor: str | None, tail_lines: int, max_chars: int) -> JobLogPage | None:
+    if operation is None:
+        return None
+    page = await backend.read_output(operation.operation_id, cursor=cursor,
+                                     tail_lines=tail_lines, max_chars=max_chars)
+    if page is None:
+        return None
+    return JobLogPage(page.text, next_cursor=page.cursor,
+                      stream_closed=page.closed, truncated=page.evicted)
+```
+
+- For a VM or service with retained logs, look up the operation ID returned by
+  `ExecutionAdapter.start` or `ToolPending.external_job_id`. The SDK supplies it from
+  the authorized job record. Use operation IDs that uniquely identify one execution
+  within the reader's backend.
+- For streaming output, collect it into a bounded, per-job buffer or log store as it
+  arrives. An in-process handler can use `AsyncJobController.job_id` as its buffer key
+  and the reader can look up that key directly. Use shared retention when readers on
+  other SDK workers or after a restart need access. The SDK delegates log storage
+  to the integration. [Subprocess adapter example](../examples/subprocess_adapter.py)
+- For output that is available only at completion, keep returning it in `ToolResult`.
+  The job remains usable when log lookup is unavailable.
+
+Apply `tail_lines` on the initial read and `max_chars` on every page. Return
+`JobLogPage("", next_cursor=...)` when capture is available and the page is empty, or
+`None` when capture is unavailable. Use a nonempty, printable ASCII cursor of at most
+512 characters that can safely appear in model history. Scope cursor lookup to the
+supplied execution, advance it only past output returned or explicitly evicted,
+and filter secrets before returning log text.
 
 ### Backends that need hard termination
 
@@ -787,6 +846,7 @@ maintenance sequence and breaking changes. Tool/skill context uses explicit
 without taking a live runner's lease; control retries can pin `run_id`; and the global
 feed survives conversation archival/deletion. Partitions isolate execution profiles,
 while the host remains responsible for agent-level resource authorisation.
+
 
 ## Timelines, derivations and realtime calls
 

@@ -74,6 +74,11 @@ class ListJobsArgs(Arguments):
 
 class GetJobArgs(Arguments):
     job_id: str = Field(min_length=1, max_length=64)
+    view: Literal["result", "logs"] = "result"
+    cursor: str | None = Field(default=None, min_length=1, max_length=577,
+                               description="For logs, pass the previous next_cursor to read new output.")
+    tail_lines: int = Field(default=100, ge=1, le=200,
+                            description="Maximum log lines to request when starting without a cursor.")
 
 
 class WaitJobArgs(Arguments):
@@ -154,6 +159,7 @@ JOB_TOOL_DESCRIPTIONS = {
     ),
     "get_background_job": (
         "Read a job's status and its result. Stored outputs include a reference for read_tool_result. "
+        "Use view='logs' for a bounded live log tail when the executor supports it. "
         "Results are also delivered automatically."
     ),
     "wait_for_background_job": (

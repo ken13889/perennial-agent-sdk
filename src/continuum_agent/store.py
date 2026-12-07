@@ -2465,8 +2465,9 @@ class Store:
                 ).values(cancel_requested_at=now,
                          cancel_reason=(reason or "requested")[:200],
                          state_revision=s.async_jobs.c.state_revision + 1))
-            return dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
+            updated = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().one()
+            return {**updated, "db_now": now}
         return await self.call(operation)
 
     async def confirm_job_cancelled(self, job_id: str, owner: str, *, certain: bool,
@@ -2584,6 +2585,10 @@ class Store:
             if len(rows) > limit:
                 rows = rows[:limit]
                 next_cursor = (float(rows[-1]["created_at"]), rows[-1]["id"])
+            if rows:
+                now = self._now(conn)
+                for row in rows:
+                    row["db_now"] = now
             return rows, next_cursor
         return await self.call(operation, write=False)
 

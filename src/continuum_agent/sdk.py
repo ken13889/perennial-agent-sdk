@@ -10,7 +10,7 @@ import logging
 import random
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -136,9 +136,12 @@ from .types import (
     ExecutionAdapter,
     ExecutionIdentity,
     FileRef,
+    JobLogPage,
+    JobLogReader,
     Lease,
     Message,
     PendingToolRecord,
+    RemoteOperation,
     RunResult,
     TokenCounter,
     ToolCallback,
@@ -148,6 +151,7 @@ from .types import (
 )
 
 logger = logging.getLogger("continuum_agent")
+JOB_LOG_READ_SECONDS = 5.0
 
 JOB_TOOL_NAMES = frozenset({
     "list_background_jobs", "get_background_job", "wait_for_background_job",
@@ -341,6 +345,7 @@ class AgentSDK:
         index: HistoryIndex | None = None,
         tools: list[ToolSpec] | None = None,
         skills: list[SkillSpec] | None = None,
+        job_log_readers: Mapping[str, JobLogReader] | None = None,
     ) -> None:
         if not idempotent_executors <= {"run_command", "execute_skill"}:
             raise ValueError("Only external executors can be declared idempotent")
@@ -430,6 +435,9 @@ class AgentSDK:
         validate_registration(self._tool_specs, list(self._skill_specs))
         self._tool_index = {spec.name: spec for spec in self._tool_specs}
         self._skill_index = {spec.name: spec for spec in self._skill_specs}
+        self._job_log_readers = MappingProxyType(dict(job_log_readers or {}))
+        if not self._job_log_readers.keys() <= (self._callbacks.keys() | self._tool_index.keys()):
+            raise ValueError("Register job_log_readers for application callbacks or registered tools")
         # The effective registry is used for inference, token accounting, AND the
         # compactor, so none of the three can disagree about what the model can call.
         # It is built before the compactor, which needs it.
@@ -3184,8 +3192,15 @@ class AgentSDK:
             job = await self.store.get_job(conversation_id, arguments["job_id"])
             if job is None:
                 historical = await self.store.historical_job(conversation_id, arguments["job_id"])
+                if historical and arguments.get("view") == "logs":
+                    historical["logs"] = {
+                        "status": "unavailable", "message": "The operational job record has expired.",
+                    }
                 return ToolResult(json_text(historical)) if historical else ToolResult(
                     "No such background job in this conversation.", True)
+            if arguments.get("view") == "logs":
+                logs = await self._read_job_logs(job, arguments)
+                return ToolResult(json_text({**job_summary(job), "logs": logs}))
             payload = self._job_payload(job)
             if job["state"] in TERMINAL_JOB_STATES:
                 tool["_spans"] = [result_span(job, str(job["result"] or ""), json_text(payload), field="result")]
@@ -3217,6 +3232,60 @@ class AgentSDK:
                          if job["state"] != "cancelled" else "Work was cancelled."),
             }))
         return ToolResult(f"Unknown job tool: {name}", True)
+
+    async def _read_job_logs(self, job: JSON, arguments: JSON) -> JSON:
+        cursor = None
+        if token := arguments.get("cursor"):
+            cursor_job_id, separator, cursor = token.partition(":")
+            if (cursor_job_id != job["id"] or not separator or len(cursor) > 512
+                    or not cursor.isascii() or not cursor.isprintable()):
+                return {"status": "invalid_cursor",
+                        "message": "Request a fresh log tail or use this job's next_cursor."}
+
+        max_chars = min(4000, max(1, (self._config.agent.max_tool_context_chars - 1024) // 6))
+        try:
+            target = await self._recovery_target(job)
+            reader = None
+            if target is not None:
+                reader = self._job_log_readers.get(job["tool_name"])
+                if reader is None:
+                    reader = getattr(target.adapter, "read_logs", None)
+            if not callable(reader):
+                return {"status": "unavailable", "message": "This executor has no configured log reader."}
+            if not (inspect.iscoroutinefunction(reader) or inspect.iscoroutinefunction(reader.__call__)):
+                raise TypeError("Job log readers must be async")
+            operation_id = job.get("remote_operation_id")
+            page = await bounded(
+                reader(RemoteOperation(operation_id) if operation_id else None, job_id=job["id"], cursor=cursor,
+                       tail_lines=arguments.get("tail_lines", 100), max_chars=max_chars),
+                JOB_LOG_READ_SECONDS,
+            )
+            if page is None:
+                return {"status": "unavailable", "message": "The executor has no retained output for this job."}
+            # Clipping a malformed page could skip unseen output when the cursor advances.
+            if (not isinstance(page, JobLogPage) or not isinstance(page.text, str)
+                    or len(page.text) > max_chars or type(page.stream_closed) is not bool
+                    or type(page.truncated) is not bool):
+                raise ValueError("Invalid log page")
+            page.text.encode("utf-8")
+            next_cursor = page.next_cursor
+            if next_cursor is not None and (
+                    not isinstance(next_cursor, str) or len(next_cursor) > 512
+                    or not next_cursor.isascii() or not next_cursor.isprintable()):
+                raise ValueError("Invalid log cursor")
+        except (Exception, asyncio.CancelledError) as exc:
+            task = asyncio.current_task()
+            # The reader can cancel itself. Only an enclosing cancellation should stop the run.
+            if isinstance(exc, asyncio.CancelledError) and (task is None or task.cancelling()):
+                raise
+            logger.warning("background_job_log_read_failed",
+                           extra={**safe_error_metadata(exc, operation="read_job_logs"), "job_id": job["id"]})
+            return {"status": "read_failed", "message": "The job logs could not be read. "
+                    "You can still check the job status, wait, or read its final result."}
+
+        return {"status": "ok" if page.text else "empty", "text": page.text,
+                "next_cursor": f"{job['id']}:{next_cursor}" if next_cursor is not None else None,
+                "stream_closed": page.stream_closed, "truncated": page.truncated}
 
     async def _outstanding_jobs(self, conversation_id: str, run_id: str) -> list[JSON]:
         """Required work this run still owes: unfinished, or finished but never read."""

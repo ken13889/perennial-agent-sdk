@@ -90,6 +90,13 @@
   were replaced by the store's own deadline options. They are now kept, with the
   deadlines appended, so the SDK tables can live in a host-chosen schema.
 
+## Unreleased - background job logs
+
+- Add a bounded `get_background_job(view="logs")` view with optional executor readers,
+  cursor pagination, and status replies when the reader is absent or fails.
+- Expose live output in the subprocess adapter example and document log lookup for
+  VM, remote, and in-process tools.
+
 ## Unreleased - in-place schema upgrades
 
 - `manage migrate` upgrades revision 22 to 23 in place instead of refusing it. Every step

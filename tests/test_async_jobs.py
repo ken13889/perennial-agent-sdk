@@ -10,9 +10,18 @@ import asyncio
 import json
 import sys
 
+import pytest
 from pydantic import Field
 
-from continuum_agent import AgentSDK, AsyncToolConfig, Completion, SkillSpec, ToolSpec
+from continuum_agent import (
+    AgentSDK,
+    AsyncToolConfig,
+    Completion,
+    JobLogPage,
+    SkillSpec,
+    ToolPending,
+    ToolSpec,
+)
 from continuum_agent import schema as s
 from continuum_agent.tools import Arguments
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
@@ -190,9 +199,17 @@ async def test_slow_foreground_hands_off_and_handler_runs_once(config):
         job_id = envelope["job_id"]
         assert attempts == [1]
 
+        owner = sdk.as_owner("test-owner")
+        listed = (await owner.jobs("c"))["jobs"][0]
+        running = await owner.get_job("c", job_id)
+        assert listed["state"] == running["state"] == "running"
+        assert 0 < envelope["elapsed_seconds"] <= listed["elapsed_seconds"] <= running["elapsed_seconds"]
+
         release.set()
-        job = await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
+        job = await owner.wait_for_job("c", job_id, timeout_seconds=2)
         assert job["state"] == "completed"
+        assert job["elapsed_seconds"] == round(job["finished_at"] - job["started_at"], 2)
+        assert (await owner.get_job("c", job_id))["elapsed_seconds"] == job["elapsed_seconds"]
         assert attempts == [1], "the handler must not be re-invoked for the same execution"
 
 
@@ -217,6 +234,7 @@ async def test_explicit_background_returns_envelope_even_when_fast(config):
         envelope = json.loads([m for m in messages if m.role == "tool"][0].content)
         assert envelope["background_reason"] == "requested"
         assert envelope["execution_mode"] == "background"
+        assert envelope["state"] == "queued" and envelope["elapsed_seconds"] == 0.0
         assert calls == [1]
 
 
@@ -419,6 +437,155 @@ async def test_get_background_job_returns_the_whole_result(config):
         # Every recorded range stays inside the payload it describes.
         for row in await sdk2.store.recorded_deliveries("c", job_id):
             assert row["end_char"] <= 900
+
+
+@pytest.mark.parametrize("reader_mode", ["missing", "broken", "invalid", "timeout", "ready"])
+async def test_pending_job_log_lookup_preserves_job_state(config, reader_mode, monkeypatch):
+    if reader_mode == "timeout":
+        monkeypatch.setattr("continuum_agent.sdk.JOB_LOG_READ_SECONDS", 0.01)
+
+    async def run_command(arguments, context):
+        return ToolPending("executor-operation")
+
+    async def read_logs(operation, *, job_id, cursor, tail_lines, max_chars):
+        assert operation.operation_id == "executor-operation"
+        assert job_id == (await pending_job())["id"]
+        assert tail_lines == 5
+        if reader_mode == "broken":
+            raise KeyError("private executor detail")
+        if reader_mode == "invalid":
+            return JobLogPage("x" * (max_chars + 1), "skip")
+        if reader_mode == "timeout":
+            await asyncio.Event().wait()
+        return JobLogPage("first\n", "position") if cursor is None else JobLogPage("", "position")
+
+    async def pending_job():
+        jobs, _ = await sdk.store.list_jobs("c", view="active")
+        return next((job for job in jobs if job["state"] == "pending"), None)
+
+    async def ask_for_logs(messages):
+        job = await until(pending_job)
+        assert job
+        return tool_completion("get_background_job",
+                               {"job_id": job["id"], "view": "logs", "tail_lines": 5}, "logs")
+
+    async def after_logs(messages):
+        content = messages[-1]["content"]
+        payload = json.loads(content)
+        expected = {"missing": "unavailable", "broken": "read_failed", "invalid": "read_failed", "timeout": "read_failed",
+                    "ready": "ok"}[reader_mode]
+        assert payload["state"] == "pending"
+        assert payload["logs"]["status"] == expected
+        assert "private executor detail" not in content
+        if reader_mode == "ready":
+            assert payload["logs"]["text"] == "first\n"
+            return tool_completion("get_background_job", {
+                "job_id": payload["job_id"], "view": "logs", "tail_lines": 5,
+                "cursor": payload["logs"]["next_cursor"],
+            }, "more")
+        return Completion("Keep waiting")
+
+    def after_cursor(messages):
+        assert json.loads(messages[-1]["content"])["logs"] == {
+            "status": "empty", "text": "", "next_cursor": json.loads(messages[-3]["content"])["logs"]["next_cursor"],
+            "stream_closed": False, "truncated": False,
+        }
+        return Completion("Keep waiting")
+
+    responses = [
+        tool_completion("run_command", {"command": "build", "execution_mode": "background"}, "start"),
+        ask_for_logs, after_logs,
+    ]
+    if reader_mode == "ready":
+        responses.append(after_cursor)
+    readers = {} if reader_mode == "missing" else {"run_command": read_logs}
+    async with sdk_for(async_config(config), ScriptedModel(responses),
+                       run_command=run_command, job_log_readers=readers) as sdk:
+        result = await sdk.as_owner("test-owner").run("c", "build")
+        assert result.status == "paused"
+        assert await pending_job()
+
+
+async def test_handler_job_logs_do_not_acknowledge_the_final_result(config):
+    handler_logs = {}
+
+    async def handler(arguments, controller):
+        handler_logs[controller.job_id] = "diagnostic output"
+        return "authoritative outcome"
+
+    async def read_logs(operation, *, job_id, cursor, tail_lines, max_chars):
+        assert operation is None
+        return JobLogPage(handler_logs[job_id], stream_closed=True)
+
+    async def ask_for_logs(messages):
+        envelope = json.loads(messages[-1]["content"])
+        assert await until(lambda: _terminal(sdk, envelope["job_id"]))
+        return tool_completion("get_background_job",
+                               {"job_id": envelope["job_id"], "view": "logs"}, "logs")
+
+    async def ask_for_result(messages):
+        payload = json.loads(messages[-1]["content"])
+        assert payload["state"] == "completed"
+        assert payload["logs"]["text"] == "diagnostic output"
+        assert payload["elapsed_seconds"] == round(payload["finished_at"] - payload["started_at"], 2)
+        assert "result" not in payload
+        return tool_completion("get_background_job", {"job_id": payload["job_id"]}, "result")
+
+    async def after_result(messages):
+        payload = json.loads(messages[-1]["content"])
+        assert payload["result"] == "authoritative outcome"
+        assert not await sdk.store.recorded_deliveries("c", payload["job_id"])
+        return Completion("Done")
+
+    model = ScriptedModel([
+        tool_completion("local_task", {"execution_mode": "background"}, "start"),
+        ask_for_logs, ask_for_result, after_result,
+    ])
+    spec = ToolSpec("local_task", "Local task", FastArgs, handler, background_supported=True)
+    async with sdk_for(async_config(config, default_delivery="manual"), model,
+                       tools=[spec], job_log_readers={"local_task": read_logs}) as sdk:
+        result = await sdk.as_owner("test-owner").run("c", "run the task")
+        assert result.status == "completed"
+        job_id = next(iter(handler_logs))
+        assert (await sdk.store.get_job("c", job_id))["retrieved_at"] is not None
+
+
+async def test_subprocess_log_tail_is_available_before_exit_and_incremental():
+    # Release the child explicitly after the first read to avoid a race with its exit.
+    import tempfile
+    from pathlib import Path
+
+    from continuum_agent import AsyncJobController
+    from examples.subprocess_adapter import SubprocessAdapter
+
+    with tempfile.TemporaryDirectory() as directory:
+        release = Path(directory) / "release"
+        adapter = SubprocessAdapter([sys.executable, "-u", "-c",
+                                    "import pathlib, sys, time\n"
+                                    "print('first')\n"
+                                    "while not pathlib.Path(sys.argv[1]).exists(): time.sleep(.01)\n"
+                                    "print('second')", str(release)])
+        operation = await adapter.start({}, AsyncJobController("job", "execution", 1))
+
+        async def live_page():
+            page = await adapter.read_logs(operation, job_id="job", cursor=None, tail_lines=100, max_chars=100)
+            return page if page and "first" in page.text else None
+
+        async def finished():
+            status = await adapter.status(operation)
+            return status if status.state == "completed" else None
+
+        try:
+            first = await until(live_page)
+            assert first and first.text.splitlines() == ["first"] and not first.stream_closed
+            release.touch()
+            status = await until(finished)
+            assert status and "first" in status.content and "second" in status.content
+            final_page = await adapter.read_logs(operation, job_id="job", cursor=first.next_cursor,
+                                                 tail_lines=100, max_chars=100)
+            assert final_page and final_page.text.splitlines() == ["second"] and final_page.stream_closed
+        finally:
+            await adapter.close()
 
 
 async def test_explicit_get_acknowledges_the_whole_inline_result(config):

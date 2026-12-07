@@ -419,7 +419,7 @@ class ExecutionSupervisor:
         await self.events.emit(
             conversation_id, "job_handoff",
             {"job_id": job["id"], "tool": target.tool_name,
-             "elapsed_seconds": self._elapsed(current),
+             "elapsed_seconds": job_elapsed_seconds(current),
              "reason": "foreground_wait_exceeded"},
             run_id, lease=lease,
         )
@@ -942,7 +942,7 @@ class ExecutionSupervisor:
             "state": job["state"],
             "execution_mode": job["requested_mode"],
             "background_reason": reason or job.get("background_reason") or "requested",
-            "elapsed_seconds": self._elapsed(job),
+            "elapsed_seconds": job_elapsed_seconds(job),
             "progress": job.get("progress") or None,
             "message": (
                 "Execution continues in the background. Automatic delivery sends finished results "
@@ -954,17 +954,6 @@ class ExecutionSupervisor:
         if job["state"] == "queued":
             payload["message"] = "Execution is queued; it has not started yet."
         return payload
-
-    @staticmethod
-    def _elapsed(job: JSON) -> float:
-        started = job.get("started_at")
-        finished = job.get("finished_at")
-        if not started:
-            return 0.0
-        # `db_now` comes from the same clock domain that wrote `started_at`; falling back
-        # to the host clock would report skips when the two machines disagree.
-        end = finished or job.get("db_now") or time.time()
-        return round(max(0.0, float(end) - float(started)), 2)
 
     # -- wait / observe ----------------------------------------------------
     async def wait_for_job(self, conversation_id: str, job_id: str,
@@ -1403,6 +1392,16 @@ def result_from_job(job: JSON) -> ToolResult:
     return ToolResult(str(content), bool(job.get("is_error")))
 
 
+def job_elapsed_seconds(job: JSON) -> float:
+    """Time since dispatch, using timestamps from the database clock."""
+    started = job["started_at"]
+    if started is None:
+        return 0.0
+    finished = job["finished_at"]
+    end = finished if finished is not None else job["db_now"]
+    return round(max(0.0, float(end) - float(started)), 2)
+
+
 def job_summary(job: JSON, *, preview_chars: int | None = None) -> JSON:
     """Model-facing job view. Never includes the full payload."""
     summary: JSON = {
@@ -1415,6 +1414,7 @@ def job_summary(job: JSON, *, preview_chars: int | None = None) -> JSON:
         "created_at": job["created_at"],
         "started_at": job["started_at"],
         "finished_at": job["finished_at"],
+        "elapsed_seconds": job_elapsed_seconds(job),
         "retrieved": job["retrieved_at"] is not None,
         "archived": job["archived_at"] is not None,
         "progress": job.get("progress") or None,

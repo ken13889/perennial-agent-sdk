@@ -531,10 +531,30 @@ class AdapterStatus:
     detail: JSON = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class JobLogPage:
+    """Incremental diagnostic output. Cursors must be safe to expose to the model."""
+
+    text: str
+    next_cursor: str | None = None
+    stream_closed: bool = False
+    truncated: bool = False
+
+
+class JobLogReader(Protocol):
+    """Optional asynchronous reader scoped to a job and its backend operation, if any."""
+
+    async def __call__(
+        self, operation: RemoteOperation | None, *, job_id: str, cursor: str | None,
+        tail_lines: int, max_chars: int,
+    ) -> JobLogPage | None: ...
+
+
 class ExecutionAdapter(Protocol):
     """Application-owned backend for work that can outlive the foreground wait.
 
-    ``cancel`` and ``reconnect`` are optional. A backend that cannot be terminated
+    ``cancel``, ``reconnect`` and ``read_logs`` (a JobLogReader) are optional.
+    A backend that cannot be terminated
     must leave the outcome `uncertain` rather than claim a clean cancellation.
 
     Ownership: an adapter passed to a tool/skill specification remains caller-owned

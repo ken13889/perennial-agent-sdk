@@ -13,6 +13,7 @@ reporting an uncertain outcome. It is application code — the SDK only defines 
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import os
 import signal
@@ -22,7 +23,13 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
-from continuum_agent.types import JSON, AdapterStatus, AsyncJobController, RemoteOperation
+from continuum_agent.types import (
+    JSON,
+    AdapterStatus,
+    AsyncJobController,
+    JobLogPage,
+    RemoteOperation,
+)
 
 
 @dataclass(slots=True)
@@ -75,6 +82,7 @@ class SubprocessAdapter:
         self.terminate_grace_seconds = terminate_grace_seconds
         self._running: dict[str, _Running] = {}
         self._terminal: OrderedDict[str, AdapterStatus] = OrderedDict()
+        self._terminal_logs: dict[str, tuple[int, str]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
 
     async def start(self, arguments: JSON, controller: AsyncJobController) -> RemoteOperation:
@@ -106,6 +114,41 @@ class SubprocessAdapter:
     async def cancel(self, operation: RemoteOperation) -> AdapterStatus:
         return await self._observe(operation, cancel=True)
 
+    @staticmethod
+    def _log_window(running: _Running) -> tuple[int, str]:
+        offset = running.total_chars - running.tail_chars - running.head_chars
+        if offset > 0:
+            return running.total_chars - running.tail_chars, "".join(running.tail)
+        return 0, "".join(running.head) + "".join(running.tail)
+
+    async def read_logs(self, operation: RemoteOperation | None, *, job_id: str, cursor: str | None,
+                        tail_lines: int, max_chars: int) -> JobLogPage | None:
+        """Read the same bounded output buffer that drains the child process pipe."""
+        if operation is None:
+            return None
+        running = self._running.get(operation.operation_id)
+        if running is not None:
+            start, text = self._log_window(running)
+            closed = running.drain is not None and running.drain.done()
+        else:
+            retained = self._terminal_logs.get(operation.operation_id)
+            if retained is None:
+                return None
+            start, text = retained
+            closed = True
+
+        end = start + len(text)
+        if cursor is None:
+            tail = "".join(text.splitlines(keepends=True)[-tail_lines:])[-max_chars:]
+            return JobLogPage(tail, str(end), stream_closed=closed, truncated=start > 0)
+        offset = int(cursor)
+        if offset < 0 or offset > end:
+            raise ValueError("Log offset is outside this execution")
+        page_start = max(start, offset)
+        page = text[page_start - start:page_start - start + max_chars]
+        return JobLogPage(page, str(page_start + len(page)), stream_closed=closed,
+                          truncated=offset < start)
+
     async def _observe(self, operation: RemoteOperation, *, cancel: bool) -> AdapterStatus:
         lock = self._locks.setdefault(operation.operation_id, asyncio.Lock())
         async with lock:
@@ -119,6 +162,7 @@ class SubprocessAdapter:
                 while len(self._terminal) > 512:
                     expired, _ = self._terminal.popitem(last=False)
                     self._locks.pop(expired, None)
+                    self._terminal_logs.pop(expired, None)
             elif operation.operation_id not in self._running:
                 self._locks.pop(operation.operation_id, None)
             return status
@@ -204,12 +248,15 @@ class SubprocessAdapter:
             return
         budget = max(1024, self.max_output_chars)
         head_budget = budget // 2
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         try:
-            while True:
+            finished = False
+            while not finished:
                 block = await stream.read(8192)
-                if not block:
-                    break
-                text = block.decode("utf-8", "replace")
+                finished = not block
+                text = decoder.decode(block, final=finished)
+                if not text:
+                    continue
                 running.total_chars += len(text)
                 if running.head_chars < head_budget:
                     room = head_budget - running.head_chars
@@ -244,6 +291,7 @@ class SubprocessAdapter:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(running.process.wait(),
                                        timeout=self.terminate_grace_seconds)
+            self._terminal_logs[operation_id] = self._log_window(running)
             text = "".join(running.head) + "".join(running.tail)
             omitted = running.total_chars - len(text)
             if omitted > 0:
