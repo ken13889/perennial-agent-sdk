@@ -800,7 +800,7 @@ The design and its storage are described in
 | `DerivationWorker(timelines, producers, files=, worker_id=, timeout_seconds=, on_complete=, on_failed=)` | `run_once(limit)`, `run_forever(stop)` |
 | Producers | `ChatSummarizer(model)`, `ChatDescriber(model)`, `OpenAITranscriber(base_url, model=)`; any object with `name`, `version` and `async __call__(job) -> Produced` |
 | `FileStore` | `read(owner_id, ref)`, `upload(owner_id, data, media_type=, filename=)`; `sdk.files` or `Files.open(store, config)` implements it for SDK files |
-| `Files(store, blobs, attachment_config, validator=)` / `Files.open(store, config)` | `as_owner(owner_id)` → `upload(data or path=, media_type=, filename=)`, `adopt(data, file_id=, media_type=, filename=, created_at=)` (keeps an existing id when a record moves in), `get`, `read`, `stream(file_id, start=)`, `list`; `sweep_stale_uploads` |
+| `Files(store, blobs, attachment_config, validator=)` / `Files.open(store, config)` | `as_owner(owner_id)` → `upload(data or path=, media_type=, filename=)`, `adopt(data, file_id=, media_type=, filename=, created_at=)` (keeps an existing id when a record moves in), `get`, `read`, `stream(file_id, start=)`, `list`; `owner_of(file_id)` for a host that authorizes by itself; `sweep_stale_uploads` |
 | `record_archive` | `export_record(store, files, write, owner_id=)`, `import_record(store, files, read, names)` |
 | `sealing` | `seal_blobs(store, attachments=, archive=)`, `blobs_sealed`, `require_sealed`; CLI `continuum-agent manage seal-blobs` |
 | Projection | `ModelCard`, `ModelRegistry`, `project(...)`, `render_text(...)`, `to_chat_messages(...)` |

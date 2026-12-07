@@ -621,6 +621,7 @@
    "methods": {
     "as_owner": "(self, owner_id: 'str') -> 'OwnerFiles'",
     "open": "(cls, store: 'Store', config: 'SDKConfig', *, keyring: 'Keyring | None' = None, inner: 'BlobStore | None' = None, validator: 'Validator | None' = None) -> 'Files'",
+    "owner_of": "async (self, file_id: 'str') -> 'str | None'",
     "read": "async (self, owner_id: 'str', ref: 'str') -> 'bytes'",
     "read_row": "async (self, row: 'JSON') -> 'bytes'",
     "remove_if_unreferenced": "async (self, key: 'str') -> 'bool'",

@@ -109,6 +109,17 @@ class Files:
     def as_owner(self, owner_id: str) -> OwnerFiles:
         return OwnerFiles(self, validate_owner_id(owner_id))
 
+    async def owner_of(self, file_id: str) -> str | None:
+        """The owner of a stored file, or None. For a host that authorizes its users
+        itself and addresses files by id alone; read the file through :meth:`as_owner`."""
+        from sqlalchemy import select
+
+        from . import schema as s
+        if not isinstance(file_id, str) or not _FILE_ID.match(file_id):
+            return None
+        return await self.store.call(lambda conn: conn.scalar(select(s.files.c.owner_id).where(
+            s.files.c.id == file_id, s.files.c.state == "ready")), write=False)
+
     # The derivation worker's FileStore: media of a timeline part, by owner and file id.
     async def read(self, owner_id: str, ref: str) -> bytes:
         return await self.as_owner(owner_id).read(ref)

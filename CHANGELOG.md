@@ -23,7 +23,7 @@
   refuses to start until then. Breaking: `attachments.blob_key` is removed.
 - `Files` / `OwnerFiles`: the encrypted file registry without an `AgentSDK`
   (content-checked media types, host validator, range streaming; `adopt` keeps the id of
-  a file moved in from another record). `AgentSDK.files` is the
+  a file moved in from another record; `owner_of` names a file's owner). `AgentSDK.files` is the
   SDK's instance and the derivation worker's `FileStore`. Breaking: `SDKFiles` is removed;
   pass `sdk.files`.
 - `record_archive.export_record` / `import_record` export and import the conversation

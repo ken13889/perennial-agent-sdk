@@ -200,14 +200,15 @@ One migration, no period with two writable copies:
 
 1. Back up, and verify the backup.
 2. With Relay stopped, move each artifact's bytes into SDK files (decrypt with Relay's
-   key, encrypt with the SDK's), check that the SHA-256 is unchanged, and point beats,
-   tasks and knowledge chunks at the new file ids.
+   key, encrypt with the SDK's), check that the SHA-256 is unchanged. Each file keeps its
+   artifact id (`OwnerFiles.adopt`), so beats, tasks and approvals need no new ids.
 3. Bring each beat to its final state from the Relay message (`status`, `error`,
    `audio_artifact_id`, approvals, tasks). Knowledge collections are dropped. Conversations that were created as branches
    become ordinary conversations: their copied messages are their own history from then on.
 4. Switch every reader and writer to the SDK: the web workspace, the phone snapshot and
    `/sync`, search, the LLM context, voice notes, calls, backup and restore.
-5. Drop `messages`, `artifacts` and `conversation_branches`.
+5. Drop `messages`, `artifacts`, `branches` and the knowledge tables, and delete the old
+   objects. Relay runs this once, from its bootstrap, before the API and worker start.
 
 Acceptance before step 5: message and file counts match; every file's digest matches;
 the phone, the web UI and a call show the same conversation as before; backup and
@@ -217,7 +218,9 @@ restore of the SDK store and Relay's remaining tables round-trip.
 
 - Editing or deleting single messages or files. Messages are permanent; a conversation
   is deleted only as a whole.
-- Branching in Relay (the SDK supports it for other hosts).
+- Branching by hand in Relay. Relay shows one linear conversation; it branches only
+  automatically, when a failed request is retried.
+- Knowledge (to do in the SDK, see above).
 - End-to-end encryption, or encrypting text columns. Text is protected by the database,
   as today; files are encrypted by the SDK.
 - Moving Relay's accounts, devices or tasks into the SDK.

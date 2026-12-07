@@ -206,6 +206,7 @@ async def test_files_are_sealed_keyed_owner_scoped_and_streamable(files, tmp_pat
     adopted = await alice.adopt(b"moved", file_id=kept, media_type="text/plain", filename="m.txt", created_at=1000.0)
     assert (adopted["id"], adopted["created_at"]) == (kept, 1000.0)
     assert await alice.read(kept) == b"moved"
+    assert (await files.owner_of(kept), await files.owner_of("file_missing"), await files.owner_of("../x")) == ("alice", None, None)
     with pytest.raises(ValueError):
         await bob.adopt(b"again", file_id=kept, media_type="text/plain")
     with pytest.raises(ValueError):
