@@ -221,6 +221,9 @@ class AgentConfig(FrozenConfig):
     safety_tokens: int = Field(default=1024, ge=0)
     compaction_ratio: float = Field(default=0.75, gt=0, lt=1)
     max_steps: int = Field(default=100, ge=1)
+    # Every tool offered to the model gets the reserved argument `continuum_step_reason`
+    # (see steps.py): the model's reason for each call, shown to users as tool steps.
+    tool_reasons: bool = True
     max_queued_requests: int = Field(default=100, ge=1, le=10000)
     max_queued_request_bytes: int = Field(default=16 * 1024 * 1024, ge=1)
     # Shared-history branching depth is bounded at creation so a lineage read stays a

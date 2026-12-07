@@ -24,7 +24,7 @@ HELP = (
     "Usage: python -m continuum_agent.manage "
     "{runs [--state S] [--reason R] [--older-than SECONDS] [--owner ID] [--limit N] [--json] "
     "|queues [--json]|archive [--conversation ID] [--dry-run] [--json]|delete-conversation ID --yes [--json] "
-    "|migrate (create, check or upgrade the schema; workers stopped)|seal-blobs (once after upgrading to revision 25; SDK stopped)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
+    "|migrate (create, check or upgrade the schema; workers stopped)|seal-blobs (once after upgrading to revision 25; SDK stopped)|migrate-history (once after upgrading to revision 26; SDK stopped)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
     "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]}"
 )
 
@@ -327,6 +327,26 @@ async def main(arguments: list[str] | None = None) -> int:
         finally:
             await store.close()
         print(json.dumps({"command": command, **report.as_dict()}))
+        return 0
+    if command == "migrate-history":
+        if len(arguments) != 1:
+            raise ValueError("migrate-history takes no arguments")
+        from .archive import ArchiveReader
+        from .blobcrypt import EncryptedBlobStore, Keyring
+        from .blobstores import FilesystemBlobStore
+        from .history_migration import migrate_history
+        from .sealing import require_sealed
+        config = SDKConfig.from_env()
+        store = Store(config.database)
+        store.archive_reader = ArchiveReader(EncryptedBlobStore(FilesystemBlobStore(config.archive.directory),
+                                                                Keyring.from_env()), config.archive.cache_max_bytes)
+        try:
+            await store.check_schema()
+            await require_sealed(store)
+            history_report = await migrate_history(store)
+        finally:
+            await store.close()
+        print(json.dumps({"command": command, **history_report.as_dict()}))
         return 0
     if command == "jobs":
         config = SDKConfig.from_env()

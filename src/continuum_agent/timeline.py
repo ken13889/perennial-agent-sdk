@@ -237,7 +237,6 @@ class Beat:
     relations: tuple[Relation, ...]
     text: str
     client_ref: str | None
-    message_id: int | None
     occurred_at: float
     created_at: float
     revision: int
@@ -250,7 +249,7 @@ class Beat:
         return cls(row["timeline_id"], int(row["seq"]), row["kind"], row["actor_type"], row["actor_id"],
                    _unpack(row["parts"], row["text"]),
                    tuple(Relation.from_json(r) for r in row["relations"]), row["text"],
-                   row["client_ref"], row["message_id"], float(row["occurred_at"]),
+                   row["client_ref"], float(row["occurred_at"]),
                    float(row["created_at"]), int(row["revision"]), row["state"], row["error"],
                    dict(row.get("meta") or {}))
 
@@ -421,12 +420,13 @@ class _Segment:
 
 def _segments(conn: Connection, row: Any) -> list[_Segment]:
     """The lineage of a timeline, newest first: the timeline itself, then each timeline it
-    branched from with the last seq it keeps. Seq numbers never repeat along a lineage."""
+    branched or forked from with the last seq it keeps. Seq numbers never repeat along a
+    lineage."""
     segments: list[_Segment] = []
     last: int | None = None
     seen: set[str] = set()
     while True:
-        branch = row["link"] == "branch" and row["parent_id"] is not None
+        branch = row["link"] in {"branch", "fork"} and row["parent_id"] is not None
         segments.append(_Segment(row["id"], int(row["parent_seq"]) + 1 if branch else 1, last))
         if not branch:
             return segments
@@ -924,8 +924,8 @@ class OwnerTimelines:
     async def append(self, timeline_id: str, actor_type: ActorType, parts: Sequence[Part], *,
                      actor_id: str | None = None, kind: BeatKind = "message",
                      relations: Sequence[Relation] = (), client_ref: str | None = None,
-                     message_id: int | None = None, occurred_at: float | None = None,
-                     pending: bool = False, meta: JSON | None = None) -> Beat:
+                     occurred_at: float | None = None, pending: bool = False,
+                     meta: JSON | None = None) -> Beat:
         """Append one beat. Repeating a ``client_ref`` returns the stored beat unchanged.
 
         Media parts must name a ready file of this owner. An audio part gets a pending
@@ -949,7 +949,7 @@ class OwnerTimelines:
 
         def operation(conn: Connection) -> Beat:
             return self._append(conn, timeline_id, actor_type, parts, actor_id=actor_id, kind=kind,
-                                relations=relations, client_ref=client_ref, message_id=message_id,
+                                relations=relations, client_ref=client_ref,
                                 occurred_at=occurred_at, pending=pending, meta=meta)
         try:
             return await self.store.call(operation)
@@ -990,8 +990,7 @@ class OwnerTimelines:
 
     def _append(self, conn: Connection, timeline_id: str, actor_type: str, parts: tuple[Part, ...], *,
                 actor_id: str | None, kind: str, relations: tuple[Relation, ...], client_ref: str | None,
-                message_id: int | None, occurred_at: float | None, pending: bool = False,
-                meta: JSON | None = None) -> Beat:
+                occurred_at: float | None, pending: bool = False, meta: JSON | None = None) -> Beat:
         timeline = self._write_target(conn, timeline_id)
         target = timeline["id"]
         b = s.timeline_beats
@@ -1016,7 +1015,7 @@ class OwnerTimelines:
         stored, text = _pack(parts)
         values = dict(timeline_id=target, seq=seq, kind=kind, actor_type=actor_type, actor_id=actor_id,
                       parts=stored, relations=[r.to_json() for r in relations],
-                      text=text, client_ref=client_ref, message_id=message_id,
+                      text=text, client_ref=client_ref,
                       occurred_at=now if occurred_at is None else float(occurred_at),
                       created_at=now, revision=revision, state="pending" if pending else "complete",
                       error=None, meta=meta or None)
@@ -1099,20 +1098,6 @@ class OwnerTimelines:
             return [Beat.from_row(r) for r in reversed(newest)]
         return await self.store.call(operation, write=False)
 
-    async def link_message(self, timeline_id: str, seq: int, message_id: int) -> Beat:
-        """Record which LLM transcript message carries this beat."""
-        def operation(conn: Connection) -> Beat:
-            holder = self._locate(conn, timeline_id, seq)
-            self._require(conn, holder, lock=True)
-            revision = self._t._bump(conn, holder)
-            b = s.timeline_beats
-            if conn.execute(update(b).where(b.c.timeline_id == holder, b.c.seq == seq).values(
-                    message_id=message_id, revision=revision)).rowcount == 0:
-                raise LookupError(f"No beat {seq}")
-            return Beat.from_row(conn.execute(select(b).where(
-                b.c.timeline_id == holder, b.c.seq == seq)).mappings().one())
-        return await self.store.call(operation)
-
     async def complete_beat(self, timeline_id: str, seq: int) -> Beat:
         """A pending beat was handled. Final: a complete beat never changes state again."""
         return await self._finish(timeline_id, seq, "complete", None)
@@ -1179,7 +1164,7 @@ class OwnerTimelines:
             conn.execute(update(s.timelines).where(s.timelines.c.id == root["id"]).values(head_id=branch_id))
             beat = self._append(conn, branch_id, failed.actor_type, failed.parts, actor_id=failed.actor_id,
                                 kind=failed.kind, relations=failed.relations, client_ref=failed.client_ref,
-                                message_id=None, occurred_at=failed.occurred_at, pending=True,
+                                occurred_at=failed.occurred_at, pending=True,
                                 meta=failed.meta)
             return TimelineInfo.from_row(_row(conn, branch_id)), beat
         return await self.store.call(operation)
@@ -1241,7 +1226,7 @@ class OwnerTimelines:
                                     (Part("data", data={"session": session_id, "kind": kind}),),
                                     actor_id=actor_id, kind="session",
                                     relations=(Relation("session", session_id),), client_ref=client_ref,
-                                    message_id=None, occurred_at=None)
+                                    occurred_at=None)
                 conn.execute(update(s.timelines).where(s.timelines.c.id == session_id).values(parent_seq=beat.seq))
             return TimelineInfo.from_row(_row(conn, session_id)), beat
         return await self.store.call(operation)

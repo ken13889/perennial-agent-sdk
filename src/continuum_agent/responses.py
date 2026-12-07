@@ -849,7 +849,7 @@ class ResponsesService:
                                  limit: int = 20, after: str | None = None,
                                  order: str = "desc") -> JSON:
         conversation = await self._owned_conversation(principal, conversation_id)
-        last = int(conversation["next_message_id"]) - 1
+        last = int(conversation["last_position"])
         cursor = self._decode_item_id(after, conversation_id) if after else None
         lineage = await self.sdk.store.lineage_ids(conversation_id)
         collected: list[JSON] = []

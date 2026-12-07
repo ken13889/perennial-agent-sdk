@@ -39,6 +39,9 @@ sdk_state = Table("sdk_state", metadata,
     # When every stored blob was sealed (blobcrypt). NULL after an upgrade until
     # `manage seal-blobs` has encrypted the blobs written by earlier revisions.
     Column("blobs_sealed_at", Float),
+    # When the beats of history archived before revision 26 were written. NULL after an
+    # upgrade until `manage migrate-history` has run.
+    Column("history_migrated_at", Float),
     CheckConstraint("id = 1", name="ck_sdk_state_singleton"))
 partition_profiles = Table("partition_profiles", metadata,
     Column("partition_key", String(134), primary_key=True),
@@ -57,7 +60,9 @@ conversations = Table(
     Column("parent_until", BigInteger, nullable=False, default=0),
     # Client-supplied key/value pairs surfaced by the Conversations API.
     Column("metadata", JSON),
-    Column("next_message_id", BigInteger, nullable=False, default=1),
+    # The timeline that holds this conversation's history: user turns and answers as
+    # beats, run detail as run items. Positions (seq) count both.
+    Column("timeline_id", String(128), nullable=False),
     Column("next_event_id", BigInteger, nullable=False, default=1),
     Column("summary_until", BigInteger, nullable=False, default=0),
     Column("archived_until", BigInteger, nullable=False, default=0),
@@ -138,24 +143,6 @@ runs = Table(
     UniqueConstraint("conversation_id", "request_id", name="uq_run_request"),
 )
 Index("ix_runs_attention", runs.c.status, runs.c.updated_at, runs.c.id)
-messages = Table(
-    "messages", metadata,
-    Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
-    Column("id", BigInteger, primary_key=True),
-    Column("run_id", ForeignKey("runs.id")),
-    Column("role", String(16), nullable=False),
-    Column("finish_reason", String(30)),
-    Column("content", Text, nullable=False),
-    Column("reasoning", Text, nullable=False),
-    Column("tool_calls", JSON, nullable=False),
-    Column("tool_call_id", String(256)),
-    Column("name", String(256)),
-    Column("raw", JSON, nullable=False),
-    # Ordered attachment IDs. Blob bytes live outside SQL; an ID is a stable reference
-    # that survives forking and cold storage.
-    Column("attachments", JSON, nullable=False),
-    Column("created_at", Float, nullable=False),
-)
 attachments = Table(
     "attachments", metadata,
     Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
@@ -217,6 +204,8 @@ tool_executions = Table(
     Column("call_id", String(256), nullable=False),
     Column("name", String(256), nullable=False),
     Column("arguments", Text, nullable=False),
+    # The model's reason for the call (steps.py), taken out of the arguments.
+    Column("step_reason", String(120)),
     Column("status", String(24), nullable=False),
     Column("result_message_id", BigInteger),
     Column("job_anchor", JSON),
@@ -653,10 +642,35 @@ Index("ix_results_execution", tool_results.c.conversation_id, tool_results.c.exe
 Index("ix_results_job", tool_results.c.job_id)
 
 
+# --- revision 26: run detail on the timeline --- #
+# What a model run needs and a user does not see: assistant turns with tool calls, tool
+# results, SDK-generated data messages, and the provider detail (reasoning, raw output,
+# run) of user turns and answers. An item takes a position (seq) on the conversation's
+# timeline from the same counter as beats; at a position that is also a beat, the beat
+# holds the text and files and the item holds only the detail.
+run_items = Table(
+    "run_items", metadata,
+    Column("timeline_id", ForeignKey("timelines.id", ondelete="CASCADE"), primary_key=True),
+    Column("seq", BigInteger, primary_key=True),
+    Column("conversation_id", String(128), nullable=False),
+    Column("run_id", ForeignKey("runs.id")),
+    Column("role", String(16), nullable=False),
+    Column("finish_reason", String(30)),
+    Column("content", Text, nullable=False),
+    Column("reasoning", Text, nullable=False),
+    Column("tool_calls", JSON, nullable=False),
+    Column("tool_call_id", String(256)),
+    Column("name", String(256)),
+    Column("raw", JSON, nullable=False),
+    Column("created_at", Float, nullable=False),
+)
+Index("ix_run_items_run", run_items.c.run_id)
+
 # --- revision 24: multimodal timelines (docs/multimodal-conversations.md) --- #
-# A timeline is the chronological, multimodal record of one conversation. It is separate
-# from the LLM transcript (`messages`), which a beat may link to. Media bytes stay in the
-# files table and blob store; a part only references a ready file of the same owner.
+# A timeline is the chronological, multimodal record of one conversation, and the only
+# one: an SDK conversation's model runs read and write it too (run detail is in
+# `run_items`). Media bytes stay in the files table and blob store; a part only
+# references a ready file of the same owner.
 timelines = Table(
     "timelines", metadata,
     Column("id", String(128), primary_key=True),
@@ -666,7 +680,9 @@ timelines = Table(
     Column("parent_id", ForeignKey("timelines.id")),
     Column("parent_seq", BigInteger),
     # How this timeline hangs from its parent: "session" (a call; one beat in the parent
-    # stands for it) or "branch" (it continues the parent's beats up to parent_seq).
+    # stands for it), "branch" (a retry: it continues the parent's beats up to parent_seq
+    # and becomes its root's head) or "fork" (an SDK fork: a conversation of its own that
+    # continues the parent's positions up to parent_seq).
     Column("link", String(16)),
     # The conversation's root timeline, for every branch. Branches share the root's
     # revision counter, so a reader's cursor works across the whole lineage.
@@ -704,7 +720,6 @@ timeline_beats = Table(
     # The host's own small metadata about the beat (its source, display hints), set once.
     Column("meta", JSON),
     Column("client_ref", String(128)),
-    Column("message_id", BigInteger),
     Column("occurred_at", Float, nullable=False),
     Column("created_at", Float, nullable=False),
     Column("revision", BigInteger, nullable=False),

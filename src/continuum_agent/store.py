@@ -31,7 +31,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, make_url
 
-from . import isolation, migrations
+from . import history, isolation, migrations
+from .steps import take_reason
 from . import schema as s
 from .async_utils import bounded
 from .config import AsyncToolConfig, DatabaseConfig
@@ -394,15 +395,21 @@ class Store:
         if not isinstance(history_search, bool):
             raise TypeError("history_search must be a boolean")
         def operation(conn: Connection) -> None:
-            conn.execute(self._insert_ignore(s.conversations, {
+            timeline_id = history.timeline_id_for(conversation_id)
+            created = conn.execute(self._insert_ignore(s.conversations, {
                 "id": conversation_id, "owner_id": owner_id, "system_prompt": system_prompt,
                 "partition": self.partition, "profile_fingerprint": self.profile_fingerprint,
-                "next_message_id": 1,
+                "timeline_id": timeline_id,
                 "next_event_id": 1, "summary_until": 0, "status": "idle",
                 "history_search": history_search, "context": context or None,
                 "metadata": metadata or None,
                 "next_signal_id": 1, "created_at": self._now(conn),
-            }))
+            }).returning(s.conversations.c.id)).first()
+            if created is not None:
+                if conn.scalar(select(s.timelines.c.id).where(s.timelines.c.id == timeline_id)) is not None:
+                    raise ConfigurationError(f"Timeline {timeline_id} already exists for another conversation")
+                history.create_timeline(conn, timeline_id=timeline_id, owner_id=owner_id,
+                                        conversation_id=conversation_id, now=self._now(conn))
             existing = conn.execute(select(
                 s.conversations.c.owner_id, s.conversations.c.system_prompt, s.conversations.c.history_search,
                 s.conversations.c.context,
@@ -459,8 +466,13 @@ class Store:
         return await self.call(operation)
 
     async def conversation(self, conversation_id: str) -> JSON:
+        """The conversation row, with ``last_position``: its newest position (0 when empty)."""
         def operation(conn: Connection) -> JSON:
-            return dict(isolation.require(self, conn, conversation_id, lock=False))
+            row = dict(isolation.require(self, conn, conversation_id, lock=False))
+            # A conversation being deleted may already have lost its timeline.
+            next_seq = conn.scalar(select(s.timelines.c.next_seq).where(s.timelines.c.id == row["timeline_id"]))
+            row["last_position"] = int(next_seq or 1) - 1
+            return row
         return await self.call(operation, write=False)
 
     async def set_conversation_metadata(self, conversation_id: str, metadata: JSON | None) -> JSON:
@@ -475,18 +487,37 @@ class Store:
 
     def _append(self, conn: Connection, conversation_id: str, *, role: str, content: str = "", reasoning: str = "", tool_calls: list[JSON] | None = None,
                 tool_call_id: str | None = None, name: str | None = None, raw: JSON | None = None, run_id: str | None = None, finish_reason: str | None = None,
-                attachments: list[str] | None = None) -> Message:
-        next_id = conn.scalar(update(s.conversations).where(s.conversations.c.id == conversation_id).values(
-            next_message_id=s.conversations.c.next_message_id + 1,
-        ).returning(s.conversations.c.next_message_id))
-        if next_id is None:
+                attachments: list[str] | None = None, user_turn: bool = False) -> Message:
+        """Take the conversation's next position. ``user_turn`` marks the user's own turn
+        (a beat the user sees); every other turn is run detail until a run publishes its
+        final answer."""
+        timeline_id = self._timeline_of(conn, conversation_id)
+        files: list[JSON] = []
+        if attachments:
+            found = {r["id"]: dict(r) for r in conn.execute(select(s.files).where(
+                s.files.c.id.in_(list(attachments)))).mappings()}
+            files = [found[f] for f in attachments if f in found]
+        row = history.append(conn, conversation_id=conversation_id, timeline_id=timeline_id, now=self._now(conn),
+                             role=role, content=content, reasoning=reasoning, tool_calls=tool_calls,
+                             tool_call_id=tool_call_id, name=name, raw=raw, run_id=run_id,
+                             finish_reason=finish_reason, files=files, user_turn=user_turn)
+        row["attachments"] = list(attachments or [])
+        return Message(**row)
+
+    def _timeline_of(self, conn: Connection, conversation_id: str) -> str:
+        timeline_id = conn.scalar(select(s.conversations.c.timeline_id).where(
+            s.conversations.c.id == conversation_id))
+        if timeline_id is None:
             raise KeyError("Unknown conversation")
-        values: JSON = dict(conversation_id=conversation_id, id=int(next_id) - 1, role=role, content=content,
-                      reasoning=reasoning, tool_calls=tool_calls or [], tool_call_id=tool_call_id,
-                      name=name, raw=raw or {}, created_at=self._now(conn), run_id=run_id, finish_reason=finish_reason,
-                      attachments=list(attachments or []))
-        conn.execute(insert(s.messages).values(**values))
-        return Message(**values)
+        return str(timeline_id)
+
+    def _row_at(self, conn: Connection, conversation_id: str, position: int) -> JSON | None:
+        """One of the conversation's own positions (never an inherited one)."""
+        return history.row_at(conn, conversation_id=conversation_id,
+                              timeline_id=self._timeline_of(conn, conversation_id), seq=int(position))
+
+    def _last_position(self, conn: Connection, conversation_id: str) -> int:
+        return history.next_position(conn, self._timeline_of(conn, conversation_id)) - 1
 
     def _link_files(self, conn: Connection, conversation_id: str,
                     rows: list[JSON] | None) -> list[str]:
@@ -528,15 +559,15 @@ class Store:
         while current is not None and current not in seen:
             seen.add(current)
             row = conn.execute(select(
-                s.conversations.c.parent_id, s.conversations.c.parent_until,
-                s.conversations.c.next_message_id,
-            ).where(s.conversations.c.id == current)).mappings().first()
+                s.conversations.c.parent_id, s.conversations.c.parent_until, s.timelines.c.next_seq,
+            ).select_from(s.conversations.join(s.timelines, s.timelines.c.id == s.conversations.c.timeline_id))
+              .where(s.conversations.c.id == current)).mappings().first()
             if row is None:
                 if not chain:
                     return None
                 break
             chain.append((current, int(row["parent_until"]),
-                          int(row["next_message_id"]), row["parent_id"]))
+                          int(row["next_seq"]), row["parent_id"]))
             current = row["parent_id"]
         chain.reverse()
         segments: list[tuple[str, int, int]] = []
@@ -571,8 +602,10 @@ class Store:
                 s.conversations.c.id == cid)).mappings().first()
             if not conversation:
                 return None
-            next_column = "next_message_id" if stream == "messages" else "next_event_id"
-            last = conversation[next_column] - 1
+            if stream == "messages":
+                last = history.next_position(conn, conversation["timeline_id"]) - 1
+            else:
+                last = conversation["next_event_id"] - 1
             stop = min(end if end is not None else last,
                        start + limit - 1 if limit is not None else 2**63 - 1, last)
             status = conversation["status"]
@@ -584,9 +617,12 @@ class Store:
                 s.archive_segments.c.conversation_id == cid, s.archive_segments.c.stream == stream,
                 s.archive_segments.c.last_id >= start, s.archive_segments.c.first_id <= stop,
             ).order_by(s.archive_segments.c.first_id)).mappings()] if start <= watermark else []
-            table = s.messages if stream == "messages" else s.events
-            hot = [dict(r) for r in conn.execute(select(table).where(table.c.conversation_id == cid,
-                table.c.id >= start, table.c.id <= stop).order_by(table.c.id)).mappings()]
+            if stream == "messages":
+                hot = [row for row in history.rows(conn, conversation_id=cid, timeline_id=conversation["timeline_id"],
+                                                   start=max(start, watermark + 1), stop=stop)]
+            else:
+                hot = [dict(r) for r in conn.execute(select(s.events).where(s.events.c.conversation_id == cid,
+                    s.events.c.id >= start, s.events.c.id <= stop).order_by(s.events.c.id)).mappings()]
             return manifests, hot, watermark, stop, status
         for _ in range(3):
             snapshot = await self.call(operation, write=False)
@@ -630,9 +666,7 @@ class Store:
             segments = self._lineage_segments(conn, cid)
             if segments is None:
                 return None
-            last = conn.scalar(select(s.conversations.c.next_message_id).where(
-                s.conversations.c.id == cid))
-            return segments, int(last or 0) - 1
+            return segments, self._last_position(conn, cid)
 
         snapshot = await self.call(resolve, write=False)
         if snapshot is None:
@@ -930,10 +964,7 @@ class Store:
             s.conversations.c.id == source_id)) or 0)
         cursor, pending = boundary, set()
         while cursor >= 1 and cursor > watermark:
-            row = conn.execute(select(s.messages).where(
-                s.messages.c.conversation_id == source_id,
-                s.messages.c.id == cursor,
-            )).mappings().first()
+            row = self._row_at(conn, source_id, cursor)
             if row is None:
                 break
             if row["run_id"] in unfinished_ids:
@@ -976,7 +1007,7 @@ class Store:
             raise UnknownConversation(source_id)
         if source["status"] == "deleting":
             raise PendingRun("Conversation deletion is in progress")
-        point = int(boundary if boundary is not None else source["next_message_id"] - 1)
+        point = int(boundary if boundary is not None else self._last_position(conn, source_id))
         if point < 1:
             raise ValueError("A branch needs an existing message to branch from")
         owner: Any = source
@@ -1023,11 +1054,17 @@ class Store:
                 s.conversations.c.id == cursor))
         summary_id = summary["id"] if summary else None
         summary_until = int(summary["through_id"]) if summary else 0
+        timeline_id = history.timeline_id_for(target_id)
+        if conn.scalar(select(s.timelines.c.id).where(s.timelines.c.id == timeline_id)) is not None:
+            raise ValueError("Fork destination already exists")
+        history.create_timeline(conn, timeline_id=timeline_id, owner_id=owner["owner_id"],
+                                conversation_id=target_id, now=self._now(conn),
+                                parent=(owner["timeline_id"], point))
         conn.execute(s.conversations.insert().values(
             id=target_id, owner_id=owner["owner_id"],
             system_prompt=source["system_prompt"], metadata=None,
-            parent_id=owner["id"], parent_until=point,
-            next_message_id=point + 1, next_event_id=1,
+            parent_id=owner["id"], parent_until=point, timeline_id=timeline_id,
+            next_event_id=1,
             summary_until=summary_until, summary_id=summary_id,
             archived_until=point, events_archived_until=0,
             archive_namespace=uuid4().hex, status="idle",
@@ -1067,7 +1104,7 @@ class Store:
         """
         def operation(conn: Connection) -> bool:
             row = conn.execute(select(
-                s.conversations.c.owner_id, s.conversations.c.next_message_id,
+                s.conversations.c.owner_id, s.conversations.c.timeline_id,
                 s.conversations.c.parent_until,
             ).where(s.conversations.c.id == conversation_id, isolation.clause(self))
               .with_for_update()).mappings().first()
@@ -1077,7 +1114,7 @@ class Store:
                 return False
             # A branch owns the messages after its parent_until; the fresh conversation
             # created by a response request owns none.
-            if int(row["next_message_id"]) - 1 > int(row["parent_until"] or 0):
+            if history.next_position(conn, row["timeline_id"]) - 1 > int(row["parent_until"] or 0):
                 return False
             if conn.scalar(select(func.count()).select_from(s.runs).where(
                     s.runs.c.conversation_id == conversation_id)):
@@ -1100,6 +1137,7 @@ class Store:
                     table.c.conversation_id == conversation_id))
             conn.execute(delete(s.conversations).where(
                 s.conversations.c.id == conversation_id))
+            conn.execute(delete(s.timelines).where(s.timelines.c.id == row["timeline_id"]))
             return True
         return await self.call(operation)
 
@@ -1255,7 +1293,7 @@ class Store:
         conn.execute(insert(s.runs).values(**values))
         attachment_ids = self._link_files(conn, conversation_id, attachments)
         message = self._append(conn, conversation_id, role="user", content=text,
-                               run_id=run_id, attachments=attachment_ids)
+                               run_id=run_id, attachments=attachment_ids, user_turn=True)
         conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(input_message_id=message.id))
         conn.execute(update(s.conversations).where(s.conversations.c.id == conversation_id).values(active_run_id=run_id, status=status))
         emitted = self._emit_specs(conn, conversation_id, run_id, events)
@@ -1298,16 +1336,18 @@ class Store:
             requested: list[Event] = []
             for ordinal, call in enumerate(completion.tool_calls):
                 key = hashlib.sha256(f"{conversation_id}\0{message.id}\0{call['id']}".encode()).hexdigest()
+                # The model's reason for the call never reaches the tool (steps.py).
+                arguments, reason = take_reason(call["function"]["arguments"])
                 conn.execute(insert(s.tool_executions).values(
                     key=key, conversation_id=conversation_id, run_id=run_id, assistant_message_id=message.id,
                     ordinal=ordinal, call_id=call["id"], name=call["function"]["name"],
-                    arguments=call["function"]["arguments"], status="prepared", attempts=0,
+                    arguments=arguments, step_reason=reason, status="prepared", attempts=0,
                 ))
                 requested.append(self._event(
                     conn, conversation_id, "tool.requested",
                     {"execution_key": key, "tool_call_id": call["id"],
                      "name": call["function"]["name"], "ordinal": ordinal,
-                     "message_id": message.id}, run_id))
+                     "message_id": message.id, "reason": reason}, run_id))
             conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(steps=s.runs.c.steps + 1))
             if request_id:
                 request = conn.execute(select(s.model_requests).where(
@@ -1394,8 +1434,10 @@ class Store:
         if lease.resource != "run:" + tool["conversation_id"]:
             raise LeaseLost("Wrong tool's conversation lease")
         if tool["status"] == "completed":
-            row = conn.execute(select(s.messages).where(s.messages.c.conversation_id == tool["conversation_id"], s.messages.c.id == tool["result_message_id"])).mappings().one()
-            return Message(**dict(row)), dict(tool)
+            row = self._row_at(conn, tool["conversation_id"], tool["result_message_id"])
+            if row is None:
+                raise ProtocolError("A completed tool's reply is missing")
+            return Message(**row), dict(tool)
         pending_before = conn.scalar(select(func.count()).select_from(s.tool_executions).where(
             s.tool_executions.c.run_id == tool["run_id"], s.tool_executions.c.status != "completed",
             or_(s.tool_executions.c.assistant_message_id < tool["assistant_message_id"], and_(
@@ -1551,10 +1593,7 @@ class Store:
         message_id = job.get("transcript_message_id")
         if message_id is None or int(job.get("archive_revision") or 0) != revision:
             return False
-        existing = conn.execute(select(s.messages.c.content, s.messages.c.raw).where(
-            s.messages.c.conversation_id == job["conversation_id"],
-            s.messages.c.id == message_id,
-        )).mappings().first()
+        existing = self._row_at(conn, job["conversation_id"], message_id)
         if existing is None:
             return False
         raw = existing["raw"] or {}
@@ -1584,13 +1623,12 @@ class Store:
         span_job = {"id": job["id"] if job is not None else tool["key"],
                     "result_revision": int(revision or 0)}
         if tool["status"] == "completed" and tool["result_message_id"] is not None:
-            existing = conn.execute(select(s.messages).where(
-                s.messages.c.conversation_id == tool["conversation_id"],
-                s.messages.c.id == tool["result_message_id"],
-            )).mappings().one()
+            existing = self._row_at(conn, tool["conversation_id"], tool["result_message_id"])
+            if existing is None:
+                raise ProtocolError("A completed tool's reply is missing")
             if (existing["content"] == result.content
                     and bool(existing["raw"].get("is_error")) == bool(result.is_error)):
-                return Message(**dict(existing))
+                return Message(**existing)
             content = RECONCILIATION_HEADER + result.content
             return self._append(
                 conn, tool["conversation_id"], role="assistant", run_id=tool["run_id"],
@@ -1636,6 +1674,9 @@ class Store:
             if status == "cancelled" and run["cancel_acknowledged_at"] is None:
                 values["cancel_acknowledged_at"] = now
             conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(**values))
+            if status == "completed" and final_message_id is not None:
+                # The run's final answer becomes the beat the user sees.
+                history.publish_answer(conn, conversation["timeline_id"], int(final_message_id), now)
             changes: JSON = {"status": status}
             if status in {"completed", "cancelled"}:
                 changes["active_run_id"] = None
@@ -1684,7 +1725,7 @@ class Store:
                 raise ProtocolError("Stale compaction boundary")
             if through_id == conversation["summary_until"] and not allow_same_boundary:
                 raise ProtocolError("Stale compaction boundary")
-            if through_id >= conversation["next_message_id"]:
+            if through_id >= history.next_position(conn, conversation["timeline_id"]):
                 raise ProtocolError("Compaction boundary is outside the transcript")
             conn.execute(insert(s.summaries).values(id=summary_id, conversation_id=conversation_id, through_id=through_id,
                 previous_id=previous_id, attempt_id=attempt_id, text=text, created_at=self._now(conn)))
@@ -2656,10 +2697,7 @@ class Store:
                 f"Delivery range [{start_char},{end_char}) is outside the "
                 f"{total}-character result")
         if model_message_id is not None:
-            exists = conn.scalar(select(s.messages.c.id).where(
-                s.messages.c.id == model_message_id,
-                s.messages.c.conversation_id == conversation_id,
-            ))
+            exists = self._row_at(conn, conversation_id, model_message_id)
             if exists is None:
                 raise ProtocolError("Acknowledged response does not belong to this conversation")
         key = hashlib.sha256(

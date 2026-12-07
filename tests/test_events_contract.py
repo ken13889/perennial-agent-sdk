@@ -95,14 +95,12 @@ async def test_a_state_change_and_its_event_commit_or_fail_together(config):
         assert lease is not None
         # An invalid state change must leave no event behind...
         from continuum_agent import RunStateError
-        run_id = (await sdk.store.conversation("c"))["next_message_id"]  # any value; not used
         run = await sdk.store.call(lambda conn: conn.execute(
             select(s.runs.c.id).where(s.runs.c.conversation_id == "c")).scalar(), write=False)
         with pytest.raises(RunStateError):
             await sdk.store.set_run_status(lease, run, "running",
                                            events=[EventSpec("agent.run.started", {})])
         assert len(await events_of(sdk, "c")) == before
-        assert run_id
         # ...and an event that cannot be written must roll back the state change.
         await sdk.store.release(lease)
     async with make_sdk(config, ScriptedModel([Completion("again")])) as sdk2:

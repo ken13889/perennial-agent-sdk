@@ -262,3 +262,21 @@ Failures leave the reference usable and record a short error code. Digests are g
 at most once for a reused execution/content pair. Configure summary_endpoint for a
 separate model, otherwise the normal model router applies. Generation hooks and usage
 records identify these requests with kind `tool_result_summary`.
+
+## Tool steps
+
+With `AgentConfig.tool_reasons` (on by default) every tool schema offered to the model
+gets one required argument, `continuum_step_reason`: the end of the sentence "I'm calling
+<tool> to ...", written with the call, so it costs no extra request. A tool that defines
+the argument is refused at start-up.
+
+The SDK takes the reason out of the arguments before validation, hooks, authorization
+requests, the tool and the stored execution see them. It is cleaned (one line, no control
+or direction characters, at most 120 characters) and kept as
+`tool_executions.step_reason`. A missing or unusable reason never fails a call.
+
+Hosts see the reason live as `reason` on the `tool.requested` event. When the run's answer
+becomes a beat, the run's steps (at most 40) are written on it once as a data part:
+`{"steps": [{"tool": "run_command", "reason": "build the image", "state": "done"}]}`;
+`state` is `failed` when the tool returned an error. The reason is the model's own claim:
+show it as such, and never treat it as describing or authorizing an operation.

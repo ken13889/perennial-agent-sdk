@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 # Blobs are always sealed at rest; tests use a fixed synthetic key unless one is set.
 os.environ.setdefault("CONTINUUM_BLOB_KEYS", "test:" + "A" * 43)
 
-from continuum_agent import AgentConfig, DatabaseConfig, EmbeddingConfig, MemoryConfig, SDKConfig
+from continuum_agent import AgentConfig, ArchiveConfig, AttachmentConfig, DatabaseConfig, EmbeddingConfig, MemoryConfig, SDKConfig
 from continuum_agent.events import EventBus
 from continuum_agent.memory import Memory
 from continuum_agent.store import Store
@@ -26,6 +26,9 @@ def config(tmp_path):
         embedding=EmbeddingConfig(dimensions=4),
         memory=MemoryConfig(embedding_workers=0, chunk_chars=400, overlap_chars=40, retry_base_seconds=0),
         agent=AgentConfig(context_window=32768, max_output_tokens=1000, summary_output_tokens=2000, safety_tokens=100),
+        # Blobs stay in the test's own directory, never the working directory.
+        attachments=AttachmentConfig(directory=str(tmp_path / "attachments")),
+        archive=ArchiveConfig(directory=str(tmp_path / "archive")),
     )
 
 

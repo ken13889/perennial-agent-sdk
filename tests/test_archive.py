@@ -49,7 +49,7 @@ async def age(store, cid, through):
             update(s.conversations).where(s.conversations.c.id == cid).values(summary_until=through)
         )
     )
-    for table in (s.messages, s.events):
+    for table in (s.run_items, s.events):
         await store.call(
             lambda c, table=table: c.execute(
                 update(table).where(table.c.conversation_id == cid).values(created_at=1)
@@ -74,7 +74,7 @@ async def test_ranges_events_and_lru(store):
     assert (await store.list_events("ranges", after=1, limit=3)) == events[1:4]
     assert len(archive.reader.cache) == 3
     assert archive.reader._cache_bytes <= archive.reader.capacity
-    assert await store.call(lambda c: c.scalar(select(func.count()).select_from(s.messages))) == 1
+    assert await store.call(lambda c: c.scalar(select(func.count()).select_from(s.run_items))) == 1
     assert len(blobs.data) == 3
 
 

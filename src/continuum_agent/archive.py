@@ -16,7 +16,7 @@ from sqlalchemy import delete, func, insert, or_, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import NoResultFound
 
-from . import isolation, telemetry
+from . import history, isolation, telemetry
 from . import schema as s
 from .blobstores import BlobStore
 from .config import ArchiveConfig
@@ -156,7 +156,6 @@ class ArchiveRepository:
         watermark = "archived_until" if stream == "messages" else "events_archived_until"
         start = conversation[watermark] + 1
         cutoff = self.store._now(conn) - self.config.cold_after_days * 86400
-        table = s.messages if stream == "messages" else s.events
         stop = (
             conversation["summary_until"]
             if stream == "messages"
@@ -232,15 +231,21 @@ class ArchiveRepository:
                 if boundary is not None:
                     stop = min(stop, boundary - 1)
         rows: list[JSON] = []
-        for row in conn.execute(
-            select(table)
-            .where(table.c.conversation_id == cid, table.c.id >= start, table.c.id <= stop)
-            .order_by(table.c.id)
-            .limit(self.config.segment_max_messages)
-        ).mappings():
+        if stream == "messages":
+            # The model's view of each position (beat and run item together).
+            found = history.rows(conn, conversation_id=cid, timeline_id=conversation["timeline_id"], start=start,
+                                 stop=min(stop, start + self.config.segment_max_messages - 1))
+        else:
+            found = [dict(row) for row in conn.execute(
+                select(s.events)
+                .where(s.events.c.conversation_id == cid, s.events.c.id >= start, s.events.c.id <= stop)
+                .order_by(s.events.c.id)
+                .limit(self.config.segment_max_messages)
+            ).mappings()]
+        for row in found:
             if row["created_at"] > cutoff or row["id"] != start + len(rows):
                 break
-            rows.append(dict(row))
+            rows.append(row)
         journals = []
         if rows and stream == "messages":
             journals = [
@@ -342,12 +347,14 @@ class ArchiveRepository:
                             s.tool_executions.c.assistant_message_id.between(first, last),
                         )
                     )
-                table = s.messages if stream == "messages" else s.events
-                conn.execute(
-                    delete(table).where(
-                        table.c.conversation_id == cid, table.c.id.between(first, last)
-                    )
-                )
+                if stream == "messages":
+                    # The run detail moves to the segment. Beats stay where hosts read them.
+                    conn.execute(delete(s.run_items).where(
+                        s.run_items.c.timeline_id == current["timeline_id"],
+                        s.run_items.c.seq.between(first, last)))
+                else:
+                    conn.execute(delete(s.events).where(
+                        s.events.c.conversation_id == cid, s.events.c.id.between(first, last)))
                 watermark = "archived_until" if stream == "messages" else "events_archived_until"
                 conn.execute(
                     update(s.conversations)
@@ -383,12 +390,12 @@ class ArchiveRepository:
         nothing is eligible made a user's ``run()`` fail with ``ConversationBusy`` during
         a sweep. The exact reference/boundary checks still happen under the lease.
         """
-        messages, events = s.messages, s.events
+        items, events = s.run_items, s.events
         message_ready = select(1).where(
-            messages.c.conversation_id == s.conversations.c.id,
-            messages.c.id > s.conversations.c.archived_until,
-            messages.c.id <= s.conversations.c.summary_until,
-            messages.c.created_at <= cutoff,
+            items.c.timeline_id == s.conversations.c.timeline_id,
+            items.c.seq > s.conversations.c.archived_until,
+            items.c.seq <= s.conversations.c.summary_until,
+            items.c.created_at <= cutoff,
         ).exists()
         event_ready = select(1).where(
             events.c.conversation_id == s.conversations.c.id,

@@ -76,6 +76,8 @@ async def exercise_upgraded_database(config, revision):
         assert await store.call(lambda c: c.scalar(select(s.schema_revision.c.revision))) == migrations.HEAD
     finally:
         await store.close()
+    if revision >= 25:
+        config = await migrate_archived_history(config)
 
     store = Store(config.database)
     try:
@@ -127,8 +129,108 @@ async def exercise_upgraded_database(config, revision):
         assert again.status == "completed" and again.content == "still here"
         contents = [m.content for m in await sdk.store.read_messages("done")]
         assert contents[:2] == ["say hello", "hello from the old revision"]
+        # Revision 26: the conversation's history is its timeline. Users see their turns
+        # and the answers; the run detail stays in run items.
+        from continuum_agent import Timelines
+        beats = await Timelines(sdk.store).as_owner("fixture-owner").beats("conv-done")
+        assert [(b.actor_type, b.text) for b in beats] == [
+            ("user", "say hello"), ("model", "hello from the old revision"),
+            ("user", "are you there?"), ("model", "still here")]
         page = await sdk.as_system().read_all_events(after=None, limit=500, partition=ALL_PARTITIONS)
         assert {e.conversation_id for e in page.events} >= {"done", "waiting"}
+    if revision >= 25:
+        await exercise_revision25(config)
+
+
+async def migrate_archived_history(config):
+    """Revision 25 fixtures hold an archived message range. Restore its segments (a dump
+    holds no blobs) and write its beats, which the SDK requires before it starts."""
+    import shutil
+    import tempfile
+
+    from continuum_agent import ArchiveReader, FilesystemBlobStore
+    from continuum_agent.blobcrypt import EncryptedBlobStore, Keyring
+    from continuum_agent.history_migration import migrate_history
+    dialect = "sqlite" if config.database.url.startswith("sqlite") else "postgres"
+    work = Path(tempfile.mkdtemp())
+    directory = work / "archive"
+    shutil.copytree(FIXTURES / f"schema25.{dialect}.archive", directory)
+    config = config.model_copy(update={
+        "archive": config.archive.model_copy(update={"directory": str(directory)}),
+        "attachments": config.attachments.model_copy(update={"directory": str(work / "files")})})
+    with pytest.raises(ConfigurationError, match="migrate-history"):
+        async with make_sdk(config, ScriptedModel([])):
+            pass
+    store = Store(config.database)
+    store.archive_reader = ArchiveReader(EncryptedBlobStore(FilesystemBlobStore(str(directory)), Keyring.from_env()),
+                                         1024 * 1024)
+    try:
+        # The queued request's file: its bytes, sealed where revision 25 wrote them.
+        key = await store.call(lambda c: c.scalar(select(s.files.c.key).where(s.files.c.filename == "notes.txt")),
+                               write=False)
+        EncryptedBlobStore(FilesystemBlobStore(str(work / "files")), Keyring.from_env()).put(
+            key, b"release notes: synthetic")
+        report = await migrate_history(store)
+        assert report.as_dict() == {"conversations": 1, "beats": 1, "done": True}
+        assert (await migrate_history(store)).beats == 0, "the pass can be repeated"
+    finally:
+        await store.close()
+    return config
+
+
+async def exercise_revision25(config):
+    """Forks, archived history, a deferred authorization with a queued request carrying a
+    file, and stored Responses all keep working after the upgrade to 26."""
+    from continuum_agent import Timelines
+    from continuum_agent.responses import Principal, ResponsesService
+    async with make_sdk(config, ScriptedModel([Completion("fork goes on")])) as sdk:
+        owner = sdk.as_owner("fixture-owner")
+        await sdk.as_system().adopt_conversation("forked", expected_partition=None)
+        assert [m.content for m in await sdk.store.read_messages("forked")] == [
+            "say hello", "hello from the old revision", "continue on the fork", "the fork answers"]
+        assert (await owner.run("forked", "and now?", request_id="fork-after")).content == "fork goes on"
+        timelines = Timelines(sdk.store).as_owner("fixture-owner")
+        fork = await timelines.get("conv-forked")
+        assert (fork.link, fork.parent_id, fork.parent_seq) == ("fork", "conv-done", 2)
+        assert [b.text for b in await timelines.beats("conv-forked")] == [
+            "say hello", "hello from the old revision", "continue on the fork", "the fork answers",
+            "and now?", "fork goes on"]
+        # The compacted conversation reads its archived start through the archive; the
+        # migration wrote the archived user turn's beat.
+        long = await sdk.store.read_messages("long")
+        assert long[0].content == "Implement and verify the task" and long[-1].content == "all done"
+        assert [b.text for b in await timelines.beats("conv-long")] == ["Implement and verify the task", "all done"]
+    async def deploy(arguments, context):
+        return "deployed"
+    async with make_sdk(config, ScriptedModel([Completion("deployed"), Completion("notes summarized")]),
+                        partition="guarded", run_command=deploy) as sdk:
+        owner = sdk.as_owner("fixture-owner")
+        await sdk.as_system().adopt_conversation("guarded", expected_partition="guarded")
+        waiting = await owner.list_pending_authorizations("guarded")
+        assert len(waiting) == 1
+        await owner.resolve_authorization("guarded", waiting[0].authorization_request_id, "allow")
+        assert (await owner.resume("guarded")).content == "deployed"
+        queued = await owner.get_queued_request("guarded", "fixture-r6")
+        done = await owner.get_run_result("guarded", queued["run_id"]) if queued.get("run_id") else None
+        if done is None or done.status != "completed":
+            done = await owner.resume("guarded")
+        assert done.content == "notes summarized"
+        beats = await Timelines(sdk.store).as_owner("fixture-owner").beats("conv-guarded")
+        notes = beats[-2]
+        assert notes.text == "then summarize the notes" and [p.type for p in notes.parts] == ["text", "file"]
+    async with make_sdk(config, ScriptedModel([Completion("third response")])) as sdk:
+        service = ResponsesService(sdk)
+        try:
+            principal = Principal("fixture-owner")
+            rows = await sdk.store.call(lambda c: [dict(r) for r in c.execute(
+                select(s.responses).order_by(s.responses.c.created_at)).mappings()], write=False)
+            for conversation_id in sorted({row["conversation_id"] for row in rows}):
+                await sdk.as_system().adopt_conversation(conversation_id, expected_partition=None)
+            third = await service.create(principal, {"model": "continuum-local", "input": "third question",
+                                                     "previous_response_id": rows[1]["id"]})
+            assert third["status"] == "completed"
+        finally:
+            await service.close()
 
 
 async def exercise_upgraded_timelines(config, store, mine, revision):

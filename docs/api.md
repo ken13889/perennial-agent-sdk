@@ -796,7 +796,7 @@ The design and its storage are described in
 | Object | Methods |
 | --- | --- |
 | `Timelines(store, lease_seconds=120, max_attempts=5, retry_base_seconds=5)` | `as_owner(owner_id)`; worker side: `claim`, `complete`, `fail`, `read_for_worker`, `sessions_of`; host sweep: `stale_pending(older_than=, limit=)` |
-| `OwnerTimelines` | `create`, `get`, `list_timelines`, `configure`, `delete`, `append(..., pending=)`, `complete_beat`, `fail_beat`, `retry(timeline_id, seq, branch_id=)`, `lineage`, `branches`, `by_client_ref`, `beat`, `beats`, `link_message`, `open_session`, `close`, `derivations`, `transcript`, `request`, `put_derivation`, `fail_derivation`, `changes`, `search`, `window`; reads take `follow_head=` where a single timeline may be wanted |
+| `OwnerTimelines` | `create`, `get`, `list_timelines`, `configure`, `delete`, `append(..., pending=)`, `complete_beat`, `fail_beat`, `retry(timeline_id, seq, branch_id=)`, `lineage`, `branches`, `by_client_ref`, `beat`, `beats`, `open_session`, `close`, `derivations`, `transcript`, `request`, `put_derivation`, `fail_derivation`, `changes`, `search`, `window`; reads take `follow_head=` where a single timeline may be wanted |
 | `DerivationWorker(timelines, producers, files=, worker_id=, timeout_seconds=, on_complete=, on_failed=)` | `run_once(limit)`, `run_forever(stop)` |
 | Producers | `ChatSummarizer(model)`, `ChatDescriber(model)`, `OpenAITranscriber(base_url, model=)`; any object with `name`, `version` and `async __call__(job) -> Produced` |
 | `FileStore` | `read(owner_id, ref)`, `upload(owner_id, data, media_type=, filename=)`; `sdk.files` or `Files.open(store, config)` implements it for SDK files |

@@ -127,10 +127,8 @@ async def test_killed_server_mid_model_call_recovers_after_restart(servers, tmp_
         row = await sdk.store.responses.get(response_id)
         events = [e.kind async for e in sdk.as_owner(row["principal_id"]).events(row["conversation_id"], follow=False)]
         assert events.count("agent.run.completed") == 1
-        transcript = await sdk.store.call(lambda conn: conn.exec_driver_sql(
-            "SELECT role, content FROM messages WHERE conversation_id = ? ORDER BY id",
-            (row["conversation_id"],)).fetchall(), write=False)
-        assert [r[0] for r in transcript].count("user") == 1       # the prompt was not duplicated
+        transcript = await sdk.store.read_messages(row["conversation_id"])
+        assert [m.role for m in transcript].count("user") == 1       # the prompt was not duplicated
 
 
 async def test_killed_server_waiting_on_a_tool_result_resumes_once(servers, tmp_path):

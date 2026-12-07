@@ -26,14 +26,15 @@ from sqlalchemy.engine import Connection
 from .. import schema as s
 from ..errors import ConfigurationError
 
-HEAD = 25
+HEAD = 26
 OLDEST_UPGRADABLE = 22
 
 
 def seed(conn: Connection) -> None:
     conn.execute(insert(s.schema_revision).values(id=1, revision=HEAD))
     # A new database holds no blobs yet: everything it stores is sealed from the start.
-    conn.execute(insert(s.sdk_state).values(id=1, feed_epoch=str(uuid4()), blobs_sealed_at=time.time()))
+    conn.execute(insert(s.sdk_state).values(id=1, feed_epoch=str(uuid4()), blobs_sealed_at=time.time(),
+                                            history_migrated_at=time.time()))
 
 
 def _reached(conn: Connection, revision: int) -> None:
@@ -86,8 +87,30 @@ def _upgrade25(conn: Connection) -> None:
     _reached(conn, 25)
 
 
+def _upgrade26(conn: Connection) -> None:
+    """Revision 26: an SDK conversation's history is its timeline (see ``revision26``)."""
+    from . import revision26
+    postgres = conn.dialect.name == "postgresql"
+    revision26.run_items.create(conn)
+    conn.exec_driver_sql("ALTER TABLE conversations ADD COLUMN timeline_id VARCHAR(128) DEFAULT '' NOT NULL")
+    if postgres:
+        conn.exec_driver_sql("ALTER TABLE conversations ALTER COLUMN timeline_id DROP DEFAULT")
+    revision26.convert(conn)
+    conn.exec_driver_sql("DROP TABLE messages")
+    conn.exec_driver_sql("ALTER TABLE conversations DROP COLUMN next_message_id")
+    conn.exec_driver_sql("ALTER TABLE timeline_beats DROP COLUMN message_id")
+    conn.exec_driver_sql("ALTER TABLE tool_executions ADD COLUMN step_reason VARCHAR(120)")
+    conn.exec_driver_sql("ALTER TABLE sdk_state ADD COLUMN history_migrated_at " + ("DOUBLE PRECISION" if postgres else "FLOAT"))
+    # Archived messages need their beats written by `manage migrate-history`.
+    archived = conn.execute(text("SELECT 1 FROM archive_segments WHERE stream = 'messages' LIMIT 1")).first()
+    if archived is None:
+        conn.execute(text("UPDATE sdk_state SET history_migrated_at = :now WHERE id = 1"), {"now": time.time()})
+    _reached(conn, 26)
+
+
 # Key: the revision a step produces from the one before it.
-UPGRADES: dict[int, Callable[[Connection], None]] = {23: _upgrade23, 24: _upgrade24, 25: _upgrade25}
+UPGRADES: dict[int, Callable[[Connection], None]] = {
+    23: _upgrade23, 24: _upgrade24, 25: _upgrade25, 26: _upgrade26}
 if set(UPGRADES) != set(range(OLDEST_UPGRADABLE + 1, HEAD + 1)):
     raise RuntimeError("every revision after OLDEST_UPGRADABLE up to HEAD needs exactly one upgrade step")
 

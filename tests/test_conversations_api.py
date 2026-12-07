@@ -197,7 +197,7 @@ async def test_pages_span_hot_cold_and_inherited_history(config):
                 break
             seen.extend(item.id for item in page.data)
             after = page.data[-1].id
-        total = int((await sdk.store.conversation("child"))["next_message_id"]) - 1
+        total = int((await sdk.store.conversation("child"))["last_position"])
         assert len(seen) == len(set(seen))
         # Every inherited message that produced an item plus the branch's own shows up.
         assert len(seen) >= total

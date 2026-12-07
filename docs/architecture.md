@@ -19,8 +19,11 @@ The SQL database is the source of truth:
 
 - `conversations`: immutable system prompt, current summary pointer, active run,
   sequential message/event counters, and last durable state.
-- `messages`: user, assistant, and tool messages; original content, reasoning,
-  tool calls, provider response, finish reason, and run ID.
+- `timelines`, `timeline_beats`, `run_items`: a conversation's history. Each turn takes
+  a position (`seq`) on the conversation's timeline. User turns and final answers are
+  beats (text and files); assistant turns with tool calls, tool results and run detail
+  (reasoning, provider response, finish reason, run ID) are run items. The model's view
+  of a position is built from both (`continuum_agent.history`).
 - `runs`, `tool_executions`: request idempotency and external-action journals.
 - `summary_attempts`, `summaries`: raw summarizer responses, failures, mode,
   covered message boundary, prior-summary linkage, and committed handoff.

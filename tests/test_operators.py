@@ -181,7 +181,7 @@ async def test_cli_archive_dry_run_and_delete_counts(config, monkeypatch):
     assert any(row["stream"] == "messages" for row in results)
     counts, _ = await operator_command(config, ["delete-conversation", "archive", "--yes"])
     assert counts["conversations"] == 1 and counts["blobs"] >= 1
-    assert "sql.messages" in format_operator_result(counts, json_output=False)
+    assert "sql.run_items" in format_operator_result(counts, json_output=False)
 
 
 def test_operator_configuration_from_environment(monkeypatch):

@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased - history on the timeline (schema revision 26)
+
+- An SDK conversation's history lives on its timeline (`conversations.timeline_id`,
+  `conv-<id>` by default). Every turn takes a position, the timeline's `seq`: user turns
+  and final answers are beats; tool calls, tool results and other run detail are
+  `run_items` at their own positions. The model's view of a position (`Message`) is built
+  from the beat and the item and never stored. A message id is its position, so
+  compaction, checkpoints, archive watermarks, search chunks and tool executions keep
+  their numbers. A run's answer becomes a model beat when the run completes.
+- A forked conversation has a fork timeline (`link = 'fork'`, `parent_id`, `parent_seq`);
+  lineage reads follow forks and branches.
+- The archive moves summarized run items to cold storage; beats stay hot so search and
+  timeline reads keep working.
+- Tool steps: with `AgentConfig.tool_reasons` (on by default) every tool schema offered
+  to the model gets the reserved argument `continuum_step_reason`, a short reason for the
+  user. It is removed before the tool, hooks, authorizations or stored arguments see it,
+  kept as `tool_executions.step_reason`, sent on `tool.requested` as `reason`, and written
+  on the answer beat as a `steps` data part (`tool`, `reason`, `state`). A tool that
+  defines the argument is refused. See `continuum_agent.steps`.
+- Schema revision 26: `run_items`; `conversations.timeline_id`;
+  `tool_executions.step_reason`; `sdk_state.history_migrated_at`. Removed: the `messages`
+  table, `conversations.next_message_id`, `timeline_beats.message_id`. Revisions 22-25
+  upgrade in place; the revision-25 fixtures (with a fork, archived history, a deferred
+  authorization and a queued request with a file) are frozen. A database whose history
+  was archived before revision 26 must run `continuum-agent manage migrate-history` once;
+  the SDK refuses to start until then.
+- Breaking: `Beat.message_id`, `Timelines.append(message_id=)` and `link_message` are
+  removed. `conversation()` returns `last_position` and `timeline_id` instead of
+  `next_message_id`.
+
 ## Unreleased - one conversation record (schema revision 25)
 
 - Beats have a `state` (`pending`, `complete`, `failed`) and a safe `error` code.

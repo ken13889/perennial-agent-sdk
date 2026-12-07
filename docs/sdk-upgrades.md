@@ -7,8 +7,8 @@ control. Never expose an SDK `SystemScope` or service credentials to a model.
 
 ## Schema setup and deployment
 
-The packaged schema is revision 24. `manage migrate` creates it on an empty database,
-checks an already-current database, and upgrades revisions 22 and 23 in place. Stop workers,
+The packaged schema is revision 26. `manage migrate` creates it on an empty database,
+checks an already-current database, and upgrades revisions 22 to 25 in place. Stop workers,
 take a coordinated backup, then run `python -m continuum_agent.manage migrate`.
 PostgreSQL setup serializes with an advisory transaction lock.
 
@@ -26,6 +26,12 @@ registration (partition, profile revision, tools, prompts) and calls
 `sdk.as_system().adopt_conversation(id, expected_partition=...)`. Adoption keeps
 waiting tool calls, pending authorizations and the transcript; the SDK never guesses
 a registration from the stored prompt.
+
+**One-time passes that need the blob store.** An SQL step cannot read blobs. An upgrade
+to 25 of a database that holds blobs requires `continuum-agent manage seal-blobs`; an
+upgrade to 26 of a database with archived message history requires
+`continuum-agent manage migrate-history`, which writes the beats of archived user turns
+and answers. The SDK refuses to start until each has run. Both can be repeated.
 
 **Adding a schema change.** Freeze the current revision first with
 `scripts/freeze_schema_fixture.py` (SQLite and PostgreSQL fixtures written by that

@@ -606,6 +606,9 @@ class AgentSDK:
             schemas.extend(job_tool_schemas(
                 allow_cancel=self._config.async_tools.allow_model_cancel,
             ))
+        if self._config.agent.tool_reasons:
+            from .steps import with_reason
+            schemas = with_reason(schemas)
         return schemas
 
     @property
@@ -621,8 +624,10 @@ class AgentSDK:
             if self._config.database.auto_migrate:
                 await self.store.migrate()
             await self.store.check_schema()
+            from .history_migration import require_history
             from .sealing import require_sealed
             await require_sealed(self.store)
+            await require_history(self.store)
             if self.operator_only:
                 await self.events_bus.start()
                 self._started = True
@@ -1495,7 +1500,7 @@ class AgentSDK:
             if finishing_ok:
                 conversation = await self.store.conversation(conversation_id)
                 last = await self.store.read_messages(
-                    conversation_id, int(conversation["next_message_id"]) - 1)
+                    conversation_id, int(conversation["last_position"]))
                 if (last and last[-1].run_id == run_id and last[-1].role == "assistant"
                         and not last[-1].tool_calls and last[-1].finish_reason == "stop"):
                     return None
@@ -3983,7 +3988,7 @@ class AgentSDK:
                         "requires_resume": bool(conversation["active_run_id"] and not runner["live"]),
                         "active_run_id": conversation["active_run_id"],
                         "run_state": run_state,
-                        "last_message_id": conversation["next_message_id"] - 1,
+                        "last_message_id": conversation["last_position"],
                         "summary_until": conversation["summary_until"],
                         "parent_id": conversation.get("parent_id"),
                         "parent_until": conversation.get("parent_until"),

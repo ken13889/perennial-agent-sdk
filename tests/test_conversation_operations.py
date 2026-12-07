@@ -34,7 +34,7 @@ async def test_branch_writes_no_history_rows_and_reads_inherited(config):
         scope = sdk.as_owner("alice")
         await scope.run("source", "hello")
         await scope.fork_conversation("source", "fork")
-        for table in (s.messages, s.chunks, s.summaries, s.summary_attempts,
+        for table in (s.run_items, s.chunks, s.summaries, s.summary_attempts,
                       s.archive_segments):
             assert await row_count(sdk, table, "fork") == 0, table.name
         inherited = await sdk.store.read_messages("fork")
@@ -282,7 +282,7 @@ async def test_deleting_a_branch_removes_only_its_own_rows(config):
         await alice.fork_conversation("source", "branch", through_message_id=2)
         await alice.run("branch", "own")
         await alice.delete_conversation("branch")
-        for table in (s.messages, s.chunks, s.attachments):
+        for table in (s.run_items, s.timeline_beats, s.chunks, s.attachments):
             predicate = scoped_predicate(table, "branch")
             if predicate is not None:
                 assert await sdk.store.call(
