@@ -30,7 +30,38 @@ if TYPE_CHECKING:
 logger = logging.getLogger("continuum_agent")
 
 
-def encode_segment(cid: str, stream: str, rows: list[JSON], tools: list[JSON]) -> bytes:
+def archivable_until(conn: Connection, conversation: Any) -> int:
+    """The last position of a conversation whose history may go to cold storage: the end
+    of what the second-last summary covers. What only the current summary covers stays
+    hot, because hosts still show it right after a compaction and a refinement of the
+    current summary reads it back."""
+    current, previous = s.summaries.alias("current_summary"), s.summaries.alias("previous_summary")
+    found = conn.scalar(select(previous.c.through_id).select_from(
+        current.join(previous, previous.c.id == current.c.previous_id)).where(
+        current.c.id == conversation["summary_id"]))
+    return int(found or 0)
+
+
+def _kept_until() -> Any:
+    """:func:`archivable_until` as a correlated SQL expression over ``conversations``."""
+    current, previous = s.summaries.alias("current_summary"), s.summaries.alias("previous_summary")
+    return func.coalesce(select(previous.c.through_id).select_from(
+        current.join(previous, previous.c.id == current.c.previous_id)).where(
+        current.c.id == s.conversations.c.summary_id).scalar_subquery(), 0)
+
+
+def beat_texts(conn: Connection, timeline_id: str, first: int, last: int) -> list[JSON]:
+    """The text of the beats at positions ``first..last``: what an archive segment keeps
+    of them. A beat's parts (file descriptors, data) stay hot; only its text moves. The
+    parts are copied too, as the layout the text is read back with."""
+    b = s.timeline_beats
+    return [{"seq": int(r["seq"]), "parts": r["parts"], "text": r["text"]} for r in conn.execute(
+        select(b.c.seq, b.c.parts, b.c.text).where(b.c.timeline_id == timeline_id, b.c.seq.between(first, last),
+                                        b.c.text != "").order_by(b.c.seq)).mappings()]
+
+
+def encode_segment(cid: str, stream: str, rows: list[JSON], tools: list[JSON],
+                   beats: list[JSON] | None = None) -> bytes:
     values = [
         {
             "format": 1,
@@ -42,6 +73,7 @@ def encode_segment(cid: str, stream: str, rows: list[JSON], tools: list[JSON]) -
     ]
     values.extend({"type": stream, "row": row} for row in rows)
     values.extend({"type": "tool_executions", "row": row} for row in tools)
+    values.extend({"type": "beats", "row": row} for row in beats or [])
     return gzip.compress(
         (
             "\n".join(
@@ -157,7 +189,7 @@ class ArchiveRepository:
         start = conversation[watermark] + 1
         cutoff = self.store._now(conn) - self.config.cold_after_days * 86400
         stop = (
-            conversation["summary_until"]
+            archivable_until(conn, conversation)
             if stream == "messages"
             else conversation["next_event_id"] - 1
         )
@@ -209,6 +241,12 @@ class ArchiveRepository:
                 )
             if referenced:
                 stop = min(stop, min(referenced) - 1)
+            # A beat that is still pending can change; it stays hot with all after it.
+            pending = conn.scalar(select(func.min(s.timeline_beats.c.seq)).where(
+                s.timeline_beats.c.timeline_id == conversation["timeline_id"],
+                s.timeline_beats.c.seq >= start, s.timeline_beats.c.state == "pending"))
+            if pending is not None:
+                stop = min(stop, int(pending) - 1)
         else:
             unfinished = select(s.runs.c.id).where(
                 s.runs.c.conversation_id == cid,
@@ -261,14 +299,17 @@ class ArchiveRepository:
 
     async def archive(self, cid: str, stream: str, *, dry_run: bool = False) -> JSON | None:
         async def work(lease: Lease) -> JSON | None:
-            conversation, rows, tools = await self.store.call(
-                lambda c: self.candidate(c, cid, stream), write=False
-            )
+            def read(conn: Connection) -> tuple[JSON, list[JSON], list[JSON], list[JSON]]:
+                conversation, rows, tools = self.candidate(conn, cid, stream)
+                beats = beat_texts(conn, conversation["timeline_id"], rows[0]["id"], rows[-1]["id"])                     if rows and stream == "messages" else []
+                return conversation, rows, tools, beats
+            conversation, rows, tools, all_beats = await self.store.call(read, write=False)
             if not rows:
                 return None
             while rows:
                 tools = [t for t in tools if t["assistant_message_id"] <= rows[-1]["id"]]
-                data = await asyncio.to_thread(encode_segment, cid, stream, rows, tools)
+                beats = [b for b in all_beats if b["seq"] <= rows[-1]["id"]]
+                data = await asyncio.to_thread(encode_segment, cid, stream, rows, tools, beats)
                 if len(data) <= self.config.segment_max_bytes:
                     break
                 if len(rows) == 1:
@@ -324,7 +365,8 @@ class ArchiveRepository:
                     return False
                 if (
                     stream == "messages"
-                    and [t for t in journals if t["assistant_message_id"] <= last] != tools
+                    and ([t for t in journals if t["assistant_message_id"] <= last] != tools
+                         or beat_texts(conn, current["timeline_id"], first, last) != beats)
                 ):
                     return False
                 conn.execute(
@@ -348,10 +390,15 @@ class ArchiveRepository:
                         )
                     )
                 if stream == "messages":
-                    # The run detail moves to the segment. Beats stay where hosts read them.
+                    # The run detail and the beats' text move to the segment. A beat keeps
+                    # its row and parts, so it is still listed and its files still count;
+                    # reads take its text back from the segment (Timelines restores it).
                     conn.execute(delete(s.run_items).where(
                         s.run_items.c.timeline_id == current["timeline_id"],
                         s.run_items.c.seq.between(first, last)))
+                    conn.execute(update(s.timeline_beats).where(
+                        s.timeline_beats.c.timeline_id == current["timeline_id"],
+                        s.timeline_beats.c.seq.between(first, last)).values(text=""))
                 else:
                     conn.execute(delete(s.events).where(
                         s.events.c.conversation_id == cid, s.events.c.id.between(first, last)))
@@ -394,7 +441,7 @@ class ArchiveRepository:
         message_ready = select(1).where(
             items.c.timeline_id == s.conversations.c.timeline_id,
             items.c.seq > s.conversations.c.archived_until,
-            items.c.seq <= s.conversations.c.summary_until,
+            items.c.seq <= _kept_until(),
             items.c.created_at <= cutoff,
         ).exists()
         event_ready = select(1).where(

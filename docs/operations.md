@@ -497,8 +497,10 @@ so a full queue is not reported as an outage.
 
 ## Archive storage
 
-Set `SDKConfig(archive=ArchiveConfig(enabled=True, directory="/private/agent-archive"))`
-or `ARCHIVE_ENABLED=true` and `ARCHIVE_DIRECTORY`. Defaults: 30 days cold age,
+The archive is on by default. Set its location with
+`SDKConfig(archive=ArchiveConfig(directory="/private/agent-archive"))` or `ARCHIVE_DIRECTORY`;
+turn it off with `enabled=False` or `ARCHIVE_ENABLED=false`. It takes what the second-last
+summary of a conversation covers: run detail and the text of its beats. Defaults: 30 days cold age,
 500 messages and 8 MiB compressed per segment, a 64 MiB decoded cache, a
 3600-second interval, and a 60-second budget per sweep (the sweep keeps archiving
 eligible segments until that budget is spent). Each summarized stretch ages independently.

@@ -1,7 +1,7 @@
 import os
 
 import pytest
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, insert, select, update
 
 from continuum_agent import (
     ArchiveConfig,
@@ -43,12 +43,24 @@ def setup_archive(store, **kwargs):
     return ArchiveRepository(store, reader, config, 30), blobs
 
 
+def cover(conn, cid, through):
+    """Two summaries that both cover ``1..through``: the second-last one makes the range
+    archivable (the archive keeps what only the current summary covers hot)."""
+    import uuid
+    attempt, previous, current = (str(uuid.uuid4()) for _ in range(3))
+    conn.execute(insert(s.summary_attempts).values(
+        id=attempt, conversation_id=cid, run_id="test", through_id=through, mode="test", raw={},
+        error=None, elapsed_ms=0, created_at=1))
+    for summary_id, link in ((previous, None), (current, previous)):
+        conn.execute(insert(s.summaries).values(
+            id=summary_id, conversation_id=cid, through_id=through, previous_id=link, attempt_id=attempt,
+            text="summary", created_at=1))
+    conn.execute(update(s.conversations).where(s.conversations.c.id == cid).values(
+        summary_id=current, summary_until=through))
+
+
 async def age(store, cid, through):
-    await store.call(
-        lambda c: c.execute(
-            update(s.conversations).where(s.conversations.c.id == cid).values(summary_until=through)
-        )
-    )
+    await store.call(lambda c: cover(c, cid, through))
     for table in (s.run_items, s.events):
         await store.call(
             lambda c, table=table: c.execute(
@@ -470,3 +482,81 @@ async def test_a_dry_run_does_not_move_the_sweep_cursor(store):
     archive.cursor = "b"
     await archive.sweep(dry_run=True)
     assert archive.cursor == "b"
+
+
+async def test_only_what_the_second_last_summary_covers_goes_cold(config):
+    """The range only the current summary covers stays hot: hosts show it right after a
+    compaction, and a refinement reads it back."""
+    import uuid
+    blobs = Blobs()
+    config = config.model_copy(update={"archive": ArchiveConfig(cold_after_days=1)})
+    async with make_sdk(config, ScriptedModel([Completion("first"), Completion("second")]),
+                        archive_store=blobs) as sdk:
+        alice = sdk.as_owner("alice")
+        await alice.run("c", "one")
+        await alice.run("c", "two")
+        await age(sdk.store, "c", 2)
+
+        def advance(conn):
+            # A newer summary covers 1..4; the one before it covers 1..2.
+            current = conn.scalar(select(s.conversations.c.summary_id).where(s.conversations.c.id == "c"))
+            attempt = conn.scalar(select(s.summaries.c.attempt_id).where(s.summaries.c.id == current))
+            newer = str(uuid.uuid4())
+            conn.execute(insert(s.summaries).values(id=newer, conversation_id="c", through_id=4, previous_id=current,
+                                                    attempt_id=attempt, text="summary", created_at=1))
+            conn.execute(update(s.conversations).where(s.conversations.c.id == "c").values(
+                summary_id=newer, summary_until=4))
+        await sdk.store.call(advance)
+        result = await sdk.archive.archive("c", "messages")
+        assert (result["first_id"], result["last_id"]) == (1, 2)
+        assert await sdk.archive.archive("c", "messages") is None
+        assert [m.content for m in await sdk.store.read_messages("c")] == ["one", "first", "two", "second"]
+
+
+async def test_beat_text_moves_cold_and_every_read_brings_it_back(config):
+    from continuum_agent import Timelines
+    blobs = Blobs()
+    config = config.model_copy(update={"archive": ArchiveConfig(cold_after_days=1)})
+    async with make_sdk(config, ScriptedModel([Completion("the answer"), Completion("later")]),
+                        archive_store=blobs) as sdk:
+        alice = sdk.as_owner("alice")
+        await alice.run("c", "an old question")
+        timeline_id = (await sdk.store.conversation("c"))["timeline_id"]
+        mine = Timelines(sdk.store).as_owner("alice")
+        before = await mine.beats(timeline_id)
+        await age(sdk.store, "c", 2)
+        assert (await sdk.archive.archive("c", "messages"))["last_id"] == 2
+        await alice.run("c", "a new question")
+
+        stored = await sdk.store.call(lambda c: [tuple(r) for r in c.execute(select(
+            s.timeline_beats.c.seq, s.timeline_beats.c.text).where(
+            s.timeline_beats.c.timeline_id == timeline_id).order_by(s.timeline_beats.c.seq))], write=False)
+        assert stored == [(1, ""), (2, ""), (3, "a new question"), (4, "later")], "the old text is cold"
+        reads = blobs.reads
+        beats = await mine.beats(timeline_id)
+        assert blobs.reads > reads
+        assert [b.text for b in beats] == ["an old question", "the answer", "a new question", "later"]
+        assert beats[:2] == before, "a restored beat is the beat as it was"
+        assert (await mine.beat(timeline_id, 1)).parts[0].text == "an old question"
+        assert [b.text for b in (await mine.window(timeline_id))[1]][-2:] == ["the answer", "an old question"]
+        assert [b.text for b in (await mine.changes(timeline_id)).beats][:2] == ["an old question", "the answer"]
+        assert "User: an old question" in await mine.transcript(timeline_id)
+        assert [h.seq for h in await mine.search(timeline_id, "question")] == [3], \
+            "search covers hot text; summaries cover the archived part"
+        assert [m.content for m in await sdk.store.read_messages("c")][:2] == ["an old question", "the answer"]
+
+
+async def test_a_pending_beat_keeps_itself_and_what_follows_hot(config):
+    from continuum_agent import Timelines
+    blobs = Blobs()
+    config = config.model_copy(update={"archive": ArchiveConfig(cold_after_days=1)})
+    async with make_sdk(config, ScriptedModel([Completion("answer")]), archive_store=blobs) as sdk:
+        await sdk.as_owner("alice").run("c", "question")
+        timeline_id = (await sdk.store.conversation("c"))["timeline_id"]
+        mine = Timelines(sdk.store).as_owner("alice")
+        await sdk.store.call(lambda c: c.execute(update(s.timeline_beats).where(
+            s.timeline_beats.c.timeline_id == timeline_id, s.timeline_beats.c.seq == 2).values(state="pending")))
+        await age(sdk.store, "c", 2)
+        result = await sdk.archive.archive("c", "messages")
+        assert (result["first_id"], result["last_id"]) == (1, 1)
+        assert [b.text for b in await mine.beats(timeline_id)] == ["question", "answer"]

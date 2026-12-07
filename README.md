@@ -451,13 +451,19 @@ does not prevent lexical history retrieval.
 
 ### Cold storage for old history
 
-Cold archival is off by default. Enable it with `SDKConfig.archive`
+Cold archival is on by default. Configure it with `SDKConfig.archive`
 (`ARCHIVE_ENABLED`, `ARCHIVE_DIRECTORY`, `ARCHIVE_COLD_AFTER_DAYS`), or inject an
 `ArchiveStore` for object storage.
 
-- Only history **before the summary boundary** is archived. The summary and everything
-  after it stay in the database, so resuming an old conversation loads nothing from
-  the archive.
+- Only history the **second-last summary** covers is archived. What only the current
+  summary covers, and everything after it, stays in the database: a host still shows it
+  right after a compaction, a refinement of the current summary reads it back, and
+  resuming an old conversation loads nothing from the archive.
+- The run detail moves (tool calls, results, reasoning), and so does the text of the
+  beats the user saw. A beat keeps its row and parts (file descriptors, steps), and
+  every timeline read (`beats`, `beat`, `window`, `changes`, `transcript`) brings its
+  text back from the archive. Text search covers hot text only; the summaries and
+  derivations cover what is archived.
 - A summarized stretch becomes eligible once its newest message is older than
   `cold_after_days` (30 by default). Each stretch ages on its own: after a resumed
   conversation is summarized again, the new stretch gets a full period before it

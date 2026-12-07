@@ -324,7 +324,11 @@ def _optional_env_int(name: str) -> int | None:
 
 
 class ArchiveConfig(FrozenConfig):
-    enabled: bool = False
+    """Cold storage of a conversation's history. Once the second-last summary covers a
+    range (and it is older than ``cold_after_days``), its run detail and the text of its
+    beats move to encrypted segments; what only the current summary covers stays hot."""
+
+    enabled: bool = True
     directory: str = "./archive"
     cold_after_days: float = Field(default=30, ge=0)
     segment_max_messages: int = Field(default=500, ge=1)
@@ -443,7 +447,7 @@ class SDKConfig(FrozenConfig):
                 rate_limit_requeues=int(os.getenv("ADMISSION_RATE_LIMIT_REQUEUES", "3")),
                 fair_by_owner=(
                     os.getenv("ADMISSION_FAIR_BY_OWNER", "true").lower() == "true")),
-            archive=ArchiveConfig(enabled=os.getenv("ARCHIVE_ENABLED", "false").lower() == "true",
+            archive=ArchiveConfig(enabled=os.getenv("ARCHIVE_ENABLED", "true").lower() == "true",
                                   directory=os.getenv("ARCHIVE_DIRECTORY", "./archive"),
                                   cold_after_days=float(os.getenv("ARCHIVE_COLD_AFTER_DAYS", "30"))),
             attachments=AttachmentConfig(

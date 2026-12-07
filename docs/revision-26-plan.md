@@ -315,5 +315,9 @@ done. Revision 26 does the same:
   and results verbatim until compaction, as today.
 - **D2. Two rolling summaries.** The compaction `summary` (agent model) and the
   `briefing` (speech model) stay separate kinds.
-- **D3. Beats a summary covers are archived**, as standard behaviour (see "Cold archive").
+- **D3. Beats a summary covers are archived**, as standard behaviour (see "Cold archive"),
+  but only once the **second-last** summary covers them (decided 2026-12-07): right after a
+  compaction the UI may still page through what was just summarized, and that should not
+  come from cold storage. The beat's text moves; its row and parts stay. The archive is on
+  by default.
 - **D4. Tool steps with the model's reason**, on by default (see "Tool steps").

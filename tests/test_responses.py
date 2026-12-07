@@ -659,8 +659,11 @@ async def test_branch_from_a_cold_archived_response(config):
                                                input="from an old response")
         assert branch.status == "completed"
         assert branch.conversation.id != first.conversation.id
-        assert "start" in json.dumps(model.calls[-1]["messages"])
+        # The summary that covers the archived prefix stands in for it in the prompt; the
+        # cold prefix is still the branch's history.
+        assert "<conversation-summary>" in json.dumps(model.calls[-1]["messages"])
         assert "second" not in json.dumps(model.calls[-1]["messages"])
+        assert [m.content for m in await sdk.store.read_messages(branch.conversation.id)][:2] == ["start", "first"]
 
 
 async def test_a_refused_continuation_leaves_no_empty_conversation(config):

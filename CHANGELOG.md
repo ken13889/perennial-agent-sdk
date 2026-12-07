@@ -11,8 +11,10 @@
   their numbers. A run's answer becomes a model beat when the run completes.
 - A forked conversation has a fork timeline (`link = 'fork'`, `parent_id`, `parent_seq`);
   lineage reads follow forks and branches.
-- The archive moves summarized run items to cold storage; beats stay hot so search and
-  timeline reads keep working.
+- The archive is on by default and takes what the second-last summary covers: the run
+  items and the text of the beats (a beat's row and parts stay). Timeline reads bring the
+  text back from the archive transparently; text search covers hot text only. What only
+  the current summary covers stays hot, for hosts paging back right after a compaction.
 - Tool steps: with `AgentConfig.tool_reasons` (on by default) every tool schema offered
   to the model gets the reserved argument `continuum_step_reason`, a short reason for the
   user. It is removed before the tool, hooks, authorizations or stored arguments see it,

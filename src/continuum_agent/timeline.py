@@ -11,6 +11,7 @@ import math
 import re
 import secrets
 from collections.abc import Iterable, Sequence
+import dataclasses
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -630,7 +631,9 @@ class Timelines:
                 claimed.append(ClaimedDerivation(Derivation.from_row(current), timeline["owner_id"],
                                                  timeline["kind"], token[:36], beat))
             return claimed
-        return await self.store.call(operation)
+        claimed = await self.store.call(operation)
+        return [dataclasses.replace(c, beat=await _restore_one(self.store, c.beat)) if c.beat else c
+                for c in claimed]
 
     async def complete(self, claimed: ClaimedDerivation, *, text: str, producer: str,
                        version: str | None = None, through_seq: int | None = None,
@@ -719,7 +722,8 @@ class Timelines:
                     item = Derivation.from_row(r)
                     derivations[(item.seq, item.part, item.kind)] = item
             return beats, derivations
-        return await self.store.call(operation, write=False)
+        beats, derivations = await self.store.call(operation, write=False)
+        return await restore_archived(self.store, beats), derivations
 
     async def stale_pending(self, *, older_than: float, limit: int = 100) -> list[tuple[str, Beat]]:
         """Beats still ``pending`` that were recorded at least ``older_than`` seconds ago,
@@ -952,7 +956,7 @@ class OwnerTimelines:
                                 relations=relations, client_ref=client_ref,
                                 occurred_at=occurred_at, pending=pending, meta=meta)
         try:
-            return await self.store.call(operation)
+            return await _restore_one(self.store, await self.store.call(operation))
         except IntegrityError:
             # A concurrent append with the same client_ref committed first.
             if client_ref is None:
@@ -1063,7 +1067,7 @@ class OwnerTimelines:
             row = conn.execute(select(b).where(_lineage(b.c.timeline_id, b.c.seq, segments),
                                                b.c.client_ref == client_ref)).mappings().first()
             return Beat.from_row(row) if row else None
-        return await self.store.call(operation, write=False)
+        return await _restore_one(self.store, await self.store.call(operation, write=False))
 
     async def beat(self, timeline_id: str, seq: int, *, follow_head: bool = True) -> Beat | None:
         def operation(conn: Connection) -> Beat | None:
@@ -1076,7 +1080,7 @@ class OwnerTimelines:
             row = conn.execute(select(s.timeline_beats).where(
                 s.timeline_beats.c.timeline_id == holder, s.timeline_beats.c.seq == seq)).mappings().first()
             return Beat.from_row(row) if row else None
-        return await self.store.call(operation, write=False)
+        return await _restore_one(self.store, await self.store.call(operation, write=False))
 
     async def beats(self, timeline_id: str, *, after_seq: int | None = None, before_seq: int | None = None,
                     limit: int = 100, follow_head: bool = True) -> list[Beat]:
@@ -1096,7 +1100,7 @@ class OwnerTimelines:
                 statement = statement.where(b.c.seq < before_seq)
             newest = conn.execute(statement.order_by(b.c.seq.desc()).limit(limit)).mappings().all()
             return [Beat.from_row(r) for r in reversed(newest)]
-        return await self.store.call(operation, write=False)
+        return await restore_archived(self.store, await self.store.call(operation, write=False))
 
     async def complete_beat(self, timeline_id: str, seq: int) -> Beat:
         """A pending beat was handled. Final: a complete beat never changes state again."""
@@ -1417,7 +1421,8 @@ class OwnerTimelines:
             sessions = Timelines._sessions(conn, [x.session_id for x in beats if x.session_id])
             return Changes(TimelineInfo.from_row(row), revision, tuple(beats), tuple(derivations), sessions, more,
                            head["id"])
-        return await self.store.call(operation, write=False)
+        changes = await self.store.call(operation, write=False)
+        return dataclasses.replace(changes, beats=tuple(await restore_archived(self.store, changes.beats)))
 
     async def search(self, timeline_id: str, query: str, *, limit: int = 8,
                      include_sessions: bool = True) -> list[SearchHit]:
@@ -1479,7 +1484,58 @@ class OwnerTimelines:
             sessions = Timelines._sessions(conn, [x.session_id for x in beats if x.session_id])
             return (TimelineInfo.from_row(row), beats, derivations,
                     Derivation.from_row(briefing) if briefing else None, sessions)
-        return await self.store.call(operation, write=False)
+        info, beats, derivations, briefing, sessions = await self.store.call(operation, write=False)
+        return info, await restore_archived(self.store, beats), derivations, briefing, sessions
+
+
+async def restore_archived(store: Any, beats: Sequence[Beat]) -> list[Beat]:
+    """The beats with their text back from the history archive where it moved there.
+
+    The archive moves the text of an SDK conversation's beats once the second-last
+    summary covers them (see ``continuum_agent.archive``); the beat row and its parts
+    stay. Text search does not reach archived text: summaries and derivations cover it.
+    """
+    beats = list(beats)
+    candidates = [b for b in beats if not b.text and any(p.type == "text" for p in b.parts)]
+    if not candidates:
+        return beats
+    wanted = {(b.timeline_id, b.seq) for b in candidates}
+
+    def plan(conn: Connection) -> list[tuple[str, JSON]]:
+        c, a = s.conversations, s.archive_segments
+        out = []
+        for row in conn.execute(select(c.c.id, c.c.timeline_id, c.c.archived_until).where(
+                c.c.timeline_id.in_({t for t, _ in wanted}))).mappings():
+            seqs = [q for t, q in wanted if t == row["timeline_id"] and q <= int(row["archived_until"])]
+            if not seqs:
+                continue
+            out += [(row["timeline_id"], dict(m)) for m in conn.execute(select(a).where(
+                a.c.conversation_id == row["id"], a.c.stream == "messages", a.c.first_id <= max(seqs),
+                a.c.last_id >= min(seqs)).order_by(a.c.first_id)).mappings()
+                if any(m["first_id"] <= q <= m["last_id"] for q in seqs)]
+        return out
+    segments = await store.call(plan, write=False)
+    if not segments:
+        return beats
+    reader = getattr(store, "archive_reader", None)
+    if reader is None:
+        from .errors import ArchiveUnavailable
+        raise ArchiveUnavailable("History archive is not configured")
+    found: dict[tuple[str, int], JSON] = {}
+    for timeline_id, manifest in segments:
+        for record in await reader.load(manifest):
+            if record["type"] == "beats" and (timeline_id, record["row"]["seq"]) in wanted:
+                found[(timeline_id, record["row"]["seq"])] = record["row"]
+    out = []
+    for beat in beats:
+        cold = found.get((beat.timeline_id, beat.seq))
+        out.append(beat if cold is None else dataclasses.replace(
+            beat, parts=_unpack(cold["parts"], cold["text"]), text=cold["text"]))
+    return out
+
+
+async def _restore_one(store: Any, beat: Beat | None) -> Beat | None:
+    return None if beat is None else (await restore_archived(store, [beat]))[0]
 
 
 def speaker(beat: Beat) -> str:
