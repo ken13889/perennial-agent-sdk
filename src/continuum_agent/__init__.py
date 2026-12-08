@@ -184,6 +184,8 @@ from .types import (
     ToolPending,
     ToolRejected,
     ToolResult,
+    TurnContext,
+    TurnContextProvider,
 )
 
 __all__ = [
@@ -197,6 +199,7 @@ __all__ = [
     "CancellableExecutionAdapter", "ReconnectableExecutionAdapter",
     "AgentSDK", "OwnerScope", "SystemScope", "SDKConfig", "ToolResultConfig", "AgentConfig", "AsyncToolConfig", "DatabaseConfig",
     "EndpointConfig", "EmbeddingConfig", "MemoryConfig", "ToolContext", "ToolResult",
+    "TurnContext", "TurnContextProvider",
     "ContextAwareExecutionAdapter", "RunResult", "Event", "EVENT_SCHEMA_VERSION", "Message", "Completion", "TOOL_SCHEMAS",
     "JOB_TOOL_SCHEMAS", "ToolSpec", "SkillSpec",
     "AsyncJobController", "JobCancelled", "ExecutionAdapter", "RemoteOperation",

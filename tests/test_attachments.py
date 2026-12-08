@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import inspect
 import json
 from pathlib import Path
 
@@ -358,8 +357,8 @@ async def test_max_total_bytes_per_owner_refuses_the_crossing_upload(config, tmp
         assert len(await sdk.store.list_files("owner")) == 1
 
 
-def test_backend_selection_and_no_constructor_argument(monkeypatch, config):
-    assert "attachment_store" not in inspect.signature(AgentSDK.__init__).parameters
+def test_backend_selection(monkeypatch, config):
+    # Without a host store (``attachment_store=``) the environment picks the backend.
     monkeypatch.setenv("CONTINUUM_ATTACHMENTS_BACKEND", "nonsense")
     with pytest.raises(ConfigurationError):
         AgentSDK(config)

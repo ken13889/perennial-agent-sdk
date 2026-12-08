@@ -150,6 +150,36 @@ class _Scope:
         )
 
     @scoped
+    async def answer(
+        self,
+        conversation_id: str,
+        position: int,
+        *,
+        request_id: str | None = None,
+        correlation_id: str | None = None,
+        identity: ExecutionIdentity | None = None,
+    ) -> RunResult:
+        """Answer a user turn the host wrote on the conversation's timeline itself.
+
+        ``position`` is the seq of that ``user`` beat on the conversation's own timeline
+        (``Timelines.append``). The run does not append the turn again: the beat is its
+        input, and the model reads it, with its files, transcripts and descriptions, like
+        any host beat. Otherwise this is :meth:`run`: it drives the run until it
+        completes or must wait, and the same ``request_id`` returns the same run.
+
+        A host that keeps its own record (its message ids, a request's pending/complete
+        state, voice notes, calls) uses this instead of ``run()``. A timeline the host
+        created for the conversation (``conversation_id=`` on ``Timelines.create``) is
+        adopted by the conversation.
+        """
+        owner_id = await self._authorize(conversation_id, creating=True)
+        if owner_id is None:
+            raise ValueError("Create the conversation with an explicit owner_id first")
+        return await self._sdk._answer(conversation_id, position, request_id=request_id,
+                                       correlation_id=correlation_id, identity=identity,
+                                       owner_id=owner_id)
+
+    @scoped
     async def enqueue(
         self,
         conversation_id: str,

@@ -416,10 +416,13 @@ class Store:
                 "next_signal_id": 1, "created_at": self._now(conn),
             }).returning(s.conversations.c.id)).first()
             if created is not None:
-                if conn.scalar(select(s.timelines.c.id).where(s.timelines.c.id == timeline_id)) is not None:
+                existing_timeline = conn.execute(select(s.timelines).where(
+                    s.timelines.c.id == timeline_id)).mappings().first()
+                if existing_timeline is None:
+                    history.create_timeline(conn, timeline_id=timeline_id, owner_id=owner_id,
+                                            conversation_id=conversation_id, now=self._now(conn))
+                elif not history.adoptable(existing_timeline, conversation_id, owner_id):
                     raise ConfigurationError(f"Timeline {timeline_id} already exists for another conversation")
-                history.create_timeline(conn, timeline_id=timeline_id, owner_id=owner_id,
-                                        conversation_id=conversation_id, now=self._now(conn))
             existing = conn.execute(select(
                 s.conversations.c.owner_id, s.conversations.c.system_prompt, s.conversations.c.history_search,
                 s.conversations.c.context,
@@ -1254,7 +1257,8 @@ class Store:
     async def start_run(self, lease: Lease, conversation_id: str, text: str, request_id: str, *,
                         status: str = "running", correlation_id: str | None = None,
                         events: list[EventSpec] | None = None,
-                        attachments: list[JSON] | None = None, wake: bool = False) -> JSON:
+                        attachments: list[JSON] | None = None, wake: bool = False,
+                        input_position: int | None = None) -> JSON:
         """Create the run and its input message, or return the run this request ID made.
 
         A ``wake`` run is started by finished detached work: its input is an SDK notice,
@@ -1262,6 +1266,9 @@ class Store:
 
         ``_created`` in the result says which happened. A queued run is durable and
         runnable by any worker; ``running`` is the immediate-execution default.
+
+        With ``input_position`` the input is the host's own user beat at that position
+        (``answer()``): nothing is appended, the run takes the beat with a run item.
         """
         if not request_id or len(request_id) > 128:
             raise ValueError("request_id must contain 1..128 characters")
@@ -1270,16 +1277,18 @@ class Store:
         def operation(conn: Connection) -> JSON:
             self._assert_scope(conn, lease, conversation_id)
             return self._start_run_conn(conn, conversation_id, text, request_id, status=status,
-                correlation_id=correlation_id, events=events, attachments=attachments, wake=wake)
+                correlation_id=correlation_id, events=events, attachments=attachments, wake=wake,
+                input_position=input_position)
         return await self.call(operation)
 
     def _start_run_conn(self, conn: Connection, conversation_id: str, text: str, request_id: str, *,
                         status: str, correlation_id: str | None = None,
                         events: list[EventSpec] | None = None,
                         attachments: list[JSON] | None = None, promoting: bool = False,
-                        wake: bool = False) -> JSON:
+                        wake: bool = False, input_position: int | None = None) -> JSON:
         from .requests import input_hash as hash_input
-        input_hash = hash_input(text, attachments or [])
+        input_hash = hash_input(text if input_position is None else f"beat:{input_position}",
+                                attachments or [])
         previous = conn.execute(select(s.runs).where(s.runs.c.conversation_id == conversation_id, s.runs.c.request_id == request_id)).mappings().first()
         if previous:
             if previous["input_hash"] != input_hash:
@@ -1305,18 +1314,70 @@ class Store:
                       input_hash=input_hash, status=status, steps=0, created_at=now,
                       correlation_id=correlation_id or run_id, updated_at=now)
         conn.execute(insert(s.runs).values(**values))
-        attachment_ids = self._link_files(conn, conversation_id, attachments)
-        message = self._append(conn, conversation_id, role="user", content=text,
-                               run_id=run_id, attachments=attachment_ids, user_turn=not wake,
-                               raw={"sdk_generated": "background_wake"} if wake else None)
-        conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(input_message_id=message.id))
+        if input_position is not None:
+            input_id = self._take_host_turn(conn, conversation_id, run_id, input_position)
+        else:
+            attachment_ids = self._link_files(conn, conversation_id, attachments)
+            input_id = self._append(conn, conversation_id, role="user", content=text,
+                                    run_id=run_id, attachments=attachment_ids, user_turn=not wake,
+                                    raw={"sdk_generated": "background_wake"} if wake else None).id
+        conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(input_message_id=input_id))
         conn.execute(update(s.conversations).where(s.conversations.c.id == conversation_id).values(active_run_id=run_id, status=status))
         emitted = self._emit_specs(conn, conversation_id, run_id, events)
-        return {**values, "input_message_id": message.id, "final_message_id": None,
+        return {**values, "input_message_id": input_id, "final_message_id": None,
                 "reason": None, "started_at": None, "suspend_requested_at": None,
                 "suspend_reason": None, "cancel_requested_at": None,
                 "cancel_acknowledged_at": None, "cancel_reason": None,
                 "_created": True, "_events": emitted}
+
+    def _take_host_turn(self, conn: Connection, conversation_id: str, run_id: str, seq: int) -> int:
+        """Make the host's user beat at ``seq`` the input of the run: its run item, and
+        links for its files. Only a user beat of the conversation's own timeline that no
+        run took yet qualifies."""
+        timeline_id = self._timeline_of(conn, conversation_id)
+        beat = conn.execute(select(s.timeline_beats).where(
+            s.timeline_beats.c.timeline_id == timeline_id,
+            s.timeline_beats.c.seq == seq)).mappings().first()
+        if beat is None or beat["actor_type"] != "user" or beat["kind"] != "message":
+            raise ProtocolError("The position is not a user turn of this conversation")
+        if beat["state"] == "failed":
+            raise ProtocolError("The user turn failed; complete or retry it before answering")
+        if conn.scalar(select(s.run_items.c.seq).where(s.run_items.c.timeline_id == timeline_id,
+                                                       s.run_items.c.seq == seq)) is not None:
+            raise ProtocolError("The user turn was already taken by a run")
+        now = self._now(conn)
+        conn.execute(insert(s.run_items).values(
+            timeline_id=timeline_id, seq=seq, conversation_id=conversation_id, run_id=run_id,
+            role="user", finish_reason=None, content="", reasoning="", tool_calls=[],
+            tool_call_id=None, name=None, raw={history.HOST_TURN: True}, created_at=now))
+        self._link_beat_files(conn, conversation_id, [dict(beat)])
+        return seq
+
+    def _link_beat_files(self, conn: Connection, conversation_id: str, beats: list[JSON]) -> None:
+        """Link the files of the conversation's own beats, so its runs may read them."""
+        from .timeline import _unpack
+        identifiers = [p.file_id for beat in beats
+                       for p in _unpack(list(beat["parts"]), str(beat["text"] or ""))
+                       if p.file_id is not None]
+        if not identifiers:
+            return
+        ready = {str(r[0]) for r in conn.execute(select(s.files.c.id).where(
+            s.files.c.id.in_(identifiers)))}
+        self._link_files(conn, conversation_id, [{"id": i} for i in dict.fromkeys(identifiers) if i in ready])
+
+    async def link_host_files(self, conversation_id: str, positions: list[int]) -> None:
+        """Link the files of host beats at these positions of the conversation's own
+        timeline (the run's view lists them; reading needs a link)."""
+        if not positions:
+            return
+
+        def operation(conn: Connection) -> None:
+            timeline_id = self._timeline_of(conn, conversation_id)
+            beats = [dict(r) for r in conn.execute(select(s.timeline_beats).where(
+                s.timeline_beats.c.timeline_id == timeline_id,
+                s.timeline_beats.c.seq.in_(sorted(set(positions))))).mappings()]
+            self._link_beat_files(conn, conversation_id, beats)
+        await self.call(operation)
 
     async def find_run(self, conversation_id: str, run_id: str) -> JSON | None:
         def operation(conn: Connection) -> JSON | None:
@@ -1465,7 +1526,8 @@ class Store:
         stored = self._stored_result(conn, result.content, tool["conversation_id"], key)
         message = self._append(conn, tool["conversation_id"], role="tool", content=result.content,
             tool_call_id=tool["call_id"], name=tool["name"], raw={"is_error": result.is_error,
-            "result_spans": spans or [], "stored_result_id": stored["id"] if stored else None}, run_id=tool["run_id"])
+            "result_spans": spans or [], "stored_result_id": stored["id"] if stored else None,
+            **({"refers": list(result.refers)} if result.refers else {})}, run_id=tool["run_id"])
         if stored:
             conn.execute(update(s.tool_results).where(s.tool_results.c.id == stored["id"],
                 s.tool_results.c.message_id.is_(None)).values(message_id=message.id))

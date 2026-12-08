@@ -48,7 +48,7 @@ def scoped(method):
         if inherited is not None and inherited.store is self._sdk.store and inherited.cid == cid and inherited.owner == self._owner_id:
             return inherited
         return Access(self._sdk.store, cid, self._owner_id,
-                      method.__name__ in {"run", "enqueue", "create_conversation"})
+                      method.__name__ in {"run", "answer", "enqueue", "create_conversation"})
     if inspect.isasyncgenfunction(method):
         @wraps(method)
         async def stream(self, *args, **kwargs):

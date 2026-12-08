@@ -23,6 +23,7 @@ from .errors import (
 )
 from .events import EventBus
 from .generation import GenerationLifecycle
+from .history import HOST_TURN
 from .memory import Memory
 from .store import Store
 from .tools import TOOL_SCHEMAS
@@ -46,6 +47,29 @@ SUMMARY_REQUEST = (
     "with special emphasis on the most recent operations.\n"
     "IMPORTANT: Do NOT call any tools. Output the final handoff inside <summary>...</summary>."
 )
+
+
+def settle_host_beats(messages: list[Message]) -> list[Message]:
+    """The model's order of a context window. A beat the host posts while a tool round
+    is open (a tool's own effect, such as a message it shows the user) keeps its
+    position in the record but renders after the round's results: nothing may come
+    between a call and its result."""
+    out: list[Message] = []
+    held: list[Message] = []
+    pending: set[str] = set()
+    for message in messages:
+        if pending and message.role != "tool" and message.raw.get(HOST_TURN):
+            held.append(message)
+            continue
+        out.append(message)
+        if message.role == "tool":
+            pending.discard(message.tool_call_id or "")
+        elif message.role == "assistant" and message.tool_calls:
+            pending = {call["id"] for call in message.tool_calls}
+        if not pending and held:
+            out.extend(held)
+            held = []
+    return out + held
 
 
 def validate_tool_pairs(messages: list[Message]) -> None:
@@ -88,10 +112,19 @@ def select_boundary(messages: list[Message]) -> int | None:
     current_user = user_positions[-1] if user_positions else -1
     current_rounds = [i for i, m in enumerate(messages) if i > current_user and m.role == "assistant" and m.tool_calls]
     if len(current_rounds) > 1:
-        return current_rounds[-1]
-    if current_user > 0:
-        return current_user
-    return None
+        boundary = current_rounds[-1]
+    elif current_user > 0:
+        boundary = current_user
+    else:
+        return None
+    # A settled host beat (see settle_host_beats) sits after a newer result: the
+    # summarized prefix must still end before every message the tail keeps, and the
+    # tail must still start a whole round.
+    ids = [m.id for m in messages]
+    while boundary > 0 and (max(ids[:boundary]) > min(ids[boundary:])
+                            or messages[boundary].role == "tool"):
+        boundary -= 1
+    return boundary or None
 
 
 def extract_summary(response_text: str, finish_reason: str = "stop") -> str:

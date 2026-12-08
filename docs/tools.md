@@ -219,6 +219,12 @@ Vocabulary:
 
 A failing `usage_sink` or hook never changes the generation's outcome.
 
+## Results that name host records
+
+`ToolResult(content, refers=("task:t1",))` names up to 16 host records (`kind:id`). The
+run's published answer beat carries them as `refers` relations (see
+[host runs](host-runs.md)).
+
 ## Large tool results
 
 Application outputs of at most `tool_results.inline_max_chars` characters remain in SQL

@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 
 JSON = dict[str, Any]
+
+# A record of the host, named by kind and id ("authorization:<id>"): a beat's `refers`
+# relation, and a tool reply's `ToolResult.refers`.
+REFER_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9._:@/-]{1,200}$")
+MAX_RESULT_REFERS = 16
+
 Role = Literal["user", "assistant", "tool"]
 
 
@@ -270,17 +277,31 @@ class ToolContext:
 @dataclass(frozen=True, slots=True)
 class ToolResult:
     """A tool's reply. ``usage`` is optional, executor-reported accounting data
-    (for example CPU seconds); it reaches ``after_tool`` and is never shown to the model."""
+    (for example CPU seconds); it reaches ``after_tool`` and is never shown to the model.
+
+    ``refers`` names records of the host the call made or touched (``kind:id``, such as
+    ``authorization:<id>`` or ``task:<id>``, at most 16). They are kept with the reply,
+    and the run's answer, when it becomes a beat, carries them as ``refers`` relations,
+    so the host can show its own cards with the answer. They are never shown to the model.
+    """
 
     content: str
     is_error: bool = False
     usage: JSON = field(default_factory=dict)
+    refers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, str) or not isinstance(self.is_error, bool):
             raise TypeError("ToolResult requires string content and a boolean is_error")
         if not isinstance(self.usage, dict):
             raise TypeError("ToolResult.usage must be a JSON object")
+        if isinstance(self.refers, str) or not isinstance(self.refers, (tuple, list)):
+            raise TypeError("ToolResult.refers must be a sequence of kind:id strings")
+        refers = tuple(dict.fromkeys(self.refers))
+        if len(refers) > MAX_RESULT_REFERS or not all(
+                isinstance(r, str) and REFER_PATTERN.match(r) for r in refers):
+            raise ValueError(f"ToolResult.refers holds at most {MAX_RESULT_REFERS} refs like kind:id")
+        object.__setattr__(self, "refers", refers)
 
     @classmethod
     def from_value(cls, value: ToolResult | str | JSON) -> ToolResult:
@@ -504,6 +525,21 @@ class TokenCounter(Protocol):
 
 ToolCallback = Callable[[JSON, ToolContext], Awaitable[ToolResult | str | JSON]]
 EventCallback = Callable[[Event], Awaitable[None]]
+
+
+@dataclass(frozen=True, slots=True)
+class TurnContext:
+    """What a ``context_provider`` is asked about: one agent request of a run."""
+
+    conversation_id: str
+    run_id: str
+    owner_id: str
+    identity: ExecutionIdentity | None = None
+
+
+# Text the host adds after the system prompt of one agent request (current state of
+# its own records, for example). Never stored; ``None`` or "" adds nothing.
+TurnContextProvider = Callable[[TurnContext], Awaitable[str | None]]
 ExecutionMode = Literal["foreground", "background", "detached"]
 JobState = Literal[
     "queued", "running", "awaiting_external", "pending", "completed", "failed", "cancelled",

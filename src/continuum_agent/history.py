@@ -25,8 +25,12 @@ from sqlalchemy.engine import Connection
 from . import schema as s
 from .steps import MAX_STEPS
 from .timeline import _ID, MAX_TEXT_CHARS, Part, Timelines, _pack, _unpack
+from .types import MAX_RESULT_REFERS as MAX_RELATIONS
 
 JSON = dict[str, Any]
+
+# The raw marker of the run item ``answer()`` adds at the host's own turn.
+HOST_TURN = "host_turn"
 
 # How a beat's author maps to a model role, for beats a host wrote itself.
 _ROLES = {"user": "user", "model": "assistant", "system": "user", "tool": "user"}
@@ -53,6 +57,14 @@ def create_timeline(conn: Connection, *, timeline_id: str, owner_id: str, conver
         next_seq=(parent_seq or 0) + 1, revision=1, created_at=now, closed_at=None))
 
 
+def adoptable(timeline: Any, conversation_id: str, owner_id: str) -> bool:
+    """Whether an existing timeline is the one a host created for this conversation
+    (``Timelines.create(..., conversation_id=...)`` by the same owner, not a fork or a
+    session), so the conversation adopts it instead of creating its own."""
+    return (timeline["conversation_id"] == conversation_id and timeline["owner_id"] == owner_id
+            and timeline["parent_id"] is None and timeline["link"] is None)
+
+
 def next_position(conn: Connection, timeline_id: str) -> int:
     """The position the next turn will take (``last position + 1``)."""
     value = conn.scalar(select(s.timelines.c.next_seq).where(s.timelines.c.id == timeline_id))
@@ -77,11 +89,11 @@ def _media_part(file: JSON) -> Part:
 
 
 def _insert_beat(conn: Connection, timeline_id: str, seq: int, actor_type: str, parts: tuple[Part, ...],
-                 now: float, *, client_ref: str | None = None) -> None:
+                 now: float, *, client_ref: str | None = None, refers: Iterable[str] = ()) -> None:
     stored, text = _pack(parts)
     conn.execute(insert(s.timeline_beats).values(
         timeline_id=timeline_id, seq=seq, kind="message", actor_type=actor_type, actor_id=None,
-        parts=stored, relations=[], text=text, state="complete", error=None, meta=None,
+        parts=stored, relations=[{"type": "refers", "ref": ref} for ref in refers], text=text, state="complete", error=None, meta=None,
         client_ref=client_ref, occurred_at=now, created_at=now, revision=Timelines._bump(conn, timeline_id)))
 
 
@@ -134,10 +146,23 @@ def publish_answer(conn: Connection, timeline_id: str, seq: int, now: float) -> 
     steps = run_steps(conn, timeline_id, item["run_id"]) if item["run_id"] else []
     if steps:
         parts += (Part("data", data={"steps": steps}),)
-    _insert_beat(conn, timeline_id, seq, "model", parts, now)
+    refers = run_refers(conn, timeline_id, item["run_id"]) if item["run_id"] else []
+    _insert_beat(conn, timeline_id, seq, "model", parts, now, refers=refers)
     conn.execute(update(s.run_items).where(
         s.run_items.c.timeline_id == timeline_id, s.run_items.c.seq == seq).values(content=""))
     return True
+
+
+def run_refers(conn: Connection, timeline_id: str, run_id: str) -> list[str]:
+    """The host records the run's tool replies named (``ToolResult.refers``), in order,
+    at most as many as a beat's relations."""
+    refers: dict[str, None] = {}
+    for raw in conn.scalars(select(s.run_items.c.raw).where(
+            s.run_items.c.timeline_id == timeline_id, s.run_items.c.run_id == run_id,
+            s.run_items.c.role == "tool").order_by(s.run_items.c.seq)):
+        for ref in (raw or {}).get("refers") or []:
+            refers[str(ref)] = None
+    return list(refers)[:MAX_RELATIONS]
 
 
 def run_steps(conn: Connection, timeline_id: str, run_id: str) -> list[JSON]:
@@ -185,8 +210,44 @@ def message_row(item: Any, beat: Any, *, conversation_id: str, content: str | No
                 attachments=files, created_at=float(item["created_at"]))
 
 
+def is_host_beat(item: Any, beat: Any) -> bool:
+    """A beat the host wrote itself: no run item, or the input item of ``answer()``."""
+    return beat is not None and (item is None or bool((item["raw"] or {}).get(HOST_TURN)))
+
+
+def host_view(beat: Any, derived: dict[tuple[int, str], str],
+              sessions: dict[str, Any]) -> tuple[str, list[str]]:
+    """A host beat as the model reads it, like a projection: its text, the transcript,
+    description or extracted text of its media, a merged call as its summary. Images
+    stay attachments too, for an endpoint that can view them; a voice note's audio does
+    not when its spoken text is there."""
+    from .projection import _session_text
+    from .timeline import render_part_text
+    parts = _unpack(list(beat["parts"]), str(beat["text"]))
+    if beat["kind"] == "session":
+        session = next((r.get("timeline_id") for r in beat["relations"] or []
+                        if r.get("type") == "session"), None)
+        return _session_text(sessions.get(session or ""), "model"), []
+    spoken = any(p.type == "text" and p.spoken for p in parts)
+    texts: list[str] = []
+    files: list[str] = []
+    for index, part in enumerate(parts):
+        if part.type == "data" or (part.type == "audio" and spoken):
+            continue
+        if part.type == "text":
+            texts.append(part.text or "")
+            continue
+        if part.type == "image" and part.file_id:
+            files.append(part.file_id)
+        kind = {"audio": "transcript", "image": "description", "file": "extraction"}.get(part.type)
+        texts.append(render_part_text(part, derived.get((index, kind)) if kind else None))
+    return "\n".join(t for t in texts if t).strip(), files
+
+
 def rows(conn: Connection, *, conversation_id: str, timeline_id: str, start: int, stop: int) -> list[JSON]:
-    """The hot positions ``start..stop`` of one timeline, in order."""
+    """The hot positions ``start..stop`` of one timeline, in order. A host beat is
+    rendered by :func:`host_view`; one the host failed (and so never answered) keeps its
+    position but is hidden from the model's context."""
     if stop < start:
         return []
     items = {int(r["seq"]): r for r in conn.execute(select(s.run_items).where(
@@ -195,8 +256,33 @@ def rows(conn: Connection, *, conversation_id: str, timeline_id: str, start: int
     beats = {int(r["seq"]): r for r in conn.execute(select(s.timeline_beats).where(
         s.timeline_beats.c.timeline_id == timeline_id, s.timeline_beats.c.seq >= start,
         s.timeline_beats.c.seq <= stop)).mappings()}
-    return [message_row(items.get(seq), beats.get(seq), conversation_id=conversation_id)
-            for seq in sorted(items.keys() | beats.keys())]
+    hosted = {seq for seq, beat in beats.items() if is_host_beat(items.get(seq), beat)}
+    derived: dict[int, dict[tuple[int, str], str]] = {}
+    sessions: dict[str, Any] = {}
+    if hosted:
+        d = s.timeline_derivations
+        for r in conn.execute(select(d.c.seq, d.c.part, d.c.kind, d.c.text).where(
+                d.c.timeline_id == timeline_id, d.c.seq.in_(sorted(hosted)), d.c.state == "ready",
+                d.c.kind.in_(("transcript", "description", "extraction")))):
+            if r.text:
+                derived.setdefault(int(r.seq), {})[(int(r.part), str(r.kind))] = str(r.text)
+        session_ids = [rel.get("timeline_id") for seq in hosted if beats[seq]["kind"] == "session"
+                       for rel in beats[seq]["relations"] or [] if rel.get("type") == "session"]
+        sessions = Timelines._sessions(conn, [x for x in session_ids if x])
+    out = []
+    for seq in sorted(items.keys() | beats.keys()):
+        item, beat = items.get(seq), beats.get(seq)
+        if seq in hosted:
+            beat = beats[seq]
+            text, files = host_view(beat, derived.get(seq, {}), sessions)
+            row = message_row(item, beat, conversation_id=conversation_id, content=text,
+                              attachments=files)
+            row["raw"] = {**row["raw"], HOST_TURN: True,
+                          **({"context_hidden": True} if beat["state"] == "failed" else {})}
+            out.append(row)
+            continue
+        out.append(message_row(item, beat, conversation_id=conversation_id))
+    return out
 
 
 def row_at(conn: Connection, *, conversation_id: str, timeline_id: str, seq: int) -> JSON | None:

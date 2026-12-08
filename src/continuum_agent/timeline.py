@@ -23,7 +23,7 @@ from sqlalchemy.exc import IntegrityError
 from . import schema as s
 from . import telemetry
 from .scopes import validate_owner_id
-from .types import JSON
+from .types import JSON, REFER_PATTERN
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +66,7 @@ _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 # encrypted object store). Only the reference is stored; the host resolves it.
 _URI = re.compile(r"^[a-z][a-z0-9+.-]{0,31}:[^\s]{1,480}$")
 # A reference to a record the SDK does not own, such as authorization:<id> or task:<id>.
-_REF = re.compile(r"^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9._:@/-]{1,200}$")
+_REF = REFER_PATTERN
 # A failed beat's error: a short code, optionally with a safe message for people.
 _ERROR = re.compile(r"^[a-z][a-z0-9_]{0,63}(: [^\x00-\x1f]{1,130})?$")
 MAX_LINEAGE = 10_000

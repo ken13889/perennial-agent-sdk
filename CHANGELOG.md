@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased - host conversations on the run engine
+
+See [host runs](docs/host-runs.md). No schema revision.
+
+- `answer(conversation_id, position, request_id=None)` runs the agent on a user beat the
+  host wrote; `create_conversation()` adopts the host's `conv-<id>` timeline created for
+  that conversation by the same owner.
+- Host beats in the run's view: text with ready transcripts, descriptions and extracted
+  text, a call as its summary, images as attachments (`AttachmentConfig.max_context_images`,
+  default 8, newest first); a failed host beat is hidden. A beat the host posts during a
+  tool round is shown to the model after the round's results.
+- `context_provider(TurnContext) -> str | None`: per-request host state after the system
+  prompt, never stored (`AgentConfig.turn_context_timeout_seconds`,
+  `turn_context_max_chars`).
+- `ToolResult.refers`: up to 16 `kind:id` host records, carried by the answer beat as
+  `refers` relations.
+- `attachment_store=` constructor argument (a `BlobStore`, still sealed).
+- `MemoryConfig.enabled` (`MEMORY_ENABLED`): off means no index, no embedding workers, no
+  history tools.
+- Fix: the system prompt names only the offered `AsyncToolConfig.model_modes`. The prompt
+  text changes the profile fingerprint; move existing conversations with
+  `reconfigure_partition`.
+
 ## Unreleased - detached calls and retry in place (schema revision 27)
 
 - Background work is on by default, for any agent: `AsyncToolConfig.enabled` defaults to

@@ -182,6 +182,8 @@ digest; a row without one is from an unsupported schema and is refused, never re
 
 - `await run(conversation_id, user_message, request_id=None, history_search=None, correlation_id=None, identity=None) -> RunResult`
 - `await resume(conversation_id) -> RunResult`
+- `await answer(conversation_id, position, request_id=None) -> RunResult`: run the agent on a user
+  beat the host wrote (see [host runs](host-runs.md))
 - `await reconfigure_history_search(conversation_id, enabled) -> dict`
 - `await resolve_tool(conversation_id, execution_key, result) -> int` (uncertain outcomes only)
 - `await status(conversation_id) -> dict` (adds `run_state`, `pending_signals`, `identity`)

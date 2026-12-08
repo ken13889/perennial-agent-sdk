@@ -41,6 +41,7 @@ anything is written.
 | `max_total_bytes_per_owner` | `None` | optional summed quota per owner |
 | `max_text_chars` | 200 000 | decoded text ceiling |
 | `image_tokens` | 1 600 | token estimate per image sent |
+| `max_context_images` | 8 | images sent as images, newest first; older ones by their note |
 | `document_tokens_max` | 50 000 | cap for a PDF byte estimate |
 | `handler_timeout_seconds` | 30 | attachment handler bound |
 | `handler_max_attempts` | 3 | handler retry budget across runs |
@@ -103,9 +104,10 @@ generation and a missing blob for one does not pause the run.
 
 ## Storage backend (deployment-selected)
 
-The backend is read from the **process environment** when `AgentSDK` is constructed.
-There is no constructor argument and it is deliberately absent from `SDKConfig`, so
-embedding code cannot choose it.
+The backend is read from the **process environment** when `AgentSDK` is constructed. It
+is absent from `SDKConfig`. A host that keeps files in its own storage passes it as
+`AgentSDK(..., attachment_store=<BlobStore>)`; the SDK still seals every blob (see
+[host runs](host-runs.md)).
 
 - `CONTINUUM_ATTACHMENTS_BACKEND=local` (default) → `AttachmentConfig.directory`
 - `CONTINUUM_ATTACHMENTS_BACKEND=s3` → requires `CONTINUUM_ATTACHMENTS_S3_BUCKET`

@@ -118,6 +118,9 @@ class ExecutionOutcome:
     usage: JSON = field(default_factory=dict)
     # ``state == "pending"``: the executor accepted the work and will report later.
     pending: ToolPending | None = None
+    # Host records the reply names (ToolResult.refers), kept in memory like usage: the
+    # foreground reply carries them; a result recovered from the job record does not.
+    refers: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.state not in OUTCOME_STATES and self.state != "pending":
@@ -137,7 +140,8 @@ class ExecutionOutcome:
             value = value.result
         result = ToolResult.from_value(value)
         return cls(result.content, result.is_error,
-                   "failed" if result.is_error else "completed", usage=dict(result.usage))
+                   "failed" if result.is_error else "completed", usage=dict(result.usage),
+                   refers=result.refers)
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +154,7 @@ class DispatchOutcome:
     # The executor accepted the work but has not finished: the call is waiting externally.
     pending: PendingToolRecord | None = None
     usage: JSON = field(default_factory=dict)
+    refers: tuple[str, ...] = ()
 
     @property
     def is_envelope(self) -> bool:
@@ -183,6 +188,7 @@ class _Running:
     authority_until: float | None = None
     cancel_task: asyncio.Task[ExecutionOutcome | None] | None = None
     usage: JSON = field(default_factory=dict)
+    refers: tuple[str, ...] = ()
 
 
 class ExecutionSupervisor:
@@ -386,7 +392,7 @@ class ExecutionSupervisor:
         finished = await self._wait_foreground(running, target)
         if finished:
             return await self._foreground_verdict(conversation_id, job["id"], execution_key,
-                                                  usage=running.usage)
+                                                  usage=running.usage, refers=running.refers)
         if not target.background_supported:
             # Foreground-only capability: never outlive the promised caller lifetime by
             # silently promoting to background. The call stays synchronous but bounded.
@@ -407,7 +413,7 @@ class ExecutionSupervisor:
                 # the pending tool journal is what recovery needs, so the run pauses.
                 raise RecoveryRequired(execution_key)
             return await self._foreground_verdict(conversation_id, job["id"], execution_key,
-                                                  usage=running.usage)
+                                                  usage=running.usage, refers=running.refers)
         # Threshold reached: hand off in the same transaction that made the job visible.
         handed = await self.store.promote_to_background(
             job["id"], self.owner, int(claimed["claim_generation"] or 0),
@@ -420,7 +426,7 @@ class ExecutionSupervisor:
             # a handoff here would tell the model to go and collect work that is already
             # in hand, and its `job_handoff` event would contradict the stored state.
             return await self._foreground_verdict(conversation_id, job["id"], execution_key,
-                                                  usage=running.usage)
+                                                  usage=running.usage, refers=running.refers)
         await self.events.emit(
             conversation_id, "job_handoff",
             {"job_id": job["id"], "tool": target.tool_name,
@@ -440,8 +446,8 @@ class ExecutionSupervisor:
         return DispatchOutcome(pending=continuation_record(cont), job_id=job["id"], usage=usage)
 
     async def _foreground_verdict(self, conversation_id: str, job_id: str,
-                                  execution_key: str, *, usage: JSON | None = None
-                                  ) -> DispatchOutcome:
+                                  execution_key: str, *, usage: JSON | None = None,
+                                  refers: tuple[str, ...] = ()) -> DispatchOutcome:
         """Answer a foreground call only from the durable terminal record.
 
         The local task may have observed a result before its terminal write committed,
@@ -453,8 +459,10 @@ class ExecutionSupervisor:
         if job is None:
             raise RecoveryRequired(execution_key)
         if job["state"] in TERMINAL_JOB_STATES:
-            return DispatchOutcome(result=result_from_job(job), job_id=job_id,
-                                   usage=usage or {})
+            result = result_from_job(job)
+            if refers and job["state"] == "completed":
+                result = replace(result, refers=refers)
+            return DispatchOutcome(result=result, job_id=job_id, usage=usage or {})
         if job["state"] == "pending":
             return await self._pending_verdict(job, usage or {})
         if job["state"] == "uncertain" and self.config.enabled:
@@ -555,6 +563,7 @@ class ExecutionSupervisor:
         else:
             running.execution_done.set()
             running.usage = settlement.usage
+            running.refers = settlement.refers
             authoritative = await self._settle(job_id, generation, settlement)
             outcome = _job_outcome(authoritative) if authoritative else outcome
         finally:

@@ -39,7 +39,7 @@ from .attachments import (
 )
 from .blobcrypt import EncryptedBlobStore, Keyring
 from .blobstores import BlobStore, FilesystemBlobStore, select_attachment_store
-from .compaction import Compactor, render_context, select_boundary
+from .compaction import Compactor, render_context, select_boundary, settle_host_beats
 from .config import SDKConfig
 from .context import ContextBudgetPolicy, Projection, RequestProfile
 from .control import authorization_request_id
@@ -79,6 +79,7 @@ from .execution import (
 )
 from .files import Files
 from .generation import GenerationHooks, GenerationLifecycle, UsageRecord
+from .history import HOST_TURN
 from .hooks import (
     CompletionRequest,
     HookDispatcher,
@@ -148,6 +149,8 @@ from .types import (
     ToolCallback,
     ToolContext,
     ToolResult,
+    TurnContext,
+    TurnContextProvider,
     json_text,
 )
 
@@ -339,8 +342,10 @@ class AgentSDK:
         generation_hooks: GenerationHooks | None = None,
         admission_gate: AdmissionGate | None = None,
         archive_store: BlobStore | None = None,
+        attachment_store: BlobStore | None = None,
         infrastructure_identity: str | None = None,
         attachment_handler: AttachmentHandler | None = None,
+        context_provider: TurnContextProvider | None = None,
         on_queue_update: QueueObserver | None = None,
         tool_hooks: ToolHooks | None = None,
         lifecycle_hooks: LifecycleHooks | None = None,
@@ -370,12 +375,15 @@ class AgentSDK:
         self._operator_only = operator_only
         self._partition, self._profile_revision = partition, profile_revision
         self._default_tools = defaults if default_tools is None else frozenset(default_tools)
+        if not config.memory.enabled:
+            # Without memory there is nothing for the history tools to search or read.
+            self._default_tools -= HISTORY_TOOL_NAMES
         self.parallel_safe_callbacks = frozenset(parallel_safe_callbacks)
         config = config.model_copy(deep=True)
         from .infrastructure import describe
         if infrastructure_identity is not None:
             ExecutionIdentity(execution_identity=infrastructure_identity)
-        for shared in (archive_store, index, embedder):
+        for shared in (archive_store, attachment_store, index, embedder):
             if shared is not None:
                 describe(shared, infrastructure_identity)
         self._config = config
@@ -387,12 +395,18 @@ class AgentSDK:
             archive_store if archive_store is not None else FilesystemBlobStore(config.archive.directory),
             self.keyring), config.archive.cache_max_bytes), config.archive, config.agent.lease_ttl)
         self.store.archive_reader = self.archive.reader
-        # The backend is selected by the deployment environment only. Embedding code
-        # cannot choose it, and an unknown/incomplete setting fails at construction.
-        sealed = EncryptedBlobStore(select_attachment_store(config.attachments.directory), self.keyring)
+        # The deployment environment selects the backend unless the host passes its own
+        # store (its object storage, for example). Either way every blob is sealed here,
+        # and an unknown/incomplete environment setting fails at construction.
+        sealed = EncryptedBlobStore(attachment_store if attachment_store is not None
+                                    else select_attachment_store(config.attachments.directory),
+                                    self.keyring)
         self.attachment_store = FileStore(sealed, config.attachments)
         self.files = Files(self.store, sealed, config.attachments)
         self.attachment_handler = attachment_handler
+        if context_provider is not None and not callable(context_provider):
+            raise TypeError("context_provider must be an async callable")
+        self.context_provider = context_provider
         logger.info("attachment_backend", extra={
             "attachment_backend": type(self.attachment_store.blobs).__name__})
         self.conversations = ConversationOperations(self)
@@ -652,8 +666,9 @@ class AgentSDK:
                 return self
             await self._register_profile()
             await self.events_bus.start()
-            await self.memory.initialize()
-            self.memory.start_workers()
+            if self._config.memory.enabled:
+                await self.memory.initialize()
+                self.memory.start_workers()
             # The scheduler is not background-only work. Foreground execution also writes
             # durable job rows and outbox events, so archival, publication, and purge must
             # run in every mode. Gate wakeups also run in foreground-only configurations.
@@ -858,9 +873,14 @@ class AgentSDK:
         sentences = [f"These tools are exposed: {', '.join(names)}. "]
         external = [name for name in names if name not in RESULT_EXEMPT_NAMES]
         if external:
-            sentences.append(f"External tools accept an optional `{EXECUTION_MODE_FIELD}` of `foreground` (default) or `background`. ")
-            sentences.append("Background execution is enabled. " if self.background_enabled else
-                             "Background execution is disabled in this deployment; use foreground. ")
+            if self.background_enabled:
+                # Only the modes the model is offered (AsyncToolConfig.model_modes).
+                modes = ", ".join(f"`{mode}`" for mode in self._config.async_tools.model_modes)
+                sentences.append(f"External tools accept an optional `{EXECUTION_MODE_FIELD}`: "
+                                 f"{modes}; `foreground` is the default. ")
+            else:
+                sentences.append("Background execution is disabled in this deployment; "
+                                 "tools run in the foreground. ")
         if "get_background_job" in names:
             sentences.append("Background results are delivered automatically as get_background_job results. Use list_background_jobs for status and read_tool_result for stored output. ")
         if "execute_skill" in names:
@@ -994,6 +1014,8 @@ class AgentSDK:
     async def _ensure_conversation(self, conversation_id: str, history_search: bool | None,
                                    identity: ExecutionIdentity | None, owner_id: str) -> None:
         enabled = self._config.memory.history_search if history_search is None else bool(history_search)
+        if enabled and not self._config.memory.enabled:
+            raise ConfigurationError("History search needs memory (MemoryConfig.enabled)")
         context = {"identity": identity.to_json()} if identity is not None else None
         try:
             await self.store.create_conversation(
@@ -1003,9 +1025,9 @@ class AgentSDK:
             # Either the conversation exists with a different prompt (the same tool
             # surface changed), a different history setting, or a different identity.
             # All are explicit reconfigurations, so surface the reason, not a guess.
-            existing = await self.store.conversation(conversation_id)
-            if "identity" in str(exc):
+            if "identity" in str(exc) or "Timeline" in str(exc):
                 raise
+            existing = await self.store.conversation(conversation_id)
             raise ConfigurationError(
                 "Conversation {!r} is already configured with history_search={}; pass the "
                 "same value or call reconfigure_history_search() first".format(
@@ -1078,6 +1100,31 @@ class AgentSDK:
             # No run was committed, so the rows this call created are ordinary
             # unreferenced uploads and must not accumulate.
             await self._delete_uploaded_files(created_files)
+            if isinstance(exc, Exception):
+                await self._observe_lifecycle("on_run_error", conversation_id,
+                                              correlation_id=correlation_id,
+                                              error_type=type(exc).__name__)
+            raise
+        await self._observe_lifecycle("after_run", conversation_id, result=result)
+        return result
+
+    async def _answer(self, conversation_id: str, position: int, *, request_id: str | None = None,
+                      correlation_id: str | None = None,
+                      identity: ExecutionIdentity | None = None, owner_id: str) -> RunResult:
+        """Start a run on a user turn the host wrote (see ``OwnerScope.answer``)."""
+        self._require_started()
+        if self.operator_only:
+            raise ConfigurationError("Operator-only instances cannot execute or accept turns")
+        if isinstance(position, bool) or not isinstance(position, int) or position < 1:
+            raise ValueError("position must be a positive timeline seq")
+        await self.hooks.gate("before_run", await self._lifecycle_context(
+            "before_run", conversation_id, correlation_id=correlation_id, identity=identity, owner_id=owner_id))
+        await self._ensure_conversation(conversation_id, None, identity, owner_id)
+        try:
+            result = await self._with_runner(conversation_id, None, request_id or str(uuid4()),
+                                             correlation_id=correlation_id,
+                                             input_position=position)
+        except BaseException as exc:
             if isinstance(exc, Exception):
                 await self._observe_lifecycle("on_run_error", conversation_id,
                                               correlation_id=correlation_id,
@@ -1195,7 +1242,8 @@ class AgentSDK:
                            correlation_id: str | None = None,
                            attachments: list[JSON] | None = None,
                            created_file_ids: list[str] | None = None,
-                           wake: bool = False) -> RunResult:
+                           wake: bool = False,
+                           input_position: int | None = None) -> RunResult:
         # A host call must not fail merely because this SDK's own scheduler is already
         # driving that conversation: the collision is internal, so reporting
         # ConversationBusy would push an implementation detail onto the caller. Waiting
@@ -1221,7 +1269,8 @@ class AgentSDK:
                                              automatic=automatic, expected_run_id=expected_run_id,
                                              correlation_id=correlation_id,
                                              attachments=attachments,
-                                             created_file_ids=created_file_ids, wake=wake)
+                                             created_file_ids=created_file_ids, wake=wake,
+                                             input_position=input_position)
             result = await run_leased(self.store, "run:" + conversation_id,
                                       self._config.agent.lease_ttl, operation)
             if tracked is not None and not tracked.done():
@@ -1244,10 +1293,16 @@ class AgentSDK:
                          correlation_id: str | None = None,
                          attachments: list[JSON] | None = None,
                          created_file_ids: list[str] | None = None,
-                         wake: bool = False) -> RunResult:
+                         wake: bool = False,
+                         input_position: int | None = None) -> RunResult:
         run: JSON | None = None
         try:
-            if user_message is not None:
+            if input_position is not None:
+                run = await self.store.start_run(lease, conversation_id, "",
+                                                 request_id or str(uuid4()),
+                                                 correlation_id=correlation_id,
+                                                 input_position=input_position)
+            elif user_message is not None:
                 run = await self.store.start_run(lease, conversation_id, user_message,
                                                  request_id or str(uuid4()),
                                                  correlation_id=correlation_id,
@@ -1648,7 +1703,7 @@ class AgentSDK:
                 # A safe boundary: never mutate an in-flight request or a tool round.
                 await self._deliver_background_results(lease, conversation_id, run["id"])
             conversation = await self.store.conversation(conversation_id)
-            active = await self.store.read_messages(conversation_id, conversation["summary_until"] + 1)
+            active = settle_host_beats(await self.store.read_messages(conversation_id, conversation["summary_until"] + 1))
             # A crash between persisting the final assistant message and committing the
             # run's terminal state must not cause another model or tool request.
             visible_active = [m for m in active if not m.raw.get("context_hidden")]
@@ -1738,7 +1793,7 @@ class AgentSDK:
                     await self.store.append_message(lease, conversation_id, role="user", run_id=run["id"],
                         content=reminder,
                         raw={"sdk_generated": "length_continuation"})
-                    active = await self.store.read_messages(conversation_id, conversation["summary_until"] + 1)
+                    active = settle_host_beats(await self.store.read_messages(conversation_id, conversation["summary_until"] + 1))
             if base_steps + generated >= self._config.agent.max_steps:
                 return await self._pause_step_limit(lease, conversation_id, run["id"])
 
@@ -1753,6 +1808,8 @@ class AgentSDK:
             # already hold a smaller target learned from a real rejection. One policy per
             # conversation and per request kind, so a summary request's failure never
             # silently resizes an agent request (or another conversation's).
+            # The host's context for this request: after the system prompt, never stored.
+            system_prompt = await self._with_turn_context(conversation, run["id"])
             budget = await self._context_policy(conversation_id)
             compacted = False
             refined = False
@@ -1773,7 +1830,7 @@ class AgentSDK:
                     except AttachmentUnavailable:
                         return await self._pause_attachment(
                             lease, conversation_id, run["id"])
-                    prompt = render_context(conversation["system_prompt"],
+                    prompt = render_context(system_prompt,
                                             summary["text"] if summary else None, active,
                                             self._config.agent, history_search=(history_search and self._is_exposed("read_history", history_search)),
                                             max_tool_chars=projection.max_tool_context_chars,
@@ -2066,9 +2123,24 @@ class AgentSDK:
         await self.events_bus.publish(events)
         return await self._result(await self.store.get_run(run_id), reason=reason)
 
+    async def _with_turn_context(self, conversation: JSON, run_id: str) -> str:
+        """The conversation's system prompt with the host's context for one request."""
+        prompt = str(conversation["system_prompt"])
+        provider = self.context_provider
+        if provider is None:
+            return prompt
+        identity = ExecutionIdentity.from_json((conversation.get("context") or {}).get("identity"))
+        text = await asyncio.wait_for(provider(TurnContext(
+            str(conversation["id"]), run_id, str(conversation["owner_id"]), identity)),
+            timeout=self._config.agent.turn_context_timeout_seconds)
+        if text is not None and not isinstance(text, str):
+            raise TypeError("context_provider must return text or None")
+        text = (text or "").strip()[:self._config.agent.turn_context_max_chars]
+        return prompt + "\n\n" + text if text else prompt
+
     async def _reload(self, conversation_id: str) -> tuple[JSON, list[Message]]:
         conversation = await self.store.conversation(conversation_id)
-        active = await self.store.read_messages(conversation_id, conversation["summary_until"] + 1)
+        active = settle_host_beats(await self.store.read_messages(conversation_id, conversation["summary_until"] + 1))
         return conversation, active
 
     async def _compact_context(self, lease: Lease, conversation_id: str, run_id: str,
@@ -2173,13 +2245,21 @@ class AgentSDK:
                     identifiers.append(identifier)
         if not identifiers:
             return {}
+        # The host wrote these beats with its own files; the conversation reads them.
+        await self.store.link_host_files(conversation_id, [
+            m.id for m in messages if m.attachments and m.raw.get(HOST_TURN)])
         lineage = await self.store.lineage_ids(conversation_id)
         rows = await self.store.attachments_for(conversation_id, identifiers, lineage)
+        # Only the newest images are sent as images; older ones are shown by their note.
+        newest = [r["id"] for r in sorted(rows, key=lambda r: identifiers.index(r["id"]),
+                                          reverse=True) if r["kind"] == "image"]
+        viewable_images = set(newest[:self._config.attachments.max_context_images])
         loaded: dict[str, LoadedFile] = {}
         for row in rows:
             kind = row["kind"]
             needs_bytes = (kind == "text"
-                           or (kind == "image" and "image" in modalities)
+                           or (kind == "image" and "image" in modalities
+                               and row["id"] in viewable_images)
                            or (kind == "document" and "document" in modalities))
             data: bytes | None = None
             if needs_bytes:
@@ -3003,7 +3083,7 @@ class AgentSDK:
             return ToolResult(json_text(outcome.envelope))
         answer = outcome.result or ToolResult("Execution produced no result.", True)
         if outcome.usage:
-            answer = ToolResult(answer.content, answer.is_error, dict(outcome.usage))
+            answer = replace(answer, usage=dict(outcome.usage))
         if outcome.job_id:
             # A foreground result travels in its own tool reply, so that reply is the
             # delivery channel: acknowledge exactly the characters it carried.

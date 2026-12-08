@@ -115,6 +115,9 @@ class DatabaseConfig(FrozenConfig):
 
 
 class MemoryConfig(FrozenConfig):
+    # Off: no history index, no embedding workers and no history tools. A host that
+    # keeps its own search (or none) runs without Qdrant or an embedding endpoint.
+    enabled: bool = True
     qdrant_url: str = "http://127.0.0.1:6333"
     qdrant_api_key: SecretStr | None = None
     collection: str = Field(default="agent_history_v1", pattern=r"^[A-Za-z0-9_-]{1,100}$")
@@ -142,6 +145,11 @@ class MemoryConfig(FrozenConfig):
             raise ValueError("qdrant_url must be an HTTP(S) URL without embedded credentials")
         if self.overlap_chars >= self.chunk_chars:
             raise ValueError("overlap_chars must be smaller than chunk_chars")
+        if not self.enabled:
+            if self.history_search and "history_search" in self.model_fields_set:
+                raise ValueError("history_search needs memory: set enabled=True or history_search=False")
+            # Without memory no conversation searches its history.
+            object.__setattr__(self, "history_search", False)
         return self
 
 
@@ -293,6 +301,9 @@ class AgentConfig(FrozenConfig):
     max_pending_signals: int = Field(default=1000, ge=1)
     tool_timeout_seconds: float = Field(default=300, gt=0)
     event_callback_timeout: float = Field(default=2, gt=0)
+    # A context_provider that does not answer in time fails the run (it can be resumed).
+    turn_context_timeout_seconds: float = Field(default=10, gt=0)
+    turn_context_max_chars: int = Field(default=20_000, ge=1)
     replay_reasoning_field: Literal["reasoning_content", "reasoning"] | None = None
     skills_directory: str = "/skills"
     system_prompt: str = (
@@ -377,6 +388,9 @@ class AttachmentConfig(FrozenConfig):
     max_total_bytes_per_owner: int | None = Field(default=None, ge=1)
     max_text_chars: int = Field(default=200_000, ge=1)
     image_tokens: int = Field(default=1600, ge=1)
+    # Images sent as images in one request, newest first; older ones are shown by
+    # their note (a host beat's image also by its description).
+    max_context_images: int = Field(default=8, ge=0)
     document_tokens_max: int = Field(default=50_000, ge=1)
     # Attachment handler: bounded timeout and retry budget. A failure never fails a run.
     handler_timeout_seconds: float = Field(default=30, gt=0)
@@ -517,6 +531,7 @@ class SDKConfig(FrozenConfig):
                 api_key=SecretStr(embed_key) if embed_key else None,
             ),
             memory=MemoryConfig(
+                enabled=os.getenv("MEMORY_ENABLED", "true").lower() == "true",
                 qdrant_url=os.getenv("QDRANT_URL", "http://127.0.0.1:6333"),
                 qdrant_api_key=SecretStr(os.environ["QDRANT_API_KEY"]) if os.getenv("QDRANT_API_KEY") else None,
                 collection=os.getenv("QDRANT_COLLECTION", "agent_history_v1"),
@@ -530,7 +545,8 @@ class SDKConfig(FrozenConfig):
                 overlap_chars=int(os.getenv("HISTORY_OVERLAP_CHARS", "240")),
                 # Default for new conversations; an env-only process (the operational
                 # CLI) must agree with the service about whether retrieval is on.
-                history_search=os.getenv("MEMORY_HISTORY_SEARCH", "true").lower() == "true",
+                history_search=(os.getenv("MEMORY_HISTORY_SEARCH", "true").lower() == "true"
+                                and os.getenv("MEMORY_ENABLED", "true").lower() == "true"),
             ),
             agent=AgentConfig(
                 context_window=_env_int("MODEL_CONTEXT_WINDOW", 32768),

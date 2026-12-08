@@ -131,6 +131,10 @@ After this change the `messages` and `attachments` tables no longer exist. The
 OpenAI-compatible `responses` store must be checked under the same rule: it may keep
 response ids and provider state, but its input and output text must be the beats.
 
+A host that writes its own turns runs the agent on them with `answer()`; its beats are
+read with their derivations and calls, and a beat it posts during a tool round is shown
+after the round. See [host runs](host-runs.md).
+
 ### Change feed and pagination
 
 Unchanged in principle: every list is keyset-paginated and the revision feed covers beats

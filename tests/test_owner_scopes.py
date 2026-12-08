@@ -42,7 +42,7 @@ async def test_every_conversation_method_hides_foreign_and_missing_ids(config):
                     if parameter.name != id_parameter and parameter.default is parameter.empty:
                         arguments[parameter.name] = None
                 # Creation is allowed for absent IDs, but must not disclose foreign ones.
-                if cid == "missing" and name in {"create_conversation", "run", "enqueue"}:
+                if cid == "missing" and name in {"create_conversation", "run", "answer", "enqueue"}:
                     continue
                 with pytest.raises(UnknownConversation) as error:
                     result = method(**arguments)
