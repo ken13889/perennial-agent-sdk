@@ -45,6 +45,8 @@ def async_config(config, **updates):
         # synchronous reply get a threshold that only genuinely slow work exceeds; tests
         # that assert handoff use a handler that actually outlives it.
         foreground_yield_after_seconds=1.0,
+        # These tests exercise every mode, including the one offered only on request.
+        model_modes=("foreground", "background", "detached"),
         execution_timeout_seconds=5,
         scheduler_poll_seconds=0.01,
         wait_default_seconds=1,
@@ -182,7 +184,9 @@ async def test_slow_foreground_hands_off_and_handler_runs_once(config):
         Completion("I will continue"),
         Completion("final"),
     ])
-    async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
+    # handoff_mode="background": the run waits for the handed-off job (the default,
+    # detached, is covered in test_detached_jobs).
+    async with sdk_for(async_config(config, handoff_mode="background"), model, tools=[spec]) as sdk:
         run_task = asyncio.create_task(sdk.as_owner("test-owner").run("c", "task"))
         await asyncio.wait_for(started.wait(), timeout=2)
         # The tool reply is the handoff envelope, and the run must not finish while
@@ -1167,3 +1171,34 @@ async def test_capacity_refusal_happens_before_side_effects(config):
         assert "Capacity" in replies[1].content
         assert len(calls) == 1
         gate.set()
+
+
+def test_background_work_is_on_by_default():
+    """Any agent built on the SDK hands slow calls off without configuring anything:
+    executable tools support it, and a call that outlives the wait is detached."""
+    from continuum_agent.config import SDKConfig
+    assert AsyncToolConfig().enabled and AsyncToolConfig().handoff_mode == "detached"
+    assert AsyncToolConfig().model_modes == ("foreground", "detached")
+    assert SDKConfig().async_tools.enabled
+    spec = ToolSpec(name="t", description="d", arguments=SlowArgs, handler=lambda a, c: "x")
+    assert spec.background_supported
+
+
+async def test_the_model_is_offered_only_the_configured_modes(config):
+    """Models read "background" as "do not wait", so by default they choose between
+    waiting now and detaching; a mode that is not offered is refused before any effect."""
+    calls = []
+    spec = ToolSpec(name="slow", description="d", arguments=SlowArgs,
+                    handler=lambda arguments, controller: calls.append(1) or "done")
+    model = ScriptedModel([tool_completion("slow", {"label": "s", "execution_mode": "background"}, "c1"),
+                           Completion("ok")])
+    offered = async_config(config, model_modes=("foreground", "detached"))
+    async with sdk_for(offered, model, tools=[spec]) as sdk:
+        mode = {t["function"]["name"]: t for t in sdk.tool_schemas}["slow"]["function"]["parameters"][
+            "properties"]["execution_mode"]
+        assert mode["enum"] == ["foreground", "detached"] and "background:" not in mode["description"]
+        await sdk.as_owner("test-owner").run("c", "go")
+        replies = [m.content for m in await sdk.store.read_messages("c") if m.role == "tool"]
+        assert any("is not offered here" in r for r in replies) and calls == []
+    with pytest.raises(ValueError, match="model_modes"):
+        AsyncToolConfig(model_modes=("detached",))

@@ -2078,6 +2078,29 @@ class Store:
             return own + followed
         return await self.call(operation, write=False)
 
+    async def ancestor_job(self, conversation_id: str, job_id: str) -> JSON | None:
+        """Where a job lives when it is not this conversation's but one of its ancestors':
+        ``{"delivery": "origin" | "follow", "state": ...}``, or None. ``follow`` means the
+        result comes here too (this fork holds the call); otherwise it stays with the
+        conversation that made the call. Lets a fork tell the model why it cannot read a
+        job it sees in its history, instead of claiming the job does not exist."""
+        def operation(conn: Connection) -> JSON | None:
+            job = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id)).mappings().first()
+            if job is None or job["conversation_id"] == conversation_id:
+                return None
+            cid, seen = conversation_id, set()
+            while cid is not None and cid not in seen:
+                seen.add(cid)
+                cid = conn.scalar(select(s.conversations.c.parent_id).where(
+                    s.conversations.c.id == cid))
+                if cid == job["conversation_id"]:
+                    follows = (job["requested_mode"] == "detached" and job["delivery"] == "follow"
+                               and conversation_id in self._followers(conn, job))
+                    return {"delivery": "follow" if follows else "origin", "state": job["state"]}
+            return None
+        return await self.call(operation, write=False)
+
     def _followers_pending(self, conn: Connection, job_id: str) -> bool:
         return conn.scalar(select(s.async_job_deliveries.c.id).where(
             s.async_job_deliveries.c.job_id == job_id, s.async_job_deliveries.c.kind == "follow",
@@ -2473,8 +2496,10 @@ class Store:
         return await self.call(operation)
 
     async def promote_to_background(self, job_id: str, owner: str, generation: int | None = None,
-                                    *, reason: str) -> JSON | None:
-        """Make a running foreground job background-visible at the handoff threshold."""
+                                    *, reason: str, detach: bool = False) -> JSON | None:
+        """Make a running foreground job background-visible at the handoff threshold.
+        With ``detach`` it becomes a detached job: the run may finish without it, and
+        ``background_reason`` keeps that it started in the foreground."""
         def operation(conn: Connection) -> JSON | None:
             job = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id).with_for_update()).mappings().first()
             if job is None:
@@ -2488,6 +2513,7 @@ class Store:
             conn.execute(update(s.async_jobs).where(
                 s.async_jobs.c.id == job_id, s.async_jobs.c.owner == owner,
             ).values(background_visible=True, background_reason=reason[:48],
+                     **({"requested_mode": "detached"} if detach else {}),
                      state_revision=s.async_jobs.c.state_revision + 1))
             # The journal and the job record must change together: a reader of either
             # must not see a foreground call that is secretly running in the background.

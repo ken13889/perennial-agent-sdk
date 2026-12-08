@@ -21,6 +21,7 @@ from continuum_agent import (
     MemoryConfig,
     SDKConfig,
 )
+from continuum_agent.config import AsyncToolConfig
 from continuum_agent.events import EventBus
 from continuum_agent.memory import Memory
 from continuum_agent.store import Store
@@ -37,6 +38,10 @@ def config(tmp_path):
         # Blobs stay in the test's own directory, never the working directory.
         attachments=AttachmentConfig(directory=str(tmp_path / "attachments")),
         archive=ArchiveConfig(directory=str(tmp_path / "archive")),
+        # The shared fixture keeps every call in the foreground, the mode most tests
+        # describe; tests of supervised background work opt in (test_async_jobs.async_config).
+        # The default is on (test_async_jobs::test_background_work_is_on_by_default).
+        async_tools=AsyncToolConfig(enabled=False),
     )
 
 

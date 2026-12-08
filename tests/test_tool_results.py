@@ -425,7 +425,8 @@ async def test_resolved_background_result_is_anchored_for_branches(config, tmp_p
     from tests.test_sdk_audit_fixes import stop_scheduler
     config = config.model_copy(update={
         "attachments": config.attachments.model_copy(update={"directory": str(tmp_path / "files")}),
-        "async_tools": AsyncToolConfig(enabled=True, default_delivery="manual", unread_grace_turns=0)})
+        "async_tools": AsyncToolConfig(enabled=True, default_delivery="manual", unread_grace_turns=0,
+                                       model_modes=("foreground", "background", "detached"))})
     async def unknown(arguments, controller):
         raise RuntimeError("outcome unknown")
     model = ScriptedModel([tool_completion("application", {"execution_mode": "background"}, "call"),

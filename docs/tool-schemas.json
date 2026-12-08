@@ -234,7 +234,7 @@
               "detached"
             ],
             "default": "foreground",
-            "description": "foreground waits for the result (default). background returns a job handle immediately; collect the result before your final answer. detached returns a job handle and lets you finish without waiting: when the job is done you are started again with its result. Finished results are delivered automatically in automatic mode; use get_background_job or wait_for_background_job for explicit reads."
+            "description": "foreground: wait for the result now (default; a slow call is detached for you). background: get a job handle now and keep working in this turn; the turn cannot end until the result arrives. detached: get a job handle and end your turn whenever you like, for example when the user does not want to wait; the result starts a new turn when it arrives. With either, wait_for_background_job reads the result early."
           }
         },
         "required": [
@@ -272,7 +272,7 @@
               "detached"
             ],
             "default": "foreground",
-            "description": "foreground waits for the result (default). background returns a job handle immediately; collect the result before your final answer. detached returns a job handle and lets you finish without waiting: when the job is done you are started again with its result. Finished results are delivered automatically in automatic mode; use get_background_job or wait_for_background_job for explicit reads."
+            "description": "foreground: wait for the result now (default; a slow call is detached for you). background: get a job handle now and keep working in this turn; the turn cannot end until the result arrives. detached: get a job handle and end your turn whenever you like, for example when the user does not want to wait; the result starts a new turn when it arrives. With either, wait_for_background_job reads the result early."
           }
         },
         "required": [

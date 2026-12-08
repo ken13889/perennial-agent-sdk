@@ -148,13 +148,25 @@ class MemoryConfig(FrozenConfig):
 class AsyncToolConfig(FrozenConfig):
     """Settings for supervised tool/skill execution.
 
-    Disabled by default: the legacy four-tool behaviour is preserved exactly.
+    On by default: a slow call is handed off instead of holding the agent, and the agent
+    gets the job tools to follow it. ``enabled=False`` keeps every call in the
+    foreground, bounded by ``agent.tool_timeout_seconds``.
     """
 
-    enabled: bool = False
+    enabled: bool = True
     # Not model-facing. It bounds how long a foreground call waits before the call is
     # answered with a job handle; it never cancels or restarts the execution.
     foreground_yield_after_seconds: float = Field(default=30, gt=0)
+    # What a call becomes when it outlives that wait. ``detached`` (default): the run
+    # may finish, the result is delivered later (starting a run when the conversation is
+    # idle), and the agent calls wait_for_background_job when it wants the result first.
+    # ``background``: the run does not complete until the job has finished.
+    handoff_mode: Literal["background", "detached"] = "detached"
+    # The execution modes offered to the model. ``detached`` covers "do not wait" and,
+    # with wait_for_background_job, "collect before answering"; models read
+    # ``background`` as "do not wait", so it is offered only when an application wants
+    # turns that cannot end before their results (ASYNC_MODEL_MODES, comma-separated).
+    model_modes: tuple[Literal["foreground", "background", "detached"], ...] = ("foreground", "detached")
     default_delivery: Literal["automatic", "manual"] = "automatic"
     # Where a detached call's result goes when its conversation was forked after the
     # call, for tools that do not choose: ``origin`` (only the conversation that made
@@ -207,6 +219,8 @@ class AsyncToolConfig(FrozenConfig):
             raise ValueError(
                 "foreground_yield_after_seconds must be shorter than execution_timeout_seconds"
             )
+        if "foreground" not in self.model_modes or len(set(self.model_modes)) != len(self.model_modes):
+            raise ValueError("model_modes must include 'foreground' and list each mode once")
         return self
 
     @property
@@ -545,11 +559,14 @@ class SDKConfig(FrozenConfig):
                 skills_directory=os.getenv("SKILLS_DIRECTORY", "/skills"),
             ),
             async_tools=AsyncToolConfig(
-                enabled=os.getenv("ASYNC_TOOLS_ENABLED", "false").lower() == "true",
+                enabled=os.getenv("ASYNC_TOOLS_ENABLED", "true").lower() == "true",
                 foreground_yield_after_seconds=float(
                     os.getenv("ASYNC_FOREGROUND_YIELD_SECONDS", "30")),
                 default_delivery=os.getenv("ASYNC_DEFAULT_DELIVERY", "automatic"),  # type: ignore[arg-type]
                 fork_delivery=os.getenv("ASYNC_FORK_DELIVERY", "origin"),  # type: ignore[arg-type]
+                handoff_mode=os.getenv("ASYNC_HANDOFF_MODE", "detached"),  # type: ignore[arg-type]
+                model_modes=tuple(m.strip() for m in os.getenv(  # type: ignore[arg-type]
+                    "ASYNC_MODEL_MODES", "foreground,detached").split(",") if m.strip()),
                 execution_timeout_seconds=float(os.getenv("ASYNC_EXECUTION_TIMEOUT_SECONDS", "3600")),
                 max_running_jobs_per_conversation=int(
                     os.getenv("ASYNC_MAX_RUNNING_PER_CONVERSATION", "16")),

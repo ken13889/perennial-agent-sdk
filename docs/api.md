@@ -355,11 +355,22 @@ bounded wait, a terminal outcome, and fencing. The tool contract always carries 
 reserved argument:
 
 ```json
-{"execution_mode": "foreground" | "background" | "detached"}
+{"execution_mode": "foreground" | "detached"}
 ```
 
-Background execution is the only capability that `SDKConfig.async_tools.enabled = True`
-(or `ASYNC_TOOLS_ENABLED=true`) enables. When it is off, a `background` request is
+The model is offered `AsyncToolConfig.model_modes` (`ASYNC_MODEL_MODES`), by default
+`foreground` and `detached`: wait now, or get a handle and decide later. A detached
+call covers both "do not wait" and "collect before answering" (call
+`wait_for_background_job`). `background` (the turn cannot end until the result arrives)
+is offered only when an application adds it: in live tests models chose it whenever the
+user said "do not wait", because the word reads that way. A mode that is not offered is
+refused with a normal tool error before any side effect.
+
+Background execution is on by default (`SDKConfig.async_tools.enabled`,
+`ASYNC_TOOLS_ENABLED`, default `true`), so any agent built on the SDK hands slow calls
+off without configuration. An async handler runs as a task and a sync handler in a
+worker thread, so a blocking tool never holds the agent. When it is off
+(`ASYNC_TOOLS_ENABLED=false`), a `background` request is
 rejected before any side effect and the same lifecycle runs the call in the foreground.
 The foreground budget is `agent.tool_timeout_seconds` when background execution is off,
 and `async_tools.execution_timeout_seconds` when it is on. A callback that suppresses
@@ -369,7 +380,7 @@ and never applies a late result.
 | Mode | Behaviour |
 | --- | --- |
 | omitted / `foreground` | Wait up to `foreground_yield_after_seconds` (default 30). A fast call returns its result in the normal tool reply. |
-| same, but slow (background enabled) | At the threshold the call is answered with a **job envelope**; the execution keeps running. |
+| same, but slow (background enabled) | At the threshold the call is answered with a **job envelope**; the execution keeps running. It becomes a `detached` job by default (`async_tools.handoff_mode`, `ASYNC_HANDOFF_MODE`): the agent may answer at once, or call `wait_for_background_job` when it needs the result first. With `handoff_mode="background"` the run instead waits for it before completing. |
 | same, but slow (background disabled) | The call stays synchronous up to its execution timeout, then settles uncertain. |
 | `background` | Answer with a job envelope immediately, after durable registration. The run does not complete while the job runs: it pauses (`awaiting_background_jobs`) and resumes with the result. |
 | `detached` | Answer with a job envelope immediately, like `background`, but the run may complete without it. When the job finishes, the result is delivered at the next boundary of a running turn or, if the conversation is idle, by a **wake run** of its own (below). |
@@ -398,10 +409,10 @@ holds that call in its history. Where the result goes is the tool's choice:
   the job finished do not receive it.
 
 The threshold is application configuration, never a model argument, and crossing it
-never cancels or restarts the work. Only tools registered with
-`ToolSpec(background_supported=True)`, or skills with a handler/adapter, can be
-handed off; a foreground-only capability returns a normal validation error with no
-side effects. `TOOL_SCHEMAS` and `tool-schemas.json` are the single current surface;
+never cancels or restarts the work. Every `ToolSpec`, and every skill with a handler or
+adapter, can be handed off unless registered with `background_supported=False` (a tool
+whose answer must arrive in the same turn); such a foreground-only capability refuses
+`background`/`detached` with a normal validation error and no side effects. `TOOL_SCHEMAS` and `tool-schemas.json` are the single current surface;
 `sdk.tool_schemas` is the registry actually used for inference and token counting.
 
 **Reasoning models that reject function tools on `/chat/completions`.** The SDK always
@@ -471,8 +482,8 @@ sdk = AgentSDK(
     run_command=run_command_callback,
     execute_skill=execute_skill_callback,
     tools=[ToolSpec(name="fetch_report", description="...", arguments=ReportArgs,
-                    handler=fetch_report, background_supported=True)],
-    skills=[SkillSpec(name="research", handler=research, background_supported=True)],
+                    handler=fetch_report)],
+    skills=[SkillSpec(name="research", handler=research)],
 )
 ```
 

@@ -411,7 +411,7 @@ class ExecutionSupervisor:
         # Threshold reached: hand off in the same transaction that made the job visible.
         handed = await self.store.promote_to_background(
             job["id"], self.owner, int(claimed["claim_generation"] or 0),
-            reason="foreground_wait_exceeded",
+            reason="foreground_wait_exceeded", detach=self.config.handoff_mode == "detached",
         )
         current = handed or await self.store.get_job(conversation_id, job["id"]) or claimed
         if (current.get("state") in TERMINAL_JOB_STATES
@@ -956,8 +956,17 @@ class ExecutionSupervisor:
                 "read_tool_result for stored output."
             ),
         }
+        if job["requested_mode"] == "detached":
+            payload["message"] = (
+                "Execution continues detached: you may answer now. The result is delivered to "
+                "this conversation when it finishes, and starts a new turn if the conversation "
+                "is idle. If you need it before answering, call wait_for_background_job.")
         if job["state"] == "queued":
-            payload["message"] = "Execution is queued; it has not started yet."
+            # Queued for a moment (capacity, or the worker has not picked it up yet): the
+            # mode's guidance still applies, so it is kept.
+            payload["message"] = "Execution is queued and starts shortly. " + (
+                payload["message"] if job["requested_mode"] == "detached" else "")
+            payload["message"] = payload["message"].strip()
         return payload
 
     # -- wait / observe ----------------------------------------------------

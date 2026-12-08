@@ -208,10 +208,61 @@ async def test_follow_delivers_to_the_forks_that_hold_the_call_and_origin_does_n
         assert (await sdk.store.archive_jobs("c", [jobs["survey"]["id"]]))["archived"] == [jobs["survey"]["id"]]
 
 
+async def test_a_slow_call_is_handed_off_detached_and_the_agent_decides(config):
+    """Any tool gets this without opting in: a blocking sync handler runs in a worker
+    thread, and once it outlives the foreground wait the call is detached. The run
+    finishes, and the result starts a run of its own."""
+    import threading
+    release = threading.Event()
+
+    def blocking(arguments, controller):
+        release.wait(10)
+        return "payload-thread"
+    tool = ToolSpec(name="report", description="d", arguments=SlowArgs, handler=blocking)
+    assert tool.background_supported
+    model = ScriptedModel([tool_completion("report", {"label": "s"}, "c1"),
+                           Completion("still working on it"), answer_with_results])
+    async with sdk_for(async_config(config, foreground_yield_after_seconds=0.3), model,
+                       tools=[tool]) as sdk:
+        first = await sdk.as_owner(OWNER).run("c", "make the report")
+        assert first.status == "completed" and first.content == "still working on it"
+        job = (await sdk.store.list_jobs("c", view="all", limit=10))[0][0]
+        assert (job["requested_mode"], job["background_reason"]) == ("detached", "foreground_wait_exceeded")
+        envelope = next(m for m in await sdk.store.read_messages("c") if m.role == "tool")
+        assert "wait_for_background_job" in envelope.content and "detached" in envelope.content
+        release.set()
+        assert await woken(sdk, "c")
+        beats = await Timelines(sdk.store).as_owner(OWNER).beats("conv-c")
+        assert beats[-1].text == "results: payload-thread"
+
+
+async def test_a_fork_is_told_where_its_ancestors_job_goes(config):
+    release = asyncio.Event()
+    tools = [slow_tool("survey", release, "payload-survey", fork_delivery="follow"),
+             slow_tool("report", release, "payload-report")]
+    model = ScriptedModel([detached("survey", "c1"), detached("report", "c2"), Completion("started")])
+    async with sdk_for(async_config(config), model, tools=tools) as sdk:
+        owner = sdk.as_owner(OWNER)
+        await owner.run("c", "go")
+        await owner.fork_conversation("c", "f")
+        jobs = {j["tool_name"]: j["id"] for j in (await sdk.store.list_jobs("c", view="all", limit=10))[0]}
+        origin = await sdk._job_not_here("f", jobs["report"])
+        follow = await sdk._job_not_here("f", jobs["survey"])
+        cancel = await sdk._job_not_here("f", jobs["report"], cancel=True)
+        unknown = await sdk._job_not_here("f", "no-such-job")
+        assert "delivered only there" in origin.content
+        assert "will be delivered here" in follow.content
+        assert "only be cancelled there" in cancel.content
+        assert unknown.content == "No such background job in this conversation."
+        # The origin itself never gets these: the job is its own.
+        assert await sdk.store.ancestor_job("c", jobs["report"]) is None
+        release.set()
+
+
 async def test_detached_is_offered_to_the_model_and_refused_for_foreground_only_tools(config):
     release = asyncio.Event()
     foreground = ToolSpec(name="quick", description="q", arguments=SlowArgs,
-                          handler=lambda arguments, controller: "done")
+                          handler=lambda arguments, controller: "done", background_supported=False)
     model = ScriptedModel([tool_completion("quick", {"label": "s", "execution_mode": "detached"}, "c1"),
                            Completion("ok")])
     async with sdk_for(async_config(config), model, tools=[foreground, slow_tool("report", release, "x")]) as sdk:

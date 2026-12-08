@@ -119,6 +119,7 @@ from .tools import (
     SkillSpec,
     ToolSpec,
     decode_arguments,
+    execution_mode_schema,
     extract_execution_mode,
     job_tool_schemas,
     validate_arguments,
@@ -618,6 +619,11 @@ class AgentSDK:
             schemas.extend(job_tool_schemas(
                 allow_cancel=self._config.async_tools.allow_model_cancel,
             ))
+        offered = execution_mode_schema(self._config.async_tools.model_modes)
+        for schema in schemas:
+            properties = schema["function"].get("parameters", {}).get("properties", {})
+            if EXECUTION_MODE_FIELD in properties:
+                properties[EXECUTION_MODE_FIELD] = copy.deepcopy(offered)
         if self._config.agent.tool_reasons:
             from .steps import with_reason
             schemas = with_reason(schemas)
@@ -2967,6 +2973,9 @@ class AgentSDK:
         if mode != "foreground" and not self._config.async_tools.enabled:
             return refuse("Background execution is disabled in this deployment. "
                           "Retry with execution_mode='foreground'.")
+        if mode not in self._config.async_tools.model_modes:
+            offered = ", ".join(repr(m) for m in self._config.async_tools.model_modes)
+            return refuse(f"execution_mode={mode!r} is not offered here. Use one of: {offered}.")
 
         target = self._execution_target(name, arguments, mode, context)
         if target is None:
@@ -2985,7 +2994,9 @@ class AgentSDK:
             tool["_external_job_id"] = outcome.pending.external_job_id
             return outcome.pending
         if outcome.envelope is not None:
-            if mode != "detached":
+            # The job's mode, not the requested one: a call that outlived the foreground
+            # wait may have been handed off detached (AsyncToolConfig.handoff_mode).
+            if outcome.envelope.get("execution_mode") != "detached":
                 # The run collects this result before its final answer. A detached call
                 # is not waited for: its result starts a later run (see _wake_for_results).
                 await self._record_required_job(lease, run_id, outcome.job_id)
@@ -3211,8 +3222,8 @@ class AgentSDK:
                     historical["logs"] = {
                         "status": "unavailable", "message": "The operational job record has expired.",
                     }
-                return ToolResult(json_text(historical)) if historical else ToolResult(
-                    "No such background job in this conversation.", True)
+                return ToolResult(json_text(historical)) if historical else await self._job_not_here(
+                    conversation_id, arguments["job_id"])
             if arguments.get("view") == "logs":
                 logs = await self._read_job_logs(job, arguments)
                 return ToolResult(json_text({**job_summary(job), "logs": logs}))
@@ -3228,7 +3239,7 @@ class AgentSDK:
                 # A fork that follows a detached job reads it once it has finished.
                 job = await self.store.readable_job(conversation_id, arguments["job_id"])
             if job is None:
-                return ToolResult("No such background job in this conversation.", True)
+                return await self._job_not_here(conversation_id, arguments["job_id"])
             payload = self._job_payload(job)
             payload["timed_out"] = job["state"] not in TERMINAL_JOB_STATES
             if job["state"] in TERMINAL_JOB_STATES:
@@ -3240,7 +3251,7 @@ class AgentSDK:
             job = await self.supervisor.cancel_job(
                 conversation_id, arguments["job_id"], arguments.get("reason"))
             if job is None:
-                return ToolResult("No such background job in this conversation.", True)
+                return await self._job_not_here(conversation_id, arguments["job_id"], cancel=True)
             return ToolResult(json_text({
                 **job_summary(job),
                 "cancellation": ("confirmed" if job["cancel_confirmed_at"]
@@ -3583,6 +3594,22 @@ class AgentSDK:
             retry_in=(max(0.05, 10 * self._config.async_tools.scheduler_poll_seconds)
                       if fast else max(1.0, self._config.async_tools.scheduler_poll_seconds)),
             generation=generation, revision=revision)
+
+    async def _job_not_here(self, conversation_id: str, job_id: str, *,
+                            cancel: bool = False) -> ToolResult:
+        """The reply for a job this conversation cannot use. A fork sees its ancestor's
+        calls in its history, so it is told where that job's result goes."""
+        found = await self.store.ancestor_job(conversation_id, job_id)
+        if found is None:
+            return ToolResult("No such background job in this conversation.", True)
+        if cancel:
+            return ToolResult("This job belongs to the conversation this one was forked from; "
+                              "it can only be cancelled there.", True)
+        if found["delivery"] == "follow":
+            return ToolResult("This job runs in the conversation this one was forked from. Its "
+                              f"result will be delivered here when it finishes (now: {found['state']}).", True)
+        return ToolResult("This job belongs to the conversation this one was forked from, and its "
+                          "result is delivered only there. Run the work again here if you need it.", True)
 
     async def _wake_for_results(self, conversation_id: str) -> RunResult | None:
         """Start a run for finished detached results while the conversation is idle.

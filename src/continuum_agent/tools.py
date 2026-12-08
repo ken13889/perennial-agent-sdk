@@ -179,13 +179,30 @@ EXECUTION_MODE_SCHEMA: JSON = {
     "enum": list(EXECUTION_MODES),
     "default": "foreground",
     "description": (
-        "foreground waits for the result (default). background returns a job handle "
-        "immediately; collect the result before your final answer. detached returns a job "
-        "handle and lets you finish without waiting: when the job is done you are started "
-        "again with its result. Finished results are delivered automatically in automatic "
-        "mode; use get_background_job or wait_for_background_job for explicit reads."
+        "foreground: wait for the result now (default; a slow call is detached for you). "
+        "background: get a job handle now and keep working in this turn; the turn cannot end "
+        "until the result arrives. detached: get a job handle and end your turn whenever you "
+        "like, for example when the user does not want to wait; the result starts a new turn "
+        "when it arrives. With either, wait_for_background_job reads the result early."
     ),
 }
+_MODE_TEXT = {
+    "foreground": "foreground: wait for the result now (default; a slow call is detached for you).",
+    "background": ("background: get a job handle now and keep working in this turn; the turn "
+                   "cannot end until the result arrives."),
+    "detached": ("detached: get a job handle and end your turn whenever you like, for example "
+                 "when the user does not want to wait; the result starts a new turn when it "
+                 "arrives. wait_for_background_job reads it earlier if you need it."),
+}
+
+
+def execution_mode_schema(modes: tuple[str, ...]) -> JSON:
+    """The reserved argument as offered to the model: only the modes the application
+    allows (``AsyncToolConfig.model_modes``), each with its meaning."""
+    return {"type": "string", "enum": list(modes), "default": "foreground",
+            "description": " ".join(_MODE_TEXT[mode] for mode in modes)}
+
+
 FORK_DELIVERIES = ("origin", "follow")
 
 
@@ -229,17 +246,25 @@ def job_tool_schemas(
 
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
-    """Registration for an application tool that may run in the background.
+    """Registration for an application tool.
 
-    ``background_supported`` is an author capability flag. It never selects the
-    invocation mode; the agent does, and ``foreground`` is the default.
+    Every call is supervised by the SDK: an async handler runs as a task, a sync handler
+    in a worker thread, so a slow tool never blocks the agent. The agent chooses the
+    mode (``foreground`` by default, ``background`` or ``detached``), and a foreground
+    call that outlives ``AsyncToolConfig.foreground_yield_after_seconds`` is handed off
+    (``AsyncToolConfig.handoff_mode``). The work is never restarted or cancelled by
+    the handoff.
+
+    ``background_supported`` is on by default. Set it to False for a tool whose answer
+    must be in the same turn: it then stays in the foreground, bounded by its timeout.
+    It never selects the mode; the agent does.
     """
 
     name: str
     description: str
     arguments: type[BaseModel] | JSON
     handler: Callable[..., Awaitable[ToolResult | ToolDispatchResult | str | JSON] | ToolResult | ToolDispatchResult | str | JSON] | None
-    background_supported: bool = False
+    background_supported: bool = True
     execution_timeout_seconds: float | None = None
     adapter: ExecutionAdapter | ContextAwareExecutionAdapter | None = None
     version: str = "1"
@@ -327,7 +352,9 @@ class SkillSpec:
     name: str
     handler: Callable[..., Awaitable[ToolResult | ToolDispatchResult | str | JSON] | ToolResult | ToolDispatchResult | str | JSON] | None = None
     adapter: ExecutionAdapter | ContextAwareExecutionAdapter | None = None
-    background_supported: bool = False
+    # None: on when the skill can execute (a handler or an adapter) and no
+    # foreground-only reason is given. False keeps an executable skill in the foreground.
+    background_supported: bool | None = None
     execution_timeout_seconds: float | None = None
     foreground_only_reason: str = "this skill has no executable handler"
     version: str = "1"
@@ -351,6 +378,9 @@ class SkillSpec:
             raise ValueError("SkillSpec.name must be non-empty")
         if self.adapter is not None:
             _validate_adapter(self.adapter)
+        if self.background_supported is None:
+            object.__setattr__(self, "background_supported", self.executable
+                               and self.foreground_only_reason == "this skill has no executable handler")
         if self.background_supported and self.handler is None and self.adapter is None:
             raise ValueError(
                 f"{self.name}: background_supported requires a handler or an adapter"

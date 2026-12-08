@@ -2,6 +2,20 @@
 
 ## Unreleased - detached calls and retry in place (schema revision 27)
 
+- Background work is on by default, for any agent: `AsyncToolConfig.enabled` defaults to
+  `true` (`ASYNC_TOOLS_ENABLED`), `ToolSpec.background_supported` to `True`, and a
+  `SkillSpec` with a handler or adapter supports it unless it says otherwise
+  (`background_supported=False` keeps a tool in the foreground). A call that outlives
+  `foreground_yield_after_seconds` is handed off as a **detached** job
+  (`AsyncToolConfig.handoff_mode`, `ASYNC_HANDOFF_MODE`, default `detached`; `background`
+  keeps the run waiting); the envelope tells the agent it may answer or call
+  `wait_for_background_job`. Sync handlers run in a worker thread.
+- The model is offered `AsyncToolConfig.model_modes` (`ASYNC_MODEL_MODES`), by default
+  `foreground` and `detached`; `background` is offered only on request, because models
+  read it as "do not wait". A mode that is not offered is refused before any effect.
+- A fork asking about a job of the conversation it was forked from is told where the
+  result goes (delivered there only, or here too with `follow`), not that the job does
+  not exist.
 - `execution_mode="detached"`: the call answers with a job envelope at once and the run
   may complete without it. A finished detached job is delivered at the next boundary of a
   running turn, or starts a **wake run** when the conversation is idle (an SDK notice as

@@ -179,12 +179,14 @@
     "expose_job_tools": "<class 'bool'>",
     "foreground_yield_after_seconds": "<class 'float'>",
     "fork_delivery": "typing.Literal['origin', 'follow']",
+    "handoff_mode": "typing.Literal['background', 'detached']",
     "heartbeat_seconds": "<class 'float'>",
     "max_concurrent_resumes": "<class 'int'>",
     "max_progress_bytes": "<class 'int'>",
     "max_queued_jobs": "<class 'int'>",
     "max_retained_jobs_per_conversation": "<class 'int'>",
     "max_running_jobs_per_conversation": "<class 'int'>",
+    "model_modes": "tuple[typing.Literal['foreground', 'background', 'detached'], ...]",
     "outbox_publish_seconds": "<class 'float'>",
     "reconcile_interval_seconds": "<class 'float'>",
     "result_preview_chars": "<class 'int'>",
@@ -1364,7 +1366,7 @@
   "SkillSpec": {
    "fields": {
     "adapter": "ExecutionAdapter | ContextAwareExecutionAdapter | None",
-    "background_supported": "bool",
+    "background_supported": "bool | None",
     "execution_timeout_seconds": "float | None",
     "foreground_only_reason": "str",
     "fork_delivery": "str | None",
