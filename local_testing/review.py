@@ -20,18 +20,18 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
-from continuum_authorization.api.app import create_app
-from continuum_authorization.api.auth import DatabaseTokenBackend
-from continuum_authorization.claims.host import MemoryHost
-from continuum_authorization.config import Settings
-from continuum_authorization.errors import AuthorizationError
-from continuum_authorization.identity import Principal, ResourceGrant
-from continuum_authorization.persistence import Database as AuthDatabase
-from continuum_authorization.policies import PolicyDefinition, PolicyRule, SchemaRegistration
-from continuum_authorization.service import AuthorizationService
-from continuum_observer.approvals import AuthorizationClient, PromotionService, ReviewPackage
-from continuum_observer.approvals.client import AuthorizationUnavailable
-from continuum_observer.contracts import (
+from perennial_authorization.api.app import create_app
+from perennial_authorization.api.auth import DatabaseTokenBackend
+from perennial_authorization.claims.host import MemoryHost
+from perennial_authorization.config import Settings
+from perennial_authorization.errors import AuthorizationError
+from perennial_authorization.identity import Principal, ResourceGrant
+from perennial_authorization.persistence import Database as AuthDatabase
+from perennial_authorization.policies import PolicyDefinition, PolicyRule, SchemaRegistration
+from perennial_authorization.service import AuthorizationService
+from perennial_observer.approvals import AuthorizationClient, PromotionService, ReviewPackage
+from perennial_observer.approvals.client import AuthorizationUnavailable
+from perennial_observer.contracts import (
     Actor,
     ArtifactRef,
     ExecutionReceipt,
@@ -40,9 +40,9 @@ from continuum_observer.contracts import (
     canonical_bytes,
     content_digest,
 )
-from continuum_observer.errors import Conflict, Forbidden, NotFound
-from continuum_observer.persistence import Database
-from continuum_observer.snapshots.artifacts import ArtifactStore
+from perennial_observer.errors import Conflict, Forbidden, NotFound
+from perennial_observer.persistence import Database
+from perennial_observer.snapshots.artifacts import ArtifactStore
 
 from .assurance import build_assurance
 from .engine import read_json, save_json

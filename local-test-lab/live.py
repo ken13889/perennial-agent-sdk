@@ -251,7 +251,7 @@ def container_reachable(port: int, timeout: float = 30) -> bool | None:
     Docker Desktop on WSL2 may map host.docker.internal onto the host loopback, in
     which case a 127.0.0.1-bound llama-server is perfectly reachable.
     """
-    image = "continuum-agent-lab:local"
+    image = "perennial-agent-lab:local"
     if not image_exists(image):
         image = "python:3.13-slim"
         if not image_exists(image):
@@ -747,7 +747,7 @@ def remote_models_ok(base_url: str, api_key: str) -> bool:
 
 
 def command_up(args: argparse.Namespace) -> int:
-    banner("Continuum lab - LIVE model run")
+    banner("Perennial lab - LIVE model run")
     if not LAUNCH.is_file():
         say(f"ERROR: launcher not found: {LAUNCH}")
         return 1
@@ -920,7 +920,7 @@ def command_logs(args: argparse.Namespace) -> int:
 
 
 def command_down(args: argparse.Namespace) -> int:
-    banner("Stopping the Continuum lab")
+    banner("Stopping the Perennial lab")
     compose_base()
     if ENV_FILE.is_file():
         completed = compose("down", check=False)
@@ -951,7 +951,7 @@ def command_status(args: argparse.Namespace) -> int:
 # --------------------------------------------------------------------------- #
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run the Continuum lab against the real local MiniCPM5-2B model."
+        description="Run the Perennial lab against the real local MiniCPM5-2B model."
     )
     parser.add_argument(
         "command",

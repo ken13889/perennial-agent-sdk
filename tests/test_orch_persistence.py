@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import inspect, text, update
 from sqlalchemy.exc import IntegrityError
 
-from continuum_agent import (
+from perennial_agent import (
     Completion,
     ConfigurationError,
     ExecutionIdentity,
@@ -16,10 +16,10 @@ from continuum_agent import (
     ToolHooks,
     ToolResult,
 )
-from continuum_agent import schema as s
-from continuum_agent.migrations import HEAD
-from continuum_agent.store import Store
-from continuum_agent.types import EventSpec
+from perennial_agent import schema as s
+from perennial_agent.migrations import HEAD
+from perennial_agent.store import Store
+from perennial_agent.types import EventSpec
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import PendingExecutor, build_then_answer, events_of, kinds, make_sdk
 
@@ -217,7 +217,7 @@ async def _defer(request):
 
 
 def _signal():
-    from continuum_agent import ExternalSignal
+    from perennial_agent import ExternalSignal
     return ExternalSignal(event_id="e1", event_type="timer.triggered", source="clock")
 
 

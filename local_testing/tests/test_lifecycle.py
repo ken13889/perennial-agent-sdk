@@ -13,9 +13,9 @@ import re
 
 import httpx
 import pytest
-from continuum_observer.approvals import PromotionService
-from continuum_observer.contracts import ActionEnvelope, ArtifactRef
-from continuum_observer.errors import Conflict, Forbidden
+from perennial_observer.approvals import PromotionService
+from perennial_observer.contracts import ActionEnvelope, ArtifactRef
+from perennial_observer.errors import Conflict, Forbidden
 
 from local_testing.app import create_app
 from local_testing.engine import ScriptedModel, read_json, run_experiment, save_json

@@ -4,10 +4,10 @@ import json
 import pytest
 from sqlalchemy import event, insert, inspect, update
 
-from continuum_agent import Completion, OwnerScope, PendingRun, SDKConfig
-from continuum_agent import schema as s
-from continuum_agent.manage import format_operator_result, operator_command
-from continuum_agent.operations import ATTENTION_STATES
+from perennial_agent import Completion, OwnerScope, PendingRun, SDKConfig
+from perennial_agent import schema as s
+from perennial_agent.manage import format_operator_result, operator_command
+from perennial_agent.operations import ATTENTION_STATES
 from tests.helpers import ScriptedModel
 from tests.orch import make_sdk
 from tests.test_archive import age
@@ -130,7 +130,7 @@ async def test_operator_query_rejects_invalid_filters(config, options):
 
 
 async def test_cli_thin_dispatch_json_tables_and_required_confirmation(config, monkeypatch):
-    import continuum_agent.manage as manage
+    import perennial_agent.manage as manage
 
     def factory(cfg, **kwargs):
         return make_sdk(cfg, ScriptedModel([]), **kwargs)
@@ -158,7 +158,7 @@ async def test_cli_thin_dispatch_json_tables_and_required_confirmation(config, m
 
 
 async def test_cli_archive_dry_run_and_delete_counts(config, monkeypatch):
-    import continuum_agent.manage as manage
+    import perennial_agent.manage as manage
 
     monkeypatch.setattr(manage, "AgentSDK", lambda cfg, **kwargs: make_sdk(cfg, ScriptedModel([]), **kwargs))
     config = config.model_copy(

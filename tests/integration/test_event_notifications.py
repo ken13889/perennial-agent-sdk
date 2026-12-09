@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import delete, func, select
 
-from continuum_agent import schema as s
+from perennial_agent import schema as s
 from tests.helpers import ScriptedModel
 from tests.integration.test_orchestration_live import pg_config as pg_config
 from tests.integration.test_orchestration_live import worker
@@ -35,17 +35,17 @@ async def test_cross_process_wake_and_listener_recovery(pg_config, monkeypatch):
             await asyncio.wait_for(queried.wait(), 5)
             code = "\n".join([
                 "import asyncio, os",
-                "from continuum_agent.config import DatabaseConfig",
-                "from continuum_agent.store import Store",
+                "from perennial_agent.config import DatabaseConfig",
+                "from perennial_agent.store import Store",
                 "async def main():",
                 "    store = Store(DatabaseConfig(url=os.environ['TEST_DATABASE_URL']))",
                 "    try:",
-                "        await store.emit(os.environ['CONTINUUM_EVENT_CID'], 'test.cross_process')",
+                "        await store.emit(os.environ['PERENNIAL_EVENT_CID'], 'test.cross_process')",
                 "    finally:",
                 "        await store.close()",
                 "asyncio.run(main())",
             ])
-            env = {**os.environ, "CONTINUUM_EVENT_CID": cid, "TEST_DATABASE_URL": pg_config.database.url}
+            env = {**os.environ, "PERENNIAL_EVENT_CID": cid, "TEST_DATABASE_URL": pg_config.database.url}
             process = await asyncio.create_subprocess_exec(sys.executable, "-c", code, env=env,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
             stdout, stderr = await asyncio.wait_for(process.communicate(), 10)

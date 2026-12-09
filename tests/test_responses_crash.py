@@ -102,7 +102,7 @@ def servers(tmp_path):
 async def test_killed_server_mid_model_call_recovers_after_restart(servers, tmp_path):
     first = servers("hang")
     status, created = first.call("POST", "/v1/responses", {
-        "model": "continuum-local", "input": "Summarize the repo.", "background": True},
+        "model": "perennial-local", "input": "Summarize the repo.", "background": True},
         {"Idempotency-Key": "k-1"})
     assert status == 200 and created["status"] in {"queued", "in_progress"}
     response_id = created["id"]
@@ -119,7 +119,7 @@ async def test_killed_server_mid_model_call_recovers_after_restart(servers, tmp_
 
     # Retrying the original request after the crash is still the same response, not a new run.
     status, again = second.call("POST", "/v1/responses", {
-        "model": "continuum-local", "input": "Summarize the repo.", "background": True},
+        "model": "perennial-local", "input": "Summarize the repo.", "background": True},
         {"Idempotency-Key": "k-1"})
     assert status == 200 and again["id"] == response_id and again["status"] == "completed"
 
@@ -134,7 +134,7 @@ async def test_killed_server_mid_model_call_recovers_after_restart(servers, tmp_
 async def test_killed_server_waiting_on_a_tool_result_resumes_once(servers, tmp_path):
     first = servers("tool")
     _, created = first.call("POST", "/v1/responses", {
-        "model": "continuum-local", "input": "Deploy it.", "background": True})
+        "model": "perennial-local", "input": "Deploy it.", "background": True})
     response_id = created["id"]
     await eventually(lambda: (tmp_path / "tool-accepted").exists())
     ledger = (tmp_path / "tool-accepted").read_text()

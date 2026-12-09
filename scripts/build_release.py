@@ -74,11 +74,11 @@ def verify_wheel(wheel: Path, version: str) -> None:
                                      if name.endswith(".dist-info/METADATA"))).decode()
         if f"Version: {version}" not in metadata.splitlines():
             raise SystemExit("Wheel version does not match pyproject.toml")
-        source = ROOT / "src/continuum_agent"
-        expected = {"continuum_agent/" + path.relative_to(source).as_posix(): path
+        source = ROOT / "src/perennial_agent"
+        expected = {"perennial_agent/" + path.relative_to(source).as_posix(): path
                     for path in source.rglob("*") if path.is_file()
                     and "__pycache__" not in path.parts and path.suffix != ".pyc"}
-        actual = {name for name in archive.namelist() if name.startswith("continuum_agent/")
+        actual = {name for name in archive.namelist() if name.startswith("perennial_agent/")
                   and not name.endswith("/")}
         if actual != set(expected):
             raise SystemExit("Wheel package inventory does not match source")
@@ -115,7 +115,7 @@ def main() -> int:
         tree_hasher.update(f"{name}\0{digest}\n".encode())
 
     manifest = {
-        "distribution": "continuum-agent-sdk",
+        "distribution": "perennial-agent-sdk",
         "version": version,
         "source": {
             "commit": _git("rev-parse", "HEAD"),

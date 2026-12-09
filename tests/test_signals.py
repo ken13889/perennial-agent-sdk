@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     Completion,
     ConversationBusy,
     ExecutionIdentity,
@@ -283,7 +283,7 @@ async def test_signal_hooks_observe_receipt_and_consumption(config):
 
 
 async def test_a_flooded_inbox_refuses_new_signals_without_dropping_old_ones(config):
-    from continuum_agent import SignalInboxFull
+    from perennial_agent import SignalInboxFull
     cfg = config.model_copy(update={"agent": config.agent.model_copy(
         update={"max_pending_signals": 3})})
     async with make_sdk(cfg, ScriptedModel([Completion("ok")])) as sdk:

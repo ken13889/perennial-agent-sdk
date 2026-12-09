@@ -8,9 +8,9 @@ import re
 from collections import Counter, deque
 from typing import Any
 
-from continuum_agent import Completion
-from continuum_agent.errors import IndexUnavailable, ProtocolError
-from continuum_agent.types import JSON, json_text
+from perennial_agent import Completion
+from perennial_agent.errors import IndexUnavailable, ProtocolError
+from perennial_agent.types import JSON, json_text
 
 SUMMARY = """<analysis>Internal summarizer work must not enter the active handoff.</analysis>
 <summary>

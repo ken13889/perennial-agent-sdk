@@ -13,7 +13,7 @@ import sys
 import pytest
 from pydantic import Field
 
-from continuum_agent import (
+from perennial_agent import (
     AgentSDK,
     AsyncToolConfig,
     Completion,
@@ -22,8 +22,8 @@ from continuum_agent import (
     ToolPending,
     ToolSpec,
 )
-from continuum_agent import schema as s
-from continuum_agent.tools import Arguments
+from perennial_agent import schema as s
+from perennial_agent.tools import Arguments
 from tests.helpers import (
     FakeEmbedder,
     FakeIndex,
@@ -259,7 +259,7 @@ async def test_host_call_waits_for_the_sdks_own_scheduler_resume(config):
     `test_second_runner_same_conversation_is_rejected`); only the SDK's own automatic
     resume is joined, because that collision is an implementation detail.
     """
-    from continuum_agent.sdk import RunResult
+    from perennial_agent.sdk import RunResult
 
     model = ScriptedModel([Completion("done")])
     async with sdk_for(config, model) as sdk:
@@ -457,7 +457,7 @@ async def test_a_job_status_returns_the_whole_result(config):
 @pytest.mark.parametrize("reader_mode", ["missing", "broken", "invalid", "timeout", "ready"])
 async def test_pending_job_log_lookup_preserves_job_state(config, reader_mode, monkeypatch):
     if reader_mode == "timeout":
-        monkeypatch.setattr("continuum_agent.sdk.JOB_LOG_READ_SECONDS", 0.01)
+        monkeypatch.setattr("perennial_agent.sdk.JOB_LOG_READ_SECONDS", 0.01)
 
     async def run_command(arguments, context):
         return ToolPending("executor-operation")
@@ -568,8 +568,8 @@ async def test_subprocess_log_tail_is_available_before_exit_and_incremental():
     import tempfile
     from pathlib import Path
 
-    from continuum_agent import AsyncJobController
     from examples.subprocess_adapter import SubprocessAdapter
+    from perennial_agent import AsyncJobController
 
     with tempfile.TemporaryDirectory() as directory:
         release = Path(directory) / "release"
@@ -1186,7 +1186,7 @@ async def test_capacity_refusal_happens_before_side_effects(config):
 def test_background_work_is_on_by_default():
     """Any agent built on the SDK hands slow calls off without configuring anything:
     executable tools support it, and a call that outlives the wait is detached."""
-    from continuum_agent.config import SDKConfig
+    from perennial_agent.config import SDKConfig
     assert AsyncToolConfig().enabled and AsyncToolConfig().handoff_mode == "detached"
     assert AsyncToolConfig().model_modes == ("foreground", "detached")
     assert SDKConfig().async_tools.enabled

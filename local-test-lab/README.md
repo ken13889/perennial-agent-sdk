@@ -1,13 +1,13 @@
-# Continuum compaction lab
+# Perennial compaction lab
 
-A **disposable** test environment that gives the Continuum Agent SDK a long coding
+A **disposable** test environment that gives the Perennial Agent SDK a long coding
 task, lets it run until it has compacted its context **twice**, then force-stops
 the run and verifies the logs, transcript, summaries, Qdrant index, and workspace.
 
 It runs against either a local `llama-server` (MiniCPM5-2B) or any hosted
 OpenAI-compatible endpoint; see [Hosted OpenAI-compatible models](#hosted-openai-compatible-models-eg-gpt-6-luna).
 
-This folder is deliberately outside the installed `continuum_agent` package. It is
+This folder is deliberately outside the installed `perennial_agent` package. It is
 not imported by the SDK, not included in the wheel, and not part of the exportable
 library.
 
@@ -955,7 +955,7 @@ event log is `sdk.log`; the dashboard’s machine-readable stream is
 | Both summarization modes failed | Use `--summary-mode local-fallback`; check `summary_attempts` and `sdk.log` in the report. The gateway caps local summaries at `LAB_SUMMARY_MAX_CHARS` and falls back to a compact deterministic handoff. |
 | Report says `task_ok=false` in `local` mode | The 2B model did not finish the shop. Compaction checks can still pass; use `scripted` for a known-good task. |
 | Dashboard port busy | Omit `--ui-port`; the launcher picks a free one. |
-| Docker build is slow | First build installs the SDK and FastAPI wheels. Later runs reuse `continuum-agent-lab:local`. |
+| Docker build is slow | First build installs the SDK and FastAPI wheels. Later runs reuse `perennial-agent-lab:local`. |
 | On Linux, model unreachable | Start llama.cpp with `--host 0.0.0.0`, not `127.0.0.1`. |
 
 ## Security

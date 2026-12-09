@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import create_engine, insert, select
 from sqlalchemy.engine import make_url
 
-from continuum_agent import (
+from perennial_agent import (
     Completion,
     ConfigurationError,
     DatabaseConfig,
@@ -18,8 +18,8 @@ from continuum_agent import (
     ToolSpec,
     migrations,
 )
-from continuum_agent import schema as s
-from continuum_agent.store import Store
+from perennial_agent import schema as s
+from perennial_agent.store import Store
 from tests.helpers import ScriptedModel, tool_completion
 from tests.integration.guards import require_env, require_module
 from tests.orch import make_sdk
@@ -116,7 +116,7 @@ async def test_feed_rollbacks_savepoints_and_many_conversations_replay_without_g
 async def test_reconfiguration_cannot_miss_an_uncommitted_first_runner_lease(pg_config):
     from sqlalchemy import text
 
-    from continuum_agent import PendingRun
+    from perennial_agent import PendingRun
 
     inserted, release = threading.Event(), threading.Event()
     async with make_sdk(pg_config, ScriptedModel([]), partition="a") as source, \

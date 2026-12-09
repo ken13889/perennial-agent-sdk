@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select, update
 from sqlalchemy.dialects import postgresql
 
-from continuum_agent import (
+from perennial_agent import (
     Completion,
     ConfigurationError,
     LeaseLost,
@@ -14,7 +14,7 @@ from continuum_agent import (
     ProtocolError,
     ToolResult,
 )
-from continuum_agent import schema as s
+from perennial_agent import schema as s
 from tests.helpers import call
 
 

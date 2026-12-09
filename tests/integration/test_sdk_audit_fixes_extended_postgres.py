@@ -7,8 +7,8 @@ import threading
 import pytest
 from sqlalchemy import event
 
-from continuum_agent import ConfigurationError, DatabaseConfig
-from continuum_agent.store import Store
+from perennial_agent import ConfigurationError, DatabaseConfig
+from perennial_agent.store import Store
 from tests import test_sdk_audit_fixes_extended as probes
 from tests.helpers import ScriptedModel
 from tests.integration.test_sdk_audit_fixes_postgres import wait_for_database_lock

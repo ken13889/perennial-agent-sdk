@@ -3,7 +3,7 @@ import os
 import pytest
 from sqlalchemy import delete, func, insert, select, update
 
-from continuum_agent import (
+from perennial_agent import (
     ArchiveConfig,
     ArchiveReader,
     ArchiveUnavailable,
@@ -11,8 +11,8 @@ from continuum_agent import (
     FilesystemBlobStore,
     UnknownConversation,
 )
-from continuum_agent import schema as s
-from continuum_agent.archive import ArchiveRepository
+from perennial_agent import schema as s
+from perennial_agent.archive import ArchiveRepository
 from tests.conftest import append_messages
 from tests.helpers import ScriptedModel
 from tests.orch import make_sdk
@@ -192,7 +192,7 @@ async def test_owner_isolation_and_no_cold_load_on_run(config):
 
 
 async def test_operational_job_reference_blocks_archive(config):
-    from continuum_agent import ToolSpec
+    from perennial_agent import ToolSpec
     from tests.helpers import tool_completion
 
     async def execute(args, context):
@@ -364,7 +364,7 @@ async def test_sweep_takes_no_lease_when_nothing_is_eligible(store, monkeypatch)
     """Selecting candidates must not reserve a conversation's run lease."""
     archive, _ = setup_archive(store)
     await append_messages(store, "fresh", ["one", "two"])
-    import continuum_agent.archive as archive_module
+    import perennial_agent.archive as archive_module
     leases = []
     original = archive_module.run_leased
 
@@ -515,7 +515,7 @@ async def test_only_what_the_second_last_summary_covers_goes_cold(config):
 
 
 async def test_beat_text_moves_cold_and_every_read_brings_it_back(config):
-    from continuum_agent import Timelines
+    from perennial_agent import Timelines
     blobs = Blobs()
     config = config.model_copy(update={"archive": ArchiveConfig(cold_after_days=1)})
     async with make_sdk(config, ScriptedModel([Completion("the answer"), Completion("later")]),
@@ -548,7 +548,7 @@ async def test_beat_text_moves_cold_and_every_read_brings_it_back(config):
 
 
 async def test_a_pending_beat_keeps_itself_and_what_follows_hot(config):
-    from continuum_agent import Timelines
+    from perennial_agent import Timelines
     blobs = Blobs()
     config = config.model_copy(update={"archive": ArchiveConfig(cold_after_days=1)})
     async with make_sdk(config, ScriptedModel([Completion("answer")]), archive_store=blobs) as sdk:

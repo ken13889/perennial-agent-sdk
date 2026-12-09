@@ -14,7 +14,7 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from continuum_agent import (
+from perennial_agent import (
     AgentSDK,
     Completion,
     ConfigurationError,
@@ -27,8 +27,8 @@ from continuum_agent import (
     ToolSpec,
     TurnContext,
 )
-from continuum_agent import schema as s
-from continuum_agent.errors import ProtocolError
+from perennial_agent import schema as s
+from perennial_agent.errors import ProtocolError
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
 from tests.test_attachments import PNG, attached_config
 
@@ -279,8 +279,8 @@ async def test_the_system_prompt_names_only_the_offered_modes(config):
 
 
 def test_a_summary_never_ends_after_a_settled_beat():
-    from continuum_agent import Message
-    from continuum_agent.compaction import select_boundary, settle_host_beats
+    from perennial_agent import Message
+    from perennial_agent.compaction import select_boundary, settle_host_beats
     host = {"host_turn": True}
     call = {"id": "k", "type": "function", "function": {"name": "show", "arguments": "{}"}}
     record = [Message("c", 1, "user", "first", raw=host), Message("c", 2, "assistant", "ok"),

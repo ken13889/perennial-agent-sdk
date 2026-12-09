@@ -4,7 +4,7 @@ import inspect
 
 import pytest
 
-from continuum_agent import AgentSDK, Completion, OwnerScope, UnknownConversation
+from perennial_agent import AgentSDK, Completion, OwnerScope, UnknownConversation
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import make_sdk
 
@@ -82,7 +82,7 @@ async def test_owner_listing_paginates_and_system_creation_requires_owner(config
 
 
 async def test_callbacks_receive_stored_owner_on_system_resume(config):
-    from continuum_agent import GenerationHooks, LifecycleHooks, ToolDecision, ToolHooks
+    from perennial_agent import GenerationHooks, LifecycleHooks, ToolDecision, ToolHooks
 
     owners = []
 
@@ -115,7 +115,7 @@ async def test_callbacks_receive_stored_owner_on_system_resume(config):
 
 
 async def test_secondary_identifiers_and_global_listings_are_owner_scoped(config):
-    from continuum_agent import UnknownExecution
+    from perennial_agent import UnknownExecution
     from tests.orch import PendingExecutor, build_then_answer
 
     executor = PendingExecutor()

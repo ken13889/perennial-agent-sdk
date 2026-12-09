@@ -29,7 +29,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 try:
-    from continuum_agent.compaction import extract_summary
+    from perennial_agent.compaction import extract_summary
 except Exception:  # pragma: no cover - only used if the SDK is not importable
     extract_summary = None  # type: ignore[assignment]
 
@@ -242,7 +242,7 @@ _LOOP_HITS: dict[str, int] = {}
 _INSPECTION_REDIRECTED: set[str] = set()
 _UPSTREAM_HEALTH = {"checked": 0.0, "ok": False}
 
-APP = FastAPI(title="Continuum Lab Model Gateway", version="1.0")
+APP = FastAPI(title="Perennial Lab Model Gateway", version="1.0")
 app = APP
 CLIENT = httpx.AsyncClient(
     base_url=SETTINGS.upstream_base_url,

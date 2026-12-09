@@ -5,7 +5,7 @@ import asyncio
 
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     AuthorizationConflict,
     Completion,
     ExecutionIdentity,
@@ -312,7 +312,7 @@ async def test_a_hook_cannot_alter_what_the_executor_receives(config):
 
 
 async def test_run_error_hook_observes_failures(config):
-    from continuum_agent import LifecycleHooks, ProviderError
+    from perennial_agent import LifecycleHooks, ProviderError
     seen = []
 
     async def on_error(ctx):

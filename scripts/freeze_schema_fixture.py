@@ -31,7 +31,7 @@ import tempfile
 from pathlib import Path
 
 # The key the SDK's tests use (tests/conftest.py): archive segments are sealed with it.
-os.environ.setdefault("CONTINUUM_BLOB_KEYS", "test:" + "A" * 43)
+os.environ.setdefault("PERENNIAL_BLOB_KEYS", "test:" + "A" * 43)
 
 
 async def populate(url: str, work: Path) -> int:
@@ -46,7 +46,7 @@ async def populate(url: str, work: Path) -> int:
 
 
 async def _populate(url: str) -> int:
-    from continuum_agent import (
+    from perennial_agent import (
         AgentConfig,
         Completion,
         DatabaseConfig,
@@ -54,7 +54,7 @@ async def _populate(url: str) -> int:
         MemoryConfig,
         SDKConfig,
     )
-    from continuum_agent.migrations import HEAD
+    from perennial_agent.migrations import HEAD
     from tests.helpers import ScriptedModel
     from tests.orch import PendingExecutor, build_then_answer, make_sdk
 
@@ -87,8 +87,8 @@ FIXTURE_IMAGE = bytes.fromhex(
 async def populate_timelines(sdk, config) -> None:
     """Revision 24 and later: a conversation timeline with text, an image file and its
     description, an answer, and a closed call session with its summaries."""
-    from continuum_agent.store import Store
-    from continuum_agent.timeline import Part, Timelines
+    from perennial_agent.store import Store
+    from perennial_agent.timeline import Part, Timelines
 
     image = await sdk.as_owner("fixture-owner").upload_file(
         FIXTURE_IMAGE, filename="pixel.png", media_type="image/png")
@@ -115,9 +115,9 @@ async def populate_revision25(config) -> None:
     """Revision 25 and later: everything an upgrade must carry beyond plain turns."""
     from sqlalchemy import update
 
-    from continuum_agent import Completion, FileRef, ToolDecision, ToolHooks
-    from continuum_agent import schema as s
-    from continuum_agent.responses import Principal, ResponsesService
+    from perennial_agent import Completion, FileRef, ToolDecision, ToolHooks
+    from perennial_agent import schema as s
+    from perennial_agent.responses import Principal, ResponsesService
     from tests.helpers import ScriptedModel, tool_completion
     from tests.orch import make_sdk
 
@@ -176,17 +176,17 @@ async def populate_revision25(config) -> None:
         service = ResponsesService(sdk)
         try:
             principal = Principal("fixture-owner")
-            first = await service.create(principal, {"model": "continuum-local", "input": "first question"})
-            await service.create(principal, {"model": "continuum-local", "input": "second question",
+            first = await service.create(principal, {"model": "perennial-local", "input": "first question"})
+            await service.create(principal, {"model": "perennial-local", "input": "second question",
                                              "previous_response_id": first["id"]})
-            await service.create(principal, {"model": "continuum-local", "input": "branch question",
+            await service.create(principal, {"model": "perennial-local", "input": "branch question",
                                              "previous_response_id": first["id"]})
         finally:
             await service.close()
 
     # The infrastructure identity names this machine's blob directories. A fixture is
     # loaded on other machines, where it binds on first start like a new database.
-    from continuum_agent.store import Store
+    from perennial_agent.store import Store
     store = Store(config.database)
     try:
         await store.call(lambda c: c.execute(update(s.sdk_state).values(infrastructure=None)))

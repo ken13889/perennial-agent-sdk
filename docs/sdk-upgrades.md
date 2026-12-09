@@ -9,7 +9,7 @@ control. Never expose an SDK `SystemScope` or service credentials to a model.
 
 The packaged schema is revision 28. `manage migrate` creates it on an empty database,
 checks an already-current database, and upgrades revisions 22 to 27 in place. Stop workers,
-take a coordinated backup, then run `python -m continuum_agent.manage migrate`.
+take a coordinated backup, then run `python -m perennial_agent.manage migrate`.
 PostgreSQL setup serializes with an advisory transaction lock.
 
 An upgrade runs every step from the found revision to the current one and the full
@@ -28,9 +28,9 @@ waiting tool calls, pending authorizations and the transcript; the SDK never gue
 a registration from the stored prompt.
 
 **One-time passes that need the blob store.** An SQL step cannot read blobs. An upgrade
-to 25 of a database that holds blobs requires `continuum-agent manage seal-blobs`; an
+to 25 of a database that holds blobs requires `perennial-agent manage seal-blobs`; an
 upgrade to 26 of a database with archived message history requires
-`continuum-agent manage migrate-history`, which writes the beats of archived user turns
+`perennial-agent manage migrate-history`, which writes the beats of archived user turns
 and answers. The SDK refuses to start until each has run. Both can be repeated.
 
 **Adding a schema change.** Freeze the current revision first with

@@ -13,7 +13,7 @@ import asyncio
 import pytest
 from pydantic import Field
 
-from continuum_agent import (
+from perennial_agent import (
     AgentSDK,
     Completion,
     RecoveryRequired,
@@ -22,7 +22,7 @@ from continuum_agent import (
     ToolPending,
     ToolResult,
 )
-from continuum_agent.tools import Arguments
+from perennial_agent.tools import Arguments
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, call
 from tests.test_async_jobs import async_config
 
@@ -112,7 +112,7 @@ async def test_parallel_safe_calls_overlap_and_default_calls_do_not(config):
     model = ScriptedModel([multi(("par", "a", "c1"), ("par", "b", "c2")),
                            Completion("finished")])
     async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=[
-            __import__("continuum_agent").ToolSpec("par", "d", LabelArgs,
+            __import__("perennial_agent").ToolSpec("par", "d", LabelArgs,
                                                    recorder.handler(),
                                                    parallel_safe=True)]) as sdk:
         assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"
@@ -125,7 +125,7 @@ async def test_parallel_safe_calls_overlap_and_default_calls_do_not(config):
     model = ScriptedModel([multi(("seq", "a", "c1"), ("seq", "b", "c2")),
                            Completion("finished")])
     async with sdk_for(async_config(config, **BLOCKED_ROUND), model, partition="sequential", tools=[
-            __import__("continuum_agent").ToolSpec("seq", "d", LabelArgs,
+            __import__("perennial_agent").ToolSpec("seq", "d", LabelArgs,
                                                    sequential.handler())]) as sdk:
         assert (await sdk.as_owner("test-owner").run("c2", "go")).status == "completed"
         # The second call is only invoked after the first returns; no timing is
@@ -141,9 +141,9 @@ async def test_batches_preserve_model_order(config):
               ("safe", "d", "c4")),
         Completion("finished")])
     tools = [
-        __import__("continuum_agent").ToolSpec("safe", "d", LabelArgs,
+        __import__("perennial_agent").ToolSpec("safe", "d", LabelArgs,
                                                recorder.handler(), parallel_safe=True),
-        __import__("continuum_agent").ToolSpec("unsafe", "d", LabelArgs,
+        __import__("perennial_agent").ToolSpec("unsafe", "d", LabelArgs,
                                                recorder.handler()),
     ]
     async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=tools) as sdk:
@@ -176,7 +176,7 @@ async def test_replies_are_committed_in_call_order_when_the_second_finishes_firs
 
     model = ScriptedModel([multi(("par", "slow", "c1"), ("par", "fast", "c2")),
                            Completion("finished")])
-    spec = __import__("continuum_agent").ToolSpec(
+    spec = __import__("perennial_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
     async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=[spec]) as sdk:
         assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"
@@ -205,7 +205,7 @@ async def test_a_full_round_runs_and_capacity_bounds_overlap_without_refusal(con
 
     specs = [("par", f"p{i}", f"c{i}") for i in range(16)]
     model = ScriptedModel([multi(*specs), Completion("finished")])
-    spec = __import__("continuum_agent").ToolSpec(
+    spec = __import__("perennial_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
     async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=[spec]) as sdk:
         task = asyncio.create_task(sdk.as_owner("test-owner").run("c", "go"))
@@ -247,9 +247,9 @@ async def test_capacity_waits_calls_inside_the_round_when_jobs_are_running(confi
     safe_calls = [("par", f"p{i}", f"p{i}") for i in range(16)]
     model = ScriptedModel([multi_args(*bg_calls), multi(*safe_calls), Completion("finished")])
     tools = [
-        __import__("continuum_agent").ToolSpec("bg", "d", LabelArgs, background,
+        __import__("perennial_agent").ToolSpec("bg", "d", LabelArgs, background,
                                                background_supported=True),
-        __import__("continuum_agent").ToolSpec("par", "d", LabelArgs, safe,
+        __import__("perennial_agent").ToolSpec("par", "d", LabelArgs, safe,
                                                parallel_safe=True),
     ]
     async with sdk_for(async_config(config, **BLOCKED_ROUND), model, tools=tools) as sdk:
@@ -291,7 +291,7 @@ async def test_two_conversations_run_full_rounds_without_a_global_cap(config):
                 return Completion("finished")
             return multi(*[("par", f"p{i}", f"p{i}") for i in range(16)])
 
-    spec = __import__("continuum_agent").ToolSpec(
+    spec = __import__("perennial_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
     cfg = async_config(config, heartbeat_seconds=2, **BLOCKED_ROUND)
     async with sdk_for(cfg, RoundModel(), tools=[spec]) as sdk:
@@ -322,7 +322,7 @@ async def test_a_response_with_seventeen_calls_is_still_rejected(config):
         ran.append(arguments["label"])
         return "done"
 
-    spec = __import__("continuum_agent").ToolSpec(
+    spec = __import__("perennial_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
         await sdk.as_owner("test-owner").run("c", "go")
@@ -377,7 +377,7 @@ async def test_recovery_required_stops_the_round_and_resume_uses_job_rows(config
 
     model = ScriptedModel([multi(("par", "ok1", "c1"), ("par", "boom", "c2"),
                                  ("par", "ok2", "c3")), Completion("finished")])
-    spec = __import__("continuum_agent").ToolSpec(
+    spec = __import__("perennial_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
     async with sdk_for(slow_config, model, tools=[spec]) as sdk:
         owner = sdk.as_owner("test-owner")
@@ -419,7 +419,7 @@ async def test_deferred_authorization_cuts_the_batch_before_that_call(config):
     model = ScriptedModel([multi(("par", "a", "c1"), ("par", "b", "c2"),
                                  ("par", "c", "c3"), ("par", "d", "c4")),
                            Completion("finished")])
-    spec = __import__("continuum_agent").ToolSpec(
+    spec = __import__("perennial_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
     async with sdk_for(async_config(config), model, tools=[spec],
                        tool_hooks=ToolHooks(before_tool=before)) as sdk:
@@ -452,7 +452,7 @@ async def test_cancelling_the_run_cancels_in_flight_handlers(config):
 
     model = ScriptedModel([multi(("par", "a", "c1"), ("par", "b", "c2")),
                            Completion("finished")])
-    spec = __import__("continuum_agent").ToolSpec(
+    spec = __import__("perennial_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
         task = asyncio.create_task(sdk.as_owner("test-owner").run("c", "go"))
@@ -480,7 +480,7 @@ async def test_a_crash_between_journal_and_result_is_not_redispatched(config):
 
     model = ScriptedModel([multi(("par", "a", "c1"), ("par", "b", "c2")),
                            Completion("finished")])
-    spec = __import__("continuum_agent").ToolSpec(
+    spec = __import__("perennial_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
     first = sdk_for(async_config(config), model, tools=[spec])
     async with first as sdk:
@@ -497,7 +497,7 @@ async def test_a_crash_between_journal_and_result_is_not_redispatched(config):
 
     fresh_model = ScriptedModel([Completion("finished")])
     async with sdk_for(async_config(config), fresh_model, tools=[
-            __import__("continuum_agent").ToolSpec(
+            __import__("perennial_agent").ToolSpec(
                 "par", "d", LabelArgs, fresh_handler, parallel_safe=True)]) as sdk:
         owner = sdk.as_owner("test-owner")
         # Every journaled call is found in-flight/uncertain and none is dispatched
@@ -582,7 +582,7 @@ async def test_batch_size_is_recorded_on_each_dispatched_event(config):
 
     model = ScriptedModel([multi(("par", "a", "c1"), ("par", "b", "c2")),
                            Completion("finished")])
-    spec = __import__("continuum_agent").ToolSpec(
+    spec = __import__("perennial_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
         assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"

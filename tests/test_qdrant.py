@@ -6,9 +6,9 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from continuum_agent.config import EmbeddingConfig, MemoryConfig
-from continuum_agent.errors import ConfigurationError, IndexUnavailable, ProtocolError
-from continuum_agent.qdrant import QdrantIndex
+from perennial_agent.config import EmbeddingConfig, MemoryConfig
+from perennial_agent.errors import ConfigurationError, IndexUnavailable, ProtocolError
+from perennial_agent.qdrant import QdrantIndex
 
 
 @pytest.mark.parametrize("version", ["1.19.9", "1.0.0", "garbled"])

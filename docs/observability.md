@@ -1,6 +1,6 @@
 # Observability
 
-Install `continuum-agent-sdk[otel]` for the OpenTelemetry API. The host installs the
+Install `perennial-agent-sdk[otel]` for the OpenTelemetry API. The host installs the
 OpenTelemetry SDK and exporters and configures providers before starting the agent:
 
 ```python
@@ -13,7 +13,7 @@ trace.set_tracer_provider(TracerProvider())
 metrics.set_meter_provider(MeterProvider())
 ```
 
-The instrumentation scope is `continuum_agent`, version `0.1.0`. Importing the SDK
+The instrumentation scope is `perennial_agent`, version `0.1.0`. Importing the SDK
 never imports OpenTelemetry. With the API absent, instrumentation is a no-op. Exporter
 or instrumentation failures never alter an agent outcome. No exporters are bundled.
 
@@ -38,7 +38,7 @@ Prompts, tool arguments, outputs and owner IDs are never attached.
 
 ## Metrics
 
-Names below have the prefix `continuum.agent.`. Durations are in seconds; archive
+Names below have the prefix `perennial.agent.`. Durations are in seconds; archive
 sizes are compressed bytes. Token counts come exclusively from provider-reported
 usage. Missing usage creates no token measurement; estimates are never substituted.
 

@@ -109,7 +109,7 @@ def create_app(data: Path = DATA):
         finally:
             state.close()
 
-    app = FastAPI(title="Continuum local integration lab", lifespan=lifespan)
+    app = FastAPI(title="Perennial local integration lab", lifespan=lifespan)
 
     def root(run_id):
         if not re.fullmatch(r"run-[a-f0-9]{12}", run_id):

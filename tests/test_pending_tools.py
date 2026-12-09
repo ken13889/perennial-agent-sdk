@@ -5,7 +5,7 @@ import asyncio
 
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     Completion,
     RecoveryRequired,
     ToolCompletionRejected,
@@ -310,7 +310,7 @@ async def test_an_idempotent_executor_may_be_redispatched_after_its_wait_expires
         first = await sdk.as_owner("test-owner").run("c", "go")
         from sqlalchemy import update
 
-        from continuum_agent import schema as s
+        from perennial_agent import schema as s
         await sdk.store.call(lambda conn: conn.execute(update(s.tool_continuations).where(
             s.tool_continuations.c.conversation_id == "c").values(
                 deadline_at=sdk.store._now(conn) - 1)))

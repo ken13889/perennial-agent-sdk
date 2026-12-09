@@ -9,7 +9,7 @@ and bounded by ``max_stalled_responses``. The empty/truncated tests in
 """
 from __future__ import annotations
 
-from continuum_agent import AgentSDK, Completion, ToolResult
+from perennial_agent import AgentSDK, Completion, ToolResult
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, call, tool_completion
 
 FILTERED = "content_filter"

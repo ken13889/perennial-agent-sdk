@@ -6,8 +6,8 @@ import pytest_asyncio
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 
-from continuum_agent import DatabaseConfig
-from continuum_agent.store import Store
+from perennial_agent import DatabaseConfig
+from perennial_agent.store import Store
 from tests.test_realtime import *  # noqa: F403  (re-run every realtime test here)
 from tests.test_timeline import *  # noqa: F403  (re-run every timeline test here)
 

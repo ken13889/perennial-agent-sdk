@@ -13,12 +13,12 @@ import json
 import pytest
 from pydantic import ValidationError
 
-from continuum_agent import AgentSDK, AsyncToolConfig, Completion, ToolResult
-from continuum_agent import schema as s
-from continuum_agent.compaction import Compactor, summary_source
-from continuum_agent.context import ContextBudgetPolicy, Projection, RequestProfile
-from continuum_agent.errors import ProviderContextOverflow
-from continuum_agent.types import Message, json_text
+from perennial_agent import AgentSDK, AsyncToolConfig, Completion, ToolResult
+from perennial_agent import schema as s
+from perennial_agent.compaction import Compactor, summary_source
+from perennial_agent.context import ContextBudgetPolicy, Projection, RequestProfile
+from perennial_agent.errors import ProviderContextOverflow
+from perennial_agent.types import Message, json_text
 from tests.helpers import (
     SUMMARY,
     FakeEmbedder,
@@ -242,7 +242,7 @@ async def test_overflow_after_reactive_compaction_still_recovers(config):
     The baseline's ``if compacted: raise`` turned the first rejection into a failed run,
     because by then the cursor had advanced and no legal boundary remained.
     """
-    from continuum_agent import ToolResultConfig
+    from perennial_agent import ToolResultConfig
     tuned = sized(config, window=50000, max_tool_context_chars=100000)
     tuned = tuned.model_copy(update={"tool_results": ToolResultConfig(inline_max_chars=100000)})
     model = MeteredModel([
@@ -362,7 +362,7 @@ async def test_irreducible_system_prompt_pauses_and_names_the_component(config):
 # -- C03: error-shape normalisation --------------------------------------- #
 def test_overflow_is_recognised_in_every_supported_shape():
     """`code`, `type`, a nested detail code, and a narrow message match must all work."""
-    from continuum_agent.providers import provider_error_from_body
+    from perennial_agent.providers import provider_error_from_body
 
     assert isinstance(provider_error_from_body(
         400, {"error": {"code": "context_length_exceeded"}}), ProviderContextOverflow)
@@ -388,7 +388,7 @@ def test_overflow_is_recognised_in_every_supported_shape():
 
 
 def test_overflow_error_never_carries_the_body():
-    from continuum_agent.providers import provider_error_from_body
+    from perennial_agent.providers import provider_error_from_body
 
     error = provider_error_from_body(400, {"error": {
         "code": "context_length_exceeded", "message": "SECRET-PROMPT-TEXT"}})
@@ -402,7 +402,7 @@ def test_host_supplied_normalizer_is_used_and_can_defer(config):
     Returning ``None`` must defer to the built-in rules, so an extension cannot silence a
     normal rejection by accident.
     """
-    from continuum_agent.providers import OpenAICompatible
+    from perennial_agent.providers import OpenAICompatible
 
     seen: list[tuple[int, object]] = []
 
@@ -542,8 +542,8 @@ def test_context_environment_values_fail_clearly(monkeypatch):
     capacity, so it means "absent". A non-numeric value is a configuration error with the
     variable named, which is the difference between a five-second fix and a bisect.
     """
-    from continuum_agent import SDKConfig
-    from continuum_agent.errors import ConfigurationError
+    from perennial_agent import SDKConfig
+    from perennial_agent.errors import ConfigurationError
 
     monkeypatch.delenv("MODEL_CONTEXT_WINDOW", raising=False)
     assert SDKConfig.from_env().agent.context_window == 32768
@@ -595,7 +595,7 @@ def test_recovery_never_exceeds_its_attempt_budget():
 
 
 def _agent_config():
-    from continuum_agent import AgentConfig
+    from perennial_agent import AgentConfig
 
     return AgentConfig(context_window=50000, max_output_tokens=1000,
                        summary_output_tokens=2000, safety_tokens=100)

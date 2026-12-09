@@ -12,8 +12,8 @@ import asyncio
 import pytest
 from pydantic import Field
 
-from continuum_agent import AgentSDK, AsyncToolConfig, Completion, ToolSpec, UnknownConversation
-from continuum_agent.tools import Arguments
+from perennial_agent import AgentSDK, AsyncToolConfig, Completion, ToolSpec, UnknownConversation
+from perennial_agent.tools import Arguments
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
 
 

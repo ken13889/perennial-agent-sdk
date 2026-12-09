@@ -1,4 +1,4 @@
-name: continuum-agent-tests
+name: perennial-agent-tests
 services:
   postgres:
     image: postgres:18-alpine

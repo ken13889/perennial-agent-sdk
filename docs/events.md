@@ -191,7 +191,7 @@ listeners and cross-agent routing are not in the SDK. See
 The permanent transcript is never pruned. Events, signals, continuations and authorizations
 are kept until you remove them, because only your consumers know their cursors.
 `agent.prune_orchestration_records(older_than_seconds=...)` (or
-`python -m continuum_agent.manage orchestration prune --older-than-seconds N [--dry-run]`)
+`python -m perennial_agent.manage orchestration prune --older-than-seconds N [--dry-run]`)
 deletes only closed bookkeeping: applied/cancelled continuations (their result is in the
 transcript), authorizations whose tool already has its reply, and consumed signals. It never
 touches open waits, deferrals, uncertain executions, unseen signals, events or messages.

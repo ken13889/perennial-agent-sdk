@@ -4,19 +4,19 @@ import copy
 
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     Completion,
     EndpointConfig,
     ProtocolError,
     ProviderContextOverflow,
     ProviderError,
 )
-from continuum_agent.generation import (
+from perennial_agent.generation import (
     _SYNTHETIC_REJECTED,
     GenerationLifecycle,
     prepare_endpoint_messages,
 )
-from continuum_agent.routing import EndpointRouter
+from perennial_agent.routing import EndpointRouter
 from tests.helpers import ScriptedModel, TestCounter
 
 

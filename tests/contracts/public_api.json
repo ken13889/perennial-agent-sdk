@@ -1309,17 +1309,17 @@
   },
   "SDKConfig": {
    "fields": {
-    "admission": "<class 'continuum_agent.config.AdmissionConfig'>",
-    "agent": "<class 'continuum_agent.config.AgentConfig'>",
-    "archive": "<class 'continuum_agent.config.ArchiveConfig'>",
-    "async_tools": "<class 'continuum_agent.config.AsyncToolConfig'>",
-    "attachments": "<class 'continuum_agent.config.AttachmentConfig'>",
-    "database": "<class 'continuum_agent.config.DatabaseConfig'>",
-    "embedding": "<class 'continuum_agent.config.EmbeddingConfig'>",
-    "memory": "<class 'continuum_agent.config.MemoryConfig'>",
-    "model": "<class 'continuum_agent.config.EndpointConfig'>",
-    "model_fallbacks": "tuple[continuum_agent.config.EndpointConfig, ...]",
-    "tool_results": "<class 'continuum_agent.config.ToolResultConfig'>"
+    "admission": "<class 'perennial_agent.config.AdmissionConfig'>",
+    "agent": "<class 'perennial_agent.config.AgentConfig'>",
+    "archive": "<class 'perennial_agent.config.ArchiveConfig'>",
+    "async_tools": "<class 'perennial_agent.config.AsyncToolConfig'>",
+    "attachments": "<class 'perennial_agent.config.AttachmentConfig'>",
+    "database": "<class 'perennial_agent.config.DatabaseConfig'>",
+    "embedding": "<class 'perennial_agent.config.EmbeddingConfig'>",
+    "memory": "<class 'perennial_agent.config.MemoryConfig'>",
+    "model": "<class 'perennial_agent.config.EndpointConfig'>",
+    "model_fallbacks": "tuple[perennial_agent.config.EndpointConfig, ...]",
+    "tool_results": "<class 'perennial_agent.config.ToolResultConfig'>"
    },
    "kind": "class",
    "methods": {
@@ -1636,7 +1636,7 @@
     "regex_scan_seconds": "<class 'float'>",
     "summarize": "<class 'bool'>",
     "summary_context_turns": "<class 'int'>",
-    "summary_endpoint": "continuum_agent.config.EndpointConfig | None",
+    "summary_endpoint": "perennial_agent.config.EndpointConfig | None",
     "summary_max_chars": "<class 'int'>",
     "summary_max_input_chars": "<class 'int'>",
     "summary_max_output_tokens": "<class 'int'>",

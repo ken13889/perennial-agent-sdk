@@ -23,7 +23,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
-from continuum_agent.types import (
+from perennial_agent.types import (
     JSON,
     AdapterStatus,
     AsyncJobController,

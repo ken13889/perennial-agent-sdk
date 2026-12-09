@@ -8,7 +8,7 @@ import json
 import pytest
 from sqlalchemy import update
 
-from continuum_agent import (
+from perennial_agent import (
     ChatSummarizer,
     Completion,
     DerivationWorker,
@@ -24,7 +24,7 @@ from continuum_agent import (
     render_text,
     to_chat_messages,
 )
-from continuum_agent import schema as s
+from perennial_agent import schema as s
 from tests.helpers import TestCounter
 
 OWNER = "owner-a"

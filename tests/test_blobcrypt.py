@@ -5,7 +5,7 @@ import os
 
 import pytest
 
-from continuum_agent.blobcrypt import (
+from perennial_agent.blobcrypt import (
     CHUNK,
     BlobIntegrityError,
     EncryptedBlobStore,
@@ -14,8 +14,8 @@ from continuum_agent.blobcrypt import (
     seal,
     unseal,
 )
-from continuum_agent.blobstores import FilesystemBlobStore
-from continuum_agent.errors import ConfigurationError
+from perennial_agent.blobstores import FilesystemBlobStore
+from perennial_agent.errors import ConfigurationError
 
 SIZES = [0, 1, CHUNK - 1, CHUNK, CHUNK + 1, 3 * CHUNK, 3 * CHUNK + 17]
 

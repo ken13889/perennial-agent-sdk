@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
 
-from continuum_agent import (  # noqa: E402
+from perennial_agent import (  # noqa: E402
     AgentConfig,
     AgentSDK,
     Attachment,
@@ -37,8 +37,8 @@ from continuum_agent import (  # noqa: E402
     SDKConfig,
     ToolSpec,
 )
-from continuum_agent.tools import Arguments  # noqa: E402
-from continuum_agent.types import JSON  # noqa: E402
+from perennial_agent.tools import Arguments  # noqa: E402
+from perennial_agent.types import JSON  # noqa: E402
 from tests.helpers import FakeEmbedder, FakeIndex  # noqa: E402
 
 
@@ -153,7 +153,7 @@ async def run_case(name: str, modalities: frozenset[str], message: str,
                    attachments: list[Attachment], workdir: Path,
                    tools: list[ToolSpec] | None = None, *, api_style: str = "chat",
                    extra_body: dict | None = None) -> bool:
-    from continuum_agent.generation import GenerationHooks
+    from perennial_agent.generation import GenerationHooks
 
     hooks = HookCapture()
     config = config_for(workdir, modalities, api_style=api_style, extra_body=extra_body)
@@ -184,7 +184,7 @@ async def main() -> None:
         print("MODEL_API_KEY is not configured; nothing to probe", file=sys.stderr)
         raise SystemExit(2)
     outcomes: list[bool] = []
-    with tempfile.TemporaryDirectory(prefix="continuum-live-") as temporary:
+    with tempfile.TemporaryDirectory(prefix="perennial-live-") as temporary:
         workdir = Path(temporary)
         outcomes.append(await run_case(
             "text", frozenset({"text"}),

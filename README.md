@@ -1,4 +1,4 @@
-# Continuum Agent SDK
+# Perennial Agent SDK
 
 An importable asynchronous Python agent runtime with **VS Code-derived foreground
 conversation compaction**, a permanent SQL transcript, and conversation-scoped
@@ -143,7 +143,7 @@ Optional features add their own requirements only when enabled:
 | S3/MinIO file storage | `s3` | S3 or MinIO |
 
 `responses` adds the multipart parser the `/v1/files` upload route needs. `s3` is only
-required when `CONTINUUM_ATTACHMENTS_BACKEND=s3`; the default `local` backend needs no
+required when `PERENNIAL_ATTACHMENTS_BACKEND=s3`; the default `local` backend needs no
 extra. The `admission` extra depends on `essential-rate-limiter` 0.3 or later; install that
 package from its repository when your package index does not provide it. Cold
 archival needs no extra: its built-in store writes to a local directory.
@@ -187,7 +187,7 @@ python -m pip install '.[postgres]'
 set -a
 . ./.env
 set +a
-python -m continuum_agent.manage check
+python -m perennial_agent.manage check
 ```
 
 In PowerShell, use `Copy-Item .env.example .env` for the initial copy. After editing
@@ -200,14 +200,14 @@ Get-Content .env | ForEach-Object {
         [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
     }
 }
-python -m continuum_agent.manage check
+python -m perennial_agent.manage check
 ```
 
 The optional `probe-model` command makes real chat, embedding, and summary-format
 requests, but executes no tools:
 
 ```sh
-python -m continuum_agent.manage probe-model
+python -m perennial_agent.manage probe-model
 ```
 
 For a containerized application, use `postgres:5432` and `qdrant:6333` on the Compose
@@ -219,7 +219,7 @@ will not be reachable through `host-gateway`.
 ## Import into your app
 
 ```python
-from continuum_agent import AgentSDK, Event, RunResult, SDKConfig, ToolContext, ToolResult
+from perennial_agent import AgentSDK, Event, RunResult, SDKConfig, ToolContext, ToolResult
 
 async def run_command(arguments: dict, context: ToolContext) -> ToolResult:
     result = await your_sandbox.run_command(
@@ -301,7 +301,7 @@ exponential backoff (5 seconds doubling to 5 minutes by default) until the gate 
 it:
 
 ```python
-from continuum_agent import GenerationDeferred, GenerationHooks
+from perennial_agent import GenerationDeferred, GenerationHooks
 
 async def check_credit(request) -> None:
     if not await billing.has_credit(request.owner_id):
@@ -503,7 +503,7 @@ Archived segments shared with a branch are kept until no conversation references
 ## Timelines and realtime calls
 
 ```python
-from continuum_agent import ChatSummarizer, DerivationWorker, Part, Timelines
+from perennial_agent import ChatSummarizer, DerivationWorker, Part, Timelines
 
 timelines = Timelines(sdk.store)
 mine = timelines.as_owner("user-123")
@@ -532,7 +532,7 @@ the database must use matching configuration, tool/skill registrations and execu
 The following calls assume an open `agent` instance:
 
 ```python
-from continuum_agent import ExecutionIdentity, ExternalSignal, ToolResult
+from perennial_agent import ExecutionIdentity, ExternalSignal, ToolResult
 
 user, system = agent.as_owner(owner_id), agent.as_system()
 
@@ -563,7 +563,7 @@ admission queue.
 
 ## Responses endpoint (optional)
 
-`continuum_agent.responses` is an ASGI app: `POST /v1/responses`, `GET /v1/responses/{id}`,
+`perennial_agent.responses` is an ASGI app: `POST /v1/responses`, `GET /v1/responses/{id}`,
 `POST /v1/responses/{id}/cancel`, with `previous_response_id` continuing the same durable
 conversation, `background: true`, mandatory authentication and per-principal isolation.
 Each authenticated principal is the owner of the conversations it creates. A response
@@ -580,14 +580,14 @@ carries operational metadata only: no prompts, tool content or exception message
 and no conversation, run or owner IDs as metric labels. See
 [observability](docs/observability.md).
 
-The `continuum_agent.manage` CLI is operator tooling. It uses the system scope and
+The `perennial_agent.manage` CLI is operator tooling. It uses the system scope and
 prints no message content or secrets:
 
 ```sh
-python -m continuum_agent.manage runs --json           # runs that need attention
-python -m continuum_agent.manage queues                # admission queue statistics
-python -m continuum_agent.manage archive --dry-run     # what is eligible for cold storage
-python -m continuum_agent.manage delete-conversation project-42 --yes
+python -m perennial_agent.manage runs --json           # runs that need attention
+python -m perennial_agent.manage queues                # admission queue statistics
+python -m perennial_agent.manage archive --dry-run     # what is eligible for cold storage
+python -m perennial_agent.manage delete-conversation project-42 --yes
 ```
 
 `runs` lists paused, waiting, failed, interrupted and recovery-required runs with
@@ -598,9 +598,9 @@ their reason and owner; `queues` requires admission to be configured. See the
 
 ```sh
 python -m pip install -e '.[test,dev]'
-python -m pytest -q -m 'not integration' --cov=continuum_agent --cov-fail-under=85
+python -m pytest -q -m 'not integration' --cov=perennial_agent --cov-fail-under=85
 python -m ruff check src tests examples
-python -m mypy src/continuum_agent
+python -m mypy src/perennial_agent
 python -m compileall -q src examples
 # the Responses tests use the official `openai` client and a live `uvicorn` (both in the test extra)
 
@@ -654,6 +654,6 @@ supported release interface.
 The model-facing JSON schemas are also exported in
 [docs/tool-schemas.json](docs/tool-schemas.json).
 
-`src/continuum_agent/` contains the SDK; `tests/` contains the offline and live
+`src/perennial_agent/` contains the SDK; `tests/` contains the offline and live
 integration suites; `examples/` contains application integration; `vendor/vscode/`
 contains the source-derived prompt, its hash manifest, and Microsoft's MIT license.

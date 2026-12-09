@@ -8,7 +8,7 @@ import threading
 import pytest
 from sqlalchemy import event
 
-from continuum_agent import Completion, DatabaseConfig
+from perennial_agent import Completion, DatabaseConfig
 from tests import test_library_review as probes
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import make_sdk
@@ -62,8 +62,8 @@ async def test_concurrent_purges_report_only_rows_actually_removed(review_pg_con
 async def test_delete_waits_for_concurrent_staged_file_reservation(review_pg_config, tmp_path):
     from sqlalchemy import select
 
-    from continuum_agent import FileRef
-    from continuum_agent import schema as s
+    from perennial_agent import FileRef
+    from perennial_agent import schema as s
     from tests.integration.test_sdk_audit_fixes_postgres import wait_for_database_lock
     reserved, release = threading.Event(), threading.Event()
     config = probes.attached(review_pg_config, tmp_path)
@@ -82,7 +82,7 @@ async def test_delete_waits_for_concurrent_staged_file_reservation(review_pg_con
                     raise RuntimeError("reservation barrier was not released")
         event.listen(b.store.engine, "after_cursor_execute", locked)
         creating = asyncio.create_task(b.store.responses.create(
-            principal_id="owner", conversation_id="c", model="continuum-local", input_text="inspect",
+            principal_id="owner", conversation_id="c", model="perennial-local", input_text="inspect",
             background=True, metadata={}, request_hash="fixture", previous_response_id=None,
             idempotency_key=None, files=[file]))
         deleting = None

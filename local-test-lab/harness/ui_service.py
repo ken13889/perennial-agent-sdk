@@ -28,7 +28,7 @@ MAX_PREVIEW_BYTES = int(os.getenv("LAB_PREVIEW_BYTES", str(256 * 1024)))
 MAX_TREE_FILES = int(os.getenv("LAB_TREE_FILES", "3000"))
 IGNORED = {".git", "__pycache__", ".pytest_cache", ".venv", "node_modules", ".mypy_cache", ".ruff_cache"}
 
-APP = FastAPI(title="Continuum Lab UI", version="1.0")
+APP = FastAPI(title="Perennial Lab UI", version="1.0")
 app = APP
 
 

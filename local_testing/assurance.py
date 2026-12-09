@@ -1,6 +1,6 @@
 """Trusted adapters that join the observer's authoritative assurance service.
 
-There is exactly one assurance implementation: ``continuum_observer.capture.assurance``.
+There is exactly one assurance implementation: ``perennial_observer.capture.assurance``.
 This module supplies the two host-injected adapters it requires. It never defines a
 second policy or assessment format and never writes the observer's assurance tables.
 
@@ -18,7 +18,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from continuum_observer.capture.assurance import (
+from perennial_observer.capture.assurance import (
     AssuranceService,
     GenerationInventory,
     ObservationCaptureSource,
@@ -26,7 +26,7 @@ from continuum_observer.capture.assurance import (
     PublicationFrontier,
     PublicationScope,
 )
-from continuum_observer.contracts import OperationContext
+from perennial_observer.contracts import OperationContext
 
 ATTEMPT_KINDS = ("model.generation.started", "model.generation.failed",
                  "model.generation.completed", "model.usage.recorded")

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest_asyncio
 
-from continuum_agent import DatabaseConfig
-from continuum_agent.store import Store
+from perennial_agent import DatabaseConfig
+from perennial_agent.store import Store
 from tests.test_conversation_record import *  # noqa: F403  (re-run every test here)
 
 

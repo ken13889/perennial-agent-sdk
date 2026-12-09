@@ -9,7 +9,7 @@ out of scope.
 ## Public API
 
 ```python
-from continuum_agent import Attachment, FileRef
+from perennial_agent import Attachment, FileRef
 
 owner = agent.as_owner(owner_id)
 
@@ -109,8 +109,8 @@ is absent from `SDKConfig`. A host that keeps files in its own storage passes it
 `AgentSDK(..., attachment_store=<BlobStore>)`; the SDK still seals every blob (see
 [host runs](host-runs.md)).
 
-- `CONTINUUM_ATTACHMENTS_BACKEND=local` (default) → `AttachmentConfig.directory`
-- `CONTINUUM_ATTACHMENTS_BACKEND=s3` → requires `CONTINUUM_ATTACHMENTS_S3_BUCKET`
+- `PERENNIAL_ATTACHMENTS_BACKEND=local` (default) → `AttachmentConfig.directory`
+- `PERENNIAL_ATTACHMENTS_BACKEND=s3` → requires `PERENNIAL_ATTACHMENTS_S3_BUCKET`
   (and optional `..._S3_PREFIX`, `..._S3_REGION`, `..._S3_ENDPOINT_URL`). Credentials
   come from the standard AWS chain. Install the `s3` extra (`boto3`).
 - An unknown value, or `s3` without a bucket/`boto3`, raises `ConfigurationError` at
@@ -195,18 +195,18 @@ silently sending the turn without its file.
   derived from a master key, with the blob name and header authenticated, so a blob cannot
   be altered, truncated, reordered or moved to another name unnoticed, and a byte range
   can be read without decrypting the whole blob.
-- Master keys come from the environment only: `CONTINUUM_BLOB_KEYS="id:base64url,..."`
+- Master keys come from the environment only: `PERENNIAL_BLOB_KEYS="id:base64url,..."`
   (32-byte keys; `Keyring.generate_key()` makes one) and optionally
-  `CONTINUUM_BLOB_KEY_ACTIVE` (default: the first id). The active key seals new blobs;
+  `PERENNIAL_BLOB_KEY_ACTIVE` (default: the first id). The active key seals new blobs;
   every listed key opens blobs sealed with it, so a key is rotated by adding a new id,
   making it active, and keeping the old one. Losing every key makes the blobs unreadable.
   Keep the keys out of the database and out of backups of the blob store.
 - A database upgraded to revision 25 that already holds blobs records
   `blobs_sealed_at = NULL`, and the SDK refuses to start until
-  `continuum-agent manage seal-blobs` has sealed them (file blobs also move to keyed
+  `perennial-agent manage seal-blobs` has sealed them (file blobs also move to keyed
   names). Stop every SDK process first; the pass can be repeated. Nothing ever reads a
   plaintext blob at run time.
-- `Files` (`continuum_agent.files`) is the same registry without an `AgentSDK`:
+- `Files` (`perennial_agent.files`) is the same registry without an `AgentSDK`:
   `Files.open(store, config).as_owner(owner)` uploads (content-checked media type, an
   optional host `validator`), reads, streams byte ranges and lists files. `sdk.files` is
   the instance the SDK uses; it also serves the derivation worker as its `FileStore`.

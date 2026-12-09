@@ -5,9 +5,9 @@ import asyncio
 import os
 import tempfile
 
-from continuum_agent.config import DatabaseConfig
-from continuum_agent.store import Store
-from continuum_agent.types import Completion
+from perennial_agent.config import DatabaseConfig
+from perennial_agent.store import Store
+from perennial_agent.types import Completion
 
 
 async def main() -> int:

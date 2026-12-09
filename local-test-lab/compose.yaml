@@ -1,7 +1,7 @@
-name: continuum-agent-lab
+name: perennial-agent-lab
 
 x-lab-base: &lab-base
-  image: continuum-agent-lab:local
+  image: perennial-agent-lab:local
   build:
     context: ..
     dockerfile: local-test-lab/Dockerfile.lab

@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     AgentSDK,
     Completion,
     ConversationBusy,
@@ -304,7 +304,7 @@ async def test_missing_resume_and_sdk_lifecycle(config):
 
 
 async def test_provider_context_overflow_triggers_safe_foreground_compaction(config):
-    from continuum_agent import ProviderContextOverflow
+    from perennial_agent import ProviderContextOverflow
     model = ScriptedModel([
         tool_completion("run_command", {"command": "one"}, "one"),
         tool_completion("run_command", {"command": "two"}, "two"),
@@ -321,7 +321,7 @@ async def test_provider_context_overflow_triggers_safe_foreground_compaction(con
 
 
 async def test_history_failure_is_a_tool_error_not_external_recovery(config, monkeypatch):
-    from continuum_agent import IndexUnavailable
+    from perennial_agent import IndexUnavailable
     model = ScriptedModel([tool_completion("search_history", {"query": "old failure"}), Completion("No retrieved evidence")])
     async with sdk_for(config, model) as sdk:
         async def unavailable(*args, **kwargs):
@@ -357,7 +357,7 @@ async def test_callback_timeout_becomes_uncertain(config):
 
 
 async def test_resolution_cannot_cross_conversation(config):
-    from continuum_agent import UnknownExecution
+    from perennial_agent import UnknownExecution
     async def unknown(arguments,context):
         raise RuntimeError("uncertain")
     async with sdk_for(config,ScriptedModel([tool_completion("run_command",{"command":"work"})]),run_command=unknown) as sdk:

@@ -272,7 +272,7 @@ records identify these requests with kind `tool_result_summary`.
 ## Tool steps
 
 With `AgentConfig.tool_reasons` (on by default) every tool schema offered to the model
-gets one required argument, `continuum_step_reason`: the end of the sentence "I'm calling
+gets one required argument, `perennial_step_reason`: the end of the sentence "I'm calling
 <tool> to ...", written with the call, so it costs no extra request. A tool that defines
 the argument is refused at start-up.
 

@@ -98,7 +98,7 @@ async def scenario_crash() -> list[tuple[str, bool]]:
 
     # The recovery path: a client that opens later reconciles expired ownership.
     env = None  # the probe runs inside the lab network, so no host env is needed
-    reconcile = in_lab(["-m", "continuum_agent.manage", "jobs", "reconcile"])
+    reconcile = in_lab(["-m", "perennial_agent.manage", "jobs", "reconcile"])
     payload = json_line(reconcile)
     cases.append(("reconcile reported the job", job_id in json.dumps(payload)))
 
@@ -110,7 +110,7 @@ async def scenario_crash() -> list[tuple[str, bool]]:
     cases.append(("uncertain outcome records uncertain side effects", uncertainty == "f"))
 
     # Uncertain is never cleanup-eligible.
-    cleanup = in_lab(["-m", "continuum_agent.manage", "jobs", "cleanup",
+    cleanup = in_lab(["-m", "perennial_agent.manage", "jobs", "cleanup",
                       "--conversation", conversation])
     cases.append(("uncertain job is not archived",
                   job_id not in (json_line(cleanup).get("archived") or [])))
@@ -192,7 +192,7 @@ async def scenario_retention() -> list[tuple[str, bool]]:
         "'{}', 0, true, 'kept-payload', 12, 1, false, 1, 1, 1) "
         f"on conflict (id) do nothing"
     )
-    dry = in_lab(["-m", "continuum_agent.manage", "jobs", "cleanup", "--dry-run",
+    dry = in_lab(["-m", "perennial_agent.manage", "jobs", "cleanup", "--dry-run",
                   "--conversation", conversation])
     dry_payload = json_line(dry)
     cases.append(("dry run archives nothing", not dry_payload.get("archived")))
@@ -204,7 +204,7 @@ async def scenario_retention() -> list[tuple[str, bool]]:
     # just-read result is legitimately not eligible yet.
     psql(f"update async_jobs set retrieved_at = extract(epoch from clock_timestamp()) - 60 "
          f"where id = '{job_id}'")
-    real = in_lab(["-m", "continuum_agent.manage", "jobs", "cleanup",
+    real = in_lab(["-m", "perennial_agent.manage", "jobs", "cleanup",
                    "--conversation", conversation])
     real_payload = json_line(real)
     if job_id not in (real_payload.get("archived") or []):

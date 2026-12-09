@@ -6,9 +6,9 @@ import asyncio
 import pytest
 from sqlalchemy import select, update
 
-from continuum_agent import Completion, ConfigurationError, ExternalSignal, UnknownConversation
-from continuum_agent import schema as s
-from continuum_agent.store import Store
+from perennial_agent import Completion, ConfigurationError, ExternalSignal, UnknownConversation
+from perennial_agent import schema as s
+from perennial_agent.store import Store
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import PendingExecutor, make_sdk
 from tests.test_sdk_upgrades import role

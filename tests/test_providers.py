@@ -7,10 +7,10 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from continuum_agent.config import EmbeddingConfig, EndpointConfig
-from continuum_agent.errors import ProtocolError, ProviderContextOverflow, ProviderError
-from continuum_agent.providers import ConservativeTokenCounter, OpenAICompatible
-from continuum_agent.tools import TOOL_SCHEMAS
+from perennial_agent.config import EmbeddingConfig, EndpointConfig
+from perennial_agent.errors import ProtocolError, ProviderContextOverflow, ProviderError
+from perennial_agent.providers import ConservativeTokenCounter, OpenAICompatible
+from perennial_agent.tools import TOOL_SCHEMAS
 from tests.helpers import call
 
 
@@ -116,7 +116,7 @@ async def test_embedding_transport_failure_is_retried_by_default():
 
 async def _retry_after_sleep(monkeypatch, header: str) -> float:
     """Return the delay slept after one 429 carrying ``Retry-After: header``."""
-    from continuum_agent import providers
+    from perennial_agent import providers
     slept: list[float] = []
 
     async def fake_sleep(delay):

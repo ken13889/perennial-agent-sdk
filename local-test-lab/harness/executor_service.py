@@ -51,7 +51,7 @@ _WRITE_OPERATOR = re.compile(r"(>>?|\btee\b|\bsed\s+-i|\bmv\b|\brm\b|\bcp\b|\bch
 # counterpart has not been touched yet.
 SEED_SHOP = SPEC_TESTS.parent
 
-APP = FastAPI(title="Continuum Lab Executor", version="1.0")
+APP = FastAPI(title="Perennial Lab Executor", version="1.0")
 app = APP
 _LOCK = asyncio.Lock()
 _CACHE: dict[str, dict[str, Any]] = {}

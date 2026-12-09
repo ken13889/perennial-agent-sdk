@@ -6,17 +6,17 @@ import asyncio
 import pytest
 from sqlalchemy import select
 
-from continuum_agent import (
+from perennial_agent import (
     Completion,
     GenerationHookError,
     GenerationHooks,
     ProviderError,
 )
-from continuum_agent import schema as s
-from continuum_agent.compaction import Compactor
-from continuum_agent.events import EventBus
-from continuum_agent.generation import GenerationLifecycle
-from continuum_agent.routing import EndpointRouter
+from perennial_agent import schema as s
+from perennial_agent.compaction import Compactor
+from perennial_agent.events import EventBus
+from perennial_agent.generation import GenerationLifecycle
+from perennial_agent.routing import EndpointRouter
 from tests.helpers import SUMMARY, EchoModel, ScriptedModel, TestCounter, tool_completion
 from tests.test_compaction import seed_rounds
 from tests.test_context_recovery import MeteredModel, bulk, sized

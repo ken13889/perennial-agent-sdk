@@ -5,8 +5,8 @@ import asyncio
 
 import pytest
 
-from continuum_agent import Completion, ExternalSignal, ToolResult, UnknownConversation
-from continuum_agent.manage import orchestration_command
+from perennial_agent import Completion, ExternalSignal, ToolResult, UnknownConversation
+from perennial_agent.manage import orchestration_command
 from tests.helpers import ScriptedModel
 from tests.orch import PendingExecutor, build_then_answer, make_sdk
 

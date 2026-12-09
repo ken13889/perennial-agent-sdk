@@ -2,7 +2,7 @@ import importlib
 
 import pytest
 
-from continuum_agent import Completion, telemetry
+from perennial_agent import Completion, telemetry
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import make_sdk
 
@@ -73,9 +73,9 @@ async def test_span_tree_metrics_and_content_redaction(config, capture):
     assert run.attributes["correlation_id"] == "correlation"
     assert all(span.attributes["correlation_id"] == "correlation" for span in generation)
     points = metric_points(reader)
-    assert sum(p.value for p in points["continuum.agent.generations"]) == 2
-    assert sum(p.value for p in points["continuum.agent.tokens.input"]) == 7
-    assert sum(p.value for p in points["continuum.agent.tokens.output"]) == 3
+    assert sum(p.value for p in points["perennial.agent.generations"]) == 2
+    assert sum(p.value for p in points["perennial.agent.tokens.input"]) == 7
+    assert sum(p.value for p in points["perennial.agent.tokens.output"]) == 3
     rendered = repr([(span.attributes, span.events) for span in spans]) + repr(points)
     assert prompt not in rendered and output not in rendered and "private-owner" not in rendered
     for values in points.values():
@@ -119,10 +119,10 @@ def test_observable_queues_use_cached_snapshots_and_bounded_labels(capture):
         ],
     )
     points = metric_points(reader)
-    assert points["continuum.agent.queue.depth"][0].value == 6
-    assert points["continuum.agent.queue.running"][0].value == 3
-    assert points["continuum.agent.queue.effective_rpm"][0].value == 12
-    assert dict(points["continuum.agent.queue.depth"][0].attributes) == {"queue_key": "provider"}
+    assert points["perennial.agent.queue.depth"][0].value == 6
+    assert points["perennial.agent.queue.running"][0].value == 3
+    assert points["perennial.agent.queue.effective_rpm"][0].value == 12
+    assert dict(points["perennial.agent.queue.depth"][0].attributes) == {"queue_key": "provider"}
     telemetry.queue_snapshots(source, None)
     assert telemetry._queues == {}
     telemetry.event("model.generation.deferred", {"reason": "credit_required"})
@@ -132,9 +132,9 @@ def test_observable_queues_use_cached_snapshots_and_bounded_labels(capture):
     telemetry.observe("generation.first_token", 0.1, endpoint="http://provider/v1")
     telemetry.count("bad", -1)
     points = metric_points(reader)
-    assert points["continuum.agent.deferrals"][0].attributes["reason"] == "credit_required"
+    assert points["perennial.agent.deferrals"][0].attributes["reason"] == "credit_required"
     assert "SECRET" not in repr(points)
-    assert "continuum.agent.bad" not in points
+    assert "perennial.agent.bad" not in points
 
 
 async def test_package_absent_is_a_noop(config, monkeypatch):

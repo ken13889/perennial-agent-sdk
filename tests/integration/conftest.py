@@ -13,7 +13,7 @@ def isolated_database_url():
     require_module("psycopg")
     base = make_url(require_env("TEST_DATABASE_URL"))
     engine = create_engine(base, isolation_level="AUTOCOMMIT")
-    name = "continuum_case_" + uuid4().hex
+    name = "perennial_case_" + uuid4().hex
     with engine.connect() as conn:
         conn.exec_driver_sql('CREATE DATABASE "' + name + '"')
     try:

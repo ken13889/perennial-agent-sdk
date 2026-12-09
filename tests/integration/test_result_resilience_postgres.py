@@ -3,10 +3,10 @@ from __future__ import annotations
 
 import pytest
 
-from continuum_agent import DatabaseConfig, ToolResultConfig
-from continuum_agent.blobstores import FilesystemBlobStore
-from continuum_agent.store import Store
-from continuum_agent.tool_results import ToolResultStore
+from perennial_agent import DatabaseConfig, ToolResultConfig
+from perennial_agent.blobstores import FilesystemBlobStore
+from perennial_agent.store import Store
+from perennial_agent.tool_results import ToolResultStore
 from tests import test_result_resilience as probes
 
 pytestmark = pytest.mark.integration

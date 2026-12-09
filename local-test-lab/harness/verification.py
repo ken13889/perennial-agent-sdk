@@ -15,8 +15,8 @@ from typing import Any
 
 from sqlalchemy import select
 
-from continuum_agent import schema as s
-from continuum_agent.compaction import validate_tool_pairs
+from perennial_agent import schema as s
+from perennial_agent.compaction import validate_tool_pairs
 
 from .settings import LabSettings
 
@@ -800,7 +800,7 @@ def render_markdown(report: dict[str, Any]) -> str:
     state = "PASS" if report["ok"] else "FAIL"
     task = "PASS" if report["task_ok"] else "FAIL"
     lines = [
-        f"# Continuum agent lab — {report['run_id']}",
+        f"# Perennial agent lab — {report['run_id']}",
         "",
         f"- Compaction/lifecycle: **{state}**",
         f"- Shop task verification: **{task}**",

@@ -13,9 +13,9 @@ import asyncio
 
 import pytest
 
-from continuum_agent.leases import run_leased
-from continuum_agent.store import Store
-from continuum_agent.types import Lease
+from perennial_agent.leases import run_leased
+from perennial_agent.store import Store
+from perennial_agent.types import Lease
 from tests.helpers import ScriptedModel, tool_completion
 from tests.test_async_jobs import sdk_for
 
@@ -165,7 +165,7 @@ async def test_release_failure_is_logged_and_does_not_replace_the_operation_erro
         raise ValueError("operation failed first")
 
     store = FailingStore()
-    with caplog.at_level("WARNING", logger="continuum_agent"):
+    with caplog.at_level("WARNING", logger="perennial_agent"):
         with pytest.raises(ValueError, match="operation failed first"):
             await run_leased(store, "resource", 30, boom)
     assert store.release_calls == 1

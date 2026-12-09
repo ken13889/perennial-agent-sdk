@@ -20,8 +20,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from continuum_agent import AsyncJobController, ToolResult
-from continuum_agent.tools import Arguments
+from perennial_agent import AsyncJobController, ToolResult
+from perennial_agent.tools import Arguments
 from pydantic import Field
 
 
@@ -94,7 +94,7 @@ class FakeDelayExecutor:
 
 
 def _synthetic_context():
-    from continuum_agent import ToolContext
+    from perennial_agent import ToolContext
     return ToolContext(
         conversation_id="lab",
         run_id="lab",
@@ -106,7 +106,7 @@ def _synthetic_context():
 
 def build_tools(executor: Any) -> list[Any]:
     """Registered tool specs, or an empty list when the feature is disabled."""
-    from continuum_agent import ToolSpec
+    from perennial_agent import ToolSpec
 
     if os.getenv("LAB_ASYNC_TOOLS", "false").lower() not in {"1", "true", "yes", "on"}:
         return []
@@ -167,7 +167,7 @@ def wrap_executor(executor: Any) -> Any:
 
 def build_skills() -> list[Any]:
     """An instructions-only skill: it must be rejected for background execution."""
-    from continuum_agent import SkillSpec
+    from perennial_agent import SkillSpec
 
     if os.getenv("LAB_ASYNC_TOOLS", "false").lower() not in {"1", "true", "yes", "on"}:
         return []

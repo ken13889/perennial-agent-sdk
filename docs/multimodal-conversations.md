@@ -1,7 +1,7 @@
 # Multimodal conversations: timelines, derivations and realtime calls
 
-Status: design for schema revision 24. It is implemented in `continuum_agent.timeline`,
-`continuum_agent.projection`, `continuum_agent.derivations` and `continuum_agent.realtime`.
+Status: design for schema revision 24. It is implemented in `perennial_agent.timeline`,
+`perennial_agent.projection`, `perennial_agent.derivations` and `perennial_agent.realtime`.
 
 ## Why
 
@@ -60,7 +60,7 @@ are final; nothing is edited or deleted. `error` is a short safe code
   `pending` again and its error is cleared (a revision bump, so `changes` sees it). A
   pending beat is returned unchanged, so the call is idempotent. The failure is not kept
   in the record: it is logged (`beat_retried`, with the error code) and counted
-  (`continuum.timeline.beat_retries`), for observability.
+  (`perennial.timeline.beat_retries`), for observability.
 - Callers keep using the conversation id. Reads (`beats`, `beat`, `by_client_ref`,
   `derivations`, `changes`, `window`, `search`, `transcript`, projections) follow the
   head's lineage; writes go to the head. Seq numbers never repeat along a lineage, and
@@ -166,19 +166,19 @@ uses the optional `websockets` package (`realtime` extra).
 4. **Closing.** The child timeline closes and both summaries are queued for the derivation
    worker. The transcript is rendered from the beats when a producer or reader needs it.
 
-## Approvals: continuum-authorization
+## Approvals: perennial-authorization
 
 The SDK keeps no second approval system. Approvals stay where they already are:
 
 - The run's `before_tool` hook returns `defer`.
-- With `continuum-authorization`, `ContinuumBridge.hooks()` creates the review.
+- With `perennial-authorization`, `PerennialBridge.hooks()` creates the review.
 - The phone shows it from that service's review queue and submits the decision.
 - `ResolutionWorker` calls `resolve_authorization`, and the scheduler resumes the run.
 
 The delegate only observes the run's durable events. A realtime call therefore needs no
 change to the authorization service, and an approval outlives the call that asked for it.
 
-## Observability: continuum-observer
+## Observability: perennial-observer
 
 Timelines add no new event transport. The run events of delegated work stay in the SDK
 event feed, which the observer already consumes. Timeline changes are readable by revision

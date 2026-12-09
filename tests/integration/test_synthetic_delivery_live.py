@@ -6,7 +6,7 @@ import secrets
 import pytest
 from pydantic import SecretStr
 
-from continuum_agent import EndpointConfig, OpenAICompatible, OpenAIResponses
+from perennial_agent import EndpointConfig, OpenAICompatible, OpenAIResponses
 from tests.integration.guards import require_env
 
 pytestmark = pytest.mark.integration

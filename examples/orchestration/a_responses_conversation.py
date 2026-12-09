@@ -16,8 +16,8 @@ import httpx
 from common import ScriptedModel, make_config, make_worker, scratch_directory
 from openai import AsyncOpenAI
 
-from continuum_agent import Completion, ExecutionIdentity
-from continuum_agent.responses import (
+from perennial_agent import Completion, ExecutionIdentity
+from perennial_agent.responses import (
     BearerTokenAuthenticator,
     Principal,
     ResponsesService,
@@ -39,9 +39,9 @@ async def main() -> dict:
                              http_client=httpx.AsyncClient(transport=httpx.ASGITransport(app=app)))
 
         first = await client.responses.create(
-            model="continuum-local", input="Inspect the project architecture.")
+            model="perennial-local", input="Inspect the project architecture.")
         second = await client.responses.create(
-            model="continuum-local", previous_response_id=first.id,
+            model="perennial-local", previous_response_id=first.id,
             input="Now propose improvements.")
         print(first.output_text)
         print(second.output_text)

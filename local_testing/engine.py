@@ -18,20 +18,20 @@ import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
 
-from continuum_observer.agents.capture import EffectiveRequest
-from continuum_observer.capture.assurance import AssuranceRequirements
-from continuum_observer.capture.feed import ContinuumEventReader, SDKFeedBridge
-from continuum_observer.capture.purpose import PurposeRecord, PurposeRegistry
-from continuum_observer.capture.recording import RecordingService
-from continuum_observer.contracts import RunLink, canonical_bytes, content_digest
-from continuum_observer.evaluation import ExactOutputEvaluator
-from continuum_observer.experiments import TrialOutcome, TrialRunner, Usage
-from continuum_observer.experiments.offline import TrustedFixtureExecutor, build_fixture, operation
-from continuum_observer.experiments.service import ExperimentService
+from perennial_observer.agents.capture import EffectiveRequest
+from perennial_observer.capture.assurance import AssuranceRequirements
+from perennial_observer.capture.feed import PerennialEventReader, SDKFeedBridge
+from perennial_observer.capture.purpose import PurposeRecord, PurposeRegistry
+from perennial_observer.capture.recording import RecordingService
+from perennial_observer.contracts import RunLink, canonical_bytes, content_digest
+from perennial_observer.evaluation import ExactOutputEvaluator
+from perennial_observer.experiments import TrialOutcome, TrialRunner, Usage
+from perennial_observer.experiments.offline import TrustedFixtureExecutor, build_fixture, operation
+from perennial_observer.experiments.service import ExperimentService
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from continuum_agent import (
+from perennial_agent import (
     AgentSDK,
     Completion,
     DatabaseConfig,
@@ -41,9 +41,9 @@ from continuum_agent import (
     ToolResult,
     ToolSpec,
 )
-from continuum_agent.config import EndpointConfig
-from continuum_agent.providers import build_chat_model
-from continuum_agent.tools import Arguments
+from perennial_agent.config import EndpointConfig
+from perennial_agent.providers import build_chat_model
+from perennial_agent.tools import Arguments
 
 from .assurance import build_assurance
 
@@ -100,7 +100,7 @@ def retain_inputs(root: Path, summary: dict, configured) -> None:
     with zipfile.ZipFile(directory / "local_testing.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         for path in sorted(HERE.glob("*.py")):
             archive.write(path, path.name)
-    contracts = SDK_ROOT.parent / "continuum-observer/vendor/continuum_authorization_contracts-1.2.0-py3-none-any.whl"
+    contracts = SDK_ROOT.parent / "perennial-observer/vendor/perennial_authorization_contracts-1.2.0-py3-none-any.whl"
     (directory / contracts.name).write_bytes(contracts.read_bytes())
     save_json(directory / "dependencies.json", {
         "python": os.sys.version,
@@ -247,11 +247,11 @@ class LiveExecutor(TrustedFixtureExecutor):
         # writes an Observation plus typed `input` records. The authoritative assurance
         # capture source reads exactly that shape; it cannot read a flat app-only row.
         self.registry.register(
-            "continuum.effective_request", 1, EffectiveRequest,
+            "perennial.effective_request", 1, EffectiveRequest,
             "Effective SDK input captured by the local integration host",
             "local-testing-recording-v1")
         self.registry.register(
-            "continuum.capture_gap", 1, CaptureGap,
+            "perennial.capture_gap", 1, CaptureGap,
             "Explicit capture gap for one physical generation attempt",
             "local-testing-recording-v1")
         recording = RecordingService(self.store, self.registry, self.artifacts, self.snapshots,
@@ -282,7 +282,7 @@ class LiveExecutor(TrustedFixtureExecutor):
                         estimated_input_tokens=request.estimated_input_tokens,
                         attempt=request.attempt,
                         purpose=purpose.purpose if purpose else "unknown")
-                    payload = self.registry.payload("continuum.effective_request", 1, model_payload)
+                    payload = self.registry.payload("perennial.effective_request", 1, model_payload)
                     observation = await recording.begin_observation(attempt_context, "pre_turn")
                     receipt = await recording.record_input(
                         attempt_context, observation.observation_id, payload)
@@ -295,7 +295,7 @@ class LiveExecutor(TrustedFixtureExecutor):
                         observation = await recording.begin_observation(attempt_context, "pre_turn")
                         await recording.record_gap(
                             attempt_context, observation.observation_id,
-                            self.registry.payload("continuum.capture_gap", 1, CaptureGap(
+                            self.registry.payload("perennial.capture_gap", 1, CaptureGap(
                                 generation_id=request.generation_id,
                                 reason="effective_request_recording_unconfirmed")))
                 except Exception:
@@ -382,7 +382,7 @@ class LiveExecutor(TrustedFixtureExecutor):
                     return context.actor.owner_id
 
                 bridge = SDKFeedBridge(self.store, purposes, owner_resolver)
-                reader = ContinuumEventReader(sdk)
+                reader = PerennialEventReader(sdk)
                 while await bridge.ingest(host_context, "feed-" + request.trial_id, environment_id,
                                           reader, limit=1000):
                     pass
@@ -439,7 +439,7 @@ async def run_experiment(root: Path, *, repetitions=2, offline=False) -> dict:
                "repetitions": repetitions, "planned_trials": 4 * repetitions, "trials": [],
                "deliberate_baseline_bug": True,
                "repositories": {name: repository_state(SDK_ROOT.parent / name) for name in
-                                ("continuum-agent-sdk", "continuum-observer", "continuum-authorization")},
+                                ("perennial-agent-sdk", "perennial-observer", "perennial-authorization")},
                "app_sha256": hashlib.sha256(await asyncio.to_thread(Path(__file__).read_bytes)).hexdigest()}
     save_json(root / "summary.json", summary)
     await asyncio.to_thread(retain_inputs, root, summary, configured)

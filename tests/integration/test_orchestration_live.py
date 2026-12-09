@@ -12,7 +12,7 @@ from uuid import uuid4
 import pytest
 import pytest_asyncio
 
-from continuum_agent import (
+from perennial_agent import (
     AgentSDK,
     Completion,
     DatabaseConfig,
@@ -22,7 +22,7 @@ from continuum_agent import (
     SDKConfig,
     ToolPending,
 )
-from continuum_agent.responses import Principal, ResponsesConfig, ResponsesService
+from perennial_agent.responses import Principal, ResponsesConfig, ResponsesService
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
 
 pytestmark = pytest.mark.integration
@@ -145,9 +145,9 @@ async def test_response_lineage_branches_share_history_under_postgres_concurrenc
             Completion("first")] + [Completion(f"answer {i}") for i in range(4)])) as sdk:
         service = ResponsesService(sdk, ResponsesConfig())
         principal = Principal("pg-" + uuid4().hex)
-        first = await service.create(principal, {"model": "continuum-local", "input": "start"})
+        first = await service.create(principal, {"model": "perennial-local", "input": "start"})
         outcomes = await asyncio.gather(*(service.create(principal, {
-            "model": "continuum-local", "previous_response_id": first["id"],
+            "model": "perennial-local", "previous_response_id": first["id"],
             "input": f"branch {i}"}) for i in range(4)), return_exceptions=True)
         # Continuing an older response is a branch, never a 409 and never two responses
         # in one slot: exactly one continuation in place and three new conversations.
@@ -179,7 +179,7 @@ async def test_concurrent_retries_with_one_idempotency_key_create_one_response(p
     async with worker(pg_config, ScriptedModel([Completion("once")])) as sdk:
         service = ResponsesService(sdk, ResponsesConfig())
         principal = Principal("pg-" + uuid4().hex)
-        body = {"model": "continuum-local", "input": "charge the card once"}
+        body = {"model": "perennial-local", "input": "charge the card once"}
         outcomes = await asyncio.gather(*(service.create(
             principal, body, idempotency_key="retry-1") for _ in range(6)),
             return_exceptions=True)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launcher for the local Continuum compaction lab.
+"""Launcher for the local Perennial compaction lab.
 
 Chooses free host ports, writes a per-run env file, starts the compose stack,
 and prints the live dashboard URL. Nothing here is part of the SDK package.
@@ -289,7 +289,7 @@ def command_up(args: argparse.Namespace) -> int:
 
     url = f"http://127.0.0.1:{ui_port}/"
     report = DATA / "runs" / run_id / "report.json"
-    print("\nContinuum compaction lab is running")
+    print("\nPerennial compaction lab is running")
     print(f"  Dashboard: {url}")
     print(f"  Run id:    {run_id}")
     print(f"  Modes:     model={args.model_mode} summary={args.summary_mode}")
@@ -359,7 +359,7 @@ def command_purge(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Local Continuum compaction lab")
+    parser = argparse.ArgumentParser(description="Local Perennial compaction lab")
     sub = parser.add_subparsers(dest="command", required=True)
 
     up = sub.add_parser("up", help="build and start the lab")

@@ -11,7 +11,7 @@ import asyncio
 from common import ScriptedModel, make_config, make_worker, scratch_directory, tool_call
 from pydantic import BaseModel
 
-from continuum_agent import ALL_PARTITIONS, Completion, ExecutionIdentity, ToolPending, ToolSpec
+from perennial_agent import ALL_PARTITIONS, Completion, ExecutionIdentity, ToolPending, ToolSpec
 
 
 class WorkArgs(BaseModel):

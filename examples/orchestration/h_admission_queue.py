@@ -6,7 +6,7 @@ import asyncio
 
 from common import ScriptedModel, make_config, make_worker, scratch_directory
 
-from continuum_agent import AdmissionEstimate, Completion, QueueStats
+from perennial_agent import AdmissionEstimate, Completion, QueueStats
 
 
 class DemoLease:

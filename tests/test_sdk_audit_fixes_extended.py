@@ -5,7 +5,7 @@ import copy
 
 import pytest
 
-from continuum_agent import Completion, ConfigurationError
+from perennial_agent import Completion, ConfigurationError
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import make_sdk
 from tests.test_sdk_audit_fixes import stop_scheduler
@@ -93,7 +93,7 @@ async def test_terminal_reassertion_preserves_the_promoted_run(store, terminal):
 
 
 async def test_custom_shared_services_need_a_declared_namespace(config):
-    from continuum_agent import AgentSDK
+    from perennial_agent import AgentSDK
     class UndeclaredEmbedder:
         async def embed(self, texts):
             return []
@@ -104,7 +104,7 @@ async def test_custom_shared_services_need_a_declared_namespace(config):
 async def test_object_store_namespaces_are_checked_at_startup(config):
     from types import SimpleNamespace
 
-    from continuum_agent import S3BlobStore
+    from perennial_agent import S3BlobStore
 
     client = SimpleNamespace(meta=SimpleNamespace(endpoint_url="http://object-store", region_name="test"))
     async with make_sdk(config, ScriptedModel([]), partition="a",
@@ -135,9 +135,9 @@ async def test_head_schema_rejects_a_missing_replay_index(store):
 
 @pytest.mark.parametrize("names", [set(), {"read_history"}, {"search_history"}, {"read_history", "search_history"}])
 async def test_compaction_handoff_uses_effective_history_subset(store, memory, config, names):
-    from continuum_agent import TOOL_SCHEMAS
-    from continuum_agent.compaction import Compactor
-    from continuum_agent.events import EventBus
+    from perennial_agent import TOOL_SCHEMAS
+    from perennial_agent.compaction import Compactor
+    from perennial_agent.events import EventBus
     from tests.helpers import SUMMARY, TestCounter
     from tests.test_history_search_toggle import seed_rounds
 

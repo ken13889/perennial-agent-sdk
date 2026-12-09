@@ -10,9 +10,9 @@ import pytest_asyncio
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 # Blobs are always sealed at rest; tests use a fixed synthetic key unless one is set.
-os.environ.setdefault("CONTINUUM_BLOB_KEYS", "test:" + "A" * 43)
+os.environ.setdefault("PERENNIAL_BLOB_KEYS", "test:" + "A" * 43)
 
-from continuum_agent import (
+from perennial_agent import (
     AgentConfig,
     ArchiveConfig,
     AttachmentConfig,
@@ -21,10 +21,10 @@ from continuum_agent import (
     MemoryConfig,
     SDKConfig,
 )
-from continuum_agent.config import AsyncToolConfig
-from continuum_agent.events import EventBus
-from continuum_agent.memory import Memory
-from continuum_agent.store import Store
+from perennial_agent.config import AsyncToolConfig
+from perennial_agent.events import EventBus
+from perennial_agent.memory import Memory
+from perennial_agent.store import Store
 from tests.helpers import FakeEmbedder, FakeIndex
 
 

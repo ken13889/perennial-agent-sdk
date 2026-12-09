@@ -16,7 +16,7 @@ import pytest
 from pydantic import Field
 from sqlalchemy import delete
 
-from continuum_agent import (
+from perennial_agent import (
     AgentConfig,
     AsyncToolConfig,
     Completion,
@@ -26,15 +26,15 @@ from continuum_agent import (
     SDKConfig,
     ToolSpec,
 )
-from continuum_agent import schema as schema_module
-from continuum_agent.errors import ExecutionIdentityError, LeaseLost, ProtocolError
-from continuum_agent.events import EventBus
-from continuum_agent.execution import ExecutionSupervisor, ExecutionTarget
-from continuum_agent.json_logging import JsonEventFormatter, safe_error_metadata
-from continuum_agent.leases import run_leased
-from continuum_agent.store import MAX_REMOTE_OPERATION_ID, Store
-from continuum_agent.tools import Arguments
-from continuum_agent.types import Event, Lease
+from perennial_agent import schema as schema_module
+from perennial_agent.errors import ExecutionIdentityError, LeaseLost, ProtocolError
+from perennial_agent.events import EventBus
+from perennial_agent.execution import ExecutionSupervisor, ExecutionTarget
+from perennial_agent.json_logging import JsonEventFormatter, safe_error_metadata
+from perennial_agent.leases import run_leased
+from perennial_agent.store import MAX_REMOTE_OPERATION_ID, Store
+from perennial_agent.tools import Arguments
+from perennial_agent.types import Event, Lease
 from tests.helpers import ScriptedModel, tool_completion
 from tests.test_async_jobs import async_config, sdk_for, until
 
@@ -191,7 +191,7 @@ async def test_host_wall_clock_jump_does_not_extend_the_budget(config, monkeypat
         class SkewedClock:
             monotonic = staticmethod(real_time.monotonic)
             time = staticmethod(lambda: real_time.time() + 3600)
-        monkeypatch.setattr("continuum_agent.execution.time", SkewedClock)
+        monkeypatch.setattr("perennial_agent.execution.time", SkewedClock)
         result = await sdk.as_owner("test-owner").run("c", "task")
         job_id = (await required_jobs(sdk, result.run_id))[0]
         job = await until(_state_is(sdk, job_id, "uncertain"))
@@ -395,7 +395,7 @@ async def test_exception_text_never_reaches_logs_or_events(store):
     assert metadata["error_type"] == "LeakyError"
     assert "error_code" not in metadata
 
-    record = logging.LogRecord("continuum_agent", logging.INFO, __file__, 1,
+    record = logging.LogRecord("perennial_agent", logging.INFO, __file__, 1,
                                "probe", (), None)
     for key, value in metadata.items():
         setattr(record, key, value)
@@ -437,7 +437,7 @@ async def test_archived_rows_count_toward_the_retained_bound(store):
 
 
 async def test_stale_schema_version_is_rejected_without_mutation(tmp_path):
-    from continuum_agent import ConfigurationError
+    from perennial_agent import ConfigurationError
 
     store = Store(DatabaseConfig(url="sqlite:///" + str(tmp_path / "stale.db"),
                                  auto_migrate=False))
@@ -468,11 +468,11 @@ class ClosingAdapter:
         self.close_calls = 0
 
     async def start(self, arguments, controller):
-        from continuum_agent import RemoteOperation
+        from perennial_agent import RemoteOperation
         return RemoteOperation("op")
 
     async def status(self, operation):
-        from continuum_agent import AdapterStatus
+        from perennial_agent import AdapterStatus
         return AdapterStatus("completed", "ok")
 
     async def close(self) -> None:

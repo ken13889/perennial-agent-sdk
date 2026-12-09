@@ -9,7 +9,7 @@ supports exactly one collection per SQL database; startup enforces this. A
 collection change requires an explicit migration, not just a renamed setting. Do not point independent
 SQL databases with overlapping conversation IDs at the same collection.
 
-Run `python -m continuum_agent.manage initialize` as a deployment step. PostgreSQL
+Run `python -m perennial_agent.manage initialize` as a deployment step. PostgreSQL
 schema initialization uses an advisory transaction lock. Normal startup defaults to
 `auto_migrate=False` and checks the exact current schema. `manage migrate` initializes
 an empty database at revision 24 or upgrades revision 22 or 23 in place, with workers
@@ -33,7 +33,7 @@ Environment settings are explicitly loaded with `SDKConfig.from_env()`. Advanced
 options use validated config constructors:
 
 ```python
-from continuum_agent import AgentConfig, SDKConfig
+from perennial_agent import AgentConfig, SDKConfig
 config = SDKConfig.from_env()
 config = SDKConfig(
     database=config.database,
@@ -181,11 +181,11 @@ statement, and lock deadlines; SQLite keeps its busy timeout and WAL.
 Diagnostics use the same code paths as the agent tools:
 
 ```bash
-python -m continuum_agent.manage jobs status
-python -m continuum_agent.manage jobs status --conversation kiosk-shop-1
-python -m continuum_agent.manage jobs reconcile --dry-run
-python -m continuum_agent.manage jobs cleanup --dry-run
-python -m continuum_agent.manage jobs cleanup --conversation kiosk-shop-1
+python -m perennial_agent.manage jobs status
+python -m perennial_agent.manage jobs status --conversation kiosk-shop-1
+python -m perennial_agent.manage jobs reconcile --dry-run
+python -m perennial_agent.manage jobs cleanup --dry-run
+python -m perennial_agent.manage jobs cleanup --conversation kiosk-shop-1
 ```
 
 `status` reports per conversation: state counts, `active`, `uncertain`,
@@ -264,7 +264,7 @@ budget is reported as `outbox_backlog_remaining` rather than silently deferred.
 
 ## Distributed-orchestration operations
 
-* **Discovery:** `python -m continuum_agent.manage orchestration status` prints runnable
+* **Discovery:** `python -m perennial_agent.manage orchestration status` prints runnable
   conversations, open external waits and deferred authorizations (read-only).
 * **Waiting runs hold nothing.** A `waiting_tool` / `waiting_authorization` run owns no lease, task
   or poll. Alert on *age* of `list_pending_tools()` / `list_pending_authorizations()` instead.
@@ -273,7 +273,7 @@ budget is reported as `outbox_backlog_remaining` rather than silently deferred.
 * **Recovery:** `needs_recovery` is resolved with `resolve_tool()` then `resume()`; a pending wait
   never needs it unless its deadline passed.
 * **Retention:** events, signals, continuations and authorizations are never deleted automatically.
-  `python -m continuum_agent.manage orchestration prune --older-than-seconds N [--dry-run]` removes
+  `python -m perennial_agent.manage orchestration prune --older-than-seconds N [--dry-run]` removes
   only closed bookkeeping (see [events](events.md#retention)). The permanent transcript and event
   log are untouched.
 * **Schema:** revision 24 is current. Empty databases are initialized; revisions 22 and 23 are
@@ -312,7 +312,7 @@ and implement explicit application-level deletion/retention policies where requi
 
 Uploaded files are stored under `SDKConfig.attachments.directory`
 (default `./attachments`) for the `local` backend, or in the configured S3 bucket. The
-backend is selected only by `CONTINUUM_ATTACHMENTS_BACKEND`; there is no constructor
+backend is selected only by `PERENNIAL_ATTACHMENTS_BACKEND`; there is no constructor
 argument. Files are not encrypted at rest, so protect that directory/bucket with the same
 controls as the database and archive, and include it in every backup. Restoring SQL
 without the blob store makes those runs pause with `attachment_unavailable` until the
@@ -321,7 +321,7 @@ statements.
 
 Default SDK logs include identifiers, phases, counts, timings, and numeric token
 usage only. They do not include prompts, reasoning, commands, or tool output.
-`JsonEventFormatter` can format the `continuum_agent` logger. Do not enable HTTP
+`JsonEventFormatter` can format the `perennial_agent` logger. Do not enable HTTP
 wire/SQL parameter logging with real secrets. The permanent database intentionally
 contains original content and must be protected accordingly.
 
@@ -461,9 +461,9 @@ gate where the extra is installable:
 
 ```bash
 # a real Redis, and the adapter package from your index or a local checkout
-docker run -d --rm --name continuum-redis -p 6379:6379 redis:7-alpine \
+docker run -d --rm --name perennial-redis -p 6379:6379 redis:7-alpine \
   redis-server --save '' --appendonly no
-python -m pip install 'continuum-agent-sdk[admission]'   # or -e /path/to/rate_limiter
+python -m pip install 'perennial-agent-sdk[admission]'   # or -e /path/to/rate_limiter
 
 TEST_REDIS_URL=redis://127.0.0.1:6379/0 REQUIRE_INTEGRATION=1 \
   python -m pytest tests/integration/test_admission_redis.py \
@@ -552,12 +552,12 @@ Run operator commands with the same database, Qdrant collection, chunk profile,
 admission namespace and archive directory as the service:
 
 ```sh
-python -m continuum_agent.manage runs --older-than 60
-python -m continuum_agent.manage runs --state paused --reason awaiting_generation_gate --owner authenticated-owner --json
-python -m continuum_agent.manage queues --json
-python -m continuum_agent.manage archive --conversation conv-1 --dry-run
-python -m continuum_agent.manage archive --conversation conv-1
-python -m continuum_agent.manage delete-conversation conv-1 --yes --json
+python -m perennial_agent.manage runs --older-than 60
+python -m perennial_agent.manage runs --state paused --reason awaiting_generation_gate --owner authenticated-owner --json
+python -m perennial_agent.manage queues --json
+python -m perennial_agent.manage archive --conversation conv-1 --dry-run
+python -m perennial_agent.manage archive --conversation conv-1
+python -m perennial_agent.manage delete-conversation conv-1 --yes --json
 ```
 
 `runs` defaults to `needs_recovery`, `failed`, `interrupted`, `waiting_tool`,
@@ -620,7 +620,7 @@ is an EndpointConfig JSON object. Defaults:
 | summary_timeout_seconds | 60 |
 | summary_endpoint | null (main router) |
 
-Results use the attachment backend selected solely by `CONTINUUM_ATTACHMENTS_BACKEND`
+Results use the attachment backend selected solely by `PERENNIAL_ATTACHMENTS_BACKEND`
 (local or s3). Keys start with `results/<owner hash>/<content hash>`. Preserve that
 prefix alongside files when backing up SQL. A bounded stale-result sweep collects up
 to 100 pending or unanchored records older than the grace period during normal

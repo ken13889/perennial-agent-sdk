@@ -12,8 +12,8 @@ openai = pytest.importorskip("openai")
 
 from openai import AsyncOpenAI  # noqa: E402
 
-from continuum_agent import Completion, ExecutionIdentity, ToolResult  # noqa: E402
-from continuum_agent.responses import (  # noqa: E402
+from perennial_agent import Completion, ExecutionIdentity, ToolResult  # noqa: E402
+from perennial_agent.responses import (  # noqa: E402
     BearerTokenAuthenticator,
     Principal,
     ResponsesConfig,
@@ -69,16 +69,16 @@ async def test_create_and_continue_with_only_the_last_response_id(config):
         Completion("Improve the cache layer.", usage=usage)])
     async with serving(config, model) as (sdk, service, client_for, app):
         client = client_for()
-        first = await client.responses.create(model="continuum-local",
+        first = await client.responses.create(model="perennial-local",
                                               input="Inspect the project architecture.")
         assert first.status == "completed" and first.id.startswith("resp_")
-        assert first.object == "response" and first.model == "continuum-local"
+        assert first.object == "response" and first.model == "perennial-local"
         assert first.output_text == "The architecture has three services."
         assert first.output[0].type == "message" and first.output[0].role == "assistant"
         assert first.output[0].content[0].type == "output_text"
         assert first.usage.input_tokens == 40 and first.usage.output_tokens == 9
         assert first.usage.total_tokens == 49 and first.error is None
-        second = await client.responses.create(model="continuum-local",
+        second = await client.responses.create(model="perennial-local",
                                                previous_response_id=first.id,
                                                input="Now propose improvements.")
         assert second.output_text == "Improve the cache layer."
@@ -109,12 +109,12 @@ async def test_create_and_continue_with_only_the_last_response_id(config):
 
 async def test_responses_are_durable_across_a_restart(config):
     async with serving(config, ScriptedModel([Completion("persisted")])) as (_, _, client_for, _):
-        created = await client_for().responses.create(model="continuum-local", input="remember")
+        created = await client_for().responses.create(model="perennial-local", input="remember")
     async with serving(config, ScriptedModel([Completion("continued")])) as (_, _, client_for, _):
         client = client_for()
         fetched = await client.responses.retrieve(created.id)
         assert fetched.status == "completed" and fetched.output_text == "persisted"
-        follow = await client.responses.create(model="continuum-local",
+        follow = await client.responses.create(model="perennial-local",
                                                previous_response_id=created.id, input="more")
         assert follow.output_text == "continued"
 
@@ -127,7 +127,7 @@ async def test_background_response_outlives_the_request_and_is_polled(config):
         return Completion("finished in the background")
     async with serving(config, ScriptedModel([slow])) as (_, _, client_for, _):
         client = client_for()
-        started = await client.responses.create(model="continuum-local", input="take your time",
+        started = await client.responses.create(model="perennial-local", input="take your time",
                                                 background=True)
         assert started.status in {"queued", "in_progress"} and started.background is True
         assert started.output == []
@@ -147,7 +147,7 @@ async def test_a_disconnected_client_does_not_lose_the_run(config):
     async with serving(config, ScriptedModel([slow])) as (sdk, service, client_for, _):
         principal = Principal("alice")
         caller = asyncio.create_task(service.create(principal, {
-            "model": "continuum-local", "input": "go"}))
+            "model": "perennial-local", "input": "go"}))
         await asyncio.sleep(0.2)
         caller.cancel()  # the HTTP connection went away
         with pytest.raises(asyncio.CancelledError):
@@ -173,7 +173,7 @@ async def test_cancel_a_background_response(config):
     async with serving(config, ScriptedModel([slow]), responses_config=cfg) as (
             _, _, client_for, _):
         client = client_for()
-        started = await client.responses.create(model="continuum-local", input="long job",
+        started = await client.responses.create(model="perennial-local", input="long job",
                                                 background=True)
         await poll(client, started.id, "in_progress")
         pending = await client.responses.cancel(started.id)
@@ -188,7 +188,7 @@ async def test_cancel_a_background_response(config):
 async def test_synchronous_responses_cannot_be_cancelled(config):
     async with serving(config, ScriptedModel([Completion("done")])) as (_, _, client_for, _):
         client = client_for()
-        done = await client.responses.create(model="continuum-local", input="x")
+        done = await client.responses.create(model="perennial-local", input="x")
         with pytest.raises(openai.BadRequestError) as caught:
             await client.responses.cancel(done.id)
         assert "background" in str(caught.value)
@@ -198,19 +198,19 @@ async def test_invalid_and_foreign_ids_are_indistinguishable_not_found(config):
     async with serving(config, ScriptedModel([Completion("alice's answer")])) as (
             _, _, client_for, _):
         alice, bob = client_for(ALICE), client_for(BOB)
-        mine = await alice.responses.create(model="continuum-local", input="private")
+        mine = await alice.responses.create(model="perennial-local", input="private")
         for bad in ("resp_" + "0" * 48, "not-an-id", "resp_short"):
             with pytest.raises(openai.NotFoundError):
                 await alice.responses.retrieve(bad)
         with pytest.raises(openai.NotFoundError):
             await bob.responses.retrieve(mine.id)
         with pytest.raises(openai.NotFoundError):
-            await bob.responses.create(model="continuum-local", previous_response_id=mine.id,
+            await bob.responses.create(model="perennial-local", previous_response_id=mine.id,
                                        input="hijack")
         with pytest.raises(openai.NotFoundError):
             await bob.responses.cancel(mine.id)
         with pytest.raises(openai.NotFoundError):
-            await alice.responses.create(model="continuum-local",
+            await alice.responses.create(model="perennial-local",
                                          previous_response_id="resp_" + "1" * 48, input="x")
         assert (await alice.responses.retrieve(mine.id)).output_text == "alice's answer"
 
@@ -218,7 +218,7 @@ async def test_invalid_and_foreign_ids_are_indistinguishable_not_found(config):
 async def test_authentication_is_required(config):
     async with serving(config, ScriptedModel([Completion("x")])) as (_, _, client_for, app):
         with pytest.raises(openai.AuthenticationError):
-            await client_for("wrong-token").responses.create(model="continuum-local", input="x")
+            await client_for("wrong-token").responses.create(model="perennial-local", input="x")
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as raw:
             missing = await raw.post("http://testserver/v1/responses", json={})
             assert missing.status_code == 401
@@ -233,9 +233,9 @@ async def test_concurrent_continuations_produce_one_continuation_and_branches(co
                            Completion("c")])
     async with serving(config, model) as (sdk, _, client_for, _):
         client = client_for()
-        first = await client.responses.create(model="continuum-local", input="start")
+        first = await client.responses.create(model="perennial-local", input="start")
         outcomes = await asyncio.gather(
-            *(client.responses.create(model="continuum-local", previous_response_id=first.id,
+            *(client.responses.create(model="perennial-local", previous_response_id=first.id,
                                       input=f"branch {i}") for i in range(3)),
             return_exceptions=True)
         assert all(not isinstance(o, BaseException) for o in outcomes), outcomes
@@ -256,7 +256,7 @@ async def _responses_in(sdk, conversation_id):
     def operation(conn):
         from sqlalchemy import select
 
-        from continuum_agent import schema as s
+        from perennial_agent import schema as s
         return [dict(r) for r in conn.execute(select(s.responses).where(
             s.responses.c.conversation_id == conversation_id)).mappings()]
     return await sdk.store.call(operation, write=False)
@@ -270,11 +270,11 @@ async def test_continuing_an_unfinished_response_is_refused(config):
         return Completion("done")
     async with serving(config, ScriptedModel([slow])) as (_, _, client_for, _):
         client = client_for()
-        running = await client.responses.create(model="continuum-local", input="x",
+        running = await client.responses.create(model="perennial-local", input="x",
                                                 background=True)
         await poll(client, running.id, "in_progress")
         with pytest.raises(openai.ConflictError) as caught:
-            await client.responses.create(model="continuum-local",
+            await client.responses.create(model="perennial-local",
                                           previous_response_id=running.id, input="y")
         assert "previous_response_not_completed" in str(caught.value)
         release.set()
@@ -304,7 +304,7 @@ async def test_continuing_an_unfinished_response_is_refused(config):
 async def test_unsupported_requests_get_a_clear_validation_error(config, fields, code):
     model = ScriptedModel([Completion("never")])
     async with serving(config, model) as (_, _, client_for, _):
-        body = {"model": "continuum-local", "input": "hello", **fields}
+        body = {"model": "perennial-local", "input": "hello", **fields}
         with pytest.raises(openai.BadRequestError) as caught:
             await client_for().responses.create(**{k: v for k, v in body.items()
                                                    if k in {"model", "input", "background",
@@ -322,19 +322,19 @@ async def test_conversation_parameter_appends_and_is_mutually_exclusive(config):
     model = ScriptedModel([Completion("one"), Completion("two")])
     async with serving(config, model) as (_, _, client_for, _):
         client = client_for()
-        first = await client.responses.create(model="continuum-local", input="one")
+        first = await client.responses.create(model="perennial-local", input="one")
         conversation_id = first.conversation.id
         second = await client.responses.create(
-            model="continuum-local", input="two",
+            model="perennial-local", input="two",
             extra_body={"conversation": conversation_id})
         assert second.conversation.id == conversation_id
         with pytest.raises(openai.BadRequestError):
             await client.responses.create(
-                model="continuum-local", previous_response_id=second.id, input="both",
+                model="perennial-local", previous_response_id=second.id, input="both",
                 extra_body={"conversation": conversation_id})
         with pytest.raises(openai.NotFoundError):
             await client.responses.create(
-                model="continuum-local", input="missing",
+                model="perennial-local", input="missing",
                 extra_body={"conversation": "conv_missing"})
         sent = json.dumps(model.calls[1]["messages"])
         assert "one" in sent and "two" in sent
@@ -348,7 +348,7 @@ async def test_model_and_size_limits(config):
         with pytest.raises(openai.NotFoundError):
             await client.responses.create(model="gpt-unknown", input="x")
         with pytest.raises(openai.APIStatusError) as caught:
-            await client.responses.create(model="continuum-local", input="x" * 51)
+            await client.responses.create(model="perennial-local", input="x" * 51)
         assert caught.value.status_code == 413
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as raw:
             headers = {"authorization": f"Bearer {ALICE}", "content-type": "application/json"}
@@ -374,12 +374,12 @@ async def test_per_principal_model_restrictions(config):
     auth = BearerTokenAuthenticator({"narrow": Principal("n", models=frozenset({"only-this"}))})
     async with make_sdk(config, ScriptedModel([Completion("x")])) as sdk:
         service = ResponsesService(sdk, ResponsesConfig(
-            models=frozenset({"continuum-local", "only-this"})))
+            models=frozenset({"perennial-local", "only-this"})))
         app = create_responses_app(service, auth)
         client = AsyncOpenAI(base_url="http://testserver/v1", api_key="narrow", max_retries=0,
                              http_client=httpx.AsyncClient(transport=httpx.ASGITransport(app=app)))
         with pytest.raises(openai.NotFoundError):
-            await client.responses.create(model="continuum-local", input="x")
+            await client.responses.create(model="perennial-local", input="x")
         assert (await client.responses.create(model="only-this", input="x")).status == "completed"
 
 
@@ -388,26 +388,26 @@ async def test_idempotency_key_makes_a_retried_request_safe(config):
     async with serving(config, model) as (_, _, client_for, _):
         client = client_for()
         headers = {"Idempotency-Key": "retry-123"}
-        first = await client.responses.create(model="continuum-local", input="pay invoice",
+        first = await client.responses.create(model="perennial-local", input="pay invoice",
                                               extra_headers=headers)
-        again = await client.responses.create(model="continuum-local", input="pay invoice",
+        again = await client.responses.create(model="perennial-local", input="pay invoice",
                                               extra_headers=headers)
         assert again.id == first.id and again.output_text == "computed once"
         assert len(model.calls) == 1
         with pytest.raises(openai.ConflictError) as caught:
-            await client.responses.create(model="continuum-local", input="a different request",
+            await client.responses.create(model="perennial-local", input="a different request",
                                           extra_headers=headers)
         assert "idempotency_key_reused" in str(caught.value)
         # The key is scoped to the caller: Bob's identical key is a different request.
         other = await client_for(BOB).responses.create(
-            model="continuum-local", input="pay invoice", extra_headers=headers)
+            model="perennial-local", input="pay invoice", extra_headers=headers)
         assert other.id != first.id and other.output_text == "bob's own"
 
 
 async def test_metadata_is_stored_and_echoed(config):
     async with serving(config, ScriptedModel([Completion("ok")])) as (_, _, client_for, _):
         client = client_for()
-        made = await client.responses.create(model="continuum-local", input="x",
+        made = await client.responses.create(model="perennial-local", input="x",
                                              metadata={"ticket": "ABC-1"})
         assert made.metadata == {"ticket": "ABC-1"}
         assert (await client.responses.retrieve(made.id)).metadata == {"ticket": "ABC-1"}
@@ -419,7 +419,7 @@ async def test_a_waiting_run_is_in_progress_and_completes_when_resumed_elsewhere
                            Completion("build is finished")])
     async with serving(config, model, run_command=executor) as (sdk, _, client_for, _):
         client = client_for()
-        made = await client.responses.create(model="continuum-local", input="build it")
+        made = await client.responses.create(model="perennial-local", input="build it")
         assert made.status == "in_progress" and made.output == []
         row = await sdk.store.responses.get(made.id)
         pending = await sdk.as_owner("alice").list_pending_tools(row["conversation_id"])
@@ -434,7 +434,7 @@ async def test_a_waiting_run_is_in_progress_and_completes_when_resumed_elsewhere
 
 
 async def _force_run_state(sdk, run_id, status, reason):
-    from continuum_agent import schema as s
+    from perennial_agent import schema as s
     await sdk.store.call(lambda conn: conn.execute(
         s.runs.update().where(s.runs.c.id == run_id).values(status=status, reason=reason)))
 
@@ -449,7 +449,7 @@ async def test_a_run_paused_for_the_host_is_in_progress_with_its_reason(config):
     model = ScriptedModel([tool_completion("run_command", {"command": "x"}, "a")])
     async with serving(limited, model, run_command=instant) as (sdk, _, client_for, _):
         client = client_for()
-        made = await client.responses.create(model="continuum-local", input="loop", background=True)
+        made = await client.responses.create(model="perennial-local", input="loop", background=True)
         row = await sdk.store.responses.get(made.id)
         run_id = row["run_id"]
         for _ in range(500):
@@ -481,14 +481,14 @@ async def test_a_run_paused_for_the_host_is_in_progress_with_its_reason(config):
 
 
 async def test_a_failed_run_is_a_terminal_failed_response(config):
-    from continuum_agent import ProviderError
+    from perennial_agent import ProviderError
     async with serving(config, ScriptedModel([ProviderError("down")])) as (_, _, client_for, _):
         client = client_for()
-        failed = await client.responses.create(model="continuum-local", input="x")
+        failed = await client.responses.create(model="perennial-local", input="x")
         assert failed.status == "failed" and failed.error.code == "server_error"
         assert "down" not in failed.error.message, "provider details are not exposed"
         with pytest.raises(openai.ConflictError):
-            await client.responses.create(model="continuum-local",
+            await client.responses.create(model="perennial-local",
                                           previous_response_id=failed.id, input="again")
 
 
@@ -497,7 +497,7 @@ async def test_unfinished_responses_are_redriven_after_a_crash(config):
         conversation = "conv_crashed"
         await crashed.as_owner("alice").create_conversation(conversation)
         created = await crashed.store.responses.create(
-            principal_id="alice", conversation_id=conversation, model="continuum-local",
+            principal_id="alice", conversation_id=conversation, model="perennial-local",
             input_text="finish me", background=True, metadata={}, request_hash="h",
             previous_response_id=None, idempotency_key=None)
         assert created["outcome"] == "created"  # the run was never even created
@@ -542,16 +542,16 @@ async def test_a_refused_continuation_does_not_burn_the_lineage(config):
     model = ScriptedModel([Completion("first"), Completion("after the operator run")])
     async with serving(config, model) as (sdk, service, client_for, _):
         client = client_for()
-        first = await client.responses.create(model="continuum-local", input="start")
+        first = await client.responses.create(model="perennial-local", input="start")
         conversation = (await sdk.store.responses.get(first.id))["conversation_id"]
         # An operator leaves an unfinished run on the conversation behind the API's back.
         await sdk.as_owner("alice").enqueue(conversation, "operator task", request_id="operator")
         with pytest.raises(openai.ConflictError):
-            await client.responses.create(model="continuum-local",
+            await client.responses.create(model="perennial-local",
                                           previous_response_id=first.id, input="blocked")
         await sdk.as_owner("alice").cancel(conversation)
         # The refused attempt left no response behind, so the same point can be continued.
-        second = await client.responses.create(model="continuum-local",
+        second = await client.responses.create(model="perennial-local",
                                                previous_response_id=first.id, input="retry")
         assert second.status == "completed" and second.output_text == "after the operator run"
 
@@ -568,7 +568,7 @@ async def test_a_restarted_server_waits_out_the_dead_servers_lease_instead_of_gi
     async with serving(config, ScriptedModel([hang]), responses_config=fast) as (
             sdk, service, client_for, _):
         started = await client_for().responses.create(
-            model="continuum-local", input="work", background=True)
+            model="perennial-local", input="work", background=True)
         for _ in range(100):
             if sdk.store is not None and (await sdk.store.responses.get(started.id))["run_id"]:
                 break
@@ -589,12 +589,12 @@ async def test_a_restarted_server_waits_out_the_dead_servers_lease_instead_of_gi
 
 
 async def test_generation_gate_is_visible_as_an_incomplete_reason(config):
-    from continuum_agent import GenerationDeferred, GenerationHooks
+    from perennial_agent import GenerationDeferred, GenerationHooks
     async def before(request):
         raise GenerationDeferred("credit", 3600)
     async with serving(config, ScriptedModel([]),
                        generation_hooks=GenerationHooks(before_generation=before)) as (sdk, service, client_for, _):
-        response = await client_for().responses.create(model="continuum-local", input="start")
+        response = await client_for().responses.create(model="perennial-local", input="start")
         assert response.status == "in_progress"
         assert response.incomplete_details.reason == "awaiting_generation_gate"
 
@@ -605,11 +605,11 @@ async def test_three_regenerations_share_history_only_up_to_the_old_response(con
                            Completion("branch c")])
     async with serving(config, model) as (_, _, client_for, _):
         client = client_for()
-        first = await client.responses.create(model="continuum-local", input="start")
-        await client.responses.create(model="continuum-local",
+        first = await client.responses.create(model="perennial-local", input="start")
+        await client.responses.create(model="perennial-local",
                                       previous_response_id=first.id, input="second")
         branches = [await client.responses.create(
-            model="continuum-local", previous_response_id=first.id, input=f"branch {i}")
+            model="perennial-local", previous_response_id=first.id, input=f"branch {i}")
             for i in range(3)]
         conversations = {branch.conversation.id for branch in branches}
         assert len(conversations) == 3
@@ -624,8 +624,8 @@ async def test_idempotency_replay_never_branches(config):
     model = ScriptedModel([Completion("first"), Completion("second")])
     async with serving(config, model) as (_, _, client_for, _):
         client = client_for()
-        first = await client.responses.create(model="continuum-local", input="start")
-        body = {"model": "continuum-local", "input": "again",
+        first = await client.responses.create(model="perennial-local", input="start")
+        body = {"model": "perennial-local", "input": "again",
                 "previous_response_id": first.id}
         second = await client.responses.create(**body,
                                                extra_headers={"Idempotency-Key": "k"})
@@ -634,7 +634,7 @@ async def test_idempotency_replay_never_branches(config):
         assert replay.id == second.id
         assert replay.conversation.id == second.conversation.id
         # A third, different continuation still branches; the replay added nothing.
-        third = await client.responses.create(model="continuum-local",
+        third = await client.responses.create(model="perennial-local",
                                               previous_response_id=first.id,
                                               input="different")
         assert third.conversation.id != first.conversation.id
@@ -649,12 +649,12 @@ async def test_branch_from_a_cold_archived_response(config):
                            Completion("branched")])
     async with serving(config, model, archive_store=blobs) as (sdk, _, client_for, _):
         client = client_for()
-        first = await client.responses.create(model="continuum-local", input="start")
-        await client.responses.create(model="continuum-local",
+        first = await client.responses.create(model="perennial-local", input="start")
+        await client.responses.create(model="perennial-local",
                                       previous_response_id=first.id, input="second")
         await age(sdk.store, first.conversation.id, 2)
         await sdk.archive.archive(first.conversation.id, "messages")
-        branch = await client.responses.create(model="continuum-local",
+        branch = await client.responses.create(model="perennial-local",
                                                previous_response_id=first.id,
                                                input="from an old response")
         assert branch.status == "completed"
@@ -667,13 +667,13 @@ async def test_branch_from_a_cold_archived_response(config):
 
 
 async def test_a_refused_continuation_leaves_no_empty_conversation(config):
-    from continuum_agent import PendingRun
+    from perennial_agent import PendingRun
 
     model = ScriptedModel([Completion("first"), Completion("second")])
     async with serving(config, model) as (sdk, _, client_for, _):
         client = client_for()
-        first = await client.responses.create(model="continuum-local", input="start")
-        await client.responses.create(model="continuum-local",
+        first = await client.responses.create(model="perennial-local", input="start")
+        await client.responses.create(model="perennial-local",
                                       previous_response_id=first.id, input="second")
         before = len(await sdk.store.list_conversations("alice", 100))
 
@@ -684,7 +684,7 @@ async def test_a_refused_continuation_leaves_no_empty_conversation(config):
         for index in range(3):
             with pytest.raises(openai.ConflictError) as caught:
                 await client.responses.create(
-                    model="continuum-local", previous_response_id=first.id,
+                    model="perennial-local", previous_response_id=first.id,
                     input=f"branch {index}")
             assert "conversation_busy" in str(caught.value)
         assert len(await sdk.store.list_conversations("alice", 100)) == before
@@ -696,19 +696,19 @@ async def test_a_refused_continuation_leaves_no_empty_conversation(config):
 async def test_a_previous_response_without_a_last_message_is_a_4xx(config):
     from sqlalchemy import update
 
-    from continuum_agent import schema as s
+    from perennial_agent import schema as s
 
     model = ScriptedModel([Completion("first"), Completion("second")])
     async with serving(config, model) as (sdk, _, client_for, _):
         client = client_for()
-        first = await client.responses.create(model="continuum-local", input="start")
-        await client.responses.create(model="continuum-local",
+        first = await client.responses.create(model="perennial-local", input="start")
+        await client.responses.create(model="perennial-local",
                                       previous_response_id=first.id, input="second")
         await sdk.store.call(lambda conn: conn.execute(
             update(s.responses).where(s.responses.c.id == first.id)
             .values(last_message_id=None)))
         with pytest.raises(openai.BadRequestError) as caught:
-            await client.responses.create(model="continuum-local",
+            await client.responses.create(model="perennial-local",
                                           previous_response_id=first.id,
                                           input="cannot branch")
         assert "not_branchable" in str(caught.value)

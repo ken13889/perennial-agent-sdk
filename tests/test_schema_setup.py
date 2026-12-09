@@ -2,8 +2,8 @@ from __future__ import annotations
 
 from sqlalchemy import select
 
-from continuum_agent import schema as s
-from continuum_agent.store import Store
+from perennial_agent import schema as s
+from perennial_agent.store import Store
 
 
 async def test_empty_schema_is_current_and_repeatable(config):

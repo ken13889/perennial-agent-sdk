@@ -72,7 +72,7 @@ A failed beat keeps its error until it is retried. Retrying continues in place:
   transcript is requested again; for a failed answer the host starts a new answer after
   the same user turn.
 - The failure becomes an operational fact: the SDK logs `beat_retried` (timeline, seq,
-  error code) and counts `continuum.timeline.beat_retries` by error code. Hosts export
+  error code) and counts `perennial.timeline.beat_retries` by error code. Hosts export
   their own counters to their monitoring (Relay: Prometheus and Grafana).
 - No branch is created and the head does not move, so the run engine and every reader
   keep using one timeline. Retry branches written by revision 25 or 26 are still read
@@ -85,7 +85,7 @@ A failed beat keeps its error until it is retried. Retrying continues in place:
 | `reply_to` | An answer to a beat (exists). |
 | `session` | A call's child timeline (exists). |
 | `branch` (new) | A timeline created as `branch_of(parent, through_seq)`. It reads the parent's beats up to `through_seq` through the relation and appends its own after them. Nothing is copied. Written by retry before revision 27; a host may offer branching to its users (Relay does not). |
-| `refers` (new) | A link to a record the SDK does not own: `authorization:<id>` (an approval in continuum-authorization), `task:<id>`, `form:<id>`. The beat holds the reference; the record stays where it is. |
+| `refers` (new) | A link to a record the SDK does not own: `authorization:<id>` (an approval in perennial-authorization), `task:<id>`, `form:<id>`. The beat holds the reference; the record stays where it is. |
 
 ### Files: one registry, encrypted
 
@@ -154,7 +154,7 @@ master keys are not in the export and must be kept separately.
 | Kept by the host | Why |
 | --- | --- |
 | Accounts, sessions, MFA, phone pairing and device grants | Identity and access to the host itself, not conversation data. |
-| Approval policy and decisions | In continuum-authorization. Beats refer to them. |
+| Approval policy and decisions | In perennial-authorization. Beats refer to them. |
 | Tasks, agents, schedules, tool connections, notifications | The host's own domain. Beats refer to tasks. |
 | Runtime coordination (conversation locks, "call in progress") | Short-lived state, not history. |
 | Conversation settings that are not history (title, pinned model) | Optional: the title can live on the timeline instead. |

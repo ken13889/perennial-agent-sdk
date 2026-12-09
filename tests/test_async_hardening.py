@@ -12,20 +12,20 @@ import json
 import pytest
 from pydantic import Field
 
-from continuum_agent import (
+from perennial_agent import (
     Completion,
     ToolResult,
     ToolSpec,
 )
-from continuum_agent.errors import ConversationBusy
-from continuum_agent.execution import (
+from perennial_agent.errors import ConversationBusy
+from perennial_agent.execution import (
     decode_cursor,
     decode_offset_cursor,
     encode_cursor,
     encode_offset_cursor,
 )
-from continuum_agent.tools import Arguments
-from continuum_agent.types import AdapterStatus, RemoteOperation
+from perennial_agent.tools import Arguments
+from perennial_agent.types import AdapterStatus, RemoteOperation
 from tests.helpers import ScriptedModel, tool_completion
 from tests.test_async_jobs import async_config, required_jobs, sdk_for, until
 
@@ -284,7 +284,7 @@ async def test_oversized_result_is_stored_with_explicit_truncation(config):
         tool_completion("big", {"label": "a", "execution_mode": "background"}, "c1"),
         Completion("note"), Completion("final"),
     ])
-    from continuum_agent import ToolResultConfig
+    from perennial_agent import ToolResultConfig
     tuned = async_config(config, default_delivery="manual").model_copy(update={
         "tool_results": ToolResultConfig(max_bytes=1024)})
     async with sdk_for(tuned, model, tools=[spec]) as sdk:
@@ -684,7 +684,7 @@ async def test_shutdown_is_bounded_even_when_a_handler_ignores_cancellation(conf
     assert elapsed < 4.0, f"close() took {elapsed:.1f}s with a {0.05}s grace period"
     # The abandoned job must be recorded as unknown, not left silently `running`: the
     # shutdown settlement has to present the claim generation or the fence rejects it.
-    from continuum_agent.store import Store
+    from perennial_agent.store import Store
     with pytest.raises(RuntimeError, match="closing"):
         await sdk.store.get_job("c", job_id)
     reader = Store(config.database)
@@ -730,7 +730,7 @@ async def test_new_user_message_is_not_replaced_by_a_scheduler_resume(config):
             sdk._with_runner("c", None, None, join_scheduler=True))
         await asyncio.sleep(0.01)
         assert not join_task.done(), "the resume must be waiting on the scheduler"
-        from continuum_agent.sdk import RunResult
+        from perennial_agent.sdk import RunResult
         pending.set_result(RunResult("c", "run-x", "paused", "", None, 1,
                                      "awaiting_background_jobs"))
         joined = await asyncio.wait_for(join_task, timeout=2)
@@ -771,7 +771,7 @@ async def test_never_dispatched_work_is_recovered(config):
 
 
 async def _reset_to_queued(sdk, job_id):
-    from continuum_agent import schema as s
+    from perennial_agent import schema as s
     await sdk.store.call(lambda conn: conn.execute(
         s.async_jobs.update().where(s.async_jobs.c.id == job_id).values(
             state="queued", owner=None, started_at=None, attempts=0, lease_until=0,
@@ -784,9 +784,9 @@ async def test_purge_refuses_a_job_with_an_unpublished_event(pytestconfig):
     """Retention must not delete the row that still owes an observer event."""
     import tempfile
 
-    from continuum_agent import DatabaseConfig, SDKConfig
-    from continuum_agent import schema as s
-    from continuum_agent.store import Store
+    from perennial_agent import DatabaseConfig, SDKConfig
+    from perennial_agent import schema as s
+    from perennial_agent.store import Store
 
     tmp = tempfile.mkdtemp()
     config = SDKConfig(database=DatabaseConfig(url=f"sqlite:///{tmp}/a.db",
@@ -852,7 +852,7 @@ async def test_zero_age_cleanup_actually_runs(config):
 
 # -- F06: a stale claim cannot settle ----------------------------------------- #
 async def test_stale_claim_generation_cannot_overwrite_the_outcome(config):
-    from continuum_agent import schema as s
+    from perennial_agent import schema as s
     async def handler(arguments, controller):
         return "payload"
 

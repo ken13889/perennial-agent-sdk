@@ -4,7 +4,7 @@ Status: approved for implementation (2026-11-18). Replaces the previous `PLAN.md
 
 ## 0. Read this first
 
-**Project.** Continuum Agent SDK (`src/continuum_agent/`), an async Python runtime for
+**Project.** Perennial Agent SDK (`src/perennial_agent/`), an async Python runtime for
 durable agent conversations. A *run* is one agent turn loop; *tools* are called by the
 model; *background jobs* are tool calls the model started with
 `execution_mode="background"`. Conversations are kept permanently; branches share
@@ -24,7 +24,7 @@ history through lineage (`conversations.parent_id` / `parent_until`).
 **How to run the gates** (report the real output of each):
 
 ```
-python -m pytest -q -m "not integration" -p no:cacheprovider --cov=continuum_agent --cov-fail-under=85
+python -m pytest -q -m "not integration" -p no:cacheprovider --cov=perennial_agent --cov-fail-under=85
 python -m ruff check src tests
 python -m mypy src
 docker compose -f compose.test.yaml up --build --abort-on-container-exit --exit-code-from tests
@@ -59,7 +59,7 @@ UPDATE_CONTRACTS=1 python -m pytest tests/test_contracts.py   # only after an in
 |---|---|
 | Scope of large-result handling | Every application tool result: foreground replies, background job results, host-submitted results (`submit_tool_result`, continuations, host resolution). SDK tools are exempt (section 4.4). |
 | Small results | Database only, passed whole. No blob, no reference, no summary. |
-| Large results | Blob store selected only by the deployment environment (`CONTINUUM_ATTACHMENTS_BACKEND` = `local` or `s3`; `blobstores.select_attachment_store`). No SDK or library argument may choose it. |
+| Large results | Blob store selected only by the deployment environment (`PERENNIAL_ATTACHMENTS_BACKEND` = `local` or `s3`; `blobstores.select_attachment_store`). No SDK or library argument may choose it. |
 | Read tool | `read_tool_result` with two modes: `read` (pages) and `regex` (RE2). No BM25, no index, no Qdrant: Qdrant is used only for history search, which a deployment may disable, so this feature must work without it. |
 | Regex engine | `google-re2`, mandatory dependency, the only engine. Python's `re` must not be used on model-supplied patterns anywhere in this feature. No fallback engine. |
 | Summarizer | Off by default; global switch plus per-tool override. Runs only for blob-stored results. The model receives the summary together with the reference. |
@@ -272,7 +272,7 @@ of section 3b).
 
 ### 4.3 One persistence path
 
-New module `src/continuum_agent/tool_results.py` with a `ToolResultStore` constructed
+New module `src/perennial_agent/tool_results.py` with a `ToolResultStore` constructed
 once in `AgentSDK.__init__` and passed to `ExecutionSupervisor` (`sdk.py:451`), with:
 
 ```python
@@ -547,7 +547,7 @@ summarization enabled for that tool. Never for inline results, never for SDK too
 
 `SummaryContext` is built by the caller from the transcript:
 
-1. System prompt: a new packaged file `src/continuum_agent/prompts/tool_result_summary.txt`
+1. System prompt: a new packaged file `src/perennial_agent/prompts/tool_result_summary.txt`
    (already covered by `package-data` `prompts/*.txt`). It says: extract what in this
    tool output matters for why the agent made the call, as shown by its recent turns;
    keep identifiers, numbers, paths, names, error messages and exit codes exactly; list

@@ -8,8 +8,8 @@ import pytest
 openai = pytest.importorskip("openai")
 uvicorn = pytest.importorskip("uvicorn")
 
-from continuum_agent import Completion  # noqa: E402
-from continuum_agent.responses import (  # noqa: E402
+from perennial_agent import Completion  # noqa: E402
+from perennial_agent.responses import (  # noqa: E402
     BearerTokenAuthenticator,
     Principal,
     ResponsesConfig,
@@ -40,9 +40,9 @@ async def test_official_sync_client_against_a_live_uvicorn_server(config):
             def converse() -> tuple:
                 client = openai.OpenAI(base_url=f"http://127.0.0.1:{port}/v1",
                                        api_key="local-api-token", max_retries=0)
-                first = client.responses.create(model="continuum-local",
+                first = client.responses.create(model="perennial-local",
                                                 input="Inspect the project architecture.")
-                second = client.responses.create(model="continuum-local",
+                second = client.responses.create(model="perennial-local",
                                                  previous_response_id=first.id,
                                                  input="Now propose improvements.")
                 again = client.responses.retrieve(first.id)

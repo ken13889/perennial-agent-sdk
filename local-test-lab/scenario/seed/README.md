@@ -1,7 +1,7 @@
 # Kiosk Shop (seed)
 
 A tiny zero-dependency storefront used as a long-running coding task for the
-Continuum agent lab.
+Perennial agent lab.
 
 ## Layout
 

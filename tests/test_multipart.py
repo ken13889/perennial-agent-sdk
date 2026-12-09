@@ -6,7 +6,7 @@ import tempfile
 
 import pytest
 
-from continuum_agent.responses import ResponsesError, parse_multipart_file
+from perennial_agent.responses import ResponsesError, parse_multipart_file
 
 BOUNDARY = "boundary-123"
 

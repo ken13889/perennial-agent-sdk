@@ -5,9 +5,9 @@ import asyncio
 import pytest
 from sqlalchemy import update
 
-from continuum_agent import IndexUnavailable, Message
-from continuum_agent import schema as s
-from continuum_agent.memory import chunk_messages
+from perennial_agent import IndexUnavailable, Message
+from perennial_agent import schema as s
+from perennial_agent.memory import chunk_messages
 from tests.conftest import append_messages
 
 

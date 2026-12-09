@@ -10,7 +10,7 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from continuum_agent import (
+from perennial_agent import (
     ALL_PARTITIONS,
     Completion,
     ConfigurationError,
@@ -27,8 +27,8 @@ from continuum_agent import (
     ToolPending,
     ToolSpec,
 )
-from continuum_agent import schema as s
-from continuum_agent.types import AdapterStatus
+from perennial_agent import schema as s
+from perennial_agent.types import AdapterStatus
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import PendingExecutor, make_sdk
 
@@ -330,7 +330,7 @@ async def test_null_partition_is_not_a_wildcard_and_operator_cannot_execute(conf
         await named.as_owner("owner").enqueue("named", "go")
         assert await null.as_system().list_runnable() == []
         with pytest.raises(ConfigurationError):
-            await null.as_owner("owner").submit_signal("named", __import__("continuum_agent").ExternalSignal(
+            await null.as_owner("owner").submit_signal("named", __import__("perennial_agent").ExternalSignal(
                 event_id="e", event_type="test.signal", source="host"))
     async with make_sdk(config, ScriptedModel([]), operator_only=True) as operator:
         with pytest.raises(ConfigurationError, match="Operator"):
@@ -353,8 +353,8 @@ async def test_public_configuration_and_registry_cannot_be_hot_swapped(config):
 
 
 async def test_request_hash_cannot_confuse_text_with_attachments_and_queue_cursor_is_validated(config):
-    from continuum_agent import cursors
-    from continuum_agent.requests import input_hash
+    from perennial_agent import cursors
+    from perennial_agent.requests import input_hash
 
     digest = "a" * 64
     with pytest.raises(ValueError, match="NUL"):

@@ -13,7 +13,7 @@ import asyncio
 
 from common import ScriptedModel, make_config, make_worker, scratch_directory, tool_call
 
-from continuum_agent import Completion, ToolDecision, ToolHooks, ToolRequest
+from perennial_agent import Completion, ToolDecision, ToolHooks, ToolRequest
 
 
 async def before_tool(request: ToolRequest) -> ToolDecision:

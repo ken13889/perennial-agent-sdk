@@ -6,7 +6,7 @@ download it in the host (with your own allowlist and size limits) and pass the b
 import asyncio
 from pathlib import Path
 
-from continuum_agent import (
+from perennial_agent import (
     AgentConfig,
     AgentSDK,
     Attachment,

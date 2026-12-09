@@ -26,8 +26,8 @@ if (-not (Test-Path -LiteralPath 'local_testing/.venv/Scripts/python.exe')) {
     Invoke-CheckedUv @('venv', 'local_testing/.venv', '--python', '3.13')
 }
 Invoke-CheckedUv @('pip', 'install', '--python', 'local_testing/.venv/Scripts/python.exe', '--no-sources',
-    '-e', '.', '-e', '../continuum-observer', '-e', '../continuum-authorization',
-    '../continuum-observer/vendor/continuum_authorization_contracts-1.2.0-py3-none-any.whl',
+    '-e', '.', '-e', '../perennial-observer', '-e', '../perennial-authorization',
+    '../perennial-observer/vendor/perennial_authorization_contracts-1.2.0-py3-none-any.whl',
     '-r', 'local_testing/requirements.txt')
 Invoke-CheckedUv @('pip', 'check', '--python', 'local_testing/.venv/Scripts/python.exe')
 Write-Output 'Ready. Start with .\local_testing\start.ps1'

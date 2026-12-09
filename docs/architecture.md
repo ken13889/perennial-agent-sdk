@@ -23,7 +23,7 @@ The SQL database is the source of truth:
   a position (`seq`) on the conversation's timeline. User turns and final answers are
   beats (text and files); assistant turns with tool calls, tool results and run detail
   (reasoning, provider response, finish reason, run ID) are run items. The model's view
-  of a position is built from both (`continuum_agent.history`).
+  of a position is built from both (`perennial_agent.history`).
 - `runs`, `tool_executions`: request idempotency and external-action journals.
 - `summary_attempts`, `summaries`: raw summarizer responses, failures, mode,
   covered message boundary, prior-summary linkage, and committed handoff.
@@ -364,7 +364,7 @@ ID cannot overwrite immutable files still used by a branch. Only authorized conv
 manifests address blobs; neither the model nor the public API accepts a blob key.
 
 Uploaded files use a separate rooted store selected by the deployment environment
-(`CONTINUUM_ATTACHMENTS_BACKEND=local|s3`; no constructor argument). The `files` table is
+(`PERENNIAL_ATTACHMENTS_BACKEND=local|s3`; no constructor argument). The `files` table is
 an owner-scoped registry: one row per upload with its own ID and name, one blob per
 distinct `(owner, content)` key. `attachments` is the per-conversation link
 `(conversation_id, file_id)` with an optional handler note; `messages.attachments` is an

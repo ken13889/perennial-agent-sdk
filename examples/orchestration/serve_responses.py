@@ -10,8 +10,8 @@ Then, from any application:
 
     from openai import OpenAI
     client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="a-long-random-secret")
-    first = client.responses.create(model="continuum-local", input="Inspect the project.")
-    nxt = client.responses.create(model="continuum-local", previous_response_id=first.id,
+    first = client.responses.create(model="perennial-local", input="Inspect the project.")
+    nxt = client.responses.create(model="perennial-local", previous_response_id=first.id,
                                   input="Now propose improvements.")
 
 The application owns the tool callbacks (``run_command`` and ``execute_skill``) it passes to
@@ -23,8 +23,8 @@ import os
 
 import uvicorn
 
-from continuum_agent import AgentSDK, ExecutionIdentity, SDKConfig
-from continuum_agent.responses import (
+from perennial_agent import AgentSDK, ExecutionIdentity, SDKConfig
+from perennial_agent.responses import (
     BearerTokenAuthenticator,
     Principal,
     ResponsesConfig,
@@ -62,7 +62,7 @@ def build_app() -> LifespanSDK:
     sdk = AgentSDK(config, run_command=run_command)
 
     def factory(open_sdk: AgentSDK):
-        service = ResponsesService(open_sdk, ResponsesConfig(models=frozenset({"continuum-local"})))
+        service = ResponsesService(open_sdk, ResponsesConfig(models=frozenset({"perennial-local"})))
         authenticator = BearerTokenAuthenticator({token: Principal(
             "default", identity=ExecutionIdentity(agent_id="default-agent"))})
         return create_responses_app(service, authenticator)

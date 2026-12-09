@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "examples" / "orchestration"))
 import uvicorn  # noqa: E402
 from common import CharCounter, NullEmbedder, NullIndex, ScriptedModel, tool_call  # noqa: E402
 
-from continuum_agent import (  # noqa: E402
+from perennial_agent import (  # noqa: E402
     AgentConfig,
     AgentSDK,
     Completion,
@@ -35,7 +35,7 @@ from continuum_agent import (  # noqa: E402
     SDKConfig,
     ToolPending,
 )
-from continuum_agent.responses import (  # noqa: E402
+from perennial_agent.responses import (  # noqa: E402
     BearerTokenAuthenticator,
     Principal,
     ResponsesConfig,

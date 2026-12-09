@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import asyncio
 
-from continuum_agent import AdmissionConfig, Completion
-from continuum_agent.admission import AdmissionEstimate, AdmissionRequest, owner_tenant
+from perennial_agent import AdmissionConfig, Completion
+from perennial_agent.admission import AdmissionEstimate, AdmissionRequest, owner_tenant
 from tests.orch import make_sdk
 
 STRIDE = 1 << 24
@@ -80,7 +80,7 @@ class FairGate:
         self._schedule()
 
     async def stats(self, key):
-        from continuum_agent import QueueStats
+        from perennial_agent import QueueStats
         return QueueStats(key, running_count=1 if self.active else 0,
                           admitted_total=len(self.admitted))
 
@@ -154,7 +154,7 @@ async def test_tenant_is_stable_per_owner_and_never_contains_the_owner_id(config
     assert tenants[0] != tenants[2]
     assert all("alice" not in (tenant or "") and "bob" not in (tenant or "")
                for tenant in tenants)
-    assert tenants[0] == owner_tenant("continuum:admission", "alice")
+    assert tenants[0] == owner_tenant("perennial:admission", "alice")
 
 
 async def test_embedding_acquisitions_carry_no_tenant(config):

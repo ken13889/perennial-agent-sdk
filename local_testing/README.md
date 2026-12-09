@@ -1,7 +1,7 @@
-# Continuum local testing app
+# Perennial local testing app
 
 A small working application that combines the **current sibling source trees**:
-Continuum SDK, continuum-observer, continuum-authorization, and the single
+Perennial SDK, perennial-observer, perennial-authorization, and the single
 authorization-owned contracts 1.2.0 artifact. It uses no imports from their tests.
 All run data, SQLite databases, snapshots, archives and local publication effects
 live under this folder's ignored `data/` directory.
@@ -64,7 +64,7 @@ stays null. No currency cost is invented. Live calls can incur provider charges.
    tools or embeddings. Its SQLite database and attachments/archive directories
    are independent of every other trial and all existing SDK stores.
 4. `EffectiveInputCapture` records effective SDK messages/tool schemas/options.
-   `ContinuumEventReader` and `SDKFeedBridge` ingest the actual committed SDK
+   `PerennialEventReader` and `SDKFeedBridge` ingest the actual committed SDK
    events. A trusted `PurposeRegistry` labels these as `evaluation_trial`, depth
    one, so they do not qualify for recursive automatic optimization triggers.
 5. `TrialRunner`, `ExactOutputEvaluator` and `ExperimentService.compare` evaluate

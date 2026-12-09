@@ -8,7 +8,7 @@ import pytest
 
 openai = pytest.importorskip("openai")
 
-from continuum_agent import AttachmentConfig, Completion, ToolResult  # noqa: E402
+from perennial_agent import AttachmentConfig, Completion, ToolResult  # noqa: E402
 from tests.helpers import ScriptedModel, tool_completion  # noqa: E402
 from tests.test_responses import ALICE, BOB, serving  # noqa: E402
 
@@ -59,7 +59,7 @@ async def test_response_with_conversation_appends_and_items_walk(config):
         conversation = await client.conversations.create(metadata={})
         for i in range(6):
             await client.responses.create(
-                model="continuum-local", input=f"question {i}",
+                model="perennial-local", input=f"question {i}",
                 extra_body={"conversation": conversation.id})
         items = [item async for item in client.conversations.items.list(
             conversation.id, order="asc", limit=3)]
@@ -85,7 +85,7 @@ async def test_item_cursor_inside_a_multi_tool_message(config):
         client = client_for()
         conversation = await client.conversations.create(metadata={})
         await client.responses.create(
-            model="continuum-local", input="go",
+            model="perennial-local", input="go",
             extra_body={"conversation": conversation.id})
         items = [item async for item in client.conversations.items.list(
             conversation.id, order="asc", limit=1)]
@@ -105,7 +105,7 @@ async def test_attachment_parts_expose_file_id_and_no_bytes(config, tmp_path):
         upload = await client.files.create(
             file=("shot.png", b"\x89PNG\r\n\x1a\nDATA", "image/png"), purpose="user_data")
         await client.responses.create(
-            model="continuum-local", input=[{"role": "user", "content": [
+            model="perennial-local", input=[{"role": "user", "content": [
                 {"type": "input_text", "text": "see"},
                 {"type": "input_image", "file_id": upload.id}]}],
             extra_body={"conversation": conversation.id})
@@ -226,9 +226,9 @@ async def test_two_concurrent_appends_never_collide_or_500(config):
         client = client_for()
         conversation = await client.conversations.create(metadata={})
         results = await asyncio.gather(
-            client.responses.create(model="continuum-local", input="a",
+            client.responses.create(model="perennial-local", input="a",
                                     extra_body={"conversation": conversation.id}),
-            client.responses.create(model="continuum-local", input="b",
+            client.responses.create(model="perennial-local", input="b",
                                     extra_body={"conversation": conversation.id}),
             return_exceptions=True)
         succeeded = [r for r in results if not isinstance(r, BaseException)]

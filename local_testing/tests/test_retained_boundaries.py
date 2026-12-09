@@ -7,8 +7,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from continuum_observer.capture.assurance import PublicationScope
-from continuum_observer.contracts import Actor, OperationContext, RunLink
+from perennial_observer.capture.assurance import PublicationScope
+from perennial_observer.contracts import Actor, OperationContext, RunLink
 
 from local_testing.assurance import RetainedPublicationProvider
 from local_testing.state import AppState, UnsupportedAppSchema

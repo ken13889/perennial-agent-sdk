@@ -4,8 +4,8 @@ import asyncio
 import pytest
 from sqlalchemy import func, select, update
 
-from continuum_agent import Completion, GenerationDeferred, GenerationHooks
-from continuum_agent import schema as s
+from perennial_agent import Completion, GenerationDeferred, GenerationHooks
+from perennial_agent import schema as s
 from tests.helpers import ScriptedModel
 from tests.orch import make_sdk
 
@@ -61,7 +61,7 @@ async def test_defers_twice_then_allows_and_stale_wakeup_is_harmless(config):
 
 
 async def test_counter_survives_restart_and_backoff_doubles_and_caps(config, monkeypatch):
-    monkeypatch.setattr("continuum_agent.sdk.random.uniform", lambda a, b: 1)
+    monkeypatch.setattr("perennial_agent.sdk.random.uniform", lambda a, b: 1)
     config = config.model_copy(update={"agent": config.agent.model_copy(update={
         "gate_retry_base_seconds": 10, "gate_retry_max_seconds": 25})})
     async def before(request):

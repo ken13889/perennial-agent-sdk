@@ -37,7 +37,7 @@ migrated, and no release manifest or publication was produced.
   and the Compose integration stack. The current suite is the authority; counters in
   archived reports are evidence for their own commit only.
 - Lint: `python -m ruff check src tests examples`.
-- Types: `python -m mypy src/continuum_agent`.
+- Types: `python -m mypy src/perennial_agent`.
 - Installed-package validation: the `wheel` CI job builds the wheel, installs it into a
   clean directory outside the checkout, checks the import origin, and exercises public
   imports, prompt resources, schema initialization, and closure. The Compose test image

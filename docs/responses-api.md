@@ -6,14 +6,14 @@ from its authenticated session; ownership is immutable and checked on every call
 System creation requires `owner_id=`. Host callbacks receive the stored `owner_id`.
 
 
-An **optional inbound adapter** around Continuum: `continuum_agent.responses`. It is a plain
+An **optional inbound adapter** around Perennial: `perennial_agent.responses`. It is a plain
 ASGI application — no bundled server, and importing `AgentSDK` never loads it. The adapter
 itself needs no extra dependency; `POST /v1/files` uses the multipart parser from the
 `responses` extra, imported only when an upload arrives. It does not replace the Chat
 Completions client the SDK uses to reach the model.
 
 ```python
-service = ResponsesService(sdk, ResponsesConfig(models=frozenset({"continuum-local"})))
+service = ResponsesService(sdk, ResponsesConfig(models=frozenset({"perennial-local"})))
 app = create_responses_app(service, BearerTokenAuthenticator({
     token: Principal("team-a", identity=ExecutionIdentity(agent_id="architect"))}))
 # serve `app` with any ASGI server, e.g. uvicorn (see examples/orchestration/serve_responses.py)
@@ -22,8 +22,8 @@ app = create_responses_app(service, BearerTokenAuthenticator({
 ```python
 from openai import OpenAI
 client = OpenAI(base_url="http://localhost:8000/v1", api_key="local-api-token")
-first = client.responses.create(model="continuum-local", input="Inspect the project architecture.")
-second = client.responses.create(model="continuum-local", previous_response_id=first.id,
+first = client.responses.create(model="perennial-local", input="Inspect the project architecture.")
+second = client.responses.create(model="perennial-local", previous_response_id=first.id,
                                  input="Now propose improvements.")
 ```
 

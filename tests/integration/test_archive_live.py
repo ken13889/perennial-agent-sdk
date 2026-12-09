@@ -2,7 +2,7 @@ from uuid import uuid4
 
 import pytest
 
-from continuum_agent.store import Store
+from perennial_agent.store import Store
 from tests.conftest import append_messages
 from tests.integration.test_orchestration_live import pg_config as pg_config
 from tests.test_archive import age, setup_archive

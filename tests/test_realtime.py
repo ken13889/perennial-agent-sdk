@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     ConversationDelegate,
     ModelCard,
     ModelRegistry,
@@ -18,7 +18,7 @@ from continuum_agent import (
     RealtimeCall,
     Timelines,
 )
-from continuum_agent.realtime import realtime_url
+from perennial_agent.realtime import realtime_url
 from tests.test_timeline import MemoryFiles
 
 OWNER = "owner-a"

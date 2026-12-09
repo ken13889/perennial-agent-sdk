@@ -5,11 +5,11 @@ from __future__ import annotations
 
 import pytest
 
-from continuum_agent import Part, Relation, Timelines
-from continuum_agent.blobcrypt import EncryptedBlobStore, Keyring, is_sealed
-from continuum_agent.blobstores import FilesystemBlobStore
-from continuum_agent.files import Files, intake_media_type, sniff
-from continuum_agent.timeline import BeatStateError
+from perennial_agent import Part, Relation, Timelines
+from perennial_agent.blobcrypt import EncryptedBlobStore, Keyring, is_sealed
+from perennial_agent.blobstores import FilesystemBlobStore
+from perennial_agent.files import Files, intake_media_type, sniff
+from perennial_agent.timeline import BeatStateError
 
 OWNER = "owner-a"
 PNG = bytes.fromhex("89504e470d0a1a0a0000000d49484452")
@@ -63,7 +63,7 @@ async def test_retry_continues_in_place_and_logs_the_failure(timelines, caplog):
 
     with pytest.raises(BeatStateError, match="Only the last beat"):
         await mine.retry("c", 2)
-    with caplog.at_level(logging.WARNING, logger="continuum_agent.timeline"):
+    with caplog.at_level(logging.WARNING, logger="perennial_agent.timeline"):
         again = await mine.retry("c", 3)
     assert (again.timeline_id, again.seq, again.state, again.error, again.client_ref) == (
         "c", 3, "pending", None, "m:3")
@@ -104,7 +104,7 @@ async def test_a_retry_branch_written_by_revision_25_is_still_read_through_its_h
     conversation's head. Upgraded databases keep those rows; reads still follow them."""
     from sqlalchemy import insert, update
 
-    from continuum_agent import schema as s
+    from perennial_agent import schema as s
     mine = timelines.as_owner(OWNER)
     await mine.create("c", "multi")
     await mine.append("c", "user", [Part.of_text("hello")])
@@ -259,9 +259,9 @@ async def test_intake_checks_content_and_runs_the_host_validator(store, config, 
 
 
 async def test_export_and_import_keep_ids_and_file_bytes(timelines, files, tmp_path, config):
-    from continuum_agent import DatabaseConfig
-    from continuum_agent.record_archive import export_record, import_record
-    from continuum_agent.store import Store
+    from perennial_agent import DatabaseConfig
+    from perennial_agent.record_archive import export_record, import_record
+    from perennial_agent.store import Store
 
     mine = timelines.as_owner(OWNER)
     await mine.create("c", "multi", title="Exported")

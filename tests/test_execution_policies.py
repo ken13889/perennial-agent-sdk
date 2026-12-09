@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     AgentConfig,
     AsyncToolConfig,
     Completion,
@@ -23,10 +23,10 @@ from continuum_agent import (
     MemoryConfig,
     SDKConfig,
 )
-from continuum_agent import schema as s_store
-from continuum_agent.errors import ProtocolError, RecoveryRequired
-from continuum_agent.json_logging import JsonEventFormatter, safe_error_metadata
-from continuum_agent.memory import Memory
+from perennial_agent import schema as s_store
+from perennial_agent.errors import ProtocolError, RecoveryRequired
+from perennial_agent.json_logging import JsonEventFormatter, safe_error_metadata
+from perennial_agent.memory import Memory
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, tool_completion
 from tests.test_async_jobs import sdk_for
 
@@ -141,7 +141,7 @@ async def test_rendered_warning_keeps_correlation_fields():
     stream = io.StringIO()
     handler = logging.StreamHandler(stream)
     handler.setFormatter(JsonEventFormatter())
-    logger = logging.getLogger("continuum_agent.policy-test")
+    logger = logging.getLogger("perennial_agent.policy-test")
     logger.handlers = [handler]
     logger.propagate = False
     try:
@@ -194,7 +194,7 @@ async def test_foreground_run_cannot_finish_before_settlement(tmp_path):
 
 async def test_recovery_never_returns_a_background_handle_without_background_mode(tmp_path):
     """A non-terminal, non-visible job is not a valid foreground reply."""
-    from continuum_agent.execution import ExecutionTarget
+    from perennial_agent.execution import ExecutionTarget
     from tests.test_structure_hardening import register_job
 
     config = foreground_config(tmp_path, tool_timeout=5)

@@ -9,7 +9,7 @@ import pytest
 
 openai = pytest.importorskip("openai")
 
-from continuum_agent import AttachmentConfig, Completion  # noqa: E402
+from perennial_agent import AttachmentConfig, Completion  # noqa: E402
 from tests.helpers import ScriptedModel  # noqa: E402
 from tests.test_responses import ALICE, BOB, serving  # noqa: E402
 
@@ -35,7 +35,7 @@ async def test_files_round_trip_and_file_id_input(config, tmp_path):
         listing = await client.files.list(limit=10)
         assert [f.id for f in listing.data] == [created.id]
         response = await client.responses.create(
-            model="continuum-local",
+            model="perennial-local",
             input=[{"role": "user", "content": [
                 {"type": "input_text", "text": "read this"},
                 {"type": "input_file", "file_id": created.id}]}])
@@ -68,7 +68,7 @@ async def test_unknown_file_id_in_a_response_is_404(config, tmp_path):
         client = client_for()
         with pytest.raises(openai.NotFoundError) as caught:
             await client.responses.create(
-                model="continuum-local",
+                model="perennial-local",
                 input=[{"role": "user", "content": [
                     {"type": "input_text", "text": "read"},
                     {"type": "input_file", "file_id": "file_" + "0" * 32}]}])
@@ -96,13 +96,13 @@ async def test_file_id_and_inline_are_the_same_idempotent_request(config, tmp_pa
             file=("a.txt", data, "text/plain"), purpose="user_data")
         encoded = base64.b64encode(data).decode()
         first = await client.responses.create(
-            model="continuum-local",
+            model="perennial-local",
             input=[{"role": "user", "content": [
                 {"type": "input_text", "text": "same"},
                 {"type": "input_file", "file_id": created.id}]}],
             extra_headers={"Idempotency-Key": "k"})
         inline = await client.responses.create(
-            model="continuum-local",
+            model="perennial-local",
             input=[{"role": "user", "content": [
                 {"type": "input_text", "text": "same"},
                 {"type": "input_file", "file_data": f"data:text/plain;base64,{encoded}",

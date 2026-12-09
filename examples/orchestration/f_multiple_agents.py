@@ -12,7 +12,7 @@ import asyncio
 
 from common import make_config, make_worker, scratch_directory, tool_call
 
-from continuum_agent import Completion, ExecutionIdentity, ToolPending, ToolResult
+from perennial_agent import Completion, ExecutionIdentity, ToolPending, ToolResult
 
 
 class TaskAwareModel:

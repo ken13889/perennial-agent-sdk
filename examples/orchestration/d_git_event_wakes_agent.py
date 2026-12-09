@@ -13,7 +13,7 @@ import asyncio
 
 from common import ScriptedModel, make_config, make_worker, scratch_directory
 
-from continuum_agent import Completion, ExternalSignal
+from perennial_agent import Completion, ExternalSignal
 
 
 def webhook_to_signal(delivery_id: str, attempt: int) -> ExternalSignal:

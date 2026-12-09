@@ -1,7 +1,7 @@
-# Continuum libraries — test findings (fourth round)
+# Perennial libraries — test findings (fourth round)
 
 Date: 2026-11-17 (fourth testing round)
-Scope: **continuum-agent-sdk**, **continuum-observer**, **continuum-authorization** library
+Scope: **perennial-agent-sdk**, **perennial-observer**, **perennial-authorization** library
 logic. `local_testing` is only a harness and is out of scope.
 
 No source code was edited. `FINDINGS.md` is the only change in this working tree.
@@ -14,9 +14,9 @@ default pytest temp paths.
 
 | Library | Suite | Result |
 |---|---|---|
-| continuum-agent-sdk | `pytest tests -q -m "not integration"` | **890 passed**, 76 deselected |
-| continuum-observer | `pytest tests -q` (own venv, default temp) | **202 passed**, 12 skipped |
-| continuum-authorization | `pytest tests -q --basetemp=C:\ctmp\auth3` | **223 passed**, 3 skipped |
+| perennial-agent-sdk | `pytest tests -q -m "not integration"` | **890 passed**, 76 deselected |
+| perennial-observer | `pytest tests -q` (own venv, default temp) | **202 passed**, 12 skipped |
+| perennial-authorization | `pytest tests -q --basetemp=C:\ctmp\auth3` | **223 passed**, 3 skipped |
 
 Skips are explicit external profiles (PostgreSQL, Redis, S3/MinIO, Opik server, container
 runtime, POSIX-only locking, non-editable distribution check, Windows symlink privilege).
@@ -24,7 +24,7 @@ None failed.
 
 The prior round's environment findings are fixed and verified:
 
-- **E1 fixed** — `continuum-observer/.venv` now resolves SDK **0.1.1**; the full suite
+- **E1 fixed** — `perennial-observer/.venv` now resolves SDK **0.1.1**; the full suite
   passes in that venv.
 - **E2 fixed** — the observer fixture no longer fails on Windows long temp paths; the
   suite passes with default `pytest` temp roots.
@@ -54,11 +54,11 @@ the comparison is only evaluated at compare time. Two problems follow:
 ```python
 import asyncio, json, tempfile
 from pathlib import Path
-from continuum_observer.errors import Conflict
-from continuum_observer.experiments.offline import build_fixture, operation
-from continuum_observer.approvals.models import ReviewPackage
-from continuum_observer.approvals.service import PromotionService
-from continuum_observer.approvals.testing import TestApprovalProvider
+from perennial_observer.errors import Conflict
+from perennial_observer.experiments.offline import build_fixture, operation
+from perennial_observer.approvals.models import ReviewPackage
+from perennial_observer.approvals.service import PromotionService
+from perennial_observer.approvals.testing import TestApprovalProvider
 
 async def main():
     root = Path(tempfile.mkdtemp(prefix="obs-cancel-"))
@@ -117,9 +117,9 @@ precondition no longer reflects the experiment's terminal state.
 
 ### Location
 
-- `continuum_observer/experiments/service.py` — `compare()` identity and
+- `perennial_observer/experiments/service.py` — `compare()` identity and
   `cancel_requested` blocker; `cancel()`.
-- `continuum_observer/approvals/service.py` — `submit_for_review()` retrieves
+- `perennial_observer/approvals/service.py` — `submit_for_review()` retrieves
   `experiments` only for `plan.baseline`; it does not check `cancel_requested` or the
   experiment state.
 
@@ -137,7 +137,7 @@ precondition no longer reflects the experiment's terminal state.
 
 ## New probes this round (all passed)
 
-### continuum-agent-sdk — tool authorization hooks
+### perennial-agent-sdk — tool authorization hooks
 
 | Probe | Result |
 |---|---|
@@ -152,7 +152,7 @@ precondition no longer reflects the experiment's terminal state.
 | Allow via hook | `tool.authorized`; handler runs |
 | Cancel while awaiting authorization | run becomes `cancelled` without dispatch; later `allow` yields `tool.authorization_late` and still no execution |
 
-### continuum-agent-sdk — cancellation, signals, files, feeds
+### perennial-agent-sdk — cancellation, signals, files, feeds
 
 | Probe | Result |
 |---|---|
@@ -169,7 +169,7 @@ precondition no longer reflects the experiment's terminal state.
 | Event read limit clamping | `0` and `1001` accepted and clamped, no error |
 | Conversation listing isolation | owners see only their own |
 
-### continuum-observer — artifacts and recording
+### perennial-observer — artifacts and recording
 
 | Probe | Result |
 |---|---|
@@ -185,7 +185,7 @@ precondition no longer reflects the experiment's terminal state.
 | Unregistered schema version | `UnsupportedCapability` |
 | Payload value of the wrong type | `InvalidInput` |
 
-### continuum-authorization — holds, expiry, reconciliation
+### perennial-authorization — holds, expiry, reconciliation
 
 | Probe | Result |
 |---|---|

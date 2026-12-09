@@ -5,13 +5,13 @@ import asyncio
 import pytest
 from pydantic import ValidationError
 
-from continuum_agent import AgentSDK
-from continuum_agent.config import AgentConfig, EndpointConfig, MemoryConfig, SDKConfig
-from continuum_agent.errors import ConversationBusy, LeaseLost
-from continuum_agent.events import EventBus
-from continuum_agent.leases import run_leased
-from continuum_agent.tools import TOOL_SCHEMAS, parse_arguments
-from continuum_agent.types import Completion, ToolResult
+from perennial_agent import AgentSDK
+from perennial_agent.config import AgentConfig, EndpointConfig, MemoryConfig, SDKConfig
+from perennial_agent.errors import ConversationBusy, LeaseLost
+from perennial_agent.events import EventBus
+from perennial_agent.leases import run_leased
+from perennial_agent.tools import TOOL_SCHEMAS, parse_arguments
+from perennial_agent.types import Completion, ToolResult
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
 
 

@@ -19,7 +19,7 @@ async def test_complete_offline_workflow_and_restart(tmp_path):
     assert len({t["environment_id"] for t in result["trials"]}) == 8
     assert all(t["tool_used"] for t in result["trials"])
     assert result["model_calls"] == 16
-    assert (root / "inputs/continuum-agent-sdk.zip").is_file()
+    assert (root / "inputs/perennial-agent-sdk.zip").is_file()
     assert "MODEL_API_KEY" in read_json(root / "inputs/binding.json")["credential_reference"]
     result = await request_review(root)
     assert result["state"] == "awaiting_review"
@@ -42,10 +42,10 @@ async def test_complete_offline_workflow_and_restart(tmp_path):
                 continue
             ref = record.data["payload"]
             body = await artifacts.get(OWNER, __import__(
-                "continuum_observer.contracts", fromlist=["ArtifactRef"]).ArtifactRef(
+                "perennial_observer.contracts", fromlist=["ArtifactRef"]).ArtifactRef(
                     **{key: ref[key] for key in ("artifact_id", "sha256", "media_type",
                                                  "byte_size")}))
-            if __import__("json").loads(body).get("kind") == "continuum.effective_request":
+            if __import__("json").loads(body).get("kind") == "perennial.effective_request":
                 effective += 1
         assert effective == 16
         assert len(ingested) > 16

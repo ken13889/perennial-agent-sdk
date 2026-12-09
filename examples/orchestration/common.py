@@ -13,7 +13,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from continuum_agent import (
+from perennial_agent import (
     AgentConfig,
     AgentSDK,
     Completion,
@@ -98,4 +98,4 @@ def make_worker(config: SDKConfig, model: Any, **kwargs: Any) -> AgentSDK:
 
 
 def scratch_directory() -> Path:
-    return Path(tempfile.mkdtemp(prefix="continuum-example-"))
+    return Path(tempfile.mkdtemp(prefix="perennial-example-"))

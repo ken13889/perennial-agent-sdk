@@ -7,9 +7,9 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy import select
 
-from continuum_agent import Completion, ConfigurationError, Timelines, ToolResult, ToolSpec
-from continuum_agent import schema as s
-from continuum_agent.steps import REASON_FIELD, clean, take_reason
+from perennial_agent import Completion, ConfigurationError, Timelines, ToolResult, ToolSpec
+from perennial_agent import schema as s
+from perennial_agent.steps import REASON_FIELD, clean, take_reason
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import events_of, make_sdk
 
@@ -80,7 +80,7 @@ async def test_reasons_can_be_turned_off_and_a_tool_cannot_take_the_name(config)
                    for t in sdk.tool_schemas)
 
     class Clashing(BaseModel):
-        continuum_step_reason: str
+        perennial_step_reason: str
 
     async def handler(arguments, controller):
         return "x"

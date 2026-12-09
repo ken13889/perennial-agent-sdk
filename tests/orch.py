@@ -1,7 +1,7 @@
 """Shared helpers for the orchestration tests."""
 from __future__ import annotations
 
-from continuum_agent import AgentSDK, Completion, ToolPending
+from perennial_agent import AgentSDK, Completion, ToolPending
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
 
 

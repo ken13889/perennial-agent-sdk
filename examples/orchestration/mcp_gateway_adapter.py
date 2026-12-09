@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-from continuum_agent import ToolContext, ToolPending, ToolRejected, ToolResult
+from perennial_agent import ToolContext, ToolPending, ToolRejected, ToolResult
 
 
 class McpGateway(Protocol):

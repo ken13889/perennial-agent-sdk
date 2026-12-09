@@ -8,12 +8,12 @@ import pytest
 from sqlalchemy import delete, event, inspect
 from sqlalchemy.exc import DBAPIError
 
-from continuum_agent import schema as s
-from continuum_agent.config import DatabaseConfig
-from continuum_agent.errors import ExecutionIdentityError, ProtocolError
-from continuum_agent.migrations import HEAD
-from continuum_agent.store import MAX_REMOTE_OPERATION_ID, Store
-from continuum_agent.types import Completion
+from perennial_agent import schema as s
+from perennial_agent.config import DatabaseConfig
+from perennial_agent.errors import ExecutionIdentityError, ProtocolError
+from perennial_agent.migrations import HEAD
+from perennial_agent.store import MAX_REMOTE_OPERATION_ID, Store
+from perennial_agent.types import Completion
 from tests.integration.test_live_services import live as live
 from tests.test_fix2_regressions import registered
 
@@ -21,7 +21,7 @@ pytestmark = pytest.mark.integration
 
 
 async def test_postgres_stale_schema_is_rejected_and_handle_column_is_lossless(live):
-    from continuum_agent import ConfigurationError
+    from perennial_agent import ConfigurationError
 
     config, store, _, _ = live
     conversation = config.memory.collection + "-schema"
@@ -163,7 +163,7 @@ async def test_postgres_concurrent_terminal_writes_keep_one_outcome(live):
 
 
 async def test_postgres_stale_v3_schema_preserves_job_without_mutation(live):
-    from continuum_agent import ConfigurationError
+    from perennial_agent import ConfigurationError
 
     config, store, _, _ = live
     conversation = config.memory.collection + "-migration"

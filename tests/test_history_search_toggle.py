@@ -11,17 +11,17 @@ import pytest
 from pydantic import Field
 from sqlalchemy import select
 
-from continuum_agent import (
+from perennial_agent import (
     AgentSDK,
     Completion,
 )
-from continuum_agent import schema as s
-from continuum_agent.compaction import Compactor
-from continuum_agent.errors import ConfigurationError
-from continuum_agent.events import EventBus
-from continuum_agent.migrations import HEAD
-from continuum_agent.store import Store
-from continuum_agent.tools import Arguments
+from perennial_agent import schema as s
+from perennial_agent.compaction import Compactor
+from perennial_agent.errors import ConfigurationError
+from perennial_agent.events import EventBus
+from perennial_agent.migrations import HEAD
+from perennial_agent.store import Store
+from perennial_agent.tools import Arguments
 from tests.helpers import (
     FakeEmbedder,
     FakeIndex,
@@ -217,7 +217,7 @@ async def test_enabled_summarizer_keeps_the_terse_handoff(store, memory, config)
 # -- migration ---------------------------------------------------------------- #
 async def test_new_conversations_default_to_the_configured_history_search(tmp_path):
     """A fresh schema starts with the configured default and no migration backfill."""
-    from continuum_agent import ConfigurationError, DatabaseConfig
+    from perennial_agent import ConfigurationError, DatabaseConfig
 
     database = DatabaseConfig(url="sqlite:///" + str(tmp_path / "fresh.db"),
                               auto_migrate=True)
@@ -239,7 +239,7 @@ async def test_new_conversations_default_to_the_configured_history_search(tmp_pa
 
 
 async def test_new_database_starts_at_the_current_version(tmp_path):
-    from continuum_agent import DatabaseConfig
+    from perennial_agent import DatabaseConfig
 
     store = Store(DatabaseConfig(url="sqlite:///" + str(tmp_path / "fresh.db"),
                                  auto_migrate=True))

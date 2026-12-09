@@ -7,8 +7,8 @@ import threading
 import pytest
 from sqlalchemy import event, update
 
-from continuum_agent import DatabaseConfig
-from continuum_agent import schema as s
+from perennial_agent import DatabaseConfig
+from perennial_agent import schema as s
 from tests import test_sdk_audit_fixes as probes
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import PendingExecutor, make_sdk

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from continuum_agent import (
+from perennial_agent import (
     CompactionError,
     Completion,
     IndexUnavailable,
@@ -13,8 +13,8 @@ from continuum_agent import (
     ProtocolError,
     ToolResult,
 )
-from continuum_agent import schema as s
-from continuum_agent.compaction import (
+from perennial_agent import schema as s
+from perennial_agent.compaction import (
     SUMMARY_PROMPT,
     Compactor,
     extract_summary,
@@ -22,7 +22,7 @@ from continuum_agent.compaction import (
     select_boundary,
     validate_tool_pairs,
 )
-from continuum_agent.events import EventBus
+from perennial_agent.events import EventBus
 from tests.helpers import SUMMARY, ScriptedModel, TestCounter, call, tool_completion
 
 

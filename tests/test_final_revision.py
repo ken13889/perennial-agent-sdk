@@ -9,7 +9,7 @@ from contextvars import ContextVar
 
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     AdapterStatus,
     AgentSDK,
     Completion,
@@ -20,11 +20,11 @@ from continuum_agent import (
     RemoteOperation,
     ToolSpec,
 )
-from continuum_agent.execution import ExecutionTarget
-from continuum_agent.json_logging import safe_error_metadata
-from continuum_agent.leases import run_leased
-from continuum_agent.store import Store
-from continuum_agent.types import Lease
+from perennial_agent.execution import ExecutionTarget
+from perennial_agent.json_logging import safe_error_metadata
+from perennial_agent.leases import run_leased
+from perennial_agent.store import Store
+from perennial_agent.types import Lease
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
 from tests.test_async_jobs import async_config, sdk_for, until
 from tests.test_structure_hardening import Args, register_job, stop_scheduler

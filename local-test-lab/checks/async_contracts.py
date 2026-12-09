@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from continuum_agent.tools import (
+from perennial_agent.tools import (
     EXECUTION_MODE_FIELD,
     JOB_TOOL_SCHEMAS,
     TOOL_SCHEMAS,
@@ -13,7 +13,7 @@ from continuum_agent.tools import (
     job_tool_schemas,
     validate_registration,
 )
-from continuum_agent.tools import Arguments
+from perennial_agent.tools import Arguments
 from pydantic import Field
 
 

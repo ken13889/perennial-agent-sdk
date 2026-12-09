@@ -6,7 +6,7 @@ from its authenticated session; ownership is immutable and checked on every call
 System creation requires `owner_id=`. Host callbacks receive the stored `owner_id`.
 
 
-How an external scheduler uses Continuum without Continuum knowing anything about the
+How an external scheduler uses Perennial without Perennial knowing anything about the
 scheduler. The SDK stays an importable library; nothing here adds a server, a broker, a
 scheduler or a dependency on Docker, Kubernetes, Forgejo, OpenSandbox or any MCP stack.
 
@@ -16,7 +16,7 @@ scheduler or a dependency on Docker, Kubernetes, Forgejo, OpenSandbox or any MCP
 
 ## Responsibilities
 
-| Continuum owns | The external platform owns |
+| Perennial owns | The external platform owns |
 | --- | --- |
 | Reasoning and the autonomous tool loop | Scheduling agents; deciding which event wakes which agent |
 | Conversation lifecycle, durable state, event log | Docker / sandbox lifecycle, Git events, repositories |

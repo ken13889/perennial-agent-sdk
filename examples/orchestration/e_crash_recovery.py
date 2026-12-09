@@ -29,7 +29,7 @@ from common import (  # noqa: E402
     tool_call,
 )
 
-from continuum_agent import Completion, RecoveryRequired, ToolPending, ToolResult  # noqa: E402
+from perennial_agent import Completion, RecoveryRequired, ToolPending, ToolResult  # noqa: E402
 
 LEDGER = "ledger.txt"  # the "outside world": every real execution appends one line
 
@@ -40,7 +40,7 @@ def record_execution(directory: Path, line: str) -> None:
 
 
 def source_root() -> Path:
-    return Path(sys.modules["continuum_agent"].__file__ or "").resolve().parent.parent
+    return Path(sys.modules["perennial_agent"].__file__ or "").resolve().parent.parent
 
 
 def make_executor(directory: Path, scenario: str, *, inject_crash: bool = True):
@@ -72,7 +72,7 @@ async def let_dead_leases_expire(sdk) -> None:
     """
     from sqlalchemy import update
 
-    from continuum_agent import schema
+    from perennial_agent import schema
     await sdk.store.call(lambda conn: (
         conn.execute(update(schema.leases).values(expires_at=0)),
         conn.execute(update(schema.async_jobs).values(lease_until=0))))

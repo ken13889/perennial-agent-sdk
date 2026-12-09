@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased - renamed perennial-agent-sdk
+
+- The distribution is `perennial-agent-sdk`, the package `perennial_agent` (and
+  `python -m perennial_agent.manage`); settings use the `PERENNIAL_` prefix (for example
+  `PERENNIAL_BLOB_KEYS`) and the reserved step argument is `perennial_step_reason`.
+- Stored data is unchanged: the blob sealing labels, the history index identity and the
+  archive format keep their original names, so existing files and archives read as before.
+  Rename the settings and keep their values.
+
 ## Unreleased - one job tool, short job codes (schema revision 28)
 
 - The four job tools are one: `background_jobs` with `action` `list`, `status`, `wait` or
@@ -70,7 +79,7 @@ See [host runs](docs/host-runs.md). No schema revision.
   job is not archived (`followers_pending`) until every follower has it.
 - `Timelines.retry(timeline_id, seq)` retries the failed last beat in place and returns
   the `Beat`; no branch is created. The failure is logged (`beat_retried`) and counted
-  (`continuum.timeline.beat_retries`). `branch_id=` and `branches()` are removed; retry
+  (`perennial.timeline.beat_retries`). `branch_id=` and `branches()` are removed; retry
   branches already stored are still read through their head.
 - Schema revision 27: `async_jobs.delivery`. Revision 26 upgrades in place; its fixtures
   (SQLite and PostgreSQL, with archived history) are frozen.
@@ -91,17 +100,17 @@ See [host runs](docs/host-runs.md). No schema revision.
   text back from the archive transparently; text search covers hot text only. What only
   the current summary covers stays hot, for hosts paging back right after a compaction.
 - Tool steps: with `AgentConfig.tool_reasons` (on by default) every tool schema offered
-  to the model gets the reserved argument `continuum_step_reason`, a short reason for the
+  to the model gets the reserved argument `perennial_step_reason`, a short reason for the
   user. It is removed before the tool, hooks, authorizations or stored arguments see it,
   kept as `tool_executions.step_reason`, sent on `tool.requested` as `reason`, and written
   on the answer beat as a `steps` data part (`tool`, `reason`, `state`). A tool that
-  defines the argument is refused. See `continuum_agent.steps`.
+  defines the argument is refused. See `perennial_agent.steps`.
 - Schema revision 26: `run_items`; `conversations.timeline_id`;
   `tool_executions.step_reason`; `sdk_state.history_migrated_at`. Removed: the `messages`
   table, `conversations.next_message_id`, `timeline_beats.message_id`. Revisions 22-25
   upgrade in place; the revision-25 fixtures (with a fork, archived history, a deferred
   authorization and a queued request with a file) are frozen. A database whose history
-  was archived before revision 26 must run `continuum-agent manage migrate-history` once;
+  was archived before revision 26 must run `perennial-agent manage migrate-history` once;
   the SDK refuses to start until then.
 - Breaking: `Beat.message_id`, `Timelines.append(message_id=)` and `link_message` are
   removed. `conversation()` returns `last_position` and `timeline_id` instead of
@@ -124,9 +133,9 @@ See [host runs](docs/host-runs.md). No schema revision.
   `speech` (a spoken rendering of a beat, such as text to speech; `data` names the file),
   and `append(meta=)`: the host's own small JSON about a beat, set once.
 - Every blob (files, tool results, archive segments) is encrypted at rest
-  (`blobcrypt`, AES-256-GCM, chunked, name-bound). Keys come from `CONTINUUM_BLOB_KEYS` /
-  `CONTINUUM_BLOB_KEY_ACTIVE`; they are required. File blobs get keyed names. Upgraded
-  databases that hold blobs must run `continuum-agent manage seal-blobs` once; the SDK
+  (`blobcrypt`, AES-256-GCM, chunked, name-bound). Keys come from `PERENNIAL_BLOB_KEYS` /
+  `PERENNIAL_BLOB_KEY_ACTIVE`; they are required. File blobs get keyed names. Upgraded
+  databases that hold blobs must run `perennial-agent manage seal-blobs` once; the SDK
   refuses to start until then. Breaking: `attachments.blob_key` is removed.
 - `Files` / `OwnerFiles`: the encrypted file registry without an `AgentSDK`
   (content-checked media types, host validator, range streaming; `adopt` keeps the id of
@@ -156,7 +165,7 @@ See [host runs](docs/host-runs.md). No schema revision.
 - Add `OpenAIRealtimeSession` (OpenAI Realtime dialect: local LFM3 via llama.cpp or remote
   services) and `RealtimeCall`. A call can take screenshots mid-call and has read-only
   history tools. Work with effects is delegated through `ConversationDelegate` to an
-  ordinary run, so approvals stay with `before_tool` / continuum-authorization. Raw call
+  ordinary run, so approvals stay with `before_tool` / perennial-authorization. Raw call
   audio is stored only when `retain_audio` is enabled.
 - Schema revision 24 adds `timelines`, `timeline_beats` and `timeline_derivations`;
   revisions 22 and 23 upgrade in place. New optional extra: `realtime` (websockets).

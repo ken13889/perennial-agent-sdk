@@ -1,10 +1,10 @@
-name: continuum-agent
+name: perennial-agent
 
 x-sdk: &sdk
   build:
     context: .
     target: runtime
-  image: continuum-agent-sdk:local
+  image: perennial-agent-sdk:local
   environment: &sdk-env
     DATABASE_URL: postgresql+psycopg://agent:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/agent
     QDRANT_URL: http://qdrant:6333
@@ -50,7 +50,7 @@ services:
 
   init:
     <<: *sdk
-    command: [python, -m, continuum_agent.manage, initialize]
+    command: [python, -m, perennial_agent.manage, initialize]
     depends_on:
       postgres:
         condition: service_healthy
@@ -61,7 +61,7 @@ services:
   embedding-worker:
     <<: *sdk
     profiles: [worker]
-    command: [python, -m, continuum_agent.manage, worker]
+    command: [python, -m, perennial_agent.manage, worker]
     depends_on:
       init:
         condition: service_completed_successfully

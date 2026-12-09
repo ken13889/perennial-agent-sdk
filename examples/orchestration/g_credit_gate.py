@@ -3,7 +3,7 @@ import asyncio
 
 from common import ScriptedModel, make_config, make_worker, scratch_directory
 
-from continuum_agent import Completion, GenerationDeferred, GenerationHooks
+from perennial_agent import Completion, GenerationDeferred, GenerationHooks
 
 
 async def main() -> dict:

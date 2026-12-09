@@ -7,8 +7,8 @@ import json
 
 import pytest
 
-from continuum_agent import Completion
-from continuum_agent.shortcodes import next_code, normalized
+from perennial_agent import Completion
+from perennial_agent.shortcodes import next_code, normalized
 from tests.helpers import ScriptedModel, tool_completion
 from tests.test_async_jobs import async_config, sdk_for
 from tests.test_detached_jobs import OWNER, detached, slow_tool

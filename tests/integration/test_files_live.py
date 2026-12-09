@@ -8,7 +8,7 @@ import pytest
 boto3 = pytest.importorskip("boto3")
 from botocore.exceptions import ClientError  # noqa: E402
 
-from continuum_agent import S3BlobStore  # noqa: E402
+from perennial_agent import S3BlobStore  # noqa: E402
 
 pytestmark = pytest.mark.integration
 

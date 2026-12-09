@@ -4,12 +4,12 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import inspect, select
 
-from continuum_agent import AgentConfig, Completion, EndpointConfig, ProtocolError
-from continuum_agent import schema as s
-from continuum_agent.compaction import SECTIONS, Compactor
-from continuum_agent.context import ContextBudgetPolicy, Projection, RequestProfile
-from continuum_agent.events import EventBus
-from continuum_agent.providers import provider_error_from_body
+from perennial_agent import AgentConfig, Completion, EndpointConfig, ProtocolError
+from perennial_agent import schema as s
+from perennial_agent.compaction import SECTIONS, Compactor
+from perennial_agent.context import ContextBudgetPolicy, Projection, RequestProfile
+from perennial_agent.events import EventBus
+from perennial_agent.providers import provider_error_from_body
 from tests.helpers import SUMMARY, ScriptedModel, TestCounter
 from tests.test_compaction import seed_rounds
 from tests.test_context_recovery import MeteredModel, sdk_for, sized
@@ -43,7 +43,7 @@ def test_success_and_restart_keep_learned_preview_and_expiry_restores_it(monkeyp
     assert other.projection("agent").max_tool_context_chars == smaller.max_tool_context_chars
     assert not other.seed("invalid-kind", window=2000, overflowed=True, observations=0)
     expiry = checkpoint["usage"]["recovery"]["learned_at"] + 3601
-    monkeypatch.setattr("continuum_agent.context.time.time", lambda: expiry)
+    monkeypatch.setattr("perennial_agent.context.time.time", lambda: expiry)
     assert other.projection("agent").window == other.config.context_window
     assert other.projection("agent").max_tool_context_chars == other.config.max_tool_context_chars
 
@@ -81,7 +81,7 @@ async def test_paused_recovery_is_persisted_before_any_success(config):
 
 
 def test_classifier_checks_type_even_with_generic_code_and_keeps_auth_errors():
-    from continuum_agent.errors import ProviderContextOverflow
+    from perennial_agent.errors import ProviderContextOverflow
     body = {"error": {"code": "invalid_request_error", "type": "context_length_exceeded"}}
     assert isinstance(provider_error_from_body(400, body), ProviderContextOverflow)
     assert provider_error_from_body(401, body) is None
@@ -122,7 +122,7 @@ async def test_same_boundary_refinement_commits_and_stale_writer_is_rejected(sto
 
 
 async def test_summary_fit_uses_agent_preview_not_smaller_summary_preview(store, memory, config):
-    from continuum_agent import CompactionError
+    from perennial_agent import CompactionError
     lease, run = await seed_rounds(store)
     await store.append_message(lease, "c", role="user", content="z" * 8000,
                                raw={"sdk_generated": "signal"})
@@ -149,7 +149,7 @@ async def test_profile_isolated_by_counter_configuration(config):
 
 
 async def test_refinement_rejects_a_growing_handoff(store, memory, config):
-    from continuum_agent import CompactionError
+    from perennial_agent import CompactionError
     lease, run = await seed_rounds(store)
     bigger = SUMMARY.replace("</summary>", "x" * 3000 + "</summary>")
     compactor = Compactor(store, ScriptedModel([], [Completion(SUMMARY), Completion(bigger),
@@ -187,8 +187,8 @@ async def test_current_schema_allows_refinement_at_the_same_boundary(store):
 
 
 def test_full_summary_trim_keeps_original_user_requirement(config):
-    from continuum_agent.compaction import SUMMARY_REQUEST
-    from continuum_agent.types import Message
+    from perennial_agent.compaction import SUMMARY_REQUEST
+    from perennial_agent.types import Message
     compactor = Compactor(object(), object(), object(), TestCounter(), config.agent, object())
     prefix = [Message("c", 1, "user", "CRITICAL REQUIREMENT"),
               Message("c", 2, "assistant", "x" * 20000),
@@ -203,7 +203,7 @@ def test_full_summary_trim_keeps_original_user_requirement(config):
 
 async def test_refinement_reads_only_the_range_the_summary_owns(store, memory, config, monkeypatch):
     """Refining a chained summary must not reload the entire permanent transcript."""
-    from continuum_agent import CompactionError
+    from perennial_agent import CompactionError
 
     await store.create_conversation("c", "system", owner_id="test-owner")
     lease = await store.acquire("run:c", 30)

@@ -6,9 +6,9 @@ import asyncio
 import pytest
 from sqlalchemy import func, select, update
 
-from continuum_agent import ArchiveConfig, Completion, ConversationBusy, FileRef
-from continuum_agent import schema as s
-from continuum_agent.responses import Principal, ResponsesError, ResponsesService
+from perennial_agent import ArchiveConfig, Completion, ConversationBusy, FileRef
+from perennial_agent import schema as s
+from perennial_agent.responses import Principal, ResponsesError, ResponsesService
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import PendingExecutor, make_sdk
 from tests.test_sdk_audit_fixes import stop_scheduler
@@ -23,7 +23,7 @@ def attached(config, tmp_path):
 async def staged(sdk, *, files=None):
     await sdk.as_owner("owner").create_conversation("c")
     return (await sdk.store.responses.create(principal_id="owner", conversation_id="c",
-        model="continuum-local", input_text="inspect", background=True, metadata={},
+        model="perennial-local", input_text="inspect", background=True, metadata={},
         request_hash="fixture", previous_response_id=None, idempotency_key=None, files=files))["row"]
 
 
@@ -47,7 +47,7 @@ async def test_responses_recovery_and_reads_are_scoped_to_the_execution_profile(
         first, wrong = ResponsesService(a), ResponsesService(b)
         try:
             response = await first.create(Principal("owner"), {
-                "model": "continuum-local", "input": "go", "background": True})
+                "model": "perennial-local", "input": "go", "background": True})
             await asyncio.wait_for(entered.wait(), 5)
             await wrong.start()
             assert not wrong._tasks
@@ -69,7 +69,7 @@ async def test_idempotency_replay_cannot_return_another_profiles_output(config):
             make_sdk(role(config, "role B"), ScriptedModel([]), partition="b") as b:
         first, second = ResponsesService(a), ResponsesService(b)
         try:
-            body = {"model": "continuum-local", "input": "go"}
+            body = {"model": "perennial-local", "input": "go"}
             await first.create(Principal("owner"), body, idempotency_key="shared-key")
             with pytest.raises(ResponsesError) as error:
                 await second.create(Principal("owner"), body, idempotency_key="shared-key")
@@ -118,7 +118,7 @@ async def test_response_cancel_remains_pinned_after_another_caller_promotes_next
         original = sdk._cancel
         try:
             response = await service.create(Principal("owner"), {
-                "model": "continuum-local", "input": "go", "background": True})
+                "model": "perennial-local", "input": "go", "background": True})
             await drain(service)
             row = await sdk.store.responses.get(response["id"])
             scope = sdk.as_owner("owner")
@@ -248,23 +248,23 @@ async def test_conversation_list_and_cursor_exclude_other_profiles(config):
         await a.as_owner("owner").create_conversation("a")
         await b.as_owner("owner").create_conversation("b")
         assert [row["id"] for row in await a.as_owner("owner").list_conversations()] == ["a"]
-        from continuum_agent import UnknownConversation
+        from perennial_agent import UnknownConversation
         with pytest.raises(UnknownConversation):
             await a.as_owner("owner").list_conversations(after="b")
 
 
 async def test_failed_response_insert_rolls_back_its_new_branch(config, monkeypatch):
-    from continuum_agent import responses_store
+    from perennial_agent import responses_store
     async with make_sdk(config, ScriptedModel([Completion("first"), Completion("second")])) as sdk:
         service = ResponsesService(sdk)
         try:
             principal = Principal("owner")
-            first = await service.create(principal, {"model": "continuum-local", "input": "first"})
-            await service.create(principal, {"model": "continuum-local", "input": "second", "previous_response_id": first["id"]})
+            first = await service.create(principal, {"model": "perennial-local", "input": "first"})
+            await service.create(principal, {"model": "perennial-local", "input": "second", "previous_response_id": first["id"]})
             before = await sdk.as_owner("owner").list_conversations()
             monkeypatch.setattr(responses_store, "new_response_id", lambda: first["id"])
             with pytest.raises(ResponsesError) as error:
-                await service.create(principal, {"model": "continuum-local", "input": "branch", "previous_response_id": first["id"]})
+                await service.create(principal, {"model": "perennial-local", "input": "branch", "previous_response_id": first["id"]})
             assert error.value.status == 409
             assert await sdk.as_owner("owner").list_conversations() == before
         finally:
@@ -274,7 +274,7 @@ async def test_failed_response_insert_rolls_back_its_new_branch(config, monkeypa
 async def test_cancelled_enqueue_cleans_only_unreferenced_uploads(config, tmp_path, monkeypatch):
     config = attached(config, tmp_path)
     accepted, release = asyncio.Event(), asyncio.Event()
-    from continuum_agent import Attachment
+    from perennial_agent import Attachment
     async with make_sdk(config, ScriptedModel([Completion("done")])) as sdk:
         original = sdk.store.requests.accept
         async def pause_after_commit(*args, **kwargs):
@@ -307,7 +307,7 @@ async def test_response_creation_rejects_replacement_of_its_target_generation(co
         monkeypatch.setattr(sdk.store.responses, "create", delayed)
         service = ResponsesService(sdk)
         request = asyncio.create_task(service.create(Principal("owner"), {
-            "model": "continuum-local", "input": "old request", "conversation": "c"}))
+            "model": "perennial-local", "input": "old request", "conversation": "c"}))
         try:
             await asyncio.wait_for(entered.wait(), 5)
             await scope.delete_conversation("c")
@@ -370,7 +370,7 @@ async def test_staged_cancellation_finds_an_unbound_accepted_run(config):
 
 
 async def test_terminal_staging_cancellation_blocks_late_run_acceptance(config):
-    from continuum_agent import ProtocolError
+    from perennial_agent import ProtocolError
     async with make_sdk(config, ScriptedModel([])) as sdk:
         row = await staged(sdk)
         await sdk.store.responses.update(row["id"], cancel_requested=True)
@@ -382,7 +382,7 @@ async def test_terminal_staging_cancellation_blocks_late_run_acceptance(config):
 
 
 async def test_empty_response_cleanup_preserves_signals_and_other_profiles(config):
-    from continuum_agent import ExternalSignal
+    from perennial_agent import ExternalSignal
     async with make_sdk(config, ScriptedModel([]), partition="a") as a, \
             make_sdk(role(config, "B"), ScriptedModel([]), partition="b") as b:
         await a.as_owner("owner").create_conversation("signalled")
@@ -418,7 +418,7 @@ async def test_legacy_response_recovers_its_already_accepted_file_input(config, 
             await service.close()
 
 async def test_staged_response_prevents_reconfiguration_until_terminal(config):
-    from continuum_agent import PendingRun
+    from perennial_agent import PendingRun
     async with make_sdk(config, ScriptedModel([]), partition="a") as a, \
             make_sdk(role(config, "B"), ScriptedModel([]), partition="b") as b:
         row = await staged(a)

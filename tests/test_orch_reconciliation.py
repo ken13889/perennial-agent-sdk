@@ -16,7 +16,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples" / "orchestration"))
 from common import make_config  # noqa: E402
 
-from continuum_agent import (  # noqa: E402
+from perennial_agent import (  # noqa: E402
     Completion,
     ExecutionIdentity,
     ExternalSignal,

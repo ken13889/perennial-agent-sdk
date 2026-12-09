@@ -5,11 +5,11 @@ or second work ledger is required. Redis coordinates short admission waits per
 endpoint and adapts capacity to the provider. Long waits become a durable
 `awaiting_generation_gate` pause and release the worker.
 
-Install `continuum-agent-sdk[admission]` and configure:
+Install `perennial-agent-sdk[admission]` and configure:
 
 ```python
 from pydantic import SecretStr
-from continuum_agent import AdmissionConfig, SDKConfig
+from perennial_agent import AdmissionConfig, SDKConfig
 
 config = SDKConfig(admission=AdmissionConfig(
     redis_url=SecretStr("redis://localhost:6379/0"),

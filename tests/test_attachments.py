@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     AgentSDK,
     Attachment,
     AttachmentConfig,
@@ -19,8 +19,8 @@ from continuum_agent import (
     ProtocolError,
     S3BlobStore,
 )
-from continuum_agent.attachments import AttachmentContext, counting_view, token_estimate
-from continuum_agent.responses import ResponsesConfig, ResponsesService
+from perennial_agent.attachments import AttachmentContext, counting_view, token_estimate
+from perennial_agent.responses import ResponsesConfig, ResponsesService
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"IMAGE-SENTINEL-" + b"x" * 64
@@ -199,7 +199,7 @@ async def test_handler_note_is_stored_rendered_and_called_once(config, tmp_path)
 async def sdk_events(sdk):
     from sqlalchemy import select
 
-    from continuum_agent import schema as s
+    from perennial_agent import schema as s
     rows = await sdk.store.call(
         lambda conn: [dict(r) for r in conn.execute(select(s.events)).mappings()],
         write=False)
@@ -297,7 +297,7 @@ async def test_history_text_contains_a_notice_not_bytes(config, tmp_path):
         await sdk.as_owner("owner").run(
             "c", "look", attachments=[Attachment(PNG, "image/png", "shot.png")])
         messages = await sdk.store.read_messages("c")
-        from continuum_agent.memory import transcript_text
+        from perennial_agent.memory import transcript_text
         text = transcript_text(messages, include_reasoning=True)
         assert "[attachment file_" in text
         assert "IMAGE-SENTINEL" not in text
@@ -359,11 +359,11 @@ async def test_max_total_bytes_per_owner_refuses_the_crossing_upload(config, tmp
 
 def test_backend_selection(monkeypatch, config):
     # Without a host store (``attachment_store=``) the environment picks the backend.
-    monkeypatch.setenv("CONTINUUM_ATTACHMENTS_BACKEND", "nonsense")
+    monkeypatch.setenv("PERENNIAL_ATTACHMENTS_BACKEND", "nonsense")
     with pytest.raises(ConfigurationError):
         AgentSDK(config)
-    monkeypatch.setenv("CONTINUUM_ATTACHMENTS_BACKEND", "s3")
-    monkeypatch.delenv("CONTINUUM_ATTACHMENTS_S3_BUCKET", raising=False)
+    monkeypatch.setenv("PERENNIAL_ATTACHMENTS_BACKEND", "s3")
+    monkeypatch.delenv("PERENNIAL_ATTACHMENTS_S3_BUCKET", raising=False)
     with pytest.raises(ConfigurationError):
         AgentSDK(config)
 
@@ -454,9 +454,9 @@ async def test_responses_inline_upload_creates_a_file_row(config, tmp_path):
     cfg = attached_config(config, tmp_path)
     async with sdk_for(cfg, model) as sdk:
         service = ResponsesService(sdk, ResponsesConfig())
-        from continuum_agent.responses import Principal
+        from perennial_agent.responses import Principal
         encoded = base64.b64encode(PNG).decode()
-        body = {"model": "continuum-local", "input": [{
+        body = {"model": "perennial-local", "input": [{
             "role": "user", "content": [
                 {"type": "input_text", "text": "see"},
                 {"type": "input_image", "image_url": f"data:image/png;base64,{encoded}"}]}]}
@@ -522,7 +522,7 @@ async def test_handler_returning_none_is_an_answer_not_a_retry(config, tmp_path)
 async def test_concurrent_put_file_for_one_key_is_intact(tmp_path):
     import asyncio
 
-    from continuum_agent import FilesystemBlobStore
+    from perennial_agent import FilesystemBlobStore
 
     store = FilesystemBlobStore(tmp_path / "blobs")
     payload = b"same-bytes" * 10_000
@@ -539,7 +539,7 @@ async def test_concurrent_put_file_for_one_key_is_intact(tmp_path):
 async def test_the_per_key_lock_table_does_not_grow(tmp_path):
     import asyncio
 
-    from continuum_agent import FilesystemBlobStore
+    from perennial_agent import FilesystemBlobStore
 
     store = FilesystemBlobStore(tmp_path / "blobs")
     for index in range(50):
@@ -575,7 +575,7 @@ async def test_a_refused_upload_and_a_concurrent_upload_of_the_same_bytes_are_sa
             payload, filename="a.bin", media_type="application/octet-stream")
         await task
         key = (await sdk.store.get_file(uploaded["id"], "owner"))["key"]
-        from continuum_agent.attachments import owner_prefix
+        from perennial_agent.attachments import owner_prefix
         digest = hashlib.sha256(payload).hexdigest()
         assert key == sdk.files.keyring.blob_name(owner_prefix("owner"), digest) and digest not in key
         await sdk._delete_uploaded_files([uploaded["id"]])
@@ -723,7 +723,7 @@ async def test_cleanup_racing_a_pending_upload_keeps_the_blob(config, tmp_path):
     import asyncio
     import threading
 
-    from continuum_agent import schema as s
+    from perennial_agent import schema as s
 
     model = ScriptedModel([])
     cfg = attached_config(config, tmp_path)
@@ -764,8 +764,8 @@ async def test_cleanup_racing_a_pending_upload_keeps_the_blob(config, tmp_path):
 async def test_a_crashed_pending_upload_is_collected_after_the_grace_period(config, tmp_path):
     from sqlalchemy import update
 
-    from continuum_agent import schema as s
-    from continuum_agent.attachments import owner_prefix
+    from perennial_agent import schema as s
+    from perennial_agent.attachments import owner_prefix
 
     model = ScriptedModel([])
     cfg = attached_config(config, tmp_path, pending_grace_seconds=60)

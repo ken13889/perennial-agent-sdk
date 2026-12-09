@@ -9,8 +9,8 @@ import asyncio
 import pytest
 from sqlalchemy import select
 
-from continuum_agent import Completion, Timelines, ToolSpec
-from continuum_agent import schema as s
+from perennial_agent import Completion, Timelines, ToolSpec
+from perennial_agent import schema as s
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import PendingExecutor
 from tests.test_async_jobs import SlowArgs, _stop_scheduler, async_config, sdk_for, until

@@ -15,8 +15,8 @@ from dataclasses import asdict
 
 import httpx
 
-from continuum_agent import AgentSDK, SDKConfig, ToolContext, ToolResult
-from continuum_agent.json_logging import JsonEventFormatter
+from perennial_agent import AgentSDK, SDKConfig, ToolContext, ToolResult
+from perennial_agent.json_logging import JsonEventFormatter
 
 
 class ExternalExecutor:
@@ -51,7 +51,7 @@ async def main() -> None:
     task = os.getenv("AGENT_TASK", "Browse the installed skills, inspect the project, and report what is ready to work on.")
     handler = logging.StreamHandler()
     handler.setFormatter(JsonEventFormatter())
-    logger = logging.getLogger("continuum_agent")
+    logger = logging.getLogger("perennial_agent")
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
 

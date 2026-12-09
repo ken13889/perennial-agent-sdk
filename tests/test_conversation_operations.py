@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import func, select
 
-from continuum_agent import (
+from perennial_agent import (
     AgentConfig,
     ArchiveUnavailable,
     Attachment,
@@ -14,8 +14,8 @@ from continuum_agent import (
     SDKConfig,
     UnknownConversation,
 )
-from continuum_agent import schema as s
-from continuum_agent.conversations import scoped_predicate
+from perennial_agent import schema as s
+from perennial_agent.conversations import scoped_predicate
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import make_sdk
 from tests.test_archive import Blobs, age
@@ -91,7 +91,7 @@ async def test_branch_depth_is_bounded_at_creation(config):
 
 
 async def test_branch_while_the_parent_has_a_run_in_progress(config):
-    from continuum_agent import ToolPending
+    from perennial_agent import ToolPending
 
     async def pending(args, context):
         return ToolPending(external_job_id="job")
@@ -192,7 +192,7 @@ async def test_summary_is_referenced_not_copied(config):
 
 
 async def test_branch_search_finds_inherited_content_only_up_to_the_branch_point(config):
-    from continuum_agent.types import Chunk
+    from perennial_agent.types import Chunk
 
     model = ScriptedModel([Completion("the needle answer"), Completion("branchword reply")])
     cfg = config.model_copy(update={
@@ -341,8 +341,8 @@ async def test_branch_summary_resolves_through_the_lineage(config):
 
 
 async def test_branch_compaction_indexes_inherited_messages(config):
-    from continuum_agent.compaction import Compactor
-    from continuum_agent.events import EventBus
+    from perennial_agent.compaction import Compactor
+    from perennial_agent.events import EventBus
     from tests.helpers import TestCounter
 
     model = ScriptedModel(

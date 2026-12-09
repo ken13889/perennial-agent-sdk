@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     AdmissionBusy,
     AdmissionConfig,
     AdmissionEstimate,
@@ -16,7 +16,7 @@ from continuum_agent import (
     ProviderRateLimited,
     QueueStats,
 )
-from continuum_agent.admission import queue_key_for
+from perennial_agent.admission import queue_key_for
 from tests.helpers import ScriptedModel
 from tests.orch import make_sdk
 
@@ -214,7 +214,7 @@ async def test_no_gate_has_no_queue_behavior(config):
 async def test_actual_provider_429_is_deferred_without_holding_a_slot(config):
     import httpx
 
-    from continuum_agent import OpenAICompatible
+    from perennial_agent import OpenAICompatible
     from tests.test_provider_streaming import delta, sse
     calls = []
     def handle(request):
@@ -269,7 +269,7 @@ async def test_embedding_error_and_cancellation_settle_the_lease(config, cancel)
 async def test_observer_reports_changed_position_after_throttle_window(config, monkeypatch):
     from types import SimpleNamespace
 
-    from continuum_agent import admission
+    from perennial_agent import admission
     clock = [0.0]
     real_time = admission.time.time
     monkeypatch.setattr(admission, "time", SimpleNamespace(monotonic=lambda: clock[0], time=real_time))
@@ -312,7 +312,7 @@ async def test_queue_observer_failure_is_isolated_and_redacted(config, caplog):
 async def test_embedding_429_releases_and_reports_rate_limit_feedback(config):
     import httpx
 
-    from continuum_agent import AgentSDK, OpenAICompatible
+    from perennial_agent import AgentSDK, OpenAICompatible
     from tests.helpers import FakeIndex, TestCounter
     seen = []
     def handle(request):

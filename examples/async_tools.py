@@ -18,14 +18,14 @@ import os
 
 from pydantic import Field
 
-from continuum_agent import (
+from perennial_agent import (
     AgentSDK,
     AsyncJobController,
     SDKConfig,
     ToolResult,
     ToolSpec,
 )
-from continuum_agent.tools import Arguments
+from perennial_agent.tools import Arguments
 
 
 class InventoryArgs(Arguments):

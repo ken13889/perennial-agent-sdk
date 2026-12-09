@@ -1,1 +1,1 @@
-"""Local, disposable integration application for the three Continuum projects."""
+"""Local, disposable integration application for the three Perennial projects."""

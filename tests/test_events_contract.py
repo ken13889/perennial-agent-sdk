@@ -7,7 +7,7 @@ import re
 import pytest
 from sqlalchemy import select
 
-from continuum_agent import (
+from perennial_agent import (
     EVENT_SCHEMA_VERSION,
     AgentConfig,
     Completion,
@@ -18,10 +18,10 @@ from continuum_agent import (
     SDKConfig,
     UsageRecord,
 )
-from continuum_agent import schema as s
-from continuum_agent.generation import GenerationLifecycle
-from continuum_agent.routing import EndpointRouter
-from continuum_agent.types import EventSpec
+from perennial_agent import schema as s
+from perennial_agent.generation import GenerationLifecycle
+from perennial_agent.routing import EndpointRouter
+from perennial_agent.types import EventSpec
 from tests.helpers import ScriptedModel, TestCounter, tool_completion
 from tests.orch import PendingExecutor, build_then_answer, events_of, kinds, make_sdk
 
@@ -94,7 +94,7 @@ async def test_a_state_change_and_its_event_commit_or_fail_together(config):
         lease = await sdk.store.acquire("run:c", 30)
         assert lease is not None
         # An invalid state change must leave no event behind...
-        from continuum_agent import RunStateError
+        from perennial_agent import RunStateError
         run = await sdk.store.call(lambda conn: conn.execute(
             select(s.runs.c.id).where(s.runs.c.conversation_id == "c")).scalar(), write=False)
         with pytest.raises(RunStateError):
@@ -267,7 +267,7 @@ def test_event_registry_identity_never_exposes_database_credentials():
     """The in-memory registry key must not be a password-bearing URL."""
     from sqlalchemy.engine import make_url
 
-    from continuum_agent.events import EventBus
+    from perennial_agent.events import EventBus
 
     class FakeStore:
         sqlite = False

@@ -6,7 +6,7 @@ import time
 import httpx
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     EndpointConfig,
     OpenAICompatible,
     ProtocolError,
@@ -156,7 +156,7 @@ async def test_streaming_429_preserves_retry_after(monkeypatch):
     sleeps, calls = [], []
     async def sleep(delay):
         sleeps.append(delay)
-    monkeypatch.setattr("continuum_agent.providers.asyncio.sleep", sleep)
+    monkeypatch.setattr("perennial_agent.providers.asyncio.sleep", sleep)
     def handle(request):
         calls.append(request)
         if len(calls) == 1:

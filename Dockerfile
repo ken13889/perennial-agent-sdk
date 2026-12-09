@@ -10,15 +10,15 @@ FROM python:3.13-slim AS runtime
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 RUN groupadd --gid 10001 agent && useradd --uid 10001 --gid agent --create-home agent
 COPY --from=wheels /wheels /wheels
-RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels 'continuum-agent-sdk[postgres]' && rm -rf /wheels
+RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels 'perennial-agent-sdk[postgres]' && rm -rf /wheels
 WORKDIR /app
 USER 10001:10001
-CMD ["python", "-m", "continuum_agent.manage", "check"]
+CMD ["python", "-m", "perennial_agent.manage", "check"]
 
 FROM runtime AS test
 USER root
 COPY --from=wheels /wheels /wheels
-RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels 'continuum-agent-sdk[test,s3]' && rm -rf /wheels
+RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels 'perennial-agent-sdk[test,s3]' && rm -rf /wheels
 COPY --chown=10001:10001 tests /app/tests
 COPY --chown=10001:10001 examples /app/examples
 COPY --chown=10001:10001 scripts /app/scripts
@@ -37,4 +37,4 @@ USER 10001:10001
 # here rather than left to skip silently; docs/operations.md has the separate gate that
 # runs them against a real Redis with the extra installed. The model probe is a
 # separate explicit live gate requiring MODEL_* credentials.
-CMD ["python", "-m", "pytest", "-q", "--cov=continuum_agent", "--cov-fail-under=85", "--cov-report=term-missing", "--junitxml=reports/junit.xml", "--ignore=tests/integration/test_admission_redis.py", "--ignore=tests/integration/test_admission_fair_redis.py", "--ignore=tests/integration/test_synthetic_delivery_live.py"]
+CMD ["python", "-m", "pytest", "-q", "--cov=perennial_agent", "--cov-fail-under=85", "--cov-report=term-missing", "--junitxml=reports/junit.xml", "--ignore=tests/integration/test_admission_redis.py", "--ignore=tests/integration/test_admission_fair_redis.py", "--ignore=tests/integration/test_synthetic_delivery_live.py"]

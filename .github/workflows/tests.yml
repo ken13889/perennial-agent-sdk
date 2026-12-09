@@ -14,9 +14,9 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e '.[test,dev]'
-      - run: python -m pytest -q -m 'not integration' --cov=continuum_agent --cov-fail-under=85
+      - run: python -m pytest -q -m 'not integration' --cov=perennial_agent --cov-fail-under=85
       - run: python -m ruff check src tests examples
-      - run: python -m mypy src/continuum_agent
+      - run: python -m mypy src/perennial_agent
       - run: python -m compileall -q src examples
   wheel:
     runs-on: ubuntu-latest

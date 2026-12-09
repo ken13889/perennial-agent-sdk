@@ -5,7 +5,7 @@ import asyncio
 
 import pytest
 
-from continuum_agent import (
+from perennial_agent import (
     RUN_STATES,
     RUN_TRANSITIONS,
     TERMINAL_RUN_STATES,
@@ -17,7 +17,7 @@ from continuum_agent import (
     RunStateError,
     ToolResult,
 )
-from continuum_agent.lifecycle import check_transition
+from perennial_agent.lifecycle import check_transition
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import PendingExecutor, build_then_answer, events_of, kinds, make_sdk
 
@@ -271,7 +271,7 @@ async def test_cancel_request_survives_a_dead_runner_and_resume_finishes_it(conf
 
 
 async def test_cancel_a_waiting_authorization_run(config):
-    from continuum_agent import ToolDecision, ToolHooks
+    from perennial_agent import ToolDecision, ToolHooks
 
     async def defer(request):
         return ToolDecision.defer("approval needed")
@@ -281,7 +281,7 @@ async def test_cancel_a_waiting_authorization_run(config):
         waiting = await sdk.as_owner("test-owner").run("c", "go")
         assert waiting.status == "waiting_authorization"
         assert (await sdk.as_owner("test-owner").cancel("c")).state == "cancelled"
-        from continuum_agent import AuthorizationReceipt  # noqa: F401
+        from perennial_agent import AuthorizationReceipt  # noqa: F401
         late = await sdk.as_owner("test-owner").resolve_authorization("c", waiting.waiting_on[0], "allow")
         assert late.status == "late_ignored"
         assert (await sdk.as_owner("test-owner").status("c"))["run_state"] is None
@@ -382,7 +382,7 @@ def test_tool_cancelled_exception_is_exported():
 
 
 async def test_a_decision_arriving_while_suspended_does_not_wake_the_run(config):
-    from continuum_agent import ToolDecision, ToolHooks
+    from perennial_agent import ToolDecision, ToolHooks
 
     async def defer(request):
         return ToolDecision.defer("approval needed")

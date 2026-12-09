@@ -3,13 +3,13 @@ import asyncio
 import queue
 from types import SimpleNamespace
 
-from continuum_agent.event_signals import (
+from perennial_agent.event_signals import (
     EventSignals,
     PostgresEventListener,
     acquire_listener,
     release_listener,
 )
-from continuum_agent.events import EventBus
+from perennial_agent.events import EventBus
 
 
 async def test_signal_wait_cleans_up_after_wake_and_timeout():
@@ -132,7 +132,7 @@ async def test_listener_thread_reconnects_wakes_waiters_and_redacts_errors(monke
         notifications.put(SimpleNamespace(payload="c"))
         assert await waiter
         assert len(connections) == 2
-        assert all(c.commands == ["LISTEN continuum_events"] for c in connections)
+        assert all(c.commands == ["LISTEN perennial_events"] for c in connections)
         assert "PRIVATE_LISTENER_BODY" not in caplog.text
     finally:
         await release_listener("test-thread-recovery", listener, hub)

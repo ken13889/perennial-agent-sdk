@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "examples" / "orchestration"))
 from common import make_config  # noqa: E402
 from helpers import FakeEmbedder, FakeIndex, TestCounter  # noqa: E402
 
-from continuum_agent import AgentError, AgentSDK, Completion  # noqa: E402
+from perennial_agent import AgentError, AgentSDK, Completion  # noqa: E402
 
 
 class CountingModel:

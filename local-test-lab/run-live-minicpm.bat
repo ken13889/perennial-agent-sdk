@@ -3,7 +3,7 @@ setlocal EnableExtensions
 cd /d "%~dp0"
 
 REM ===========================================================================
-REM  Continuum lab - LIVE run against the real local MiniCPM5-2B model.
+REM  Perennial lab - LIVE run against the real local MiniCPM5-2B model.
 REM
 REM  What it does:
 REM    1. Reuses an already-healthy llama-server, or starts one (detached) with
@@ -61,7 +61,7 @@ exit /b %CODE%
 
 :help
 echo.
-echo Continuum lab - live MiniCPM5-2B run
+echo Perennial lab - live MiniCPM5-2B run
 echo.
 echo   run-live-minicpm.bat                    guided mode (default)
 echo   run-live-minicpm.bat local              strict local-model mode

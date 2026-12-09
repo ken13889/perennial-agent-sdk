@@ -61,7 +61,7 @@ stateDiagram-v2
     cancelled --> [*]
 ```
 
-The full table is `continuum_agent.RUN_TRANSITIONS`. It is enforced where the state is
+The full table is `perennial_agent.RUN_TRANSITIONS`. It is enforced where the state is
 written (`Store.set_run_status` and the control transactions raise `RunStateError` for an
 undefined move), and a test replays a busy conversation's event log through it. Re-asserting
 the current state is allowed; `completed` and `cancelled` are final.

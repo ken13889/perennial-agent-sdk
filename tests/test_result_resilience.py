@@ -8,11 +8,11 @@ import threading
 import pytest
 from sqlalchemy import select, update
 
-from continuum_agent import Completion, EndpointConfig, ToolResultConfig
-from continuum_agent import schema as s
-from continuum_agent.blob_lifecycle import write_pending
-from continuum_agent.blobstores import FilesystemBlobStore
-from continuum_agent.tool_results import SummaryContext, ToolResultStore
+from perennial_agent import Completion, EndpointConfig, ToolResultConfig
+from perennial_agent import schema as s
+from perennial_agent.blob_lifecycle import write_pending
+from perennial_agent.blobstores import FilesystemBlobStore
+from perennial_agent.tool_results import SummaryContext, ToolResultStore
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import make_sdk
 from tests.test_synthetic_delivery import complete, lifecycle
@@ -126,7 +126,7 @@ async def test_swept_write_never_resurrects_a_row_or_bypasses_quota(results, mon
 
 
 async def test_result_age_uses_the_database_clock(results, monkeypatch):
-    monkeypatch.setattr("continuum_agent.tool_results.time.time", lambda: 0)
+    monkeypatch.setattr("perennial_agent.tool_results.time.time", lambda: 0)
     saved = await save(results, "x" * 13000)
     assert saved.row["created_at"] > results.config.pending_grace_seconds
     assert await results.sweep() == 0
@@ -154,7 +154,7 @@ async def test_blob_cleanup_intent_survives_delete_failure(results, monkeypatch)
 
 @pytest.mark.parametrize("phase", ["write", "summary"])
 async def test_lost_result_lease_cannot_publish_or_mutate_metadata(results, monkeypatch, phase):
-    from continuum_agent import LeaseLost
+    from perennial_agent import LeaseLost
     started, release_thread = threading.Event(), threading.Event()
     summarizing, release_summary = asyncio.Event(), asyncio.Event()
     put = results.blobs.put
@@ -229,7 +229,7 @@ async def test_truncated_prefix_reuse_preserves_original_size(results):
 
 @pytest.mark.parametrize("limits", [ToolResultConfig(max_bytes=1024), ToolResultConfig(max_total_bytes_per_owner=1)])
 async def test_submission_conflicts_compare_full_text(config, tmp_path, limits):
-    from continuum_agent import ToolResultConflict
+    from perennial_agent import ToolResultConflict
     from tests.orch import PendingExecutor, build_then_answer
 
     async with make_sdk(isolated(config, tmp_path, tool_results=limits), build_then_answer(),
@@ -329,7 +329,7 @@ async def test_notice_event_failure_cannot_discard_a_successful_generation(confi
     class Model:
         calls = 0
         async def complete(self, *args, **kwargs):
-            from continuum_agent import ProviderError
+            from perennial_agent import ProviderError
             self.calls += 1
             if self.calls == 1:
                 raise ProviderError("reject", status_code=400)

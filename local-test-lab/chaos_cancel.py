@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import sys
 
-from continuum_agent import AgentSDK, SDKConfig
+from perennial_agent import AgentSDK, SDKConfig
 
 
 async def main() -> int:

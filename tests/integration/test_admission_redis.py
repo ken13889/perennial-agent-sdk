@@ -6,14 +6,14 @@ from uuid import uuid4
 import pytest
 from pydantic import SecretStr
 
-from continuum_agent import (
+from perennial_agent import (
     AdmissionConfig,
     AdmissionOutcome,
     AdmissionRequest,
     EndpointConfig,
     RedisAdmissionGate,
 )
-from continuum_agent.admission import queue_key_for
+from perennial_agent.admission import queue_key_for
 from tests.integration.guards import require_env, require_module
 
 pytestmark = pytest.mark.integration
@@ -29,7 +29,7 @@ async def test_redis_gate_callbacks_feedback_and_snapshots():
     url = os.getenv("TEST_REDIS_URL")
     assert url is not None
     endpoint = EndpointConfig(rpm=60)
-    namespace = "continuum-adapter-" + uuid4().hex
+    namespace = "perennial-adapter-" + uuid4().hex
     gate = RedisAdmissionGate(AdmissionConfig(redis_url=SecretStr(url), namespace=namespace), [endpoint])
     key = queue_key_for(endpoint)
     client = gate._limiter._backend._client

@@ -7,13 +7,13 @@ import logging
 import pytest
 from sqlalchemy import update
 
-from continuum_agent import AgentSDK, Completion, ConfigurationError, DatabaseConfig, ProtocolError
-from continuum_agent import schema as s
-from continuum_agent.events import EventBus
-from continuum_agent.json_logging import JsonEventFormatter
-from continuum_agent.manage import main
-from continuum_agent.memory import Memory
-from continuum_agent.store import Store
+from perennial_agent import AgentSDK, Completion, ConfigurationError, DatabaseConfig, ProtocolError
+from perennial_agent import schema as s
+from perennial_agent.events import EventBus
+from perennial_agent.json_logging import JsonEventFormatter
+from perennial_agent.manage import main
+from perennial_agent.memory import Memory
+from perennial_agent.store import Store
 from tests.conftest import append_messages
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter
 
@@ -152,7 +152,7 @@ async def test_manage_help_bad_command_and_migrate(config,monkeypatch,capsys):
 
 
 def test_json_event_formatter_only_selected_metadata():
-    record=logging.LogRecord("continuum_agent",logging.INFO,"test.py",1,"agent_event",(),None)
+    record=logging.LogRecord("perennial_agent",logging.INFO,"test.py",1,"agent_event",(),None)
     record.agent_event={"kind":"model_request"}
     record.private="DO NOT INCLUDE"
     result=json.loads(JsonEventFormatter().format(record))

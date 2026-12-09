@@ -115,7 +115,7 @@ run_items
 
 ### Tool steps (decision D4)
 
-Every tool offered to a model gets one reserved argument, `continuum_step_reason`: the end
+Every tool offered to a model gets one reserved argument, `perennial_step_reason`: the end
 of the sentence "I'm calling <tool> to …", written by the model with the call it already
 makes. The name is prefixed so that it cannot meet a tool's own argument; registering a
 tool that defines it is refused.

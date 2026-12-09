@@ -11,9 +11,9 @@ from sqlalchemy import inspect, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from continuum_agent import ALL_PARTITIONS, Completion, ConfigurationError, ToolResult, migrations
-from continuum_agent import schema as s
-from continuum_agent.store import Store
+from perennial_agent import ALL_PARTITIONS, Completion, ConfigurationError, ToolResult, migrations
+from perennial_agent import schema as s
+from perennial_agent.store import Store
 from tests.helpers import ScriptedModel
 from tests.orch import PendingExecutor, make_sdk
 
@@ -97,7 +97,7 @@ async def exercise_upgraded_database(config, revision):
 
     store = Store(config.database)
     try:
-        from continuum_agent import Part, Timelines
+        from perennial_agent import Part, Timelines
         mine = Timelines(store).as_owner("fixture-owner")
         upgraded = await store.call(lambda c: c.scalar(select(s.timelines.c.id).where(
             s.timelines.c.id == "conv-fixture")), write=False)
@@ -147,7 +147,7 @@ async def exercise_upgraded_database(config, revision):
         assert contents[:2] == ["say hello", "hello from the old revision"]
         # Revision 26: the conversation's history is its timeline. Users see their turns
         # and the answers; the run detail stays in run items.
-        from continuum_agent import Timelines
+        from perennial_agent import Timelines
         beats = await Timelines(sdk.store).as_owner("fixture-owner").beats("conv-done")
         assert [(b.actor_type, b.text) for b in beats] == [
             ("user", "say hello"), ("model", "hello from the old revision"),
@@ -165,9 +165,9 @@ async def migrate_archived_history(config, revision):
     import shutil
     import tempfile
 
-    from continuum_agent import ArchiveReader, FilesystemBlobStore
-    from continuum_agent.blobcrypt import EncryptedBlobStore, Keyring
-    from continuum_agent.history_migration import migrate_history
+    from perennial_agent import ArchiveReader, FilesystemBlobStore
+    from perennial_agent.blobcrypt import EncryptedBlobStore, Keyring
+    from perennial_agent.history_migration import migrate_history
     dialect = "sqlite" if config.database.url.startswith("sqlite") else "postgres"
     work = Path(tempfile.mkdtemp())
     directory = work / "archive"
@@ -200,8 +200,8 @@ async def migrate_archived_history(config, revision):
 async def exercise_revision25(config):
     """Forks, archived history, a deferred authorization with a queued request carrying a
     file, and stored Responses all keep working after the upgrade."""
-    from continuum_agent import Timelines
-    from continuum_agent.responses import Principal, ResponsesService
+    from perennial_agent import Timelines
+    from perennial_agent.responses import Principal, ResponsesService
     async with make_sdk(config, ScriptedModel([Completion("fork goes on")])) as sdk:
         owner = sdk.as_owner("fixture-owner")
         await sdk.as_system().adopt_conversation("forked", expected_partition=None)
@@ -245,7 +245,7 @@ async def exercise_revision25(config):
                 select(s.responses).order_by(s.responses.c.created_at)).mappings()], write=False)
             for conversation_id in sorted({row["conversation_id"] for row in rows}):
                 await sdk.as_system().adopt_conversation(conversation_id, expected_partition=None)
-            third = await service.create(principal, {"model": "continuum-local", "input": "third question",
+            third = await service.create(principal, {"model": "perennial-local", "input": "third question",
                                                      "previous_response_id": rows[1]["id"]})
             assert third["status"] == "completed"
         finally:
@@ -256,10 +256,10 @@ async def exercise_upgraded_timelines(config, store, mine, revision):
     """Revision 24 and later: the conversation keeps its beats (now complete) and the call
     its summaries. From revision 24, the image file is sealed by the one-time pass before
     the SDK starts; revision 25 wrote it sealed."""
-    from continuum_agent.blobcrypt import EncryptedBlobStore, Keyring, is_sealed
-    from continuum_agent.blobstores import FilesystemBlobStore
-    from continuum_agent.files import Files
-    from continuum_agent.sealing import blobs_sealed, seal_blobs
+    from perennial_agent.blobcrypt import EncryptedBlobStore, Keyring, is_sealed
+    from perennial_agent.blobstores import FilesystemBlobStore
+    from perennial_agent.files import Files
+    from perennial_agent.sealing import blobs_sealed, seal_blobs
     from scripts.freeze_schema_fixture import FIXTURE_IMAGE
 
     beats = await mine.beats("conv-fixture")

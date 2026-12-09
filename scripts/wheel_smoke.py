@@ -18,8 +18,8 @@ def main() -> int:
     args = parser.parse_args()
     checkout = args.checkout.resolve()
 
-    import continuum_agent
-    from continuum_agent import (
+    import perennial_agent
+    from perennial_agent import (
         TOOL_SCHEMAS,
         AgentConfig,
         AgentSDK,
@@ -31,8 +31,8 @@ def main() -> int:
         ToolHooks,
         ToolPending,
     )
-    from continuum_agent.responses import ResponsesConfig, create_responses_app
-    from continuum_agent.store import Store
+    from perennial_agent.responses import ResponsesConfig, create_responses_app
+    from perennial_agent.store import Store
 
     # The orchestration surface and the optional ASGI adapter must ship in the wheel and
     # import without any extra dependency.
@@ -41,7 +41,7 @@ def main() -> int:
     assert ToolHooks().timeout_seconds == LifecycleHooks().timeout_seconds == 5.0
     assert ResponsesConfig().models and callable(create_responses_app)
 
-    origin = pathlib.Path(continuum_agent.__file__).resolve()
+    origin = pathlib.Path(perennial_agent.__file__).resolve()
     if origin.is_relative_to(checkout):
         raise SystemExit(f"wheel smoke imported the checkout source: {origin}")
     names = [schema["function"]["name"] for schema in TOOL_SCHEMAS]
@@ -49,12 +49,12 @@ def main() -> int:
     assert any("execution_mode" in json.dumps(schema) for schema in TOOL_SCHEMAS)
 
     from importlib.resources import files
-    prompt = files("continuum_agent").joinpath("prompts/vscode_summary.txt").read_text(
+    prompt = files("perennial_agent").joinpath("prompts/vscode_summary.txt").read_text(
         encoding="utf-8")
     assert prompt.strip()
-    baseline = json.loads(files("continuum_agent.migrations").joinpath("baseline19.json").read_text(encoding="utf-8"))
+    baseline = json.loads(files("perennial_agent.migrations").joinpath("baseline19.json").read_text(encoding="utf-8"))
     assert {"conversations", "runs", "events", "tool_continuations"} <= set(baseline)
-    from continuum_agent import ContextAwareExecutionAdapter, GlobalEventPage, QueuedRequestReceipt
+    from perennial_agent import ContextAwareExecutionAdapter, GlobalEventPage, QueuedRequestReceipt
     assert GlobalEventPage([], None).coverage == "complete"
     assert QueuedRequestReceipt("c", "r", 1, "queued_behind_run").run_id is None
     assert ContextAwareExecutionAdapter is not None

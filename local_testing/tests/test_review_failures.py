@@ -7,7 +7,7 @@ from pathlib import Path
 
 import httpx
 import pytest
-from continuum_authorization.errors import AuthorizationError
+from perennial_authorization.errors import AuthorizationError
 
 from local_testing import review
 from local_testing.app import create_app

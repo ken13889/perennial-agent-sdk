@@ -1,10 +1,10 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Continuum · Local testing</title>
+<title>Perennial · Local testing</title>
 <style>
 :root{color-scheme:dark;font:15px/1.6 system-ui;background:#10151d;color:#dae4f0}body{max-width:1150px;margin:40px auto;padding:0 24px}h1{font-size:30px;margin:4px 0}h2{font-size:18px}p{color:#a9b9cd}button,select{font:inherit;background:#233248;color:#eef6ff;border:1px solid #48627f;border-radius:8px;padding:9px 15px;cursor:pointer}button:hover{background:#304865}button:disabled{opacity:.4;cursor:wait}.primary{background:#265d66}.bar{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.card{background:#18212d;border:1px solid #2a3b50;border-radius:12px;padding:20px;margin:20px 0}.muted{color:#91a8c2}.badge{background:#244343;border-radius:6px;padding:3px 9px;font-size:13px}table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:9px;border-bottom:1px solid #304052}pre{white-space:pre-wrap;word-break:break-word;font:12px/1.5 monospace;max-height:500px;overflow:auto}#error{color:#ffb4a6}.number{font-size:26px;color:#8ed8cd}a{color:#9bd1ff}.small{font-size:13px}.warn{color:#ffd08a}
 </style></head><body>
-<div class="muted">SDK / OBSERVATION / AUTHORIZATION</div><h1>Continuum local testing</h1>
+<div class="muted">SDK / OBSERVATION / AUTHORIZATION</div><h1>Perennial local testing</h1>
 <p>Real SDK inference, retained source and snapshots, independent trials, protected evaluation, and a separate approval service.</p>
 <div class="card"><div class="bar"><label>Replicates per case <select id="repetitions"><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label><button class="primary" id="live">Run live experiment</button><button id="offline">Run offline test</button><span id="status" class="muted"></span></div>
 <p class="small">Two cases × two implementations × replicates. Up to three model generations per trial, two trials in parallel. Live runs use MODEL_* from your environment or the SDK .env. No credentials appear here.</p>

@@ -7,10 +7,10 @@ import threading
 import pytest
 from sqlalchemy import select, update
 
-from continuum_agent import Completion, ToolResultConfig
-from continuum_agent import schema as s
-from continuum_agent.blobstores import FilesystemBlobStore, S3BlobStore
-from continuum_agent.tool_results import DENIED, EmptySummaryError, SummaryContext, ToolResultStore
+from perennial_agent import Completion, ToolResultConfig
+from perennial_agent import schema as s
+from perennial_agent.blobstores import FilesystemBlobStore, S3BlobStore
+from perennial_agent.tool_results import DENIED, EmptySummaryError, SummaryContext, ToolResultStore
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import make_sdk
 
@@ -231,7 +231,7 @@ async def test_envelope_budget_includes_json_escaping(results):
 
 @pytest.mark.parametrize("requests", [1, 3])
 async def test_summary_pipeline_context_coverage_usage_and_request_cap(config, tmp_path, requests):
-    from continuum_agent import GenerationHooks
+    from perennial_agent import GenerationHooks
     config = config.model_copy(update={
         "attachments": config.attachments.model_copy(update={"directory": str(tmp_path / "files")}),
         "tool_results": ToolResultConfig(summarize=True, summary_max_requests=requests,
@@ -269,7 +269,7 @@ async def test_summary_pipeline_context_coverage_usage_and_request_cap(config, t
 
 
 async def test_host_submitted_large_result_and_branch_access(config, tmp_path):
-    from continuum_agent import ToolResult
+    from perennial_agent import ToolResult
     from tests.orch import PendingExecutor, build_then_answer
     config = config.model_copy(update={"attachments": config.attachments.model_copy(
         update={"directory": str(tmp_path / "files")})})
@@ -290,8 +290,8 @@ async def test_host_submitted_large_result_and_branch_access(config, tmp_path):
 
 @pytest.mark.parametrize("global_flag,override,expected", [(True, False, False), (False, True, True)])
 async def test_per_tool_summary_override(config, tmp_path, global_flag, override, expected):
-    from continuum_agent import ToolSpec
-    from continuum_agent.tools import Arguments
+    from perennial_agent import ToolSpec
+    from perennial_agent.tools import Arguments
     async def handler(arguments, controller):
         return "output" * 3000
     config = config.model_copy(update={
@@ -306,8 +306,8 @@ async def test_per_tool_summary_override(config, tmp_path, global_flag, override
 
 
 async def test_sdk_tools_are_exempt_and_executors_are_not(config):
-    from continuum_agent import ToolResult
-    from continuum_agent.sdk import RESULT_EXEMPT_NAMES
+    from perennial_agent import ToolResult
+    from perennial_agent.sdk import RESULT_EXEMPT_NAMES
     assert {"search_history", "read_history", "read_tool_result", "background_jobs"} == RESULT_EXEMPT_NAMES
     assert not {"run_command", "execute_skill"} & RESULT_EXEMPT_NAMES
     async with make_sdk(config, ScriptedModel([])) as sdk:
@@ -317,8 +317,8 @@ async def test_sdk_tools_are_exempt_and_executors_are_not(config):
 
 
 async def test_cancel_summary_commits_the_result_without_promotion(config, tmp_path):
-    from continuum_agent import AsyncToolConfig, ToolSpec
-    from continuum_agent.tools import Arguments
+    from perennial_agent import AsyncToolConfig, ToolSpec
+    from perennial_agent.tools import Arguments
     entered = asyncio.Event()
     async def handler(arguments, controller):
         return "result" * 3000
@@ -365,7 +365,7 @@ async def test_operator_deletion_collects_results(config, tmp_path):
 
 
 async def test_separate_summary_endpoint_is_used_exclusively(config, tmp_path, monkeypatch):
-    from continuum_agent import EndpointConfig
+    from perennial_agent import EndpointConfig
     config = config.model_copy(update={
         "attachments": config.attachments.model_copy(update={"directory": str(tmp_path / "files")}),
         "tool_results": ToolResultConfig(summarize=True, summary_endpoint=EndpointConfig(model="digest-only"))})
@@ -378,7 +378,7 @@ async def test_separate_summary_endpoint_is_used_exclusively(config, tmp_path, m
         closed.append(True)
     summary.close = close
     async with make_sdk(config, main, run_command=handler) as sdk:
-        monkeypatch.setattr("continuum_agent.sdk.build_chat_model", lambda *a, **k: summary)
+        monkeypatch.setattr("perennial_agent.sdk.build_chat_model", lambda *a, **k: summary)
         await sdk.as_owner("test-owner").run("c", "task")
         assert len(summary.calls) == 1 and closed == [True]
         assert not any(c["summarizing"] for c in main.calls)
@@ -405,7 +405,7 @@ async def test_shared_result_blob_survives_one_conversation_deletion(config, tmp
 
 
 async def test_wrong_executor_reference_never_writes_a_blob(config, tmp_path):
-    from continuum_agent import ToolCompletionRejected
+    from perennial_agent import ToolCompletionRejected
     from tests.orch import PendingExecutor, build_then_answer
     config = config.model_copy(update={"attachments": config.attachments.model_copy(
         update={"directory": str(tmp_path / "files")})})
@@ -419,8 +419,8 @@ async def test_wrong_executor_reference_never_writes_a_blob(config, tmp_path):
 
 
 async def test_resolved_background_result_is_anchored_for_branches(config, tmp_path):
-    from continuum_agent import AsyncToolConfig, ToolSpec
-    from continuum_agent.tools import Arguments
+    from perennial_agent import AsyncToolConfig, ToolSpec
+    from perennial_agent.tools import Arguments
     from tests.test_sdk_audit_fixes import stop_scheduler
     config = config.model_copy(update={
         "attachments": config.attachments.model_copy(update={"directory": str(tmp_path / "files")}),

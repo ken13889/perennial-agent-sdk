@@ -17,7 +17,7 @@ Pass `generation_hooks=GenerationHooks(...)` to `AgentSDK` to intercept each SDK
 chat-model call. There are three independent async callbacks:
 
 ```python
-from continuum_agent import (
+from perennial_agent import (
     AgentSDK, GenerationHooks, GenerationRequest, GenerationSuccess, GenerationFailure,
 )
 
@@ -165,7 +165,7 @@ conversation lease is still released before `close()` disposes the store — an 
 lease would keep the conversation reserved for its whole TTL and make the next owner's
 call fail with `ConversationBusy`. The cancellation is only *deferred* while that bounded
 cleanup runs, and is then re-raised, so `task.cancelled()` and `wait_for()` timeouts
-still report what actually happened. `continuum_agent.leases.CLEANUP_SECONDS` is the
+still report what actually happened. `perennial_agent.leases.CLEANUP_SECONDS` is the
 budget that bounds the deferral: the drain of detached tasks plus the release write.
 Cleanup trouble is reported as structured metadata (`lease_cleanup_failed`,
 `lease_cleanup_incomplete`, `lease_release_unobserved`) rather than raised, because it
@@ -328,7 +328,7 @@ effect as a normal error result merely to keep the loop running.
 
 ## Model-facing tools
 
-Five built-in schemas are in `continuum_agent.TOOL_SCHEMAS` and `tool-schemas.json`.
+Five built-in schemas are in `perennial_agent.TOOL_SCHEMAS` and `tool-schemas.json`.
 They reject unknown top-level fields, duplicate JSON keys, and nonfinite numbers.
 They do not accept a model-selected conversation ID.
 
@@ -463,12 +463,12 @@ kind. `run()` and `enqueue()` accept `attachments: Sequence[Attachment | FileRef
 read is owner-scoped. `EndpointConfig.input_modalities` declares which content an
 endpoint accepts; anything else becomes the default notice or the handler note. The SDK
 never fetches a URL, and file bytes never reach the token counter. Storage is selected
-only by the process environment (`CONTINUUM_ATTACHMENTS_BACKEND=local|s3`), never by a
+only by the process environment (`PERENNIAL_ATTACHMENTS_BACKEND=local|s3`), never by a
 constructor argument. See [attachments](attachments.md).
 
 ```python
-from continuum_agent import AgentSDK, ToolSpec, SkillSpec
-from continuum_agent.tools import Arguments
+from perennial_agent import AgentSDK, ToolSpec, SkillSpec
+from perennial_agent.tools import Arguments
 from pydantic import Field
 
 class ReportArgs(Arguments):
@@ -587,7 +587,7 @@ For a callback or registered tool handler, register an async function with the s
 under its tool name using `AgentSDK(..., job_log_readers={"run_command": read_logs})`.
 
 ```python
-from continuum_agent import JobLogPage, RemoteOperation
+from perennial_agent import JobLogPage, RemoteOperation
 
 async def read_logs(operation: RemoteOperation | None, *, job_id: str,
                     cursor: str | None, tail_lines: int, max_chars: int) -> JobLogPage | None:
@@ -642,7 +642,7 @@ cancellation does not rewrite it.
 `examples/subprocess_adapter.py` is a complete reference implementation (argv-only,
 no shell, drains output concurrently so a chatty child cannot deadlock on its pipe,
 reaps the process tree, `taskkill /T` on Windows / `killpg` elsewhere). It lives in
-`examples/` on purpose: importing `continuum_agent` must never spawn a process, and
+`examples/` on purpose: importing `perennial_agent` must never spawn a process, and
 `tests/test_distribution.py` enforces that.
 
 ### Host APIs and states
@@ -915,7 +915,7 @@ The design and its storage are described in
 | `FileStore` | `read(owner_id, ref)`, `upload(owner_id, data, media_type=, filename=)`; `sdk.files` or `Files.open(store, config)` implements it for SDK files |
 | `Files(store, blobs, attachment_config, validator=)` / `Files.open(store, config)` | `as_owner(owner_id)` → `upload(data or path=, media_type=, filename=)`, `adopt(data, file_id=, media_type=, filename=, created_at=)` (keeps an existing id when a record moves in), `get`, `read`, `stream(file_id, start=)`, `list`; `owner_of(file_id)` for a host that authorizes by itself; `sweep_stale_uploads` |
 | `record_archive` | `export_record(store, files, write, owner_id=)`, `import_record(store, files, read, names)` |
-| `sealing` | `seal_blobs(store, attachments=, archive=)`, `blobs_sealed`, `require_sealed`; CLI `continuum-agent manage seal-blobs` |
+| `sealing` | `seal_blobs(store, attachments=, archive=)`, `blobs_sealed`, `require_sealed`; CLI `perennial-agent manage seal-blobs` |
 | Projection | `ModelCard`, `ModelRegistry`, `project(...)`, `render_text(...)`, `to_chat_messages(...)` |
 | Realtime | `OpenAIRealtimeSession`, `RealtimeCall`, `ConversationDelegate` |
 

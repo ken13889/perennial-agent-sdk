@@ -9,7 +9,8 @@ import pytest
 from pydantic import Field
 from sqlalchemy import delete, select, update
 
-from continuum_agent import (
+from examples.subprocess_adapter import SubprocessAdapter
+from perennial_agent import (
     AsyncJobController,
     AsyncToolConfig,
     Completion,
@@ -17,10 +18,9 @@ from continuum_agent import (
     ToolResult,
     ToolSpec,
 )
-from continuum_agent import schema as s
-from continuum_agent.execution import ExecutionTarget, _Running
-from continuum_agent.tools import Arguments
-from examples.subprocess_adapter import SubprocessAdapter
+from perennial_agent import schema as s
+from perennial_agent.execution import ExecutionTarget, _Running
+from perennial_agent.tools import Arguments
 from tests.helpers import ScriptedModel, tool_completion
 from tests.test_async_jobs import async_config, required_jobs, sdk_for, until
 
@@ -321,7 +321,7 @@ async def test_outbox_logical_event_is_persisted_once(store):
 
 
 async def test_legacy_schema_is_rejected_without_rewriting_jobs(store):
-    from continuum_agent import ConfigurationError
+    from perennial_agent import ConfigurationError
 
     lease, _, job = await registered(store)
     await store.release(lease)
@@ -367,7 +367,7 @@ async def test_recovery_leaves_unregistered_work_unstarted(config):
 
 
 async def test_remote_recovery_reconnects_without_starting_again(config):
-    from continuum_agent import AdapterStatus
+    from perennial_agent import AdapterStatus
     class Adapter:
         name = "reconnectable"
         async def start(self, arguments, controller):
@@ -397,7 +397,7 @@ async def test_remote_recovery_reconnects_without_starting_again(config):
 
 
 async def test_shutdown_budget_includes_a_hung_backend_cancel(config):
-    from continuum_agent import AdapterStatus, RemoteOperation
+    from perennial_agent import AdapterStatus, RemoteOperation
     release = asyncio.Event()
     class Adapter:
         name = "hung-cancel"
@@ -422,7 +422,7 @@ async def test_shutdown_budget_includes_a_hung_backend_cancel(config):
 
 
 async def test_cli_status_and_scoped_recovery_include_queued_work(config, store):
-    from continuum_agent.manage import jobs_command
+    from perennial_agent.manage import jobs_command
     lease, _, job = await registered(store, finish=False)
     await store.release(lease)
     status = await jobs_command(config, ["status"])

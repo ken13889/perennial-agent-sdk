@@ -9,8 +9,8 @@ from pathlib import Path
 
 import yaml
 
-import continuum_agent
-from continuum_agent import TOOL_SCHEMAS
+import perennial_agent
+from perennial_agent import TOOL_SCHEMAS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,7 +21,7 @@ def test_vendored_source_manifest_and_schemas():
     assert hashlib.sha256(prompt).hexdigest() == manifest["sha256"]
     # Compare against the importable package, not a checkout-relative path: the
     # container test stage installs a wheel and intentionally omits `src`.
-    packaged = files("continuum_agent").joinpath("prompts/vscode_summary.txt").read_bytes()
+    packaged = files("perennial_agent").joinpath("prompts/vscode_summary.txt").read_bytes()
     assert prompt == packaged
     assert (ROOT / "vendor/vscode/LICENSE.txt").read_text().startswith("MIT License")
     assert "Microsoft Corporation" in (ROOT / "vendor/vscode/LICENSE.txt").read_text()
@@ -59,7 +59,7 @@ def test_release_manifest_records_artifact_and_source_identity():
 
 def test_package_metadata():
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
-    assert project["name"] == "continuum-agent-sdk"
+    assert project["name"] == "perennial-agent-sdk"
     assert project["requires-python"] == ">=3.12"
     assert "psycopg" in project["optional-dependencies"]["postgres"][0]
 
@@ -70,7 +70,7 @@ def test_no_builtin_shell_execution_or_argument_parser():
     # container test stage installs a wheel without `src`, and a checkout-only path made
     # this check pass vacuously there.
     forbidden = {"parse_args", "create_subprocess_exec", "create_subprocess_shell", "Popen"}
-    package = Path(continuum_agent.__file__).resolve().parent
+    package = Path(perennial_agent.__file__).resolve().parent
     scanned = 0
     for path in package.rglob("*.py"):
         scanned += 1
@@ -106,11 +106,11 @@ def test_release_verifier_rejects_incomplete_or_stale_wheel(tmp_path, monkeypatc
 
     # Verify against a detached inventory of the imported package. This also works
     # in the wheel-only image without putting a source tree on its import path.
-    source = tmp_path / "reference/src/continuum_agent"
-    shutil.copytree(Path(continuum_agent.__file__).parent, source,
+    source = tmp_path / "reference/src/perennial_agent"
+    shutil.copytree(Path(perennial_agent.__file__).parent, source,
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     monkeypatch.setattr(build_release, "ROOT", source.parent.parent)
-    paths = {"continuum_agent/" + path.relative_to(source).as_posix(): path.read_bytes()
+    paths = {"perennial_agent/" + path.relative_to(source).as_posix(): path.read_bytes()
              for path in source.rglob("*") if path.is_file()
              and "__pycache__" not in path.parts and path.suffix != ".pyc"}
     version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
@@ -118,19 +118,19 @@ def test_release_verifier_rejects_incomplete_or_stale_wheel(tmp_path, monkeypatc
 
     def write(contents):
         with zipfile.ZipFile(wheel, "w") as archive:
-            archive.writestr("candidate.dist-info/METADATA", f"Name: continuum-agent-sdk\nVersion: {version}\n")
+            archive.writestr("candidate.dist-info/METADATA", f"Name: perennial-agent-sdk\nVersion: {version}\n")
             for name, data in contents.items():
                 archive.writestr(name, data)
 
     write(paths)
     verify_wheel(wheel, version)
     omitted = dict(paths)
-    omitted.pop("continuum_agent/scopes.py")
+    omitted.pop("perennial_agent/scopes.py")
     write(omitted)
     with pytest.raises(SystemExit, match="inventory"):
         verify_wheel(wheel, version)
     stale = dict(paths)
-    stale["continuum_agent/scopes.py"] += b"\n# stale wheel\n"
+    stale["perennial_agent/scopes.py"] += b"\n# stale wheel\n"
     write(stale)
     with pytest.raises(SystemExit, match="differs"):
         verify_wheel(wheel, version)

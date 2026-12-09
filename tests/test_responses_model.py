@@ -6,9 +6,9 @@ import json
 import httpx
 import pytest
 
-from continuum_agent import EndpointConfig
-from continuum_agent.errors import ProtocolError, ProviderContextOverflow
-from continuum_agent.providers import OpenAIResponses, build_chat_model
+from perennial_agent import EndpointConfig
+from perennial_agent.errors import ProtocolError, ProviderContextOverflow
+from perennial_agent.providers import OpenAIResponses, build_chat_model
 
 
 def endpoint(**overrides) -> EndpointConfig:
@@ -165,7 +165,7 @@ def test_build_chat_model_selects_by_api_style():
 
 
 async def test_the_sdk_and_router_use_the_selected_adapter(tmp_path):
-    from continuum_agent import AgentSDK, DatabaseConfig, EmbeddingConfig, MemoryConfig, SDKConfig
+    from perennial_agent import AgentSDK, DatabaseConfig, EmbeddingConfig, MemoryConfig, SDKConfig
     from tests.helpers import FakeEmbedder, FakeIndex
 
     config = SDKConfig(

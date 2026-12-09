@@ -4,7 +4,7 @@ import asyncio
 import pytest
 from sqlalchemy import func, select
 
-from continuum_agent import (
+from perennial_agent import (
     AdmissionBusy,
     Completion,
     EndpointConfig,
@@ -15,8 +15,8 @@ from continuum_agent import (
     ProviderError,
     ProviderRateLimited,
 )
-from continuum_agent import schema as s
-from continuum_agent.admission import normalized_endpoint, queue_key_for
+from perennial_agent import schema as s
+from perennial_agent.admission import normalized_endpoint, queue_key_for
 from tests.helpers import ScriptedModel, TestCounter
 from tests.orch import make_sdk
 from tests.test_admission import Gate

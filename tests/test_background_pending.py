@@ -5,7 +5,7 @@ import asyncio
 
 import pytest
 
-from continuum_agent import Completion, RecoveryRequired, ToolHooks, ToolResult
+from perennial_agent import Completion, RecoveryRequired, ToolHooks, ToolResult
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import PendingExecutor, events_of, kinds, make_sdk
 from tests.test_async_jobs import async_config

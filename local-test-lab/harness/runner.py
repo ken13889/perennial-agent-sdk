@@ -20,9 +20,9 @@ from typing import Any
 import httpx
 from sqlalchemy import select
 
-from continuum_agent import AgentSDK, ToolContext, ToolResult
-from continuum_agent import schema as s
-from continuum_agent.json_logging import JsonEventFormatter
+from perennial_agent import AgentSDK, ToolContext, ToolResult
+from perennial_agent import schema as s
+from perennial_agent.json_logging import JsonEventFormatter
 
 from .async_tools import build_skills as build_async_skills
 from .async_tools import build_tools as build_async_tools
@@ -222,7 +222,7 @@ def setup_logging(settings: LabSettings) -> None:
     file_handler.setFormatter(formatter)
     root.handlers[:] = [stream, file_handler]
 
-    sdk_logger = logging.getLogger("continuum_agent")
+    sdk_logger = logging.getLogger("perennial_agent")
     sdk_logger.setLevel(logging.INFO)
     sdk_stream = logging.StreamHandler(sys.stdout)
     sdk_stream.setFormatter(JsonEventFormatter())
