@@ -308,8 +308,7 @@ async def test_per_tool_summary_override(config, tmp_path, global_flag, override
 async def test_sdk_tools_are_exempt_and_executors_are_not(config):
     from continuum_agent import ToolResult
     from continuum_agent.sdk import RESULT_EXEMPT_NAMES
-    assert {"search_history", "read_history", "read_tool_result", "list_background_jobs",
-            "get_background_job", "wait_for_background_job", "cancel_background_job"} == RESULT_EXEMPT_NAMES
+    assert {"search_history", "read_history", "read_tool_result", "background_jobs"} == RESULT_EXEMPT_NAMES
     assert not {"run_command", "execute_skill"} & RESULT_EXEMPT_NAMES
     async with make_sdk(config, ScriptedModel([])) as sdk:
         for name in RESULT_EXEMPT_NAMES:

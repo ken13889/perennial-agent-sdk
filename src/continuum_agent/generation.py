@@ -81,9 +81,9 @@ def prepare_endpoint_messages(messages: list[JSON], *, notice: bool) -> tuple[li
             if len(outputs) != count or any(not m.get("_sdk_delivery_output") for m in outputs):
                 raise ProtocolError("Incomplete synthetic tool delivery")
             if notice:
-                lines = [f'Background job {jid} ({tool}) finished with state {state}. '
-                         f'Call get_background_job("{jid}") to read the result.'
-                         for jid, tool, state in zip(metadata["job_ids"], metadata["tools"], metadata["states"], strict=True)]
+                lines = [f'Background job {code} ({tool}) finished with state {state}. '
+                         f'Read the result with background_jobs (action status, ids ["{code}"]).'
+                         for code, tool, state in zip(metadata["job_codes"], metadata["tools"], metadata["states"], strict=True)]
                 prepared.append({"role": "user", "content": "\n".join(lines)})
                 index += count + 1
                 continue

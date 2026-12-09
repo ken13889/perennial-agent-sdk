@@ -235,7 +235,7 @@ def load_postgres_fixture(config, revision: int) -> None:
         engine.dispose()
 
 
-@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26])
+@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26, 27])
 async def test_postgres_older_database_written_by_that_revision_upgrades(pg_config, revision):
     from tests.test_schema_upgrades import exercise_upgraded_database
     load_postgres_fixture(pg_config, revision)

@@ -145,7 +145,7 @@ async def test_an_uncertain_outcome_still_wakes_the_agent(config):
         delivered = [m for m in await sdk.store.read_messages("c")
                      if m.raw.get("sdk_generated") == "background_delivery"]
         reply = next(m for m in delivered if m.role == "tool")
-        assert job["id"] in reply.content and "uncertain" in reply.content
+        assert job["code"] in reply.content and job["id"] not in reply.content and "uncertain" in reply.content
         assert await sdk.store.detached_results("c") == []
 
 
@@ -229,7 +229,7 @@ async def test_a_slow_call_is_handed_off_detached_and_the_agent_decides(config):
         job = (await sdk.store.list_jobs("c", view="all", limit=10))[0][0]
         assert (job["requested_mode"], job["background_reason"]) == ("detached", "foreground_wait_exceeded")
         envelope = next(m for m in await sdk.store.read_messages("c") if m.role == "tool")
-        assert "wait_for_background_job" in envelope.content and "detached" in envelope.content
+        assert "background_jobs" in envelope.content and "detached" in envelope.content
         release.set()
         assert await woken(sdk, "c")
         beats = await Timelines(sdk.store).as_owner(OWNER).beats("conv-c")
@@ -245,15 +245,21 @@ async def test_a_fork_is_told_where_its_ancestors_job_goes(config):
         owner = sdk.as_owner(OWNER)
         await owner.run("c", "go")
         await owner.fork_conversation("c", "f")
-        jobs = {j["tool_name"]: j["id"] for j in (await sdk.store.list_jobs("c", view="all", limit=10))[0]}
+        rows = (await sdk.store.list_jobs("c", view="all", limit=10))[0]
+        jobs = {j["tool_name"]: j["id"] for j in rows}
+        codes = {j["tool_name"]: j["code"] for j in rows}
+        assert sorted(codes.values()) == ["aaa", "aab"]
+        # The fork names its ancestor's jobs by the codes in its history.
+        assert await sdk.store.job_by_code("f", codes["report"]) == jobs["report"]
+        assert await sdk.store.job_by_code("f", "zzz") is None
         origin = await sdk._job_not_here("f", jobs["report"])
         follow = await sdk._job_not_here("f", jobs["survey"])
         cancel = await sdk._job_not_here("f", jobs["report"], cancel=True)
         unknown = await sdk._job_not_here("f", "no-such-job")
-        assert "delivered only there" in origin.content
-        assert "will be delivered here" in follow.content
-        assert "only be cancelled there" in cancel.content
-        assert unknown.content == "No such background job in this conversation."
+        assert "delivered only there" in origin
+        assert "will be delivered here" in follow
+        assert "only be cancelled there" in cancel
+        assert unknown == "No such background job in this conversation."
         # The origin itself never gets these: the job is its own.
         assert await sdk.store.ancestor_job("c", jobs["report"]) is None
         release.set()

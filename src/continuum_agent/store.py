@@ -31,7 +31,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, make_url
 
-from . import history, isolation, migrations
+from . import history, isolation, migrations, shortcodes
 from . import schema as s
 from .async_utils import bounded
 from .config import AsyncToolConfig, DatabaseConfig
@@ -1604,7 +1604,7 @@ class Store:
                 # stays addressable by job ID after retention.
                 conn.execute(update(s.tool_executions).where(
                     s.tool_executions.c.key == execution_key).values(job_anchor={
-                        "job_id": job_row["id"], "state": state, "revision": revision,
+                        "job_id": job_row["id"], "code": job_row["code"], "state": state, "revision": revision,
                         "generation": int(job_row["claim_generation"] or 0),
                         "digest": content_digest, "message_id": message.id}))
             return {"message_id": message.id,
@@ -2168,6 +2168,41 @@ class Store:
             s.async_job_deliveries.c.job_id == job_id, s.async_job_deliveries.c.kind == "follow",
             s.async_job_deliveries.c.message_id.is_(None)).limit(1)) is not None
 
+    def _ancestors(self, conn: Connection, conversation_id: str) -> list[str]:
+        """This conversation and the ones it was forked from, nearest first."""
+        chain: list[str] = []
+        current: str | None = conversation_id
+        while current is not None and current not in chain:
+            chain.append(current)
+            current = conn.scalar(select(s.conversations.c.parent_id).where(
+                s.conversations.c.id == current))
+        return chain
+
+    def _next_job_code(self, conn: Connection, conversation_id: str) -> str:
+        """The next short code for a job of this conversation. A fork continues after the
+        newest code of its lineage, so a code it hands out never names a job it inherited.
+        The conversation row is locked, so concurrent registrations take turns."""
+        conn.execute(select(s.conversations.c.id).where(
+            s.conversations.c.id == conversation_id).with_for_update())
+        last = conn.scalar(select(s.async_jobs.c.code).where(
+            s.async_jobs.c.conversation_id.in_(self._ancestors(conn, conversation_id)))
+            .order_by(*shortcodes.newest_first(s.async_jobs.c.code)).limit(1))
+        return shortcodes.next_code(last)
+
+    async def job_by_code(self, conversation_id: str, code: str) -> str | None:
+        """The job a code names in this conversation: its own job, else the nearest
+        ancestor's job with that code (one this fork inherited). None if there is none."""
+        def operation(conn: Connection) -> str | None:
+            if self.scope_bound:
+                isolation.require(self, conn, conversation_id)
+            for cid in self._ancestors(conn, conversation_id):
+                found = conn.scalar(select(s.async_jobs.c.id).where(
+                    s.async_jobs.c.conversation_id == cid, s.async_jobs.c.code == code))
+                if found is not None:
+                    return str(found)
+            return None
+        return await self.call(operation, write=False)
+
     async def readable_job(self, conversation_id: str, job_id: str) -> JSON | None:
         """A job this conversation may read: its own, or one whose result was delivered
         to it as a fork that follows the job."""
@@ -2244,7 +2279,8 @@ class Store:
                     raise ValueError("Capacity: finished jobs are archived automatically after reading; retry later.")
             job_id = str(uuid4())
             values = dict(
-                id=job_id, conversation_id=conversation_id, run_id=run_id,
+                id=job_id, conversation_id=conversation_id, code=self._next_job_code(conn, conversation_id),
+                run_id=run_id,
                 execution_key=execution_key, tool_name=tool_name, skill_name=skill_name,
                 backend=backend, handler_version=handler_version,
                 identity_hash=identity_hash, arguments=arguments,
@@ -3762,7 +3798,7 @@ class Store:
                      "digest": job["result_digest"]})
             conn.execute(update(s.tool_results).where(s.tool_results.c.job_id == job_id,
                 s.tool_results.c.message_id.is_(None)).values(message_id=message.id))
-            anchor = {"job_id": job_id, "state": job["state"],
+            anchor = {"job_id": job_id, "code": job["code"], "state": job["state"],
                       "revision": job["result_revision"], "generation": job["claim_generation"],
                       "digest": job["result_digest"], "message_id": message.id}
             conn.execute(update(s.tool_executions).where(
@@ -3772,14 +3808,25 @@ class Store:
             return message.id
         return await self.call(operation)
 
-    async def historical_job(self, conversation_id: str, job_id: str) -> JSON | None:
+    async def historical_job(self, conversation_id: str, *, code: str | None = None,
+                             job_id: str | None = None) -> JSON | None:
+        """A job of this conversation whose record has expired: what the journal kept (its
+        state and the transcript message holding its result). By ``code`` for the model,
+        which sees only the code, or by ``job_id`` for the host, which also sees the UUID."""
+        if (code is None) == (job_id is None):
+            raise ValueError("Name the job by code or by job_id")
+        key, value = ("code", code) if code is not None else ("job_id", job_id)
+
+        def shown(anchor: JSON) -> JSON:
+            view = {"job_id": anchor.get("code"), "state": anchor["state"], "expired": True,
+                    "history_message_id": anchor["message_id"]}
+            return view if code is not None else {**view, "job_id": anchor["job_id"], "code": anchor.get("code")}
+
         def operation(conn: Connection) -> JSON | None:
             row = conn.execute(select(s.tool_executions.c.job_anchor).where(
                 s.tool_executions.c.conversation_id == conversation_id,
-                s.tool_executions.c.job_anchor["job_id"].as_string() == job_id)).first()
-            if not row:
-                return None
-            return {**row[0], "expired": True, "history_message_id": row[0]["message_id"]}
+                s.tool_executions.c.job_anchor[key].as_string() == value)).first()
+            return shown(row[0]) if row else None
         result = await self.call(operation, write=False)
         if result is not None:
             return result
@@ -3793,8 +3840,8 @@ class Store:
             for record in await self.archive_reader.load(manifest):
                 row = record["row"]
                 anchor = row.get("job_anchor")
-                if record["type"] == "tool_executions" and anchor and anchor.get("job_id") == job_id:
-                    return {**anchor, "expired": True, "history_message_id": anchor["message_id"]}
+                if record["type"] == "tool_executions" and anchor and anchor.get(key) == value:
+                    return shown(anchor)
         return None
 
     async def commit_background_reply(self, lease: Lease, job: JSON, envelope: JSON) -> None:

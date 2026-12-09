@@ -212,8 +212,8 @@ async def test_hidden_job_tools_cannot_be_called(config):
     spec = ToolSpec(name="visible", description="d", arguments=Args,
                     handler=lambda a, c: "ok", background_supported=True)
     model = ScriptedModel([
-        # `cancel_background_job` is not exposed with allow_model_cancel=False.
-        tool_completion("cancel_background_job", {"job_id": "hidden"}, "c1"),
+        # `background_jobs` offers no cancel with allow_model_cancel=False.
+        tool_completion("background_jobs", {"action": "cancel", "ids": ["aaa"]}, "c1"),
         Completion("done"),
         Completion("done"),
     ])
@@ -224,7 +224,7 @@ async def test_hidden_job_tools_cannot_be_called(config):
         payload = json.loads(replies[-1].content) if replies[-1].content.strip().startswith("{") else {
             "content": replies[-1].content}
         text = json.dumps(payload)
-        assert "not available" in replies[-1].content or "not available" in text
+        assert "Cancellation is disabled" in text
         assert "archived" not in text
 
 

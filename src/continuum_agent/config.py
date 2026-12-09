@@ -167,11 +167,11 @@ class AsyncToolConfig(FrozenConfig):
     foreground_yield_after_seconds: float = Field(default=30, gt=0)
     # What a call becomes when it outlives that wait. ``detached`` (default): the run
     # may finish, the result is delivered later (starting a run when the conversation is
-    # idle), and the agent calls wait_for_background_job when it wants the result first.
+    # idle), and the agent calls background_jobs (action wait) when it wants the result first.
     # ``background``: the run does not complete until the job has finished.
     handoff_mode: Literal["background", "detached"] = "detached"
     # The execution modes offered to the model. ``detached`` covers "do not wait" and,
-    # with wait_for_background_job, "collect before answering"; models read
+    # with background_jobs (action wait), "collect before answering"; models read
     # ``background`` as "do not wait", so it is offered only when an application wants
     # turns that cannot end before their results (ASYNC_MODEL_MODES, comma-separated).
     model_modes: tuple[Literal["foreground", "background", "detached"], ...] = ("foreground", "detached")

@@ -23,8 +23,8 @@ from tests.helpers import ScriptedModel, TestCounter
 def pair():
     return [
         {"role": "assistant", "content": "", "tool_calls": [{"id": "call_synthetic", "type": "function",
-            "function": {"name": "get_background_job", "arguments": '{"job_id":"job"}'}}],
-         "_sdk_delivery": {"job_ids": ["job"], "tools": ["application"], "states": ["completed"]}},
+            "function": {"name": "background_jobs", "arguments": '{"action":"status","ids":["aaa"]}'}}],
+         "_sdk_delivery": {"job_ids": ["uuid-of-the-job"], "job_codes": ["aaa"], "tools": ["application"], "states": ["completed"]}},
         {"role": "tool", "content": "SECRET RESULT MARKER", "tool_call_id": "call_synthetic",
          "_sdk_delivery_output": True},
     ]
@@ -39,6 +39,7 @@ def test_forms_strip_metadata_and_notice_never_contains_output():
     notice, form = prepare_endpoint_messages(messages, notice=True)
     assert form == "notice" and len(notice) == 1
     assert notice[0]["role"] == "user"
+    assert "aaa" in notice[0]["content"] and "uuid-of-the-job" not in notice[0]["content"],         "the notice names the job by its code"
     assert "SECRET RESULT MARKER" not in str(notice)
     assert messages == original, "preparation must leave caller-owned messages unchanged"
     # A realistic result always makes the notice smaller than the pair.

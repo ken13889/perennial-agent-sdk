@@ -26,7 +26,7 @@ from sqlalchemy.engine import Connection
 from .. import schema as s
 from ..errors import ConfigurationError
 
-HEAD = 27
+HEAD = 28
 OLDEST_UPGRADABLE = 22
 
 
@@ -119,9 +119,35 @@ def _upgrade27(conn: Connection) -> None:
     _reached(conn, 27)
 
 
+def _upgrade28(conn: Connection) -> None:
+    """Revision 28: a job has a short code within its conversation (``aaa``, ``aab``, ...)
+    that the model uses instead of its UUID. Existing jobs get codes in the order they
+    were created, and a journal anchor of a job that still exists records its code."""
+    from ..shortcodes import next_code
+    conn.exec_driver_sql("ALTER TABLE async_jobs ADD COLUMN code VARCHAR(12) DEFAULT '' NOT NULL")
+    if conn.dialect.name == "postgresql":
+        # The packaged schema has no server default: a new job always gets its code.
+        conn.exec_driver_sql("ALTER TABLE async_jobs ALTER COLUMN code DROP DEFAULT")
+    last: dict[str, str] = {}
+    codes: dict[str, str] = {}
+    for job in conn.execute(select(s.async_jobs.c.id, s.async_jobs.c.conversation_id).order_by(
+            s.async_jobs.c.conversation_id, s.async_jobs.c.created_at, s.async_jobs.c.id)).mappings():
+        code = last[job["conversation_id"]] = next_code(last.get(job["conversation_id"]))
+        codes[job["id"]] = code
+        conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == job["id"]).values(code=code))
+    for key, anchor in conn.execute(select(s.tool_executions.c.key, s.tool_executions.c.job_anchor).where(
+            s.tool_executions.c.job_anchor.is_not(None))).all():
+        if isinstance(anchor, dict) and anchor.get("job_id") in codes:
+            conn.execute(update(s.tool_executions).where(s.tool_executions.c.key == key).values(
+                job_anchor={**anchor, "code": codes[anchor["job_id"]]}))
+    next(index for index in s.async_jobs.indexes if index.name == "ux_async_job_code").create(conn)
+    _reached(conn, 28)
+
+
 # Key: the revision a step produces from the one before it.
 UPGRADES: dict[int, Callable[[Connection], None]] = {
-    23: _upgrade23, 24: _upgrade24, 25: _upgrade25, 26: _upgrade26, 27: _upgrade27}
+    23: _upgrade23, 24: _upgrade24, 25: _upgrade25, 26: _upgrade26, 27: _upgrade27,
+    28: _upgrade28}
 if set(UPGRADES) != set(range(OLDEST_UPGRADABLE + 1, HEAD + 1)):
     raise RuntimeError("every revision after OLDEST_UPGRADABLE up to HEAD needs exactly one upgrade step")
 

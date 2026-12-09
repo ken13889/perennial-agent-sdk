@@ -59,7 +59,7 @@ def test_schema_changes_come_with_a_revision_and_an_upgrade_step():
             assert (FIXTURES / f"schema{revision}.{dialect}.sql").is_file(), (revision, dialect)
 
 
-@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26])
+@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26, 27])
 async def test_older_database_written_by_that_revision_upgrades_and_keeps_working(config, revision):
     load_sqlite_fixture(config, revision)
     await exercise_upgraded_database(config, revision)
@@ -74,6 +74,22 @@ async def exercise_upgraded_database(config, revision):
         await store.migrate()
         await store.check_schema()
         assert await store.call(lambda c: c.scalar(select(s.schema_revision.c.revision))) == migrations.HEAD
+        # Revision 28: every job has a short code, in creation order within its conversation.
+        jobs = await store.call(lambda c: [dict(r) for r in c.execute(select(
+            s.async_jobs.c.conversation_id, s.async_jobs.c.code).order_by(
+            s.async_jobs.c.conversation_id, s.async_jobs.c.created_at, s.async_jobs.c.id)).mappings()], write=False)
+        by_conversation: dict[str, list[str]] = {}
+        for job in jobs:
+            by_conversation.setdefault(job["conversation_id"], []).append(job["code"])
+        for codes in by_conversation.values():
+            assert codes == ["aaa", "aab", "aac", "aad", "aae"][:len(codes)], codes
+        anchors = await store.call(lambda c: [r[0] for r in c.execute(select(
+            s.tool_executions.c.job_anchor).where(s.tool_executions.c.job_anchor.is_not(None)))], write=False)
+        live = await store.call(lambda c: {r[0]: r[1] for r in c.execute(select(
+            s.async_jobs.c.id, s.async_jobs.c.code))}, write=False)
+        for anchor in anchors:
+            if anchor["job_id"] in live:
+                assert anchor["code"] == live[anchor["job_id"]]
     finally:
         await store.close()
     if revision >= 25:

@@ -218,15 +218,16 @@ async def test_operational_job_reference_blocks_archive(config):
         await sdk.store.call(
             lambda c: c.execute(
                 update(s.tool_executions).values(
-                    status="completed", job_anchor={"job_id": "expired", "message_id": 3}
+                    status="completed", job_anchor={"job_id": "expired", "code": "aaa", "state": "succeeded", "message_id": 3}
                 )
             )
         )
         for table in (s.async_job_deliveries, s.async_job_outbox, s.async_jobs):
             await sdk.store.call(lambda c, table=table: c.execute(delete(table).where(table.c.conversation_id == "ref")))
         assert await archive.archive("ref", "messages")
-        assert (await sdk.store.historical_job("ref", "expired"))["history_message_id"] == 3
-        assert await sdk.store.historical_job("ref", "absent") is None
+        assert (await sdk.store.historical_job("ref", job_id="expired"))["history_message_id"] == 3
+        assert (await sdk.store.historical_job("ref", code="aaa"))["job_id"] == "aaa"
+        assert await sdk.store.historical_job("ref", job_id="absent") is None
 
 
 def test_filesystem_atomic_permissions_and_traversal(tmp_path):

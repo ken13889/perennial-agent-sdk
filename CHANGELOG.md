@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased - one job tool, short job codes (schema revision 28)
+
+- The four job tools are one: `background_jobs` with `action` `list`, `status`, `wait` or
+  `cancel`. `status`, `wait` and `cancel` take up to 10 `ids`; `wait` has one
+  `timeout_seconds` budget for all of them; `view="logs"` reads one job's log tail.
+  Replies are `{"jobs": [...]}`; an unknown id is an error entry, not a failed call.
+  With `allow_model_cancel=False`, `cancel` leaves the schema. See [api](docs/api.md#the-job-tool-only-when-enabled).
+- Job codes: the model sees `aaa`, `aab`, ... `zzz`, `aaaa` instead of UUIDs, unique per
+  conversation and never reused; a fork continues its source's sequence and resolves
+  codes through its ancestors. Envelopes, deliveries and notices carry the code as
+  `job_id`; host APIs keep the UUID as `job_id` and add `code`.
+- `Store.job_by_code(conversation_id, code)`; `Store.historical_job` takes `code=` (model
+  view) or `job_id=` (host view).
+- Schema 28: `async_jobs.code` and the unique index `ux_async_job_code`
+  (`conversation_id`, `code`). The upgrade numbers existing jobs per conversation in
+  creation order and adds the code to their journal anchors.
+- The tool names changed, so the profile fingerprint changes: move existing
+  conversations with `reconfigure_partition`.
+
 ## Unreleased - host conversations on the run engine
 
 See [host runs](docs/host-runs.md). No schema revision.

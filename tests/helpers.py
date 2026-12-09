@@ -36,6 +36,22 @@ def tool_completion(name: str, arguments: JSON | str, call_id: str = "call_1", *
     return Completion("", reasoning, calls, "tool_calls", {}, {"test_provider": True, "reasoning_content": reasoning})
 
 
+def job_call(code: str, call_id: str = "call_1", *, action: str = "status", **arguments: Any) -> Completion:
+    """The model calls ``background_jobs`` on one job, by its short code."""
+    return tool_completion("background_jobs", {"action": action, "ids": [code], **arguments}, call_id)
+
+
+def job_entry(content: str) -> JSON:
+    """The first job of a ``background_jobs`` reply."""
+    import json
+    return json.loads(content)["jobs"][0]
+
+
+async def code_of(sdk: Any, job_id: str, conversation_id: str = "c") -> str:
+    """The short code the model sees for a job."""
+    return (await sdk.store.get_job(conversation_id, job_id))["code"]
+
+
 class TestCounter:
     __test__ = False
     def count(self, messages: list[JSON], tools: list[JSON] | None = None) -> int:

@@ -460,7 +460,7 @@ async def test_resolved_result_reaches_the_model_and_is_then_purged(tmp_path):
         await sdk.supervisor.maintain()
         assert await sdk.store.retained_job_count("c") == 0
         assert (await sdk.store.get_job("c", job_id)) is None
-        historical = await sdk.store.historical_job("c", job_id)
+        historical = await sdk.store.historical_job("c", job_id=job_id)
         assert historical is not None and historical["expired"] is True
 
 

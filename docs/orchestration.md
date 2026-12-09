@@ -230,7 +230,7 @@ Keep each role's registration immutable; use new partition revisions for changes
 
 ## Background delivery rendering
 
-Automatic delivery stores an assistant get_background_job call and its exact tool output,
+Automatic delivery stores an assistant background_jobs (action status) call and its exact tool output,
 with deterministic call IDs and transactional deduplication per job/result revision.
 The provider form is selected after routing on every request, including replayed history.
 EndpointConfig.synthetic_tool_calls accepts auto (default), always or never. Auto retries

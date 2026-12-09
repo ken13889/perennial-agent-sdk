@@ -363,7 +363,7 @@ reserved argument:
 The model is offered `AsyncToolConfig.model_modes` (`ASYNC_MODEL_MODES`), by default
 `foreground` and `detached`: wait now, or get a handle and decide later. A detached
 call covers both "do not wait" and "collect before answering" (call
-`wait_for_background_job`). `background` (the turn cannot end until the result arrives)
+`background_jobs` with `action="wait"`). `background` (the turn cannot end until the result arrives)
 is offered only when an application adds it: in live tests models chose it whenever the
 user said "do not wait", because the word reads that way. A mode that is not offered is
 refused with a normal tool error before any side effect.
@@ -382,7 +382,7 @@ and never applies a late result.
 | Mode | Behaviour |
 | --- | --- |
 | omitted / `foreground` | Wait up to `foreground_yield_after_seconds` (default 30). A fast call returns its result in the normal tool reply. |
-| same, but slow (background enabled) | At the threshold the call is answered with a **job envelope**; the execution keeps running. It becomes a `detached` job by default (`async_tools.handoff_mode`, `ASYNC_HANDOFF_MODE`): the agent may answer at once, or call `wait_for_background_job` when it needs the result first. With `handoff_mode="background"` the run instead waits for it before completing. |
+| same, but slow (background enabled) | At the threshold the call is answered with a **job envelope**; the execution keeps running. It becomes a `detached` job by default (`async_tools.handoff_mode`, `ASYNC_HANDOFF_MODE`): the agent may answer at once, or wait for it (`background_jobs`, `action="wait"`) when it needs the result first. With `handoff_mode="background"` the run instead waits for it before completing. |
 | same, but slow (background disabled) | The call stays synchronous up to its execution timeout, then settles uncertain. |
 | `background` | Answer with a job envelope immediately, after durable registration. The run does not complete while the job runs: it pauses (`awaiting_background_jobs`) and resumes with the result. |
 | `detached` | Answer with a job envelope immediately, like `background`, but the run may complete without it. When the job finishes, the result is delivered at the next boundary of a running turn or, if the conversation is idle, by a **wake run** of its own (below). |
@@ -391,7 +391,7 @@ and never applies a late result.
 not to the run that started them. A failed run keeps them: it can be resumed later (for
 example once provider credit is restored) and receives their results then; no wake run
 starts while a run is unfinished. Cancelling a run leaves detached jobs running (they
-stop only through `cancel_background_job` or a job cancel). When a detached job finishes
+stop only through `background_jobs` with `action="cancel"` or a host job cancel). When a detached job finishes
 and the conversation has no active run, the scheduler starts a wake run: its input is an
 SDK notice (`raw.sdk_generated = "background_wake"`, not a user turn and not a beat), the
 result is delivered as usual, and the model answers. Its `request_id` is
@@ -406,7 +406,7 @@ holds that call in its history. Where the result goes is the tool's choice:
 - `origin`: only the conversation that made the call receives the result.
 - `follow`: every fork whose history holds the call (forked at or after the call's tool
   reply) also receives it, as its own delivery, and is woken when idle. A follower reads
-  the job with `get_background_job` / `wait_for_background_job`. The job cannot be
+  the job with `background_jobs` (`status` or `wait`), by the code the call returned. The job cannot be
   archived (`followers_pending`) until each follower has received it. Forks created after
   the job finished do not receive it.
 
@@ -507,11 +507,27 @@ The original call receives exactly one `role="tool"` reply, either the result or
 `background_reason` is `requested` for an explicit background call. A completion
 never reuses that `tool_call_id`; later results arrive on the background channel.
 
-### Job tools (only when enabled)
+### The job tool (only when enabled)
 
-`list_background_jobs(state?, cursor?, limit<=100)`, `get_background_job(job_id, view?, cursor?, tail_lines?)`,
-`wait_for_background_job(job_id, timeout_seconds<=60)` and
-`cancel_background_job(job_id, reason?)`. Cancel can be withheld with `allow_model_cancel`.
+One tool, `background_jobs`, with an `action` (schema revision 28):
+
+| `action` | Arguments | Returns |
+| --- | --- | --- |
+| `list` | `state?` (default `active`), `cursor?`, `limit<=100`; no ids | a page of this conversation's jobs |
+| `status` | `ids` (1 to 10); `view="logs"` with exactly one id, `cursor?`, `tail_lines<=200` | each job's state and result (or a log tail) |
+| `wait` | `ids` (1 to 10), `timeout_seconds<=60`: one budget for all of them | each job's state and result once all finish or the time is up |
+| `cancel` | `ids` (1 to 10), `reason?` | each job's cancellation outcome |
+
+Replies are `{"jobs": [...]}`, one entry per id in order. An unknown id gets an entry with
+an `error` and does not fail the others; the reply is an error only when every entry is.
+Cancel can be withheld with `allow_model_cancel`: `cancel` then leaves the schema.
+
+**Job codes.** The model never sees a job's UUID. Each job gets a short code, unique in
+its conversation: `aaa`, `aab`, ... `zzz`, then `aaaa`; codes are never reused. A fork
+continues its source's sequence, so a code names one job across the lineage
+(`background_jobs` looks in the conversation first, then its ancestors, nearest first).
+Envelopes, deliveries and notices give the code as `job_id`. Host APIs (`jobs`,
+`get_job`, `wait_for_job`, `cancel_job`, ...) keep the UUID as `job_id` and add `code`.
 The SDK always exposes `read_tool_result` for stored application output. Cleanup belongs
 to automatic retention and trusted host/operator APIs.
 
@@ -524,8 +540,8 @@ pauses for host reconciliation. Unread required results receive bounded reminder
 
 | Mode | Model input | Retrieval |
 | --- | --- | --- |
-| automatic | SDK-generated assistant `get_background_job` calls plus exact tool outputs, up to four per batch, once per revision | Acknowledged when the model response commits |
-| manual | Nothing is pushed; the model calls get/wait | Acknowledged when the response using that result commits |
+| automatic | SDK-generated assistant `background_jobs` (`status`) calls plus exact tool outputs, up to four per batch, once per revision | Acknowledged when the model response commits |
+| manual | Nothing is pushed; the model calls `background_jobs` (`status` or `wait`) | Acknowledged when the response using that result commits |
 
 Delivery happens only at safe boundaries after every model call has an output. Synthetic
 messages create no executions, steps, usage or tool hooks. Stored output is represented
@@ -539,7 +555,7 @@ Notice delivery alone does not count as retrieval.
 
 ### Reading results
 
-`get_background_job(job_id)` and `wait_for_background_job` return status plus the entire
+`background_jobs` `status` and `wait` return, per job, its state plus the entire
 inline result or its stored-result envelope. `read_tool_result(result_id, mode="read")`
 returns UTF-8 pages; `mode="regex"` searches with RE2. See [tools](tools.md#large-tool-results).
 The host `get_job` API retains pagination of the operational inline text or envelope.
@@ -549,7 +565,7 @@ It is zero before execution starts, excludes queue time, and stops at `finished_
 
 ### Live job logs
 
-`get_background_job(job_id, view="logs", tail_lines=100)` returns the job state and a
+`background_jobs(action="status", ids=[code], view="logs", tail_lines=100)` returns the job state and a
 bounded diagnostic tail. Pass `logs.next_cursor` as `cursor` to read from that position.
 The logs view leaves final-result acknowledgement to the existing result view. Pages
 from the log reader enter the conversation as untrusted tool output on request.
@@ -612,7 +628,7 @@ an optional `reconnect`.
 
 A cancellation is honest only when it is observed:
 
-* `sdk.as_owner(owner_id).cancel_job()` / `cancel_background_job` write a durable request **and** call
+* `sdk.as_owner(owner_id).cancel_job()` / `background_jobs` (`action="cancel"`) write a durable request **and** call
   `adapter.cancel(operation)`.
 * The job becomes `cancelled` only after the backend reports termination.
 * An adapter with no `cancel` capability, or one that cannot confirm termination,

@@ -18,7 +18,7 @@ from types import MappingProxyType
 from typing import Any, Literal, cast
 from uuid import uuid4
 
-from . import isolation, telemetry
+from . import isolation, shortcodes, telemetry
 from .admission import (
     AdmissionGate,
     QueueCoordinator,
@@ -73,6 +73,7 @@ from .execution import (
     decode_offset_cursor,
     encode_cursor,
     encode_offset_cursor,
+    host_job_summary,
     job_summary,
     page_result,
     result_from_job,
@@ -114,6 +115,7 @@ from .signals import ExternalSignal, SignalReceipt, signal_view
 from .store import Store
 from .tools import (
     EXECUTION_MODE_FIELD,
+    JOB_TOOL,
     TOOL_SCHEMAS,
     ExecuteSkillArgs,
     RunCommandArgs,
@@ -157,10 +159,7 @@ from .types import (
 logger = logging.getLogger("continuum_agent")
 JOB_LOG_READ_SECONDS = 5.0
 
-JOB_TOOL_NAMES = frozenset({
-    "list_background_jobs", "get_background_job", "wait_for_background_job",
-    "cancel_background_job",
-})
+JOB_TOOL_NAMES = frozenset({JOB_TOOL})
 # History retrieval tools. A conversation with history search disabled is never shown
 # these, because they would return nothing and the index they read is never built.
 HISTORY_TOOL_NAMES = frozenset({"search_history", "read_history"})
@@ -169,7 +168,7 @@ RESULT_EXEMPT_NAMES = INTERNAL_TOOL_NAMES | JOB_TOOL_NAMES
 # Runs that may be resumed automatically. Anything else (user input, recovery,
 # exhausted budgets) waits for the host.
 # The input of a run started by finished detached work. It carries no result text: the
-# results follow as synthetic get_background_job calls and their outputs.
+# results follow as synthetic background_jobs calls and their outputs.
 WAKE_NOTICE = ("Background work you started earlier has finished; its results follow. "
                "Tell the user what they mean for their request.")
 RESUMABLE_WAIT_REASONS = frozenset({"awaiting_background_jobs", "awaiting_generation_gate"})
@@ -881,8 +880,10 @@ class AgentSDK:
             else:
                 sentences.append("Background execution is disabled in this deployment; "
                                  "tools run in the foreground. ")
-        if "get_background_job" in names:
-            sentences.append("Background results are delivered automatically as get_background_job results. Use list_background_jobs for status and read_tool_result for stored output. ")
+        if JOB_TOOL in names:
+            sentences.append(f"Background results are delivered automatically as {JOB_TOOL} results. "
+                             f"Use {JOB_TOOL} to list, read, wait for or cancel jobs by their short ids, "
+                             "and read_tool_result for stored output. ")
         if "execute_skill" in names:
             sentences.append(f"User-installed skill instructions are under {json_text(self._config.agent.skills_directory)}. ")
             if "run_command" in names:
@@ -1759,9 +1760,9 @@ class AgentSDK:
                                 lease, conversation_id, role="user", run_id=run["id"],
                                 content=(
                                     "Required background results are available but were "
-                                    "not read: " + ", ".join(job["id"] for job in unread[:8])
-                                    + ". Call get_background_job for each before stating "
-                                      "the final answer."
+                                    "not read: " + ", ".join(job["code"] for job in unread[:8])
+                                    + f". Read them with {JOB_TOOL} (action status) before "
+                                      "stating the final answer."
                                 ),
                                 raw={"sdk_generated": "unread_reminder"})
                             continue
@@ -3280,8 +3281,12 @@ class AgentSDK:
     @telemetry.traced("agent.tool.execute", fields=("conversation_id", "run_id"))
     async def _job_tool(self, lease: Lease, conversation_id: str, run_id: str, name: str,
                         arguments: JSON, tool: JSON) -> ToolResult:
+        """``background_jobs``: list this conversation's jobs, or read, wait for or cancel
+        the jobs its short ids name. Each id gets its own entry; an id that names no
+        usable job gets an ``error`` entry and the others are still answered."""
         config = self._config.async_tools
-        if name == "list_background_jobs":
+        action = arguments["action"]
+        if action == "list":
             view = arguments.get("state") or "active"
             rows, cursor = await self.store.list_jobs(
                 conversation_id, view=view,
@@ -3294,59 +3299,74 @@ class AgentSDK:
                 if cursor else None,
                 "view": view,
             }))
-        if name == "get_background_job":
-            job = await self.store.readable_job(conversation_id, arguments["job_id"])
+        if action == "cancel" and not config.allow_model_cancel:
+            return ToolResult("Cancellation is disabled by the application.", True)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + min(float(arguments.get("timeout_seconds") or config.wait_default_seconds),
+                                     config.wait_max_seconds)
+        entries: list[JSON] = []
+        read: list[tuple[JSON, str]] = []
+        for raw_id in dict.fromkeys(arguments["ids"]):
+            code = shortcodes.normalized(raw_id)
+            job_id = await self.store.job_by_code(conversation_id, code) if code else None
+            if code is None or job_id is None:
+                historical = await self.store.historical_job(conversation_id, code=code) if code else None
+                if historical is not None and action == "status":
+                    if arguments.get("view") == "logs":
+                        historical["logs"] = {"status": "unavailable",
+                                              "message": "The operational job record has expired."}
+                    entries.append(historical)
+                else:
+                    entries.append({"job_id": raw_id, "error": "No such background job in this conversation."})
+                continue
+            if action == "status":
+                job = await self.store.readable_job(conversation_id, job_id)
+                if job is not None and arguments.get("view") == "logs":
+                    entries.append({**job_summary(job), "logs": await self._read_job_logs(job, arguments)})
+                    continue
+            elif action == "wait":
+                job = await self.supervisor.wait_for_job(conversation_id, job_id, max(0.0, deadline - loop.time()))
+                if job is None:
+                    # A fork that follows a detached job reads it once it has finished.
+                    job = await self.store.readable_job(conversation_id, job_id)
+            else:
+                job = await self.supervisor.cancel_job(conversation_id, job_id, arguments.get("reason"))
+                if job is not None:
+                    entries.append({
+                        **job_summary(job),
+                        "cancellation": ("confirmed" if job["cancel_confirmed_at"]
+                                         else "requested" if job["cancel_requested_at"]
+                                         else "none"),
+                        "note": ("Cancellation does not undo effects that already happened."
+                                 if job["state"] != "cancelled" else "Work was cancelled."),
+                    })
+                    continue
             if job is None:
-                historical = await self.store.historical_job(conversation_id, arguments["job_id"])
-                if historical and arguments.get("view") == "logs":
-                    historical["logs"] = {
-                        "status": "unavailable", "message": "The operational job record has expired.",
-                    }
-                return ToolResult(json_text(historical)) if historical else await self._job_not_here(
-                    conversation_id, arguments["job_id"])
-            if arguments.get("view") == "logs":
-                logs = await self._read_job_logs(job, arguments)
-                return ToolResult(json_text({**job_summary(job), "logs": logs}))
+                entries.append({"job_id": code, "error": await self._job_not_here(
+                    conversation_id, job_id, cancel=action == "cancel")})
+                continue
             payload = self._job_payload(job)
+            if action == "wait":
+                payload["timed_out"] = job["state"] not in TERMINAL_JOB_STATES
             if job["state"] in TERMINAL_JOB_STATES:
-                tool["_spans"] = [result_span(job, str(job["result"] or ""), json_text(payload), field="result")]
-            return ToolResult(json_text(payload))
-        if name == "wait_for_background_job":
-            timeout = min(float(arguments.get("timeout_seconds") or config.wait_default_seconds),
-                          config.wait_max_seconds)
-            job = await self.supervisor.wait_for_job(conversation_id, arguments["job_id"], timeout)
-            if job is None:
-                # A fork that follows a detached job reads it once it has finished.
-                job = await self.store.readable_job(conversation_id, arguments["job_id"])
-            if job is None:
-                return await self._job_not_here(conversation_id, arguments["job_id"])
-            payload = self._job_payload(job)
-            payload["timed_out"] = job["state"] not in TERMINAL_JOB_STATES
-            if job["state"] in TERMINAL_JOB_STATES:
-                tool["_spans"] = [result_span(job, str(job["result"] or ""), json_text(payload), field="result")]
-            return ToolResult(json_text(payload))
-        if name == "cancel_background_job":
-            if not config.allow_model_cancel:
-                return ToolResult("Cancellation is disabled by the application.", True)
-            job = await self.supervisor.cancel_job(
-                conversation_id, arguments["job_id"], arguments.get("reason"))
-            if job is None:
-                return await self._job_not_here(conversation_id, arguments["job_id"], cancel=True)
-            return ToolResult(json_text({
-                **job_summary(job),
-                "cancellation": ("confirmed" if job["cancel_confirmed_at"]
-                                 else "requested" if job["cancel_requested_at"]
-                                 else "none"),
-                "note": ("Cancellation does not undo effects that already happened."
-                         if job["state"] != "cancelled" else "Work was cancelled."),
-            }))
-        return ToolResult(f"Unknown job tool: {name}", True)
+                read.append((job, str(job["result"] or "")))
+            entries.append(payload)
+        content = json_text({"jobs": entries})
+        # Each finished job's result in this reply is a read of that job (retrieval marks).
+        spans, after = [], 0
+        for job, text in read:
+            span = result_span(job, text, content, field="result", after=after)
+            after = int(span["position"]) + 1
+            spans.append(span)
+        if spans:
+            tool["_spans"] = spans
+        return ToolResult(content, is_error=all("error" in entry for entry in entries))
 
     async def _read_job_logs(self, job: JSON, arguments: JSON) -> JSON:
         cursor = None
         if token := arguments.get("cursor"):
             cursor_job_id, separator, cursor = token.partition(":")
-            if (cursor_job_id != job["id"] or not separator or len(cursor) > 512
+            if (cursor_job_id != job["code"] or not separator or len(cursor) > 512
                     or not cursor.isascii() or not cursor.isprintable()):
                 return {"status": "invalid_cursor",
                         "message": "Request a fresh log tail or use this job's next_cursor."}
@@ -3393,7 +3413,7 @@ class AgentSDK:
                     "You can still check the job status, wait, or read its final result."}
 
         return {"status": "ok" if page.text else "empty", "text": page.text,
-                "next_cursor": f"{job['id']}:{next_cursor}" if next_cursor is not None else None,
+                "next_cursor": f"{job['code']}:{next_cursor}" if next_cursor is not None else None,
                 "stream_closed": page.stream_closed, "truncated": page.truncated}
 
     async def _outstanding_jobs(self, conversation_id: str, run_id: str) -> list[JSON]:
@@ -3676,20 +3696,20 @@ class AgentSDK:
             generation=generation, revision=revision)
 
     async def _job_not_here(self, conversation_id: str, job_id: str, *,
-                            cancel: bool = False) -> ToolResult:
-        """The reply for a job this conversation cannot use. A fork sees its ancestor's
-        calls in its history, so it is told where that job's result goes."""
+                            cancel: bool = False) -> str:
+        """Why this conversation cannot use a job. A fork sees its ancestor's calls in its
+        history, so it is told where that job's result goes."""
         found = await self.store.ancestor_job(conversation_id, job_id)
         if found is None:
-            return ToolResult("No such background job in this conversation.", True)
+            return "No such background job in this conversation."
         if cancel:
-            return ToolResult("This job belongs to the conversation this one was forked from; "
-                              "it can only be cancelled there.", True)
+            return ("This job belongs to the conversation this one was forked from; "
+                    "it can only be cancelled there.")
         if found["delivery"] == "follow":
-            return ToolResult("This job runs in the conversation this one was forked from. Its "
-                              f"result will be delivered here when it finishes (now: {found['state']}).", True)
-        return ToolResult("This job belongs to the conversation this one was forked from, and its "
-                          "result is delivered only there. Run the work again here if you need it.", True)
+            return ("This job runs in the conversation this one was forked from. Its "
+                    f"result will be delivered here when it finishes (now: {found['state']}).")
+        return ("This job belongs to the conversation this one was forked from, and its "
+                "result is delivered only there. Run the work again here if you need it.")
 
     async def _wake_for_results(self, conversation_id: str) -> RunResult | None:
         """Start a run for finished detached results while the conversation is idle.
@@ -4260,7 +4280,7 @@ class AgentSDK:
             conversation_id, view=view, cursor=decode_cursor(cursor),
             limit=max(1, min(int(limit), 100)),
         )
-        return {"jobs": [job_summary(job) for job in rows],
+        return {"jobs": [host_job_summary(job) for job in rows],
                 "next_cursor": encode_cursor({"created_at": next_cursor[0], "id": next_cursor[1]})
                 if next_cursor else None}
 
@@ -4276,8 +4296,8 @@ class AgentSDK:
         self._require_started()
         job = await self.store.get_job(conversation_id, job_id)
         if job is None:
-            return await self.store.historical_job(conversation_id, job_id)
-        summary = job_summary(job, preview_chars=preview_chars)
+            return await self.store.historical_job(conversation_id, job_id=job_id)
+        summary = host_job_summary(job, preview_chars=preview_chars)
         if job["state"] in TERMINAL_JOB_STATES and job.get("result"):
             # A host is not the model: the preview budget is a prompt constraint, not an
             # API constraint. Without a larger ceiling a large payload would be
@@ -4300,7 +4320,7 @@ class AgentSDK:
         timeout = min(float(timeout_seconds or self._config.async_tools.wait_default_seconds),
                       self._config.async_tools.wait_max_seconds)
         job = await self.supervisor.wait_for_job(conversation_id, job_id, timeout)
-        return job_summary(job) if job else None
+        return host_job_summary(job) if job else None
 
     async def _cancel_job(self, conversation_id: str, job_id: str,
                          reason: str | None = None) -> JSON | None:
@@ -4308,7 +4328,7 @@ class AgentSDK:
         job = await self.supervisor.cancel_job(conversation_id, job_id, reason)
         if job is None:
             return None
-        summary = job_summary(job)
+        summary = host_job_summary(job)
         summary["cancellation"] = (
             "confirmed" if job["cancel_confirmed_at"]
             else "requested" if job["cancel_requested_at"] else "none"
@@ -4342,7 +4362,7 @@ class AgentSDK:
                 raise ProtocolError("Result has no permanent execution journal")
             updated = await self.store.acknowledge_retrieval(conversation_id, job_id,
                 start_char=0, end_char=len(job["result"] or ""), model_message_id=None)
-            return job_summary(updated) if updated is not None else None
+            return host_job_summary(updated) if updated is not None else None
         return await run_leased(self.store, "run:" + conversation_id,
                                 self._config.agent.lease_ttl, operation,
                                 wait_seconds=min(self._config.async_tools.wait_max_seconds,
@@ -4369,7 +4389,7 @@ class AgentSDK:
         if resolved:
             await self.events_bus.emit(conversation_id, "job_resolved_by_host",
                                        {"job_id": job_id, "state": resolved["state"]}, job["run_id"])
-        return job_summary(resolved) if resolved else None
+        return host_job_summary(resolved) if resolved else None
 
     def _events(self, conversation_id: str, after: int = 0, *, follow: bool = True,
                 authorize=None) -> AsyncIterator[Event]:

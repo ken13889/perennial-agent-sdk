@@ -66,29 +66,40 @@ class ExecuteSkillArgs(Arguments):
 EXECUTION_MODE_FIELD = "execution_mode"
 
 
-class ListJobsArgs(Arguments):
-    state: Literal["active", "uncertain", "unretrieved", "terminal", "archived"] | None = None
-    cursor: str | None = Field(default=None, max_length=256)
-    limit: int = Field(default=50, ge=1, le=100)
+MAX_JOB_IDS = 10
 
 
-class GetJobArgs(Arguments):
-    job_id: str = Field(min_length=1, max_length=64)
-    view: Literal["result", "logs"] = "result"
-    cursor: str | None = Field(default=None, min_length=1, max_length=577,
-                               description="For logs, pass the previous next_cursor to read new output.")
+class BackgroundJobsArgs(Arguments):
+    action: Literal["list", "status", "wait", "cancel"] = Field(
+        description="list: this conversation's jobs (no ids). status: each job's state and result. "
+                    "wait: wait until the jobs finish (or the timeout), then their results. "
+                    "cancel: request cancellation.")
+    ids: list[str] = Field(default_factory=list, max_length=MAX_JOB_IDS,
+                           description="Job ids such as \"aab\" (status, wait and cancel).")
+    state: Literal["active", "uncertain", "unretrieved", "terminal", "archived"] | None = Field(
+        default=None, description="list: which jobs (default active).")
+    cursor: str | None = Field(default=None, max_length=577,
+                               description="list: the previous next_cursor. status with view=logs: "
+                                           "the previous logs next_cursor, to read new output.")
+    limit: int = Field(default=50, ge=1, le=100, description="list: page size.")
+    view: Literal["result", "logs"] = Field(
+        default="result", description="status: the result, or (one id) a live log tail.")
     tail_lines: int = Field(default=100, ge=1, le=200,
-                            description="Maximum log lines to request when starting without a cursor.")
+                            description="status with view=logs: lines to read when starting without a cursor.")
+    timeout_seconds: float | None = Field(default=None, gt=0, le=60,
+                                          description="wait: the longest to wait for all of them.")
+    reason: str | None = Field(default=None, max_length=500, description="cancel: why.")
 
-
-class WaitJobArgs(Arguments):
-    job_id: str = Field(min_length=1, max_length=64)
-    timeout_seconds: float | None = Field(default=None, gt=0, le=60)
-
-
-class CancelJobArgs(Arguments):
-    job_id: str = Field(min_length=1, max_length=64)
-    reason: str | None = Field(default=None, max_length=500)
+    @model_validator(mode="after")
+    def validate_action(self) -> BackgroundJobsArgs:
+        if self.action == "list":
+            if self.ids:
+                raise ValueError("list takes no ids")
+        elif not self.ids:
+            raise ValueError(f"{self.action} needs ids")
+        if self.view == "logs" and (self.action != "status" or len(self.ids) != 1):
+            raise ValueError("view=logs reads one job's logs with action=status")
+        return self
 
 
 class ReadToolResultArgs(Arguments):
@@ -146,29 +157,17 @@ EXECUTOR_NAMES = frozenset({"run_command", "execute_skill"})
 # because they mutate job state (cancel, retrieval marks).
 PARALLEL_SAFE_BUILTINS = frozenset({"search_history", "read_history", "read_tool_result"})
 
-JOB_TOOL_MODELS: dict[str, type[Arguments]] = {
-    "list_background_jobs": ListJobsArgs,
-    "get_background_job": GetJobArgs,
-    "wait_for_background_job": WaitJobArgs,
-    "cancel_background_job": CancelJobArgs,
-}
+JOB_TOOL = "background_jobs"
+_CANCEL_TEXT = ("cancel: request cancellation; reports whether it was confirmed, is pending, or is "
+                "uncertain because an external effect may continue. ")
+JOB_TOOL_MODELS: dict[str, type[Arguments]] = {JOB_TOOL: BackgroundJobsArgs}
 JOB_TOOL_DESCRIPTIONS = {
-    "list_background_jobs": (
-        "List background and finished-but-unread jobs in this conversation. Status and "
-        "progress only; use get_background_job for the result payload. Paginate with cursor."
-    ),
-    "get_background_job": (
-        "Read a job's status and its result. Stored outputs include a reference for read_tool_result. "
-        "Use view='logs' for a bounded live log tail when the executor supports it. "
-        "Results are also delivered automatically."
-    ),
-    "wait_for_background_job": (
-        "Wait for an existing job to finish, then return its status/result. A wait timeout never "
-        "cancels or restarts the work."
-    ),
-    "cancel_background_job": (
-        "Request cancellation of a job. Returns whether cancellation was confirmed, is still "
-        "pending, or the outcome is uncertain because the external effect may continue."
+    JOB_TOOL: (
+        "Manage this conversation's background jobs by their short ids (\"aab\"). "
+        "list: status and progress, no results. status: state and result of each job; stored "
+        "outputs name a read_tool_result reference; view=logs reads one job's live log tail. "
+        "wait: wait for jobs to finish; a timeout never cancels or restarts the work. "
+        + _CANCEL_TEXT + "Results are also delivered automatically."
     ),
 }
 
@@ -183,7 +182,7 @@ EXECUTION_MODE_SCHEMA: JSON = {
         "background: get a job handle now and keep working in this turn; the turn cannot end "
         "until the result arrives. detached: get a job handle and end your turn whenever you "
         "like, for example when the user does not want to wait; the result starts a new turn "
-        "when it arrives. With either, wait_for_background_job reads the result early."
+        "when it arrives. With either, background_jobs action=wait reads the result early."
     ),
 }
 _MODE_TEXT = {
@@ -192,7 +191,7 @@ _MODE_TEXT = {
                    "cannot end until the result arrives."),
     "detached": ("detached: get a job handle and end your turn whenever you like, for example "
                  "when the user does not want to wait; the result starts a new turn when it "
-                 "arrives. wait_for_background_job reads it earlier if you need it."),
+                 "arrives. background_jobs action=wait reads it earlier if you need it."),
 }
 
 
@@ -237,11 +236,14 @@ def job_tool_schemas(
     *, allow_cancel: bool = True
 ) -> list[JSON]:
     """Effective job-tool schemas; the host may withhold cancellation from the model."""
-    blocked = set()
+    schemas = [json.loads(json.dumps(schema)) for schema in JOB_TOOL_SCHEMAS]
     if not allow_cancel:
-        blocked.add("cancel_background_job")
-    return [schema for schema in JOB_TOOL_SCHEMAS
-            if schema["function"]["name"] not in blocked]
+        for schema in schemas:
+            action = schema["function"]["parameters"]["properties"]["action"]
+            action["enum"] = [a for a in action["enum"] if a != "cancel"]
+            action["description"] = action["description"].replace(" cancel: request cancellation.", "")
+            schema["function"]["description"] = schema["function"]["description"].replace(_CANCEL_TEXT, "")
+    return schemas
 
 
 @dataclass(frozen=True, slots=True)

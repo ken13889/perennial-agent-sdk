@@ -255,6 +255,8 @@ async_jobs = Table(
     "async_jobs", metadata,
     Column("id", String(36), primary_key=True),
     Column("conversation_id", ForeignKey("conversations.id"), nullable=False),
+    # The job's short name for the model within its conversation (see shortcodes).
+    Column("code", String(12), nullable=False),
     Column("run_id", String(36), nullable=False),
     Column("execution_key", String(64), nullable=False),
     Column("tool_name", String(256), nullable=False),
@@ -322,6 +324,7 @@ Index("ix_async_job_claim", async_jobs.c.state, async_jobs.c.lease_until, async_
 Index("ix_async_job_retention", async_jobs.c.conversation_id, async_jobs.c.state,
       async_jobs.c.retrieved_at)
 Index("ix_async_job_purge", async_jobs.c.archived_at, async_jobs.c.purge_after)
+Index("ux_async_job_code", async_jobs.c.conversation_id, async_jobs.c.code, unique=True)
 
 # Which ranges of a result were materialized into the transcript and which were
 # actually returned to a durable model response.

@@ -24,7 +24,16 @@ from continuum_agent import (
 )
 from continuum_agent import schema as s
 from continuum_agent.tools import Arguments
-from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
+from tests.helpers import (
+    FakeEmbedder,
+    FakeIndex,
+    ScriptedModel,
+    TestCounter,
+    code_of,
+    job_call,
+    job_entry,
+    tool_completion,
+)
 
 
 class SlowArgs(Arguments):
@@ -200,7 +209,8 @@ async def test_slow_foreground_hands_off_and_handler_runs_once(config):
         envelope = json.loads(replies[0].content)
         assert envelope["background_reason"] == "foreground_wait_exceeded"
         assert envelope["state"] in {"running", "queued"}
-        job_id = envelope["job_id"]
+        assert envelope["job_id"] == "aaa", "the model names the job by its short code"
+        job_id = await sdk.store.job_by_code("c", envelope["job_id"])
         assert attempts == [1]
 
         owner = sdk.as_owner("test-owner")
@@ -375,16 +385,16 @@ async def test_job_tools_are_exposed_only_when_enabled(config):
     model = ScriptedModel([Completion("done")])
     async with sdk_for(async_config(config), model) as sdk:
         names = [schema["function"]["name"] for schema in sdk.tool_schemas]
-        assert "list_background_jobs" in names
+        assert "background_jobs" in names
         assert "execution_mode" in json.dumps(
             [s for s in sdk.tool_schemas if s["function"]["name"] == "run_command"])
     model2 = ScriptedModel([Completion("done")])
     async with sdk_for(async_config(config, expose_job_tools=False, default_delivery="manual"), model2, partition="no-job-tools") as sdk:
         names = [schema["function"]["name"] for schema in sdk.tool_schemas]
-        assert "list_background_jobs" not in names
+        assert "background_jobs" not in names
 
 
-async def test_get_background_job_returns_the_whole_result(config):
+async def test_a_job_status_returns_the_whole_result(config):
     calls = []
 
     async def handler(arguments, controller):
@@ -407,6 +417,7 @@ async def test_get_background_job_returns_the_whole_result(config):
         # loaded machine can still return before the terminal write lands. Poll the
         # durable state so the rest of the test never depends on that timing.
         await until(lambda: _terminal(sdk, job_id), timeout=15)
+        code = await code_of(sdk, job_id)
         # This client wrote the work; the *next* client must read it. Left running, this
         # scheduler would auto-resume the paused run itself and consume the scripted
         # responses that belong to the reader, making the assertions a race.
@@ -415,7 +426,7 @@ async def test_get_background_job_returns_the_whole_result(config):
     # A second client resumes the paused run, which is the restart path a host uses.
     # The first client is closed so its scheduler cannot hold the conversation lease.
     model2 = ScriptedModel([
-        tool_completion("get_background_job", {"job_id": job_id}, "c2"),
+        job_call(code, "c2"),
         Completion("read"),
         Completion("final"),
     ])
@@ -435,7 +446,7 @@ async def test_get_background_job_returns_the_whole_result(config):
             continued = await sdk2.as_owner("test-owner").run("c", "read the earlier result")
         assert continued.status in {"paused", "completed"}
         replies = [m for m in await sdk2.store.read_messages("c") if m.role == "tool"]
-        payload = json.loads(replies[-1].content)
+        payload = job_entry(replies[-1].content)
         assert len(payload["result"]) == 900
         assert "next_cursor" not in payload
         # Every recorded range stays inside the payload it describes.
@@ -470,12 +481,11 @@ async def test_pending_job_log_lookup_preserves_job_state(config, reader_mode, m
     async def ask_for_logs(messages):
         job = await until(pending_job)
         assert job
-        return tool_completion("get_background_job",
-                               {"job_id": job["id"], "view": "logs", "tail_lines": 5}, "logs")
+        return job_call(job["code"], "logs", view="logs", tail_lines=5)
 
     async def after_logs(messages):
         content = messages[-1]["content"]
-        payload = json.loads(content)
+        payload = job_entry(content)
         expected = {"missing": "unavailable", "broken": "read_failed", "invalid": "read_failed", "timeout": "read_failed",
                     "ready": "ok"}[reader_mode]
         assert payload["state"] == "pending"
@@ -483,15 +493,14 @@ async def test_pending_job_log_lookup_preserves_job_state(config, reader_mode, m
         assert "private executor detail" not in content
         if reader_mode == "ready":
             assert payload["logs"]["text"] == "first\n"
-            return tool_completion("get_background_job", {
-                "job_id": payload["job_id"], "view": "logs", "tail_lines": 5,
-                "cursor": payload["logs"]["next_cursor"],
-            }, "more")
+            assert payload["logs"]["next_cursor"].startswith(payload["job_id"] + ":")
+            return job_call(payload["job_id"], "more", view="logs", tail_lines=5,
+                            cursor=payload["logs"]["next_cursor"])
         return Completion("Keep waiting")
 
     def after_cursor(messages):
-        assert json.loads(messages[-1]["content"])["logs"] == {
-            "status": "empty", "text": "", "next_cursor": json.loads(messages[-3]["content"])["logs"]["next_cursor"],
+        assert job_entry(messages[-1]["content"])["logs"] == {
+            "status": "empty", "text": "", "next_cursor": job_entry(messages[-3]["content"])["logs"]["next_cursor"],
             "stream_closed": False, "truncated": False,
         }
         return Completion("Keep waiting")
@@ -523,22 +532,22 @@ async def test_handler_job_logs_do_not_acknowledge_the_final_result(config):
 
     async def ask_for_logs(messages):
         envelope = json.loads(messages[-1]["content"])
-        assert await until(lambda: _terminal(sdk, envelope["job_id"]))
-        return tool_completion("get_background_job",
-                               {"job_id": envelope["job_id"], "view": "logs"}, "logs")
+        job_id = await sdk.store.job_by_code("c", envelope["job_id"])
+        assert await until(lambda: _terminal(sdk, job_id))
+        return job_call(envelope["job_id"], "logs", view="logs")
 
     async def ask_for_result(messages):
-        payload = json.loads(messages[-1]["content"])
+        payload = job_entry(messages[-1]["content"])
         assert payload["state"] == "completed"
         assert payload["logs"]["text"] == "diagnostic output"
         assert payload["elapsed_seconds"] == round(payload["finished_at"] - payload["started_at"], 2)
         assert "result" not in payload
-        return tool_completion("get_background_job", {"job_id": payload["job_id"]}, "result")
+        return job_call(payload["job_id"], "result")
 
     async def after_result(messages):
-        payload = json.loads(messages[-1]["content"])
+        payload = job_entry(messages[-1]["content"])
         assert payload["result"] == "authoritative outcome"
-        assert not await sdk.store.recorded_deliveries("c", payload["job_id"])
+        assert not await sdk.store.recorded_deliveries("c", await sdk.store.job_by_code("c", payload["job_id"]))
         return Completion("Done")
 
     model = ScriptedModel([
@@ -612,12 +621,13 @@ async def test_explicit_get_acknowledges_the_whole_inline_result(config):
         job_id = (await required_jobs(sdk, result.run_id))[0]
         await sdk.as_owner("test-owner").wait_for_job("c", job_id, timeout_seconds=2)
         await until(lambda: _terminal(sdk, job_id), timeout=15)
-        # The reader below calls get_background_job itself; an auto-resume here would
+        code = await code_of(sdk, job_id)
+        # The reader below calls background_jobs itself; an auto-resume here would
         # answer that tool round with this client instead.
         await _stop_scheduler(sdk)
 
     model2 = ScriptedModel([
-        tool_completion("get_background_job", {"job_id": job_id}, "c2"),
+        job_call(code, "c2"),
         Completion("read"),
         Completion("final"),
     ])

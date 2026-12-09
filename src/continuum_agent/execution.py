@@ -952,7 +952,7 @@ class ExecutionSupervisor:
     def envelope(self, job: JSON, *, reason: str | None = None) -> JSON:
         """The only tool reply for an explicit background or handed-off call."""
         payload: JSON = {
-            "job_id": job["id"],
+            "job_id": job["code"],
             "state": job["state"],
             "execution_mode": job["requested_mode"],
             "background_reason": reason or job.get("background_reason") or "requested",
@@ -960,16 +960,16 @@ class ExecutionSupervisor:
             "progress": job.get("progress") or None,
             "message": (
                 "Execution continues in the background. Automatic delivery sends finished results "
-                "as get_background_job outputs. Use list_background_jobs for status, "
-                "get_background_job / wait_for_background_job for explicit reads, and "
-                "read_tool_result for stored output."
+                "as background_jobs outputs. Use background_jobs to list jobs, read or wait for "
+                "this one by its job_id, and read_tool_result for stored output."
             ),
         }
         if job["requested_mode"] == "detached":
             payload["message"] = (
                 "Execution continues detached: you may answer now. The result is delivered to "
                 "this conversation when it finishes, and starts a new turn if the conversation "
-                "is idle. If you need it before answering, call wait_for_background_job.")
+                "is idle. If you need it before answering, call background_jobs with "
+                "action wait and this job_id.")
         if job["state"] == "queued":
             # Queued for a moment (capacity, or the worker has not picked it up yet): the
             # mode's guidance still applies, so it is kept.
@@ -1425,10 +1425,16 @@ def job_elapsed_seconds(job: JSON) -> float:
     return round(max(0.0, float(end) - float(started)), 2)
 
 
+def host_job_summary(job: JSON, *, preview_chars: int | None = None) -> JSON:
+    """The job view of the host APIs: the model's view, named by the job's UUID, with
+    the short ``code`` the model uses for it."""
+    return {**job_summary(job, preview_chars=preview_chars), "job_id": job["id"], "code": job["code"]}
+
+
 def job_summary(job: JSON, *, preview_chars: int | None = None) -> JSON:
     """Model-facing job view. Never includes the full payload."""
     summary: JSON = {
-        "job_id": job["id"],
+        "job_id": job["code"],
         "tool": job["tool_name"],
         "state": job["state"],
         "execution_mode": job["requested_mode"],

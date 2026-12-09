@@ -135,7 +135,7 @@ async def test_postgres_consumption_and_full_archive_survive_purge(live):
         for row in await store.claim_outbox("publisher"):
             await store.publish_outbox_event(row)
         await store.purge_archived_jobs(older_than_seconds=0)
-        historical = await store.historical_job(conversation, job["id"])
+        historical = await store.historical_job(conversation, job_id=job["id"])
         assert historical["history_message_id"] == pointer
         assert (await store.read_messages(conversation, pointer, pointer))[0].content == body
     finally:

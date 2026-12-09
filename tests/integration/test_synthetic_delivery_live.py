@@ -26,7 +26,7 @@ async def test_live_synthetic_call_output_is_accepted(style):
         {"role": "system", "content": "Reply only with the marker in the tool output."},
         {"role": "user", "content": "Read the finished job."},
         {"role": "assistant", "content": "", "tool_calls": [{"id": "call_sdk_probe", "type": "function",
-            "function": {"name": "get_background_job", "arguments": '{"job_id":"probe"}'}}]},
+            "function": {"name": "background_jobs", "arguments": '{"action":"status","ids":["aaa"]}'}}]},
         {"role": "tool", "tool_call_id": "call_sdk_probe", "content": marker},
     ]
     try:
