@@ -250,6 +250,18 @@ def _registered_handler(handler: Any, context: ToolContext, pass_context: bool) 
     return bound_sync
 
 
+def _default_counter(config: SDKConfig, model: Any) -> TokenCounter:
+    """The counter a model brings, when every endpoint the counter sizes requests for is
+    that kind of model; otherwise the conservative byte estimate."""
+    endpoints = [config.model, *config.model_fallbacks]
+    if config.tool_results.summary_endpoint is not None:
+        endpoints.append(config.tool_results.summary_endpoint)
+    counter = getattr(model, "token_counter", None)
+    if counter is not None and all(e.api_style == config.model.api_style for e in endpoints):
+        return counter
+    return ConservativeTokenCounter()
+
+
 class _SnapshotCounter:
     def __init__(self, counter):
         self.counter = counter
@@ -433,7 +445,7 @@ class AgentSDK:
         self._owned_model = model is None
         self._owned_embedder = embedder is None
         self._owned_index = index is None
-        self.counter = _SnapshotCounter(token_counter or ConservativeTokenCounter())
+        self.counter = _SnapshotCounter(token_counter or _default_counter(config, self.model))
         self.hooks = HookDispatcher(tool_hooks, lifecycle_hooks)
         self.generation = GenerationLifecycle(self.model, self.counter, config.model,
             generation_hooks, model_is_injected=model is not None,

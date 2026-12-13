@@ -15,7 +15,7 @@ from .compaction import SUMMARY_PROMPT, SUMMARY_REQUEST, extract_summary
 from .config import SDKConfig
 from .errors import AgentError, IndexUnavailable
 from .json_logging import JsonEventFormatter
-from .providers import OpenAICompatible
+from .providers import OpenAICompatible, build_chat_model
 from .qdrant import QdrantIndex
 from .sdk import AgentSDK
 from .store import Store
@@ -25,7 +25,8 @@ HELP = (
     "{runs [--state S] [--reason R] [--older-than SECONDS] [--owner ID] [--limit N] [--json] "
     "|queues [--json]|archive [--conversation ID] [--dry-run] [--json]|delete-conversation ID --yes [--json] "
     "|migrate (create, check or upgrade the schema; workers stopped)|seal-blobs (once after upgrading to revision 25; SDK stopped)|migrate-history (once after upgrading to revision 26; SDK stopped)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
-    "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]}"
+    "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]"
+    "|claude-code <login|setup-token|status> [--auth login|keyring|environment] [--data-dir DIR]}"
 )
 
 
@@ -182,7 +183,7 @@ async def initialize(config: SDKConfig, *, migrate: bool, wait_seconds: float = 
 
 async def probe_model(config: SDKConfig) -> dict[str, object]:
     """Explicit opt-in endpoint probe. Makes inference requests; executes no tools."""
-    model, embedder = OpenAICompatible(config.model), OpenAICompatible(config.embedding)
+    model, embedder = build_chat_model(config.model), OpenAICompatible(config.embedding)
     try:
         answer = await model.complete([{"role": "user", "content": "Reply with the single word READY."}], max_output_tokens=256)
         vectors = await embedder.embed(["A local conversation-memory endpoint probe."])
@@ -288,6 +289,10 @@ async def main(arguments: list[str] | None = None) -> int:
         print(HELP)
         return 0
     command = arguments[0]
+    if command == "claude-code":
+        # Interactive sign-in for api_style='claude_code'; needs no database.
+        from .claude_code import claude_code_command
+        return claude_code_command(arguments[1:])
     if command in {"runs", "queues", "archive", "delete-conversation"}:
         result, json_output = await operator_command(SDKConfig.from_env(), arguments)
         print(format_operator_result(result, json_output=json_output))

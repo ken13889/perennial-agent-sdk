@@ -56,7 +56,7 @@ from .errors import (
     ProviderRateLimited,
 )
 from .routing import EndpointRouter
-from .types import JSON, ChatModel, Completion, TokenCounter
+from .types import JSON, ChatModel, Completion, GenerationScope, TokenCounter, current_generation
 
 logger = logging.getLogger("perennial_agent")
 
@@ -357,8 +357,12 @@ class GenerationLifecycle:
         endpoint_config = self.router.endpoints[self.router.index]
         model = self.router.models[self.router.index]
         endpoint_key = (endpoint_config.base_url, endpoint_config.model, endpoint_config.api_style)
-        notice = endpoint_config.synthetic_tool_calls == "never" or (
-            endpoint_config.synthetic_tool_calls == "auto" and endpoint_key in _SYNTHETIC_REJECTED)
+        # Claude Code keeps its own session: it cannot accept an assistant tool call it
+        # did not make, so background deliveries always reach it as a text notice.
+        notice = (endpoint_config.synthetic_tool_calls == "never"
+                  or endpoint_config.api_style == "claude_code"
+                  or (endpoint_config.synthetic_tool_calls == "auto"
+                      and endpoint_key in _SYNTHETIC_REJECTED))
         original_messages = messages
         messages, delivery_form = prepare_endpoint_messages(messages, notice=notice)
         prepared_hooks = (prepare_endpoint_messages(hook_messages, notice=notice)[0]
@@ -495,6 +499,18 @@ class GenerationLifecycle:
                                   tools: list[JSON] | None, max_output_tokens: int, kind: str,
                                   form: str | None, endpoint: EndpointConfig,
                                   key: tuple[str, str, str], conversation_id: str, run_id: str) -> Completion:
+        scope = current_generation.set(GenerationScope(conversation_id, run_id, kind))  # type: ignore[arg-type]
+        try:
+            return await self._complete_scoped(model, original, messages, tools,
+                max_output_tokens, kind, form, endpoint, key, conversation_id, run_id)
+        finally:
+            current_generation.reset(scope)
+
+    async def _complete_scoped(self, model: ChatModel, original: list[JSON], messages: list[JSON],
+                               tools: list[JSON] | None, max_output_tokens: int, kind: str,
+                               form: str | None, endpoint: EndpointConfig,
+                               key: tuple[str, str, str], conversation_id: str,
+                               run_id: str) -> Completion:
         try:
             response = await model.complete(messages, tools=tools,
                 max_output_tokens=max_output_tokens, summarizing=kind != "agent")

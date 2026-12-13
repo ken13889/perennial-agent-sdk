@@ -344,6 +344,18 @@
     "__call__": "async (self, job: 'DerivationJob') -> 'Produced'"
    }
   },
+  "ClaudeCodeSettings": {
+   "fields": {
+    "auth": "typing.Literal['login', 'keyring', 'environment']",
+    "cleanup_period_days": "<class 'int'>",
+    "cli_path": "str | None",
+    "data_dir": "<class 'str'>",
+    "effort": "typing.Optional[typing.Literal['low', 'medium', 'high', 'xhigh', 'max']]",
+    "keyring_service": "<class 'str'>",
+    "keyring_username": "<class 'str'>"
+   },
+   "kind": "class"
+  },
   "CompactionError": {
    "kind": "class"
   },
@@ -469,8 +481,9 @@
   "EmbeddingConfig": {
    "fields": {
     "api_key": "pydantic.types.SecretStr | None",
-    "api_style": "typing.Literal['chat', 'responses']",
+    "api_style": "typing.Literal['chat', 'responses', 'claude_code']",
     "base_url": "<class 'str'>",
+    "claude_code": "perennial_agent.config.ClaudeCodeSettings | None",
     "context_window": "int | None",
     "dimensions": "<class 'int'>",
     "extra_body": "dict[str, typing.Any]",
@@ -491,13 +504,17 @@
     "timeout_seconds": "<class 'float'>",
     "tpm": "float | None"
    },
-   "kind": "class"
+   "kind": "class",
+   "methods": {
+    "validate_embedding_style": "(self) -> 'EmbeddingConfig'"
+   }
   },
   "EndpointConfig": {
    "fields": {
     "api_key": "pydantic.types.SecretStr | None",
-    "api_style": "typing.Literal['chat', 'responses']",
+    "api_style": "typing.Literal['chat', 'responses', 'claude_code']",
     "base_url": "<class 'str'>",
+    "claude_code": "perennial_agent.config.ClaudeCodeSettings | None",
     "context_window": "int | None",
     "extra_body": "dict[str, typing.Any]",
     "first_token_timeout_seconds": "float | None",
@@ -1746,7 +1763,7 @@
   },
   "build_chat_model": {
    "kind": "function",
-   "signature": "(endpoint: 'EndpointConfig', *, error_normalizer: 'ErrorNormalizer | None' = None, defer_rate_limits: 'bool' = False) -> 'OpenAICompatible'"
+   "signature": "(endpoint: 'EndpointConfig', *, error_normalizer: 'ErrorNormalizer | None' = None, defer_rate_limits: 'bool' = False) -> 'OwnedChatModel'"
   },
   "project": {
    "kind": "function",

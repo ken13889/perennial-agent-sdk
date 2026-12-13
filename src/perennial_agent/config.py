@@ -34,6 +34,40 @@ class FrozenConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid", allow_inf_nan=False)
 
 
+class ClaudeCodeSettings(FrozenConfig):
+    """How an ``api_style="claude_code"`` endpoint runs the Claude Code CLI.
+
+    The CLI is the one bundled with the ``claude-code`` extra (``claude-agent-sdk``), run
+    unmodified on this machine with the developer's own sign-in. Intended for personal,
+    single-user use of a Claude subscription; see docs/claude-code.md.
+
+    ``auth`` selects the credential:
+
+    * ``login``: the CLI's own sign-in (``python -m perennial_agent.manage claude-code
+      login``), kept by Claude Code in its config folder.
+    * ``keyring``: a one-year token from ``claude-code setup-token``, read from the OS
+      credential store and passed to the CLI as ``CLAUDE_CODE_OAUTH_TOKEN``.
+    * ``environment``: ``CLAUDE_CODE_OAUTH_TOKEN`` already set in this process.
+
+    With ``keyring`` and ``environment`` the CLI also gets its own config folder under
+    ``data_dir``, so the developer's interactive Claude Code settings, memory files and
+    transcript cleanup never touch these sessions. ``login`` must share the default
+    folder, because that is where the sign-in lives.
+
+    Perennial's compaction is the only one: Claude's auto-compaction is switched off for
+    the CLI processes this backend starts, through settings passed with each start. The
+    developer's own Claude Code settings files are never written.
+    """
+
+    auth: Literal["login", "keyring", "environment"] = "login"
+    data_dir: str = ".perennial/claude-code"
+    effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
+    cleanup_period_days: int = Field(default=3650, ge=1)
+    cli_path: str | None = None
+    keyring_service: str = "perennial-agent"
+    keyring_username: str = "claude-code"
+
+
 class EndpointConfig(FrozenConfig):
     base_url: str = "http://127.0.0.1:8000/v1"
     model: str = "local-model"
@@ -73,8 +107,13 @@ class EndpointConfig(FrozenConfig):
     # tools and which accepts ``extra_body={"reasoning": {"effort": "low"}}``
     # (``low``, ``medium``, ``high``, ...). It is non-streaming: ``timeout_seconds``
     # bounds the whole generation and ``stream`` is ignored.
-    api_style: Literal["chat", "responses"] = "chat"
+    # ``claude_code`` runs the Claude Code CLI with a Claude subscription instead of an
+    # HTTP endpoint: ``base_url`` and ``api_key`` are unused, ``model`` is a Claude alias
+    # or model ID, ``timeout_seconds`` bounds one whole turn, and ``claude_code`` holds
+    # its settings (docs/claude-code.md).
+    api_style: Literal["chat", "responses", "claude_code"] = "chat"
     synthetic_tool_calls: Literal["auto", "always", "never"] = "auto"
+    claude_code: ClaudeCodeSettings | None = None
 
     @model_validator(mode="after")
     def validate_endpoint(self) -> EndpointConfig:
@@ -84,6 +123,15 @@ class EndpointConfig(FrozenConfig):
         forbidden = {"messages", "tools", "tool_choice", "stream", "model", "max_completion_tokens", "max_tokens", "max_output_tokens", "input", "stream_options"}
         if forbidden.intersection(self.extra_body):
             raise ValueError("extra_body cannot override SDK-controlled request fields")
+        if self.claude_code is not None and self.api_style != "claude_code":
+            raise ValueError("claude_code settings apply only to api_style='claude_code'")
+        if self.api_style == "claude_code":
+            if self.api_key is not None:
+                raise ValueError("api_style='claude_code' signs in through Claude Code, not api_key")
+            if self.synthetic_tool_calls == "always":
+                raise ValueError("api_style='claude_code' cannot replay synthetic tool calls")
+            if self.input_modalities != {"text"}:
+                raise ValueError("api_style='claude_code' accepts text input only")
         unknown = self.input_modalities - {"text", "image", "document"}
         if unknown:
             raise ValueError(f"input_modalities accepts text, image and document (got {sorted(unknown)})")
@@ -96,6 +144,12 @@ class EmbeddingConfig(EndpointConfig):
     revision: str = "1"
     timeout_seconds: float = Field(default=45, gt=0)
     retry_ambiguous_transport: bool = True
+
+    @model_validator(mode="after")
+    def validate_embedding_style(self) -> EmbeddingConfig:
+        if self.api_style == "claude_code":
+            raise ValueError("Claude Code has no embeddings endpoint; use an embeddings server")
+        return self
 
     @property
     def vector_name(self) -> str:

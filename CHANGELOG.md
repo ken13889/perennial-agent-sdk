@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased - Claude Code backend
+
+- `EndpointConfig(api_style="claude_code", claude_code=ClaudeCodeSettings(...))` runs the
+  Claude Code CLI (bundled with the new `claude-code` extra) signed in with the
+  developer's own subscription, for personal use. Tool calls are deferred to Perennial
+  and resumed with its result; a Claude session is reused while requests extend it and
+  seeded from the rendered context otherwise. Only the request's tools are visible:
+  built-ins, settings MCP servers and claude.ai connectors are off, and a mismatch fails
+  the generation. Perennial's compaction is the only one: Claude's auto-compaction is
+  off for the CLI processes the backend starts (passed inline, no settings file is
+  written). See [the Claude Code backend](docs/claude-code.md).
+- When every endpoint is a Claude Code endpoint and no `token_counter` is given, the SDK
+  counts with `CalibratedTokenCounter`: the byte estimate scaled by the prompt sizes
+  Claude reports (kept in `data_dir/calibration.json`), so compaction triggers near the
+  real window instead of at a third of it.
+- `python -m perennial_agent.manage claude-code login|setup-token|status`.
+- `build_chat_model` returns an `OwnedChatModel` (a `ChatModel` with `close()`), and
+  `probe-model` uses it, so it probes any configured style.
+- `perennial_agent.types.current_generation`: the generation lifecycle publishes the
+  conversation, run and kind of each model call; stateless adapters ignore it.
+- No schema change.
+
 ## Unreleased - renamed perennial-agent-sdk
 
 - The distribution is `perennial-agent-sdk`, the package `perennial_agent` (and

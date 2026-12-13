@@ -72,6 +72,10 @@ see [source provenance](docs/upstream.md), the vendored prompt, and MIT notices.
   reasoning effort (`extra_body={"reasoning": {"effort": "low"}}`) while still using
   function tools, which some models refuse on `/chat/completions`. See
   [the API notes](docs/api.md).
+- `EndpointConfig(api_style="claude_code")`: the Claude Code CLI with your own Claude
+  subscription, for personal use. Perennial keeps the transcript, its compaction and
+  durable tool execution; Claude sessions are a resumable cache of it, and only the
+  request's tools are visible. See [the Claude Code backend](docs/claude-code.md).
 - Ordered endpoint failover with per-endpoint circuit breakers, used only when the
   failed endpoint certainly did not generate.
 - Optional per-endpoint admission queues backed by Redis, with adaptive rate limits,

@@ -11,7 +11,7 @@ from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 
@@ -25,7 +25,7 @@ from .errors import (
     ProviderError,
     ProviderRateLimited,
 )
-from .types import JSON, Completion, json_text
+from .types import JSON, ChatModel, Completion, json_text
 
 # A host-supplied classifier for provider error shapes this adapter does not know.
 # It must inspect the status code and parsed body only, and return ``None`` to defer to
@@ -629,12 +629,21 @@ class OpenAIResponses(OpenAICompatible):
             raise ProtocolError("Malformed Responses API response") from exc
 
 
+class OwnedChatModel(ChatModel, Protocol):
+    """A model the SDK constructed and therefore closes."""
+
+    async def close(self) -> None: ...
+
+
 def build_chat_model(endpoint: EndpointConfig, *,
                      error_normalizer: ErrorNormalizer | None = None,
-                     defer_rate_limits: bool = False) -> OpenAICompatible:
+                     defer_rate_limits: bool = False) -> OwnedChatModel:
     """The adapter an endpoint's ``api_style`` selects."""
-    factory = OpenAIResponses if getattr(endpoint, "api_style", "chat") == "responses" \
-        else OpenAICompatible
+    if endpoint.api_style == "claude_code":
+        # Imported here: it needs the optional ``claude-code`` extra.
+        from .claude_code import ClaudeCodeModel
+        return ClaudeCodeModel(endpoint)
+    factory = OpenAIResponses if endpoint.api_style == "responses" else OpenAICompatible
     return factory(endpoint, error_normalizer=error_normalizer,
                    defer_rate_limits=defer_rate_limits)
 

@@ -25,7 +25,11 @@ admission = ["essential-rate-limiter>=0.3,<0.4"]
 postgres = ["psycopg[binary]>=3.2,<4"]
 tokenizer = ["transformers>=4.51,<6"]
 test = ["pytest>=8.3,<10", "pytest-asyncio>=1.0,<2", "pytest-cov>=6,<8", "PyYAML>=6,<7",
-        "openai>=1.60,<3", "uvicorn>=0.30,<1", "python-multipart>=0.0.9,<1"]
+        "openai>=1.60,<3", "uvicorn>=0.30,<1", "python-multipart>=0.0.9,<1",
+        "claude-agent-sdk>=0.2.192,<0.3"]
+# api_style="claude_code": the Claude Code CLI (bundled in claude-agent-sdk) signed in with
+# the developer's own Claude subscription; keyring stores a setup-token. docs/claude-code.md
+claude-code = ["claude-agent-sdk>=0.2.192,<0.3", "keyring>=25,<26"]
 # The Responses adapter itself is a plain ASGI application; this extra adds the
 # server and the streaming multipart parser used by POST /v1/files.
 responses = ["uvicorn>=0.30,<1", "python-multipart>=0.0.9,<1"]

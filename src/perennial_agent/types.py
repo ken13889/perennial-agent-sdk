@@ -4,6 +4,7 @@ import json
 import math
 import re
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
@@ -502,6 +503,24 @@ class Chunk:
             "text": self.text,
             "schema_version": 1,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationScope:
+    """The conversation a model call belongs to.
+
+    Set by the generation lifecycle for the duration of each ``ChatModel.complete`` call.
+    Stateless adapters ignore it; a stateful backend (Claude Code) keys its own session
+    state on ``conversation_id``. Summary calls made outside the lifecycle have no scope.
+    """
+
+    conversation_id: str
+    run_id: str
+    kind: Literal["agent", "summary", "tool_result_summary"]
+
+
+current_generation: ContextVar[GenerationScope | None] = ContextVar(
+    "perennial_current_generation", default=None)
 
 
 class ChatModel(Protocol):
