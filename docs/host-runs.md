@@ -91,13 +91,15 @@ on an older profile moves them with `reconfigure_partition`.
 
 ## Relay
 
-Relay 3.24 runs its chat on two `AgentSDK` profiles: partition `relay-chat` and
-partition `relay-tasks` (delegated tasks, each in its own conversation `task-<id>`).
+Relay runs its chat on two `AgentSDK` profiles: partitions `relay-chat-<fingerprint>` and
+`relay-tasks-<fingerprint>` (delegated tasks, each in its own conversation `task-<id>`).
+Each profile has its own partition, named by its fingerprint, because the SDK refuses a
+partition whose profile changed; a conversation moves to the current partition at its
+next request (`reconfigure_partition`).
 
 - A `ChatModel` over Relay's provider (routing, keys, sharing policy, usage).
-- Relay's tools as `ToolSpec`s over its tool executor, next to the SDK's job tools. The
-  list is fixed so that the profile does not change with settings: a disabled tool
-  refuses when it is called.
+- Relay's tools as `ToolSpec`s over its tool executor, next to the SDK's job tool. The
+  list does not change with settings: a disabled tool refuses when it is called.
 - The turn context carries Relay's state (tasks, approvals, agents). A task's context
   carries its role, its approvals and the shared conversation.
 - Relay's object storage holds the files. Memory is off.
