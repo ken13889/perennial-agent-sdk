@@ -2,13 +2,14 @@
 
 ``FakeClaude`` plays Claude's side of each CLI start: it reports the offered tools,
 calls the adapter's real ``PreToolUse`` hook and MCP handlers, and ends each turn the
-way the CLI does (``tool_deferred`` or ``end_turn``). Messages are the SDK's own types.
-The live counterpart, against a real subscription, is local_testing/claude_code_live.py.
+way the CLI does. Messages are the SDK's own types.
+The live counterpart, against a real subscription, is scripts/claude_code_live.py.
 """
 from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 
 import pytest
@@ -33,6 +34,7 @@ from perennial_agent.claude_code import (  # noqa: E402
 from perennial_agent.providers import ConservativeTokenCounter, build_chat_model  # noqa: E402
 from perennial_agent.types import GenerationScope, current_generation  # noqa: E402
 from tests.helpers import FakeEmbedder, FakeIndex, TestCounter  # noqa: E402
+from tests.test_async_jobs import SlowArgs, async_config, until  # noqa: E402
 
 USAGE = {"input_tokens": 5, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 10,
          "output_tokens": 7}
@@ -42,8 +44,9 @@ class FakeClaude:
     """Scripted Claude Code processes, played the way the CLI does.
 
     Each script step is one model reply: ``("text", str)``, ``("call", name, args)``,
-    ``("calls", [(name, args), ...])``, ``("foreign", tool_name)``, or an exception to
-    raise. A reply is streamed as the CLI streams it (``message_start``, one assistant
+    ``("calls", [(name, args), ...])``, ``("foreign", tool_name)``, an exception to
+    raise, or a function of the process record so far that returns one of these (a reply
+    that depends on what Claude was sent). A reply is streamed as the CLI streams it (``message_start``, one assistant
     message per block, ``message_delta`` with the stop reason, ``message_stop``). After a
     reply with calls, each call goes through the real ``PreToolUse`` hook and MCP handler,
     one after another, and the same process continues with the next step: the handler
@@ -100,6 +103,8 @@ class FakeClaude:
             return
         while True:
             step = self.script.pop(0)
+            if callable(step):
+                step = step(record)
             if isinstance(step, BaseException):
                 raise step
             kind = step[0]
@@ -121,7 +126,8 @@ class FakeClaude:
             for block in blocks:
                 assert await decide(block.name, block.input, block.id) == "allow"
                 result = await turn.tools[block.name].handler(block.input)
-                record["results"].append(result["content"][0]["text"])
+                record["results"].append("\n\n".join(c["text"] for c in result["content"]
+                                                     if c["type"] == "text"))
                 yield cc.UserMessage([cc.ToolResultBlock(block.id, result["content"])])
 
 
@@ -347,6 +353,102 @@ async def test_parallel_calls_run_as_one_batch_through_the_sdk(config, tmp_path)
     assert sorted(started) == ["bolts", "gears"], "Perennial ran both calls of the reply together"
     assert len(fake.turns) == 1 and sorted(fake.turns[0]["results"]) == ["12", "3"]
     assert len(messages[1].tool_calls) == 2
+
+
+# -- background jobs that finish later --------------------------------------------------
+# Claude Code cannot take a tool call it did not make, so a finished job reaches it as
+# Perennial's text notice; Claude then reads the result with background_jobs.
+
+def detached_report(release: asyncio.Event):
+    from perennial_agent import ToolSpec
+
+    async def report(arguments, context):
+        await release.wait()
+        return "payload-report: 42 pages"
+    return ToolSpec(name="report", description="Write the report.", arguments=SlowArgs,
+                    handler=report, background_supported=True)
+
+
+def read_the_job(record) -> tuple:
+    """Claude's reply to a notice: read the job it names."""
+    sent = "\n".join([record["prompt"] if isinstance(record["prompt"], str) else "",
+                      *record["results"]])
+    (code,) = re.findall(r"Background job (\w+) \(report\) finished with state completed", sent)
+    return ("call", "background_jobs", {"action": "status", "ids": [code]})
+
+
+def answer_with_the_payload(record) -> tuple:
+    (payload,) = re.findall(r"payload-report: \d+ pages", record["results"][-1])
+    return ("text", f"The report is done ({payload}).")
+
+
+async def job_done(sdk) -> bool:
+    jobs = (await sdk.store.list_jobs("c", view="all", limit=10))[0]
+    return bool(jobs) and jobs[0]["state"] == "completed"
+
+
+async def test_a_job_finishing_while_the_conversation_is_idle_wakes_it_and_resumes_the_session(
+        config, tmp_path):
+    release = asyncio.Event()
+    fake = FakeClaude([("call", "report", {"label": "q3", "execution_mode": "detached"}),
+                       ("text", "I started the report."),
+                       read_the_job, answer_with_the_payload])
+    sdk, _ = sdk_with(async_config(config), tmp_path, fake, tools=[detached_report(release)])
+    async with sdk:
+        first = await sdk.as_owner("me").run("c", "Write the report.", request_id="r1")
+        assert first.status == "completed" and first.content == "I started the report."
+        release.set()
+
+        async def woken():
+            messages = await sdk.store.read_messages("c")
+            done = messages[-1].role == "assistant" and "The report is done" in messages[-1].content
+            return messages if done else None
+        messages = await until(woken, timeout=20)
+    assert messages, "the finished job woke the conversation"
+    assert messages[-1].content == "The report is done (payload-report: 42 pages)."
+    first_process, wake = fake.turns
+    assert first_process["resume"] is None and wake["resume"] == "session-1"
+    assert "finished with state completed" in wake["prompt"]
+    assert "payload-report" not in wake["prompt"], "the notice names the job, not its result"
+    assert "payload-report: 42 pages" in wake["results"][0], "background_jobs read the result"
+    modes = [m.raw["claude_code"]["mode"] for m in messages if "claude_code" in m.raw]
+    assert modes == ["seeded", "continued", "resumed", "continued"]
+
+
+async def test_a_job_finishing_during_another_tool_call_reaches_the_open_process(config, tmp_path):
+    release = asyncio.Event()
+    holder: dict = {}
+
+    async def check_mail(arguments, context):
+        # The detached report finishes while this call runs.
+        release.set()
+        assert await until(lambda: job_done(holder["sdk"]), timeout=10)
+        return "no new mail"
+
+    fake = FakeClaude([("call", "report", {"label": "q3", "execution_mode": "detached"}),
+                       ("call", "check_mail", {}),
+                       read_the_job, answer_with_the_payload])
+    from perennial_agent import ToolSpec
+    mail = ToolSpec(name="check_mail", description="Check mail.", handler=check_mail,
+                    arguments={"type": "object", "properties": {}})
+    sdk, _ = sdk_with(async_config(config), tmp_path, fake,
+                      tools=[detached_report(release), mail])
+    holder["sdk"] = sdk
+    async with sdk:
+        result = await sdk.as_owner("me").run("c", "Write the report, then check mail.",
+                                              request_id="r1")
+        messages = await sdk.store.read_messages("c")
+    assert result.status == "completed"
+    assert result.content == "The report is done (payload-report: 42 pages)."
+    (only,) = fake.turns  # one CLI process from start to finish
+    mail_result = only["results"][1]
+    assert mail_result.startswith("no new mail")
+    assert "[Message received while the tool ran]" in mail_result
+    assert "finished with state completed" in mail_result
+    assert "payload-report: 42 pages" in only["results"][2], "background_jobs read the result"
+    assert not [m for m in messages if m.raw.get("sdk_generated") == "background_wake"]
+    modes = [m.raw["claude_code"]["mode"] for m in messages if "claude_code" in m.raw]
+    assert modes == ["seeded", "continued", "continued", "continued"]
 
 
 async def test_only_the_requests_tools_are_passed(tmp_path):
@@ -597,9 +699,8 @@ def test_every_auth_mode_uses_the_backends_own_config_folder(tmp_path, monkeypat
     login = cli_environment(ClaudeCodeSettings(config_dir=str(tmp_path / "app")))
     assert login["CLAUDE_CONFIG_DIR"] == str((tmp_path / "app").resolve())
     assert login["CLAUDE_CODE_OAUTH_TOKEN"] == ""  # the app's sign-in, not an inherited token
-    default = Path(cli_environment(ClaudeCodeSettings())["CLAUDE_CONFIG_DIR"])
-    assert default == Path.home().joinpath(".perennial", "claude-code").resolve()
-    assert default != Path.home() / ".claude"
+    default = Path(ClaudeCodeSettings().config_dir).expanduser()
+    assert default == Path.home() / ".perennial" / "claude-code" != Path.home() / ".claude"
     environment = ClaudeCodeSettings(auth="environment", config_dir=str(tmp_path / "app"))
     env = cli_environment(environment)
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in env and env["CLAUDE_CONFIG_DIR"] == login["CLAUDE_CONFIG_DIR"]
@@ -609,3 +710,18 @@ def test_every_auth_mode_uses_the_backends_own_config_folder(tmp_path, monkeypat
     # The sign-in commands create the credential, so they run without one.
     keyring = ClaudeCodeSettings(auth="keyring", config_dir=str(tmp_path / "app"))
     assert cli_environment(keyring, credential=False)["CLAUDE_CODE_OAUTH_TOKEN"] == ""
+
+
+async def test_the_backends_folders_are_ignored_by_git(tmp_path):
+    """Sign-in (config_dir) and sessions, replies and calibration (data_dir) never reach
+    a project's repository, wherever the folders are put."""
+    from perennial_agent.claude_code import cli_environment
+    model = ClaudeCodeModel(endpoint(tmp_path, config_dir=str(tmp_path / "repo" / "signin")),
+                            runner=FakeClaude([("text", "hi")]))
+    cli_environment(model.settings)
+    for folder in (tmp_path / "cc", tmp_path / "repo" / "signin"):
+        assert (folder / ".gitignore").read_text(encoding="utf-8").splitlines()[-1] == "*"
+    existing = tmp_path / "mine"
+    existing.mkdir()
+    cli_environment(ClaudeCodeSettings(config_dir=str(existing)))
+    assert not (existing / ".gitignore").exists(), "a folder that already exists is left alone"

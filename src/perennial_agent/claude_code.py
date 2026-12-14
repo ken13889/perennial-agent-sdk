@@ -451,9 +451,19 @@ def read_keyring_token(settings: ClaudeCodeSettings) -> str:
     return token
 
 
+def private_folder(path: Path) -> Path:
+    """Create ``path`` with a ``.gitignore`` that ignores everything in it, so a project's
+    git never picks up sign-in, sessions or replies. A folder that exists is left as it is."""
+    if not path.exists():
+        path.mkdir(parents=True)
+        (path / ".gitignore").write_text("# Created by perennial_agent: local state, never commit.\n*\n",
+                                         encoding="utf-8")
+    return path
+
+
 def config_folder(settings: ClaudeCodeSettings) -> Path:
     """The CLI's config folder for this backend: never the developer's ``~/.claude``."""
-    return Path(settings.config_dir).expanduser().resolve()
+    return private_folder(Path(settings.config_dir).expanduser().resolve())
 
 
 def cli_environment(settings: ClaudeCodeSettings, *, credential: bool = True) -> dict[str, str]:
@@ -611,7 +621,7 @@ class ClaudeCodeModel:
         self.config = config
         self.settings = config.claude_code or ClaudeCodeSettings()
         self.runner: Runner = runner or run_cli
-        self.data_dir = Path(self.settings.data_dir).resolve()
+        self.data_dir = private_folder(Path(self.settings.data_dir).resolve())
         self._locks: dict[str, asyncio.Lock] = {}
         self._live: dict[str, _Process] = {}
         self.token_counter = CalibratedTokenCounter(self.data_dir / "calibration.json")

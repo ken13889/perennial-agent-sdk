@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased - Claude Code backend: job deliveries tested, folders kept out of git
+
+- Tests and a live scenario (`scripts/claude_code_live.py`, scenario 5) for background
+  jobs that finish later: during another tool call the notice reaches the open CLI
+  process with that call's result; in an idle conversation the wake run resumes Claude's
+  session. `--only` runs chosen live scenarios.
+- The backend creates `config_dir` and `data_dir` with a `.gitignore` that ignores
+  everything, so sign-in, sessions and replies cannot be committed to a project.
+
 ## Unreleased - Claude Code backend: parallel tool calls, images, own sign-in
 
 - Parallel tool calls: a Claude reply is returned with all its calls while its CLI

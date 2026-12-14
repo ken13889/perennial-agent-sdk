@@ -29,7 +29,9 @@ The backend never uses your own `~/.claude`. Its CLI runs with its own config fo
 sign-in, its Claude session files and their cleanup. Your interactive Claude Code and
 this backend never refresh the same sign-in or delete each other's sessions. `data_dir`
 (default `.perennial/claude-code`, one per project) holds the session records, working
-folders and token calibration.
+folders and token calibration. When the backend creates either folder it puts a
+`.gitignore` in it that ignores everything, so neither the sign-in nor replies can be
+committed to a project's repository. A folder that already exists is left as it is.
 
 For unattended runs, `claude-code setup-token` creates a one-year token in the browser
 and saves it in the OS credential store (Windows Credential Manager, macOS Keychain).
@@ -128,12 +130,28 @@ reply that calls tools is returned with all its calls, and its CLI process stays
    the next reply, which the same request returns (`mode: "continued"`).
 
 The process waits at most `ClaudeCodeSettings.hold_seconds` (default 300; a 320-second
-wait was verified live). Results that come later (a tool pending on a person, an
-approval, a restart of the Python process) find the process gone, and the next request
-seeds a new session from Perennial's record instead (`mode: "reseeded"`).
+wait was verified live). Only the idle CLI process is stopped; Perennial's calls and jobs
+go on. Since a slow call becomes a background job after `foreground_yield_after_seconds`,
+results normally return well within the hold. Results that come later (a tool pending on
+a person, an approval, a restart of the Python process) find the process gone, and the
+next request seeds a new session from Perennial's record instead (`mode: "reseeded"`):
+nothing is lost, but that request reads the whole record without Claude's prompt cache.
+`hold_seconds` has no upper bound. A longer hold keeps one CLI process (roughly 100 to
+200 MB) running per waiting conversation, and only waits up to 320 seconds have been
+tested live.
 
-Background-job deliveries reach Claude as text notices, because a session cannot accept
-an assistant tool call it did not make.
+### Background jobs that finish later
+
+A session cannot accept an assistant tool call it did not make. So a finished job
+reaches Claude as Perennial's text notice ("Background job … finished with state …"),
+never as a synthetic `background_jobs` call, and Claude reads the result with
+`background_jobs` (`status`):
+
+- finished **during another tool call**: the notice is added to that call's result
+  ("[Message received while the tool ran]") and goes to the open process, in the same
+  run;
+- finished **while the conversation is idle**: the wake run's notice resumes Claude's
+  session (`mode: "resumed"`).
 
 ### Only the request's tools
 
@@ -216,6 +234,8 @@ process also has its turn count and `total_cost_usd`. Thinking runs, but Claude 
   - three calls in one reply, run as one parallel batch and answered in the same process;
   - a pending tool result delivered after a restart (a new session is seeded);
   - a deleted session file;
-  - Perennial's own compaction, triggered by the calibrated counter.
+  - Perennial's own compaction, triggered by the calibrated counter;
+  - a detached job that wakes an idle conversation, and one that finishes during
+    another tool call.
 
-  It also checks that every CLI start offered exactly the request's tools.
+  `--only 1b 5` runs only the scenarios named. It also checks that every CLI start offered exactly the request's tools.
