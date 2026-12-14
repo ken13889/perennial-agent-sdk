@@ -1,17 +1,21 @@
 """Live check of api_style="claude_code" against a real Claude subscription.
 
-Uses the Claude Code sign-in of this machine (or --auth keyring/environment) and spends
+Uses the backend's own sign-in (`python -m perennial_agent.manage claude-code login`
+once, or --auth keyring/environment), never your ~/.claude, and spends
 a little of the plan's allowance: about a dozen short turns on the chosen model. It
 needs no Qdrant and no embeddings server (memory is off).
 
-    python scripts/claude_code_live.py [--model haiku] [--auth login] [--keep]
+    python scripts/claude_code_live.py [--model haiku] [--auth login] [--config-dir DIR] [--keep]
 
 Scenarios:
   0. The CLI this backend starts reports Claude's auto-compaction off, and the developer's
      own Claude Code settings files are unchanged by the whole run.
-  1. A tool call is deferred, Perennial runs it, the same Claude session resumes.
-  2. The Python process "restarts" between a pending tool call and its result: a new
-     SDK and a new model instance resume the same Claude session from the record.
+  1. A tool call waits in the open CLI process while Perennial runs it; the same
+     process gives the answer.
+  1b. Three calls in one reply: Perennial runs them as one parallel batch, and the
+     same process gets all three results.
+  2. The Python process "restarts" between a pending tool call and its result: the
+     CLI process is gone, so a new SDK seeds a new session from Perennial's record.
   3. Claude's session file is deleted: the next request seeds a new session from
      Perennial's transcript and the model still knows the earlier answer.
   4. Perennial compacts (small context window): the counter has learned Claude's token
@@ -44,7 +48,7 @@ from perennial_agent import (
     ToolPending,
     ToolResult,
 )
-from perennial_agent.claude_code import ClaudeCodeModel, Turn, run_cli
+from perennial_agent.claude_code import ClaudeCodeModel, Turn, config_folder, run_cli
 
 SYSTEM = ("You are a stock assistant for a small warehouse. To find a stock level, call "
           "run_command with the command 'stock <product>'. Answer in one short sentence.")
@@ -52,8 +56,7 @@ STARTS: list[dict[str, Any]] = []
 
 
 async def recording_runner(turn: Turn):
-    record = {"resume": turn.options.resume, "prompt": turn.prompt is not None,
-              "allowed": sorted(turn.options.allowed_tools), "offered": None}
+    record = {"resume": turn.options.resume, "allowed": sorted(turn.options.allowed_tools), "offered": None}
     STARTS.append(record)
     async for message in run_cli(turn):
         if getattr(message, "subtype", None) == "init":
@@ -61,12 +64,17 @@ async def recording_runner(turn: Turn):
         yield message
 
 
+def backend_settings(root: Path, args: argparse.Namespace) -> ClaudeCodeSettings:
+    extra = {"config_dir": args.config_dir} if args.config_dir else {}
+    return ClaudeCodeSettings(auth=args.auth, data_dir=str(root / "claude-code"), **extra)
+
+
 def build(root: Path, args: argparse.Namespace, *, context_window: int = 32768,
-          run_command: Any = None) -> AgentSDK:
+          run_command: Any = None, parallel: bool = False) -> AgentSDK:
     root.mkdir(parents=True, exist_ok=True)
     endpoint = EndpointConfig(
         api_style="claude_code", model=args.model, timeout_seconds=300,
-        claude_code=ClaudeCodeSettings(auth=args.auth, data_dir=str(root / "claude-code")))
+        claude_code=backend_settings(root, args))
     config = SDKConfig(
         database=DatabaseConfig(url="sqlite:///" + str(root / "agent.db"), auto_migrate=True),
         model=endpoint,
@@ -77,7 +85,8 @@ def build(root: Path, args: argparse.Namespace, *, context_window: int = 32768,
         archive=ArchiveConfig(directory=str(root / "archive")),
         async_tools=AsyncToolConfig(enabled=False))
     model = ClaudeCodeModel(endpoint, runner=recording_runner)
-    return AgentSDK(config, model=model, run_command=run_command)
+    return AgentSDK(config, model=model, run_command=run_command,
+                    parallel_safe_callbacks=frozenset({"run_command"}) if parallel else frozenset())
 
 
 async def last_mode(sdk: AgentSDK, conversation: str) -> str:
@@ -97,7 +106,7 @@ async def scenario_0(root: Path, args: argparse.Namespace) -> None:
     import claude_agent_sdk as cc
     model = ClaudeCodeModel(EndpointConfig(
         api_style="claude_code", model=args.model,
-        claude_code=ClaudeCodeSettings(auth=args.auth, data_dir=str(root / "claude-code"))))
+        claude_code=backend_settings(root, args)))
 
     async def no_hook(*_: Any) -> dict:
         return {}
@@ -122,7 +131,7 @@ def user_settings() -> dict[str, bytes | None]:
 
 
 async def scenario_1(root: Path, args: argparse.Namespace) -> None:
-    print("1. deferred tool call, resumed in the same session")
+    print("1. a tool call waits in the open process for Perennial's result")
     calls: list[str] = []
 
     async def stock(arguments: dict, context: Any) -> ToolResult:
@@ -136,9 +145,37 @@ async def scenario_1(root: Path, args: argparse.Namespace) -> None:
         check(result.status == "completed", f"run completed: {result.content!r}")
         check("42" in result.content, "answer uses Perennial's tool result")
         check(calls and calls[0].startswith("stock"), f"Perennial ran the tool once: {calls}")
-        check(len(STARTS) >= 2 and STARTS[1]["resume"] is not None and not STARTS[1]["prompt"],
-              "second CLI start resumed the session without a prompt")
-        check(await last_mode(sdk, "one") == "resumed", "final reply came from the resumed session")
+        check(len(STARTS) == 1, f"one CLI process for the whole run ({len(STARTS)} starts)")
+        check(await last_mode(sdk, "one") == "continued", "final reply came from the same process")
+
+
+async def scenario_1b(root: Path, args: argparse.Namespace) -> None:
+    print("1b. three calls in one reply, run as one parallel batch")
+    levels = {"apples": "10", "pears": "20", "plums": "30"}
+    running, peak, seen = 0, 0, []
+
+    async def stock(arguments: dict, context: Any) -> ToolResult:
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await asyncio.sleep(1)
+        running -= 1
+        product = arguments["command"].split()[-1].strip("'\"").lower()
+        seen.append(product)
+        return ToolResult(f"{product}: {levels.get(product, '0')} units")
+
+    async with build(root / "parallel", args, run_command=stock, parallel=True) as sdk:
+        STARTS.clear()
+        result = await sdk.as_owner("me").run(
+            "parallel", "Check apples, pears and plums at the same time (three calls in one "
+            "reply), then give the total.", request_id="1")
+        messages = await sdk.store.read_messages("parallel")
+        check(result.status == "completed" and "60" in result.content, f"answer: {result.content!r}")
+        widest = max(len(m.tool_calls or []) for m in messages)
+        check(widest == 3, f"one reply carried all three calls ({widest})")
+        check(peak == 3, f"Perennial ran them together (peak {peak}): {sorted(seen)}")
+        check(len(STARTS) == 1, f"one CLI process for the whole run ({len(STARTS)} starts)")
+        check(await last_mode(sdk, "parallel") == "continued", "the same process got all results")
 
 
 async def pending(arguments: dict, context: Any) -> ToolPending:
@@ -159,7 +196,8 @@ async def scenario_2(root: Path, args: argparse.Namespace) -> None:
                                        executor_ref="warehouse", completed_by="live-check")
         done = await owner.resume("two")
         check(done.status == "completed" and "17" in done.content, f"resumed answer: {done.content!r}")
-        check(await last_mode(sdk, "two") == "resumed", "the Claude session survived the restart")
+        check(await last_mode(sdk, "two") == "reseeded",
+              "the CLI process ended with the restart; a new session was seeded")
 
 
 async def scenario_3(root: Path, args: argparse.Namespace) -> None:
@@ -168,8 +206,11 @@ async def scenario_3(root: Path, args: argparse.Namespace) -> None:
     async with build(root, args, run_command=pending) as sdk:
         messages = await sdk.store.read_messages("two")
         session = messages[-1].raw["claude_code"]["session_id"]
-        removed = [path for path in Path.home().joinpath(".claude", "projects").glob(f"*/{session}.jsonl")]
-        removed += list((root / "claude-code").glob(f"config/projects/*/{session}.jsonl"))
+        folder = config_folder(backend_settings(root, args))
+        removed = list(folder.glob(f"projects/*/{session}.jsonl"))
+        if folder != (Path.home() / ".claude").resolve():
+            check(not list(Path.home().glob(f".claude/projects/*/{session}.jsonl")),
+                  "the session is in the backend's config folder, not in ~/.claude")
         for path in removed:
             path.unlink()
         check(bool(removed), f"deleted the session file ({len(removed)})")
@@ -206,6 +247,7 @@ async def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model", default="haiku")
     parser.add_argument("--auth", default="login", choices=["login", "keyring", "environment"])
+    parser.add_argument("--config-dir", help="the backend's CLI config folder (default: the settings default)")
     parser.add_argument("--keep", action="store_true", help="keep the data folder")
     args = parser.parse_args()
     if not os.environ.get("PERENNIAL_BLOB_KEYS"):
@@ -217,7 +259,7 @@ async def main() -> int:
     root.mkdir(parents=True)
     before = user_settings()
     try:
-        for scenario in (scenario_0, scenario_1, scenario_2, scenario_3, scenario_4):
+        for scenario in (scenario_0, scenario_1, scenario_1b, scenario_2, scenario_3, scenario_4):
             await scenario(root, args)
         check(user_settings() == before, "your Claude Code settings files are unchanged")
         mismatched = [s for s in STARTS if s["offered"] is not None and s["offered"] != s["allowed"]]

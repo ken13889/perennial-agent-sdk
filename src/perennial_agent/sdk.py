@@ -3175,9 +3175,8 @@ class AgentSDK:
                 arguments_contract=_arguments_contract(ExecuteSkillArgs),
                 handler_version=spec.version if spec else "1",
                 # A skill without an executable capability may still be foreground-only.
-                background_supported=(self._config.async_tools.enabled
-                                      and (spec.background_supported if spec is not None
-                                           else False)),
+                background_supported=(self._config.async_tools.enabled and spec is not None
+                                      and bool(spec.background_supported)),
                 fork_delivery=(spec.fork_delivery if spec is not None and spec.fork_delivery
                                else self._config.async_tools.fork_delivery),
             )
@@ -3649,13 +3648,14 @@ class AgentSDK:
     async def _resume_claimed_work(self, conversation_id: str, run_id: str | None,
                                    revision: int, generation: int) -> None:
         conversation = await self.store.conversation(conversation_id)
-        if not conversation.get("active_run_id"):
+        active: str | None = conversation.get("active_run_id")
+        if not active:
             # An idle conversation: finished detached work starts a run of its own.
             await self._wake_for_results(conversation_id)
             await self.store.ack_work(conversation_id, revision, generation)
             return
-        run_id = run_id or conversation.get("active_run_id")
-        if conversation.get("active_run_id") != run_id:
+        run_id = run_id or active
+        if active != run_id:
             await self.store.ack_work(conversation_id, revision, generation)
             return
         run = await self.store.get_run(run_id)

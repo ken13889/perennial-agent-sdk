@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased - Claude Code backend: parallel tool calls, images, own sign-in
+
+- Parallel tool calls: a Claude reply is returned with all its calls while its CLI
+  process stays open, each call waiting in its MCP handler; the next request delivers
+  Perennial's results and reads the next reply from the same process (`mode:
+  "continued"`). Perennial runs the calls as usual: parallel-safe batches, background
+  handoff after `foreground_yield_after_seconds`. Results later than
+  `ClaudeCodeSettings.hold_seconds` (default 300) seed a new session. Deferral is gone.
+- Images and PDFs: `input_modalities` may include `image` and `document`; attachments
+  reach Claude as `image` and `document` blocks in a streamed prompt, also in a seeded
+  record and (images) in tool results.
+- Own sign-in: every auth mode runs the CLI with `ClaudeCodeSettings.config_dir`
+  (default `~/.perennial/claude-code`, one per user), never `~/.claude`. Sign in once
+  with `python -m perennial_agent.manage claude-code login`; `--data-dir` on the
+  sign-in commands is replaced by `--config-dir`.
+- Session records are version 2 (the calls of the last reply); version 1 records are
+  ignored and the next request seeds.
+- `.gitattributes` keeps text files LF in every checkout, so the vendored prompt
+  matches its manifest on Windows. mypy reports no errors.
+
 ## Unreleased - Claude Code backend
 
 - `EndpointConfig(api_style="claude_code", claude_code=ClaudeCodeSettings(...))` runs the

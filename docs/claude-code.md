@@ -20,9 +20,16 @@ individual use, and long autonomous runs use up the weekly allowance.
 
 ```powershell
 pip install "perennial-agent-sdk[claude-code]"   # bundles the Claude Code CLI
-python -m perennial_agent.manage claude-code login     # browser sign-in, once
+python -m perennial_agent.manage claude-code login     # browser sign-in for this backend, once
 python -m perennial_agent.manage claude-code status    # account, plan, sign-in end
 ```
+
+The backend never uses your own `~/.claude`. Its CLI runs with its own config folder,
+`config_dir` (default `~/.perennial/claude-code`, one per user), which holds its
+sign-in, its Claude session files and their cleanup. Your interactive Claude Code and
+this backend never refresh the same sign-in or delete each other's sessions. `data_dir`
+(default `.perennial/claude-code`, one per project) holds the session records, working
+folders and token calibration.
 
 For unattended runs, `claude-code setup-token` creates a one-year token in the browser
 and saves it in the OS credential store (Windows Credential Manager, macOS Keychain).
@@ -40,25 +47,42 @@ config = SDKConfig(
         claude_code=ClaudeCodeSettings(
             auth="login",                   # or "keyring" / "environment"
             effort="high",
-            data_dir=".perennial/claude-code",
+            data_dir=".perennial/claude-code",     # per project
+            config_dir="~/.perennial/claude-code", # per user: sign-in and sessions
         ),
     ),
     agent=AgentConfig(context_window=200_000),  # Perennial compacts within this
 )
 ```
 
-| `auth` | Credential | CLI config folder |
-| --- | --- | --- |
-| `login` | Claude Code's own sign-in | the default (`~/.claude`), because the sign-in lives there |
-| `keyring` | the `setup-token` token, passed as `CLAUDE_CODE_OAUTH_TOKEN` | `data_dir/config`, isolated from your interactive Claude Code |
-| `environment` | `CLAUDE_CODE_OAUTH_TOKEN` already in the environment | `data_dir/config` |
+| `auth` | Credential |
+| --- | --- |
+| `login` | the `claude-code login` sign-in, kept in `config_dir` and refreshed by the CLI |
+| `keyring` | the `setup-token` token, passed as `CLAUDE_CODE_OAUTH_TOKEN` |
+| `environment` | `CLAUDE_CODE_OAUTH_TOKEN` already in the environment |
 
 Every credential that would outrank the subscription is hidden from the CLI:
 `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, and the cloud-provider switches. An empty
 value hides an inherited one.
 
-The endpoint accepts text input only, takes no `api_key`, and cannot be an embeddings
-endpoint. Run memory on its own embeddings server, or with `MemoryConfig(enabled=False)`.
+The endpoint takes no `api_key` and cannot be an embeddings endpoint. Run memory on its
+own embeddings server, or with `MemoryConfig(enabled=False)`.
+
+### Images and PDFs
+
+Set `input_modalities=frozenset({"text", "image", "document"})` on the endpoint (and
+enable `SDKConfig.attachments`) to send attachments to Claude:
+
+- images (JPEG, PNG, GIF, WebP) become Claude `image` blocks, and `https` image URLs
+  are passed as URL images;
+- PDFs become `document` blocks, titled with the file name;
+- anything else stays a text marker (`[image]`, `[document name]`), so the model knows
+  something was there.
+
+The prompt is sent as one streamed user message of content blocks. A seeded session
+keeps earlier images and documents in place inside the restored record. A tool result
+can carry images too: they reach Claude as MCP image content. A different image in the
+history is a different conversation, so it seeds a new session.
 
 ## How a conversation maps onto Claude sessions
 
@@ -66,11 +90,13 @@ Perennial sends its rendered context on every request, exactly as for an HTTP en
 and stores every reply. A **Claude session is a cache of one segment** of that
 conversation:
 
-- **The request extends the previous one** (the last reply plus a new user message or a
-  tool result): the adapter resumes the session and sends only what is new.
+- **The request answers the last reply's tool calls**: their results go to the CLI
+  process that is still open and waiting for them (see [Tools](#tools)).
+- **The request adds a user message after a finished reply**: the adapter resumes the
+  session in a new process and sends only what is new.
 - **Anything else** (after Perennial's compaction, a smaller tool preview, a branch, a
-  failed turn, a missing session file): it starts a new session seeded with the rendered
-  context. The system prompt is passed as the session's system prompt. The summary,
+  failed turn, a missing session file, tool results for a process that is gone): it
+  starts a new session seeded with the rendered context. The system prompt is passed as the session's system prompt. The summary,
   earlier turns and earlier tool calls go into the first prompt as restored record.
 
 A small file per conversation under `data_dir/sessions/` records which session holds
@@ -80,20 +106,31 @@ machine. Losing either costs only one seeded request.
 Claude Code deletes its own session files after `cleanupPeriodDays`. This backend sets
 `cleanup_period_days` (default 3650) for the sessions it starts. A session that is gone
 anyway is detected before any model call ("No conversation found") and replaced in the
-same request. Each reply's `raw["claude_code"]["mode"]` records `seeded`, `resumed`,
-`reseeded` or `one_shot`.
+same request. Each reply's `raw["claude_code"]["mode"]` records `seeded`, `continued`,
+`resumed`, `reseeded` or `one_shot`.
 
 ## Tools
 
-Claude never runs a tool body. A `PreToolUse` hook **defers** every call, which ends the
-Claude turn, and the adapter returns that call as an ordinary tool call. Perennial then
-journals and executes it: foreground, background or pending on an external system, across
-restarts. The next request resumes the session, the hook allows that one call, and the
-in-process MCP handler returns Perennial's result.
+Claude never runs a tool body. Each request reads **one model reply** from the CLI. A
+reply that calls tools is returned with all its calls, and its CLI process stays open:
 
-Claude keeps only the **last** of several calls deferred in one turn and drops the
-others. The adapter therefore reports exactly that one, and the model issues the others
-in later turns. Parallel tool rounds do not happen with this backend.
+1. The CLI streams the reply. Its end (`stop_reason: tool_use`, then `message_stop`)
+   marks the point where every call of the reply is known. The adapter returns them as
+   ordinary tool calls, `finish_reason="tool_calls"`.
+2. Claude starts running the first call. The `PreToolUse` hook allows it, and its
+   in-process MCP handler waits for a result.
+3. Perennial journals and executes the calls like any endpoint's: parallel-safe calls in
+   one concurrent batch, a call slower than `foreground_yield_after_seconds` handed off
+   to a background job (the model gets its handle and can check on it with the job
+   tool), approvals and pending results durable across restarts.
+4. The next request carries the results. The adapter delivers them to the waiting
+   process; Claude runs the remaining calls (each handler answers at once) and writes
+   the next reply, which the same request returns (`mode: "continued"`).
+
+The process waits at most `ClaudeCodeSettings.hold_seconds` (default 300; a 320-second
+wait was verified live). Results that come later (a tool pending on a person, an
+approval, a restart of the Python process) find the process gone, and the next request
+seeds a new session from Perennial's record instead (`mode: "reseeded"`).
 
 Background-job deliveries reach Claude as text notices, because a session cannot accept
 an assistant tool call it did not make.
@@ -163,10 +200,11 @@ is part of the scale. A live run learned 0.41 of the byte estimate for English t
 | `server_error` | `ProviderError` 503: transient, counts toward the circuit breaker |
 | `max_tokens`, `refusal` | `finish_reason` `length`, `content_filter` |
 
-`usage.prompt_tokens` is the real context of the last API call (input + cache reads +
-cache writes), so learned budgets see the actual size. `raw["claude_code"]` keeps the
-session ID, turn count, `total_cost_usd` and the latest rate-limit status, including the
-weekly utilization. Thinking runs, but Claude Code returns no thinking text.
+`usage.prompt_tokens` is the real context of the reply's API call (input + cache reads +
+cache writes), and `completion_tokens` its output, so learned budgets see the actual
+size. `raw["claude_code"]` keeps the session and message IDs, the stop reason and the
+latest rate-limit status, including the weekly utilization; a reply that ends the CLI
+process also has its turn count and `total_cost_usd`. Thinking runs, but Claude Code returns no thinking text.
 
 ## Checking it
 
@@ -174,8 +212,9 @@ weekly utilization. Thinking runs, but Claude Code returns no thinking text.
   types through the adapter's real hooks and handlers.
 - `python scripts/claude_code_live.py` runs it against your subscription (default model
   `haiku`, a few cents of allowance). It covers:
-  - a deferred tool call resumed in the same session;
-  - a pending tool result delivered after a process restart;
+  - a tool call answered in the same open process;
+  - three calls in one reply, run as one parallel batch and answered in the same process;
+  - a pending tool result delivered after a restart (a new session is seeded);
   - a deleted session file;
   - Perennial's own compaction, triggered by the calibrated counter.
 

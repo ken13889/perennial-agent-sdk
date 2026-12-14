@@ -7,6 +7,7 @@ The live counterpart, against a real subscription, is local_testing/claude_code_
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 
@@ -38,10 +39,15 @@ USAGE = {"input_tokens": 5, "cache_read_input_tokens": 100, "cache_creation_inpu
 
 
 class FakeClaude:
-    """Scripted Claude Code sessions. Each script step is one Claude turn:
+    """Scripted Claude Code processes, played the way the CLI does.
 
-    ``("text", str)``, ``("call", name, args)``, ``("calls", [(name, args), ...])``,
-    ``("foreign", tool_name)``, or an exception to raise.
+    Each script step is one model reply: ``("text", str)``, ``("call", name, args)``,
+    ``("calls", [(name, args), ...])``, ``("foreign", tool_name)``, or an exception to
+    raise. A reply is streamed as the CLI streams it (``message_start``, one assistant
+    message per block, ``message_delta`` with the stop reason, ``message_stop``). After a
+    reply with calls, each call goes through the real ``PreToolUse`` hook and MCP handler,
+    one after another, and the same process continues with the next step: the handler
+    waits for whatever the adapter delivers. A text reply ends the process.
     """
 
     def __init__(self, script, *, offered_extra=(), rate=None, error=None):
@@ -49,19 +55,34 @@ class FakeClaude:
         self.offered_extra = list(offered_extra)
         self.rate, self.error = rate, error
         self.turns: list[dict] = []
-        self.sessions: dict[str, dict] = {}
+        self.sessions: set[str] = set()
         self.ids = 0
+        self.messages = 0
 
     def _id(self) -> str:
         self.ids += 1
         return f"toolu_{self.ids:03d}"
 
+    def _reply(self, blocks, stop):
+        self.messages += 1
+        message_id = f"msg_{self.messages:03d}"
+        yield cc.StreamEvent("e", "s", {"type": "message_start", "message": {
+            "id": message_id, "usage": {k: v for k, v in USAGE.items() if k != "output_tokens"}}})
+        for block in blocks:
+            yield cc.AssistantMessage([block], "claude-test", usage=USAGE)
+        yield cc.StreamEvent("e", "s", {"type": "message_delta", "delta": {"stop_reason": stop},
+                                        "usage": {"output_tokens": 7}})
+        yield cc.StreamEvent("e", "s", {"type": "message_stop"})
+
     async def __call__(self, turn):
         options = turn.options
         resume = options.resume
         session_id = resume or f"session-{len(self.sessions) + 1}"
-        session = self.sessions.setdefault(session_id, {"pending": None})
-        record = {"prompt": turn.prompt, "resume": resume, "results": [], "options": options}
+        self.sessions.add(session_id)
+        # A text-only prompt is recorded as its text, so assertions read naturally.
+        text_only = all(b["type"] == "text" for b in turn.prompt)
+        record = {"prompt": "\n\n".join(b["text"] for b in turn.prompt) if text_only else turn.prompt,
+                  "resume": resume, "results": [], "options": options}
         self.turns.append(record)
         yield cc.SystemMessage("init", {"session_id": session_id,
                                         "tools": list(options.allowed_tools) + self.offered_extra})
@@ -71,45 +92,37 @@ class FakeClaude:
             out = await hook({"tool_name": name, "tool_input": args}, call_id, None)
             return out["hookSpecificOutput"]["permissionDecision"]
 
-        if session["pending"] is not None:
-            call_id, name, args = session["pending"]
-            assert await decide(name, args, call_id) == "allow"
-            result = await turn.tools[name].handler(args)
-            record["results"].append(result["content"][0]["text"])
-            session["pending"] = None
         if self.rate is not None:
             yield cc.RateLimitEvent(self.rate, "rate-uuid", session_id)
         if self.error is not None:
             yield cc.AssistantMessage([cc.TextBlock("API Error")], "claude-test", error=self.error)
             yield cc.ResultMessage("success", 1, 1, True, 1, session_id, result="API Error")
             return
-        step = self.script.pop(0)
-        if isinstance(step, BaseException):
-            raise step
-        kind = step[0]
-        deferred = None
-        if kind == "text":
-            yield cc.AssistantMessage([cc.TextBlock(step[1])], "claude-test", usage=USAGE)
-            stop = "end_turn"
-        elif kind == "foreign":
-            await decide(step[1], {}, self._id())
-            yield cc.AssistantMessage([cc.TextBlock("tried")], "claude-test", usage=USAGE)
-            stop = "end_turn"
-        else:
+        while True:
+            step = self.script.pop(0)
+            if isinstance(step, BaseException):
+                raise step
+            kind = step[0]
+            if kind in {"text", "foreign"}:
+                if kind == "foreign":
+                    await decide(step[1], {}, self._id())
+                for message in self._reply([cc.TextBlock(step[1] if kind == "text" else "tried")],
+                                           "end_turn"):
+                    yield message
+                yield cc.ResultMessage(
+                    "success", 1, 1, False, 1, session_id, stop_reason="end_turn",
+                    usage={"output_tokens": 7}, total_cost_usd=0.001,
+                    uuid=f"result-{len(self.turns)}")
+                return
             calls = [(step[1], step[2])] if kind == "call" else step[1]
-            for name, args in calls:
-                call_id = self._id()
-                full = TOOL_PREFIX + name
-                yield cc.AssistantMessage([cc.ToolUseBlock(call_id, full, args)], "claude-test", usage=USAGE)
-                assert await decide(full, args, call_id) == "defer"
-                deferred = (call_id, full, args)
-            # Claude keeps only the last deferred call of a turn.
-            session["pending"] = deferred
-            stop = "tool_deferred"
-        yield cc.ResultMessage(
-            "success", 1, 1, False, 1, session_id, stop_reason=stop, usage={"output_tokens": 7},
-            total_cost_usd=0.001, uuid=f"result-{len(self.turns)}",
-            deferred_tool_use=cc.DeferredToolUse(*deferred) if deferred else None)
+            blocks = [cc.ToolUseBlock(self._id(), TOOL_PREFIX + name, args) for name, args in calls]
+            for message in self._reply(blocks, "tool_use"):
+                yield message
+            for block in blocks:
+                assert await decide(block.name, block.input, block.id) == "allow"
+                result = await turn.tools[block.name].handler(block.input)
+                record["results"].append(result["content"][0]["text"])
+                yield cc.UserMessage([cc.ToolResultBlock(block.id, result["content"])])
 
 
 def endpoint(tmp_path, **settings) -> EndpointConfig:
@@ -139,7 +152,7 @@ TOOLS = [{"type": "function", "function": {"name": "lookup", "description": "Loo
 
 # -- through the SDK's run loop --------------------------------------------------------
 
-async def test_tool_call_is_deferred_then_resumed_with_perennials_result(config, tmp_path):
+async def test_a_tool_call_waits_in_the_open_process_for_perennials_result(config, tmp_path):
     fake = FakeClaude([("call", "run_command", {"command": "ls"}), ("text", "There are 3 files.")])
     executed = []
 
@@ -153,15 +166,14 @@ async def test_tool_call_is_deferred_then_resumed_with_perennials_result(config,
         messages = await sdk.store.read_messages("c")
     assert result.status == "completed" and result.content == "There are 3 files."
     assert executed == ["ls"], "Perennial ran the tool exactly once"
-    first, second = fake.turns
-    assert first["resume"] is None and first["prompt"] == "How many files?"
-    assert second["resume"] == "session-1" and second["prompt"] is None
-    assert second["results"] and "a.txt" in second["results"][0]
+    (only,) = fake.turns  # one CLI process: the call waited in it for the result
+    assert only["resume"] is None and only["prompt"] == "How many files?"
+    assert only["results"] and "a.txt" in only["results"][0]
     call = messages[1]
     assert call.tool_calls[0]["id"] == "toolu_001"
     assert json.loads(call.tool_calls[0]["function"]["arguments"]) == {"command": "ls"}
     assert call.raw["claude_code"]["mode"] == "seeded"
-    assert messages[-1].raw["claude_code"]["mode"] == "resumed"
+    assert messages[-1].raw["claude_code"]["mode"] == "continued"
     assert messages[-1].raw["claude_code"]["session_id"] == "session-1"
 
 
@@ -255,25 +267,86 @@ def test_resume_plan_rules():
                {"role": "tool", "tool_call_id": "toolu_1", "content": "9 units"},
                {"role": "user", "content": "and red?"}]
     from perennial_agent.claude_code import _digest, _Segment
-    segment = _Segment("s", _digest(history[:1]), 1, "", ["toolu_1"], "toolu_1")
+    segment = _Segment("s", _digest(history[:1]), 1, "", ["toolu_1"])
     plan = resume_plan(segment, history)
     assert plan is not None and plan.prompt is None
-    assert plan.results == {"toolu_1": "9 units\n\n[Message received while the tool ran]\nand red?"}
+    assert plan.results == {"toolu_1": [{"type": "text", "text": (
+        "9 units\n\n[Message received while the tool ran]\n\nand red?")}]}
     other = [*history[:2], {"role": "tool", "tool_call_id": "toolu_2", "content": "x"}]
     assert resume_plan(segment, other) is None, "a result for another call is not this session's"
     assert resume_plan(segment, history[:2]) is None, "nothing new to send"
-    assert seed_prompt([{"role": "user", "content": "only"}]) == "only"
+    assert seed_prompt([{"role": "user", "content": "only"}]) == [{"type": "text", "text": "only"}]
 
 
 # -- tool calls ------------------------------------------------------------------------
 
-async def test_only_the_last_of_several_calls_in_one_turn_is_reported(tmp_path):
-    fake = FakeClaude([("calls", [("lookup", {"product": "gears"}), ("lookup", {"product": "bolts"})])])
+async def test_every_call_of_a_reply_is_returned_and_answered_in_the_same_process(tmp_path):
+    fake = FakeClaude([("calls", [("lookup", {"product": "gears"}), ("lookup", {"product": "bolts"})]),
+                       ("text", "12 gears, 3 bolts.")])
     model = ClaudeCodeModel(endpoint(tmp_path), runner=fake)
-    reply = await complete(model, [{"role": "user", "content": "gears and bolts?"}], tools=TOOLS)
+    history = [{"role": "user", "content": "gears and bolts?"}]
+    reply = await complete(model, history, tools=TOOLS)
     assert reply.finish_reason == "tool_calls"
     assert [(c["id"], json.loads(c["function"]["arguments"])) for c in reply.tool_calls] == [
-        ("toolu_002", {"product": "bolts"})]
+        ("toolu_001", {"product": "gears"}), ("toolu_002", {"product": "bolts"})]
+    history += [{"role": "assistant", "content": "", "tool_calls": reply.tool_calls},
+                {"role": "tool", "tool_call_id": "toolu_001", "content": "12"},
+                {"role": "tool", "tool_call_id": "toolu_002", "content": "3"}]
+    final = await complete(model, history, tools=TOOLS)
+    assert final.content == "12 gears, 3 bolts." and final.raw["claude_code"]["mode"] == "continued"
+    assert len(fake.turns) == 1 and fake.turns[0]["results"] == ["12", "3"]
+    assert not model._live, "a finished reply releases its process"
+
+
+async def test_results_for_a_process_that_is_gone_seed_a_new_session(tmp_path):
+    fake = FakeClaude([("call", "lookup", {"product": "gears"}), ("text", "12 gears.")])
+    history = [{"role": "user", "content": "gears?"}]
+    first = ClaudeCodeModel(endpoint(tmp_path), runner=fake)
+    reply = await complete(first, history, tools=TOOLS)
+    await first.close()  # the process ends, as on a restart
+    history += [{"role": "assistant", "content": "", "tool_calls": reply.tool_calls},
+                {"role": "tool", "tool_call_id": "toolu_001", "content": "12"}]
+    again = ClaudeCodeModel(endpoint(tmp_path), runner=fake)
+    final = await complete(again, history, tools=TOOLS)
+    assert final.raw["claude_code"]["mode"] == "reseeded" and fake.turns[1]["resume"] is None
+    assert "[result of call toolu_001]\n12" in fake.turns[1]["prompt"]
+
+
+async def test_a_process_waiting_longer_than_hold_seconds_is_stopped(tmp_path):
+    fake = FakeClaude([("call", "lookup", {"product": "gears"}), ("text", "unused")])
+    model = ClaudeCodeModel(endpoint(tmp_path, hold_seconds=0.05), runner=fake)
+    await complete(model, [{"role": "user", "content": "gears?"}], tools=TOOLS)
+    (process,) = model._live.values()
+    await asyncio.sleep(0.2)
+    assert not model._live and not process.alive
+
+
+async def test_parallel_calls_run_as_one_batch_through_the_sdk(config, tmp_path):
+    from perennial_agent import ToolSpec
+    fake = FakeClaude([("calls", [("stock", {"product": "gears"}), ("stock", {"product": "bolts"})]),
+                       ("text", "15 in all.")])
+    started: list[str] = []
+    both = asyncio.Event()
+
+    async def stock(arguments, context):
+        # Returns only once both calls are running: a sequential round would time out.
+        started.append(arguments["product"])
+        if len(started) == 2:
+            both.set()
+        await asyncio.wait_for(both.wait(), 10)
+        return {"gears": "12", "bolts": "3"}[arguments["product"]]
+
+    tool = ToolSpec(name="stock", description="Units in stock.", handler=stock, parallel_safe=True,
+                    arguments={"type": "object", "properties": {"product": {"type": "string"}},
+                               "required": ["product"]})
+    sdk, _ = sdk_with(config, tmp_path, fake, tools=[tool])
+    async with sdk:
+        result = await sdk.as_owner("me").run("c", "Stock of gears and bolts?", request_id="r1")
+        messages = await sdk.store.read_messages("c")
+    assert result.status == "completed" and result.content == "15 in all."
+    assert sorted(started) == ["bolts", "gears"], "Perennial ran both calls of the reply together"
+    assert len(fake.turns) == 1 and sorted(fake.turns[0]["results"]) == ["12", "3"]
+    assert len(messages[1].tool_calls) == 2
 
 
 async def test_only_the_requests_tools_are_passed(tmp_path):
@@ -327,6 +400,105 @@ async def test_usage_reports_the_real_context_of_the_last_call(tmp_path):
     reply = await complete(model, [{"role": "user", "content": "hi"}])
     assert reply.usage == {"prompt_tokens": 115, "completion_tokens": 7, "total_tokens": 122,
                            "cache_read_input_tokens": 100}
+
+
+# -- images and documents --------------------------------------------------------------
+
+PNG = "data:image/png;base64,iVBORw0KGgo="
+PDF = "data:application/pdf;base64,JVBERi0xLjQ="
+
+
+def image(url=PNG):
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+def test_images_and_pdfs_become_claude_blocks_and_the_rest_stays_a_marker():
+    prompt = seed_prompt([{"role": "user", "content": [
+        {"type": "text", "text": "Compare these."}, image(),
+        {"type": "file", "file": {"filename": "spec.pdf", "file_data": PDF}},
+        image("data:image/bmp;base64,Qk0="), image("https://example.test/a.png")]}])
+    assert prompt == [
+        {"type": "text", "text": "Compare these."},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}},
+        {"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
+                                        "data": "JVBERi0xLjQ="}, "title": "spec.pdf"},
+        {"type": "text", "text": "[image]"},
+        {"type": "image", "source": {"type": "url", "url": "https://example.test/a.png"}}]
+
+
+async def test_a_run_with_an_image_and_a_pdf_sends_them_to_claude(config, tmp_path):
+    from perennial_agent import Attachment, AttachmentConfig
+    fake = FakeClaude([("text", "A chart and a spec.")])
+    claude = endpoint(tmp_path).model_copy(update={
+        "input_modalities": frozenset({"text", "image", "document"})})
+    model = ClaudeCodeModel(claude, runner=fake)
+    config = config.model_copy(update={"model": claude, "attachments": AttachmentConfig(
+        enabled=True, directory=str(tmp_path / "attachments"))})
+    png = b"\x89PNG\r\n\x1a\n" + b"x" * 64
+    pdf = b"%PDF-1.7\n" + b"pdf" * 10
+    async with AgentSDK(config, model=model, embedder=FakeEmbedder(), index=FakeIndex(),
+                        token_counter=TestCounter()) as sdk:
+        result = await sdk.as_owner("me").run("c", "What are these?", attachments=[
+            Attachment(png, "image/png", "chart.png"), Attachment(pdf, "application/pdf", "spec.pdf")])
+    assert result.status == "completed"
+    blocks = fake.turns[0]["prompt"]
+    assert [b["type"] for b in blocks] == ["text", "image", "document"]
+    assert blocks[0]["text"].endswith("What are these?")
+    assert blocks[1]["source"]["media_type"] == "image/png"
+    assert blocks[2]["title"] == "spec.pdf"
+
+
+def test_a_seeded_session_keeps_earlier_images_in_place():
+    prompt = seed_prompt([
+        {"role": "user", "content": [{"type": "text", "text": "Look:"}, image()]},
+        {"role": "assistant", "content": "A red square."},
+        {"role": "user", "content": "And now?"}])
+    assert [b["type"] for b in prompt] == ["text", "image", "text"]
+    assert prompt[0]["text"] == "<conversation-so-far>\n[user]\nLook:"
+    assert prompt[2]["text"].startswith("[assistant]\nA red square.\n</conversation-so-far>")
+    assert prompt[2]["text"].endswith("And now?")
+
+
+async def test_a_new_image_resumes_the_session_and_a_changed_one_reseeds(tmp_path):
+    fake = FakeClaude([("text", "Red."), ("text", "Blue."), ("text", "Green.")])
+    model = ClaudeCodeModel(endpoint(tmp_path), runner=fake)
+    first = [{"role": "user", "content": [{"type": "text", "text": "Colour?"}, image()]}]
+    await complete(model, first)
+    second = [*first, {"role": "assistant", "content": "Red."},
+              {"role": "user", "content": [image("data:image/png;base64,AAAA")]}]
+    await complete(model, second)
+    assert fake.turns[1]["resume"] == "session-1"
+    assert fake.turns[1]["prompt"] == [{"type": "image", "source": {
+        "type": "base64", "media_type": "image/png", "data": "AAAA"}}]
+    changed = [{"role": "user", "content": [{"type": "text", "text": "Colour?"},
+                                            image("data:image/png;base64,BBBB")]}, *second[1:]]
+    changed.append({"role": "assistant", "content": "Blue."})
+    changed.append({"role": "user", "content": "Again?"})
+    await complete(model, changed)
+    assert fake.turns[2]["resume"] is None, "a different earlier image is a different conversation"
+
+
+def test_a_tool_result_with_an_image_reaches_claude_as_mcp_image_content():
+    history = [{"role": "user", "content": "Snapshot?"},
+               {"role": "assistant", "content": "", "tool_calls": [
+                   {"id": "toolu_1", "type": "function", "function": {"name": "snap", "arguments": "{}"}}]},
+               {"role": "tool", "tool_call_id": "toolu_1", "content": [
+                   {"type": "text", "text": "Taken."}, image()]}]
+    from perennial_agent.claude_code import _digest, _Segment
+    segment = _Segment("s", _digest(history[:1]), 1, "", ["toolu_1"])
+    plan = resume_plan(segment, history)
+    assert plan is not None and plan.results == {"toolu_1": [
+        {"type": "text", "text": "Taken."},
+        {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}]}
+
+
+async def test_base64_media_does_not_calibrate_the_counter(tmp_path):
+    fake = FakeClaude([("text", "Red.")])
+    model = ClaudeCodeModel(endpoint(tmp_path), runner=fake)
+    big = "data:image/png;base64," + "A" * 400_000
+    await complete(model, [{"role": "user", "content": [{"type": "text", "text": "word " * 40},
+                                                         image(big)]}])
+    assert model.token_counter.scale > 0.2, "the estimate counted the placeholder, not the bytes"
 
 
 # -- token counting --------------------------------------------------------------------
@@ -408,8 +580,7 @@ def test_configuration_rules(tmp_path):
         EndpointConfig(claude_code=ClaudeCodeSettings())
     with pytest.raises(ValueError, match="not api_key"):
         EndpointConfig(api_style="claude_code", api_key="sk-test")
-    with pytest.raises(ValueError, match="text input only"):
-        EndpointConfig(api_style="claude_code", input_modalities=frozenset({"text", "image"}))
+    EndpointConfig(api_style="claude_code", input_modalities=frozenset({"text", "image", "document"}))
     with pytest.raises(ValueError):
         ClaudeCodeSettings(auto_compact_window=200_000)  # Claude's compaction is always off
     from perennial_agent import EmbeddingConfig
@@ -417,14 +588,24 @@ def test_configuration_rules(tmp_path):
         EmbeddingConfig(api_style="claude_code")
 
 
-def test_token_modes_get_their_own_config_folder(tmp_path, monkeypatch):
+def test_every_auth_mode_uses_the_backends_own_config_folder(tmp_path, monkeypatch):
+    from pathlib import Path
+
     from perennial_agent.claude_code import cli_environment
     from perennial_agent.errors import ConfigurationError
-    settings = ClaudeCodeSettings(auth="environment", data_dir=str(tmp_path / "cc"))
-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "inherited")
+    login = cli_environment(ClaudeCodeSettings(config_dir=str(tmp_path / "app")))
+    assert login["CLAUDE_CONFIG_DIR"] == str((tmp_path / "app").resolve())
+    assert login["CLAUDE_CODE_OAUTH_TOKEN"] == ""  # the app's sign-in, not an inherited token
+    default = Path(cli_environment(ClaudeCodeSettings())["CLAUDE_CONFIG_DIR"])
+    assert default == Path.home().joinpath(".perennial", "claude-code").resolve()
+    assert default != Path.home() / ".claude"
+    environment = ClaudeCodeSettings(auth="environment", config_dir=str(tmp_path / "app"))
+    env = cli_environment(environment)
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env and env["CLAUDE_CONFIG_DIR"] == login["CLAUDE_CONFIG_DIR"]
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN")
     with pytest.raises(ConfigurationError, match="CLAUDE_CODE_OAUTH_TOKEN"):
-        cli_environment(settings)
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "token-from-setup")
-    env = cli_environment(settings)
-    assert env["CLAUDE_CONFIG_DIR"].endswith("config") and "CLAUDE_CODE_OAUTH_TOKEN" not in env
-    assert "CLAUDE_CONFIG_DIR" not in cli_environment(ClaudeCodeSettings())
+        cli_environment(environment)
+    # The sign-in commands create the credential, so they run without one.
+    keyring = ClaudeCodeSettings(auth="keyring", config_dir=str(tmp_path / "app"))
+    assert cli_environment(keyring, credential=False)["CLAUDE_CODE_OAUTH_TOKEN"] == ""

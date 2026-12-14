@@ -960,7 +960,8 @@ class OwnerTimelines:
                                 relations=relations, client_ref=client_ref,
                                 occurred_at=occurred_at, pending=pending, meta=meta)
         try:
-            return await _restore_one(self.store, await self.store.call(operation))
+            beat = await self.store.call(operation)
+            return (await restore_archived(self.store, [beat]))[0]
         except IntegrityError:
             # A concurrent append with the same client_ref committed first.
             if client_ref is None:

@@ -43,16 +43,20 @@ class ClaudeCodeSettings(FrozenConfig):
 
     ``auth`` selects the credential:
 
-    * ``login``: the CLI's own sign-in (``python -m perennial_agent.manage claude-code
-      login``), kept by Claude Code in its config folder.
+    * ``login``: a browser sign-in made for this backend (``python -m
+      perennial_agent.manage claude-code login``), kept in ``config_dir``.
     * ``keyring``: a one-year token from ``claude-code setup-token``, read from the OS
       credential store and passed to the CLI as ``CLAUDE_CODE_OAUTH_TOKEN``.
     * ``environment``: ``CLAUDE_CODE_OAUTH_TOKEN`` already set in this process.
 
-    With ``keyring`` and ``environment`` the CLI also gets its own config folder under
-    ``data_dir``, so the developer's interactive Claude Code settings, memory files and
-    transcript cleanup never touch these sessions. ``login`` must share the default
-    folder, because that is where the sign-in lives.
+    Every mode runs the CLI with ``config_dir`` as its config folder, never the
+    developer's ``~/.claude``: the backend's sign-in, sessions and cleanup are separate
+    from the developer's interactive Claude Code. ``config_dir`` is per user, so one
+    sign-in serves every project; ``data_dir`` is per project (session records, working
+    folders, token calibration).
+
+    Tool calls are returned to Perennial while the CLI process stays open for
+    ``hold_seconds``; see the ``claude_code`` module.
 
     Perennial's compaction is the only one: Claude's auto-compaction is switched off for
     the CLI processes this backend starts, through settings passed with each start. The
@@ -61,8 +65,14 @@ class ClaudeCodeSettings(FrozenConfig):
 
     auth: Literal["login", "keyring", "environment"] = "login"
     data_dir: str = ".perennial/claude-code"
+    config_dir: str = "~/.perennial/claude-code"
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     cleanup_period_days: int = Field(default=3650, ge=1)
+    # How long a CLI process waits, open, for the results of its reply's tool calls.
+    # Perennial hands a call off to a background job after
+    # AsyncToolConfig.foreground_yield_after_seconds (30 s by default), so results
+    # normally arrive well within this. Later results seed a new session instead.
+    hold_seconds: float = Field(default=300, gt=0)
     cli_path: str | None = None
     keyring_service: str = "perennial-agent"
     keyring_username: str = "claude-code"
@@ -130,8 +140,6 @@ class EndpointConfig(FrozenConfig):
                 raise ValueError("api_style='claude_code' signs in through Claude Code, not api_key")
             if self.synthetic_tool_calls == "always":
                 raise ValueError("api_style='claude_code' cannot replay synthetic tool calls")
-            if self.input_modalities != {"text"}:
-                raise ValueError("api_style='claude_code' accepts text input only")
         unknown = self.input_modalities - {"text", "image", "document"}
         if unknown:
             raise ValueError(f"input_modalities accepts text, image and document (got {sorted(unknown)})")
@@ -401,6 +409,11 @@ class AdmissionConfig(FrozenConfig):
     fair_by_owner: bool = True
 
 
+def _env_list(name: str, default: str) -> tuple[Any, ...]:
+    """A comma-separated setting. Items are validated by the field they are passed to."""
+    return tuple(value.strip() for value in os.getenv(name, default).split(",") if value.strip())
+
+
 def _optional_env_int(name: str) -> int | None:
     value = os.getenv(name)
     return int(value) if value and value.strip() else None
@@ -570,10 +583,7 @@ class SDKConfig(FrozenConfig):
                 api_key=SecretStr(key) if key else None,
                 api_style=os.getenv("MODEL_API_STYLE", "chat"),  # type: ignore[arg-type]
                 synthetic_tool_calls=os.getenv("MODEL_SYNTHETIC_TOOL_CALLS", "auto"),  # type: ignore[arg-type]
-                input_modalities=frozenset(
-                    value.strip() for value in
-                    os.getenv("MODEL_INPUT_MODALITIES", "text").split(",")
-                    if value.strip()),
+                input_modalities=frozenset(_env_list("MODEL_INPUT_MODALITIES", "text")),
             ),
             embedding=EmbeddingConfig(
                 queue_key=os.getenv("EMBEDDING_QUEUE_KEY") or None,
@@ -635,8 +645,7 @@ class SDKConfig(FrozenConfig):
                 default_delivery=os.getenv("ASYNC_DEFAULT_DELIVERY", "automatic"),  # type: ignore[arg-type]
                 fork_delivery=os.getenv("ASYNC_FORK_DELIVERY", "origin"),  # type: ignore[arg-type]
                 handoff_mode=os.getenv("ASYNC_HANDOFF_MODE", "detached"),  # type: ignore[arg-type]
-                model_modes=tuple(m.strip() for m in os.getenv(  # type: ignore[arg-type]
-                    "ASYNC_MODEL_MODES", "foreground,detached").split(",") if m.strip()),
+                model_modes=_env_list("ASYNC_MODEL_MODES", "foreground,detached"),
                 execution_timeout_seconds=float(os.getenv("ASYNC_EXECUTION_TIMEOUT_SECONDS", "3600")),
                 max_running_jobs_per_conversation=int(
                     os.getenv("ASYNC_MAX_RUNNING_PER_CONVERSATION", "16")),

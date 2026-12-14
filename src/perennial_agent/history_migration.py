@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, select, update
 
@@ -63,8 +63,10 @@ async def migrate_history(store: Store) -> HistoryReport:
         .order_by(s.conversations.c.id)).mappings()], write=False)
     for conversation in conversations:
         cid, timeline_id = conversation["id"], conversation["timeline_id"]
-        first = await store.call(lambda conn, cid=cid: conn.scalar(select(s.conversations.c.parent_until).where(
-            s.conversations.c.id == cid)), write=False)
+        def parent_until(conn: Any, cid: str = cid) -> Any:
+            return conn.scalar(select(s.conversations.c.parent_until).where(
+                s.conversations.c.id == cid))
+        first = await store.call(parent_until, write=False)
         rows = await store._history_rows_single(cid, "messages", int(first or 0) + 1, int(conversation["last"]))
 
         def write(conn, rows=rows, cid=cid, timeline_id=timeline_id) -> int:

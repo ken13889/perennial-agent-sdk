@@ -8,6 +8,7 @@ of lowercase letters. Codes are handed out in order: ``aaa`` .. ``zzz`` (17,576)
 from __future__ import annotations
 
 import re
+from typing import Any
 
 from sqlalchemy import ColumnElement, func
 
@@ -28,7 +29,7 @@ def next_code(last: str | None) -> str:
     return "a" * (len(last) + 1)
 
 
-def newest_first(column: ColumnElement[str]) -> list[ColumnElement[object]]:
+def newest_first(column: ColumnElement[str]) -> list[ColumnElement[Any]]:
     """ORDER BY terms that put the newest code first (longer codes are newer)."""
     return [func.length(column).desc(), column.desc()]
 

@@ -26,7 +26,7 @@ HELP = (
     "|queues [--json]|archive [--conversation ID] [--dry-run] [--json]|delete-conversation ID --yes [--json] "
     "|migrate (create, check or upgrade the schema; workers stopped)|seal-blobs (once after upgrading to revision 25; SDK stopped)|migrate-history (once after upgrading to revision 26; SDK stopped)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
     "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]"
-    "|claude-code <login|setup-token|status> [--auth login|keyring|environment] [--data-dir DIR]}"
+    "|claude-code <login|setup-token|status> [--auth login|keyring|environment] [--config-dir DIR]}"
 )
 
 

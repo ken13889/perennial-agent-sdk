@@ -1,0 +1,4 @@
+# Text files are LF everywhere, including Windows checkouts: tests hash packaged files
+# (prompts, schemas, fixtures) byte for byte.
+* text=auto eol=lf
+*.gz binary

@@ -2066,7 +2066,7 @@ class Store:
             s.conversation_work.c.conversation_id == conversation_id))
         return int(revision or 1)
 
-    def _bump_job_work(self, conn: Connection, job: Mapping[str, Any], now: float) -> None:
+    def _bump_job_work(self, conn: Connection, job: Mapping[Any, Any], now: float) -> None:
         """Wake whoever a job's outcome is for: its own conversation and, once a detached
         ``follow`` job has finished, every fork that holds the call (see _followers)."""
         self._bump_work(conn, job["conversation_id"], run_id=job["run_id"], now=now)
@@ -2088,7 +2088,7 @@ class Store:
                 "encoding": "plain"}))
             self._bump_work(conn, cid, run_id=None, now=now)
 
-    def _followers(self, conn: Connection, job: Mapping[str, Any]) -> list[str]:
+    def _followers(self, conn: Connection, job: Mapping[Any, Any]) -> list[str]:
         """The forks whose history holds a job's call: forked from its conversation at or
         after the call's reply, and every fork of those. A fork's ``parent_id`` is the
         ancestor that owns its branch point, so a fork of a fork that branched at an
@@ -2151,7 +2151,8 @@ class Store:
                 s.async_jobs.c.id == job_id)).mappings().first()
             if job is None or job["conversation_id"] == conversation_id:
                 return None
-            cid, seen = conversation_id, set()
+            cid: str | None = conversation_id
+            seen: set[str] = set()
             while cid is not None and cid not in seen:
                 seen.add(cid)
                 cid = conn.scalar(select(s.conversations.c.parent_id).where(

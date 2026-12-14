@@ -349,8 +349,10 @@
     "auth": "typing.Literal['login', 'keyring', 'environment']",
     "cleanup_period_days": "<class 'int'>",
     "cli_path": "str | None",
+    "config_dir": "<class 'str'>",
     "data_dir": "<class 'str'>",
     "effort": "typing.Optional[typing.Literal['low', 'medium', 'high', 'xhigh', 'max']]",
+    "hold_seconds": "<class 'float'>",
     "keyring_service": "<class 'str'>",
     "keyring_username": "<class 'str'>"
    },
