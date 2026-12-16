@@ -62,7 +62,7 @@ def test_schema_changes_come_with_a_revision_and_an_upgrade_step():
             assert (FIXTURES / f"schema{revision}.{dialect}.sql").is_file(), (revision, dialect)
 
 
-@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26, 27, 28, 29])
+@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26, 27, 28, 29, 30])
 async def test_older_database_written_by_that_revision_upgrades_and_keeps_working(config, revision):
     load_sqlite_fixture(config, revision)
     await exercise_upgraded_database(config, revision)

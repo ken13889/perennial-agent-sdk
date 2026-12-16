@@ -110,6 +110,7 @@ from .lifecycle import (
     ToolResultReceipt,
 )
 from .platform import Perennial
+from .prices import Prices
 from .projection import (
     ContextItem,
     MediaRef,
@@ -194,7 +195,7 @@ from .usage import Usage
 from .vendors import Vendors
 
 __all__ = [
-    "Perennial", "Vendors", "SecretBox", "Usage",
+    "Perennial", "Vendors", "SecretBox", "Usage", "Prices",
     "ArchiveConfig", "ArchiveReader", "BlobStore", "ArchiveUnavailable", "FilesystemBlobStore",
     "S3BlobStore", "FileRef", "AttachmentContext", "AttachmentHandler",
     "Attachment", "AttachmentConfig",

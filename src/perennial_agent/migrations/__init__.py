@@ -26,7 +26,7 @@ from sqlalchemy.engine import Connection
 from .. import schema as s
 from ..errors import ConfigurationError
 
-HEAD = 30
+HEAD = 31
 OLDEST_UPGRADABLE = 22
 
 
@@ -162,11 +162,17 @@ def _upgrade30(conn: Connection) -> None:
     _reached(conn, 30)
 
 
+def _upgrade31(conn: Connection) -> None:
+    """Revision 31 added price rules; no existing row changes."""
+    s.price_rules.create(conn)
+    _reached(conn, 31)
+
+
 # Key: the revision a step produces from the one before it.
 UPGRADES: dict[int, Callable[[Connection], None]] = {
     23: _upgrade23, 24: _upgrade24, 25: _upgrade25, 26: _upgrade26, 27: _upgrade27,
     28: _upgrade28, 29: _upgrade29,
-    30: _upgrade30}
+    30: _upgrade30, 31: _upgrade31}
 if set(UPGRADES) != set(range(OLDEST_UPGRADABLE + 1, HEAD + 1)):
     raise RuntimeError("every revision after OLDEST_UPGRADABLE up to HEAD needs exactly one upgrade step")
 

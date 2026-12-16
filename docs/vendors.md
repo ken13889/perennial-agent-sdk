@@ -110,3 +110,40 @@ await platform.usage.totals(project="acme", group_by=("project", "model"))
   `unreported` counts calls whose provider sent no usage.
 - `prompt_band` is the highest of 32k, 128k, 200k, 256k, 272k and 512k that the call's
   prompt exceeded, for providers that price long prompts differently.
+
+## Prices and costs
+
+Prices are rules of their own; the usage totals hold only tokens. Costs are computed when
+you ask, so adding or correcting a price needs no rewrite.
+
+```python
+# USD per million tokens. Without valid_from the rule also prices past usage.
+await platform.prices.add("openai-work", "gpt-6-luna",
+                          {"input": "1.25", "cache_read": "0.125", "output": "10"})
+
+# A new price from a date, and a nightly discount.
+await platform.prices.add("openai-work", "gpt-6-luna", {"input": "1.00"},
+                          valid_from=datetime(2027, 1, 1, tzinfo=UTC))
+await platform.prices.add("openai-work", "gpt-6-luna", {"input": "0.50"},
+                          recurrence={"start": "22:00", "end": "06:00", "timezone": "Europe/Rome"})
+
+await platform.usage.costs(project="acme", group_by=("project",))
+# [{"project": "acme.web", "tokens": {...}, "cost": {"USD": "0.0421"},
+#   "unpriced": {}, "unreported_calls": 0}]
+```
+
+(The prices above are examples, not the provider's.)
+
+- Prices are decimal strings, not floats. Times are aware datetimes on 15-minute steps.
+- A rule can name `service_tier`, `min_prompt_tokens` (a `prompt_band` boundary, applied
+  to the whole call), `valid_to`, and a `recurrence` with `start`, `end`, `timezone` and
+  optional `weekdays` (0 is Monday; a window over midnight belongs to the day it began).
+- When several rules apply: the exact token type before its parent, the call's service tier
+  before any tier, the largest prompt size, a recurring window before a plain rule, then the
+  latest `valid_from`. A recurring discount for long prompts therefore needs the same
+  `min_prompt_tokens` as the long-prompt price.
+- `cache_write_5m` and the other lifetimes fall back to `cache_write`, `reasoning` to
+  `output`. Tokens no rule covers appear under `unpriced`, never as free.
+- `prices.end(rule_id, when)` stops a rule; `prices.remove(rule_id)` deletes a mistake and
+  changes past costs with it.
+- Currencies are never converted. Figures are estimates, not the provider's invoice.

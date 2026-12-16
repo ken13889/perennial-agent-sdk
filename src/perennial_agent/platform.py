@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from .config import SDKConfig
+from .prices import Prices
 from .providers import VendorBinding
 from .sdk import AgentSDK
 from .secretbox import SecretBox
@@ -28,6 +29,7 @@ class Perennial:
         self._store = Store(self._config.database)
         self.vendors = Vendors(self._store, secrets or SecretBox.from_env())
         self.usage = Usage(self._store)
+        self.prices = Prices(self._store)
         self._agents: dict[str, AgentSDK] = {}
         self._building = asyncio.Lock()
         self._started = self._closed = False

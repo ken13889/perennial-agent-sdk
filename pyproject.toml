@@ -17,6 +17,7 @@ dependencies = [
   "SQLAlchemy>=2.0.40,<2.1",
   "jsonschema>=4.23,<5",
   "cryptography>=46,<51",
+  "tzdata>=2025.2; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]

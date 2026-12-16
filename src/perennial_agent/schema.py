@@ -805,3 +805,19 @@ usage_totals = Table("usage_totals", metadata,
     Column("token_type", String(32), primary_key=True),
     Column("tokens", BigInteger, nullable=False))
 Index("ix_usage_totals_project", usage_totals.c.project, usage_totals.c.bucket)
+
+
+# Price rules (prices.py). Prices are decimal text; times are epoch seconds, open when NULL.
+price_rules = Table("price_rules", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("vendor", String(64), nullable=False),
+    Column("model", String(200), nullable=False),
+    Column("token_type", String(32), nullable=False),
+    Column("service_tier", String(32), nullable=False),
+    Column("min_prompt_tokens", Integer, nullable=False),
+    Column("currency", String(3), nullable=False),
+    Column("price", String(32), nullable=False),
+    Column("valid_from", BigInteger),
+    Column("valid_to", BigInteger),
+    Column("recurrence", JSON(none_as_null=True)),
+    Column("created_at", Float, nullable=False))

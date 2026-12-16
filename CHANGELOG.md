@@ -20,6 +20,13 @@
   `token_types`; the event data also names the `project`.
 - Schema revision 30: `project` on runs and queued requests, and the totals table.
 
+## Unreleased - price rules and costs
+
+- `platform.prices` holds price rules per vendor, model and token type, with validity
+  dates, service tiers, prompt sizes and recurring windows; `platform.usage.costs` applies
+  them to the usage totals when asked.
+- Schema revision 31 adds the rules table. `tzdata` is a dependency on Windows.
+
 ## Unreleased - Claude Code backend: job deliveries tested, folders kept out of git
 
 - Tests and a live scenario (`scripts/claude_code_live.py`, scenario 5) for background

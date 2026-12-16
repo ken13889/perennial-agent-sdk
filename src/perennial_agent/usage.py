@@ -20,7 +20,8 @@ import logging
 import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -154,6 +155,55 @@ class Usage:
         ``project`` covers that path and everything below it. ``since`` (inclusive) and
         ``until`` (exclusive) are aware datetimes, applied to the 15-minute buckets.
         ``depth`` cuts project paths to that many names, to roll subprojects up."""
+        rows = await self._rows(group_by, depth, ("token_type",), project=project, vendor=vendor,
+                                key=key, model=model, since=since, until=until)
+        groups: dict[tuple, dict[str, int]] = {}
+        for values, row in rows:
+            tokens = groups.setdefault(values, {})
+            tokens[row["token_type"]] = tokens.get(row["token_type"], 0) + int(row["tokens"])
+        return [{**dict(zip(group_by, values, strict=True)), "tokens": tokens}
+                for values, tokens in sorted(groups.items())]
+
+    async def costs(self, *, project: str | None = None, vendor: str | None = None,
+                    key: str | None = None, model: str | None = None,
+                    since: datetime | None = None, until: datetime | None = None,
+                    group_by: Sequence[str] = ("vendor", "model"),
+                    depth: int | None = None) -> list[JSON]:
+        """What the usage costs by today's price rules (``prices``), per group:
+        ``{<group>: value, ..., "tokens", "cost": {currency: text}, "unpriced": {type:
+        count}, "unreported_calls"}``. Amounts are decimal text; currencies are never
+        converted. Takes the arguments of :meth:`totals`."""
+        from .prices import MILLION, PriceTable, load_rules, money
+
+        priced_by = ("bucket", "vendor", "model", "service_tier", "prompt_band", "token_type")
+        rows = await self._rows(group_by, depth, priced_by, project=project, vendor=vendor,
+                                key=key, model=model, since=since, until=until)
+        table = PriceTable(await self.store.call(load_rules, write=False))
+        groups: dict[tuple, JSON] = {}
+        for values, row in rows:
+            group = groups.setdefault(values, {"tokens": {}, "cost": {}, "unpriced": {},
+                                               "unreported_calls": 0})
+            kind, count = row["token_type"], int(row["tokens"])
+            if kind == "unreported":
+                group["unreported_calls"] += count
+                continue
+            group["tokens"][kind] = group["tokens"].get(kind, 0) + count
+            rule = table.find(**{name: row[name] for name in priced_by})
+            if rule is None:
+                group["unpriced"][kind] = group["unpriced"].get(kind, 0) + count
+            else:
+                currency = rule["currency"]
+                group["cost"][currency] = group["cost"].get(currency, Decimal(0)) \
+                    + count * Decimal(rule["price"]) / MILLION
+        for group in groups.values():
+            group["cost"] = {currency: money(value) for currency, value in group["cost"].items()}
+        return [{**dict(zip(group_by, values, strict=True)), **group}
+                for values, group in sorted(groups.items())]
+
+    async def _rows(self, group_by: Sequence[str], depth: int | None, detail: tuple[str, ...], *,
+                    project: str | None, vendor: str | None, key: str | None, model: str | None,
+                    since: datetime | None, until: datetime | None) -> list[tuple[tuple, JSON]]:
+        """Sums over the group and detail columns, each with its group's values."""
         unknown = set(group_by) - set(GROUPS)
         if unknown:
             raise ValueError(f"group_by accepts {', '.join(GROUPS)}")
@@ -173,23 +223,17 @@ class Usage:
                 if moment.tzinfo is None:
                     raise ValueError("since and until need a time zone")
                 conditions.append(condition(int(moment.timestamp())))
-        columns = [(table.c.bucket // 86400).label("day") if name == "day" else table.c[name]
-                   for name in group_by]
-        query = select(*columns, table.c.token_type, func.sum(table.c.tokens).label("tokens")) \
-            .where(*conditions).group_by(*columns, table.c.token_type)
+        columns = {name: (table.c.bucket // 86400).label("day") if name == "day" else table.c[name]
+                   for name in (*group_by, *detail)}
+        query = select(*columns.values(), func.sum(table.c.tokens).label("tokens")) \
+            .where(*conditions).group_by(*columns.values())
         rows = await self.store.call(
             lambda conn: [dict(row) for row in conn.execute(query).mappings()], write=False)
-        groups: dict[tuple, dict[str, int]] = {}
-        for row in rows:
-            values = []
-            for name in group_by:
-                value = row[name]
-                if name == "day":
-                    value = datetime.fromtimestamp(int(value) * 86400, UTC).date().isoformat()
-                elif name == "project" and depth is not None:
-                    value = ".".join(value.split(".")[:depth])
-                values.append(value)
-            tokens = groups.setdefault(tuple(values), {})
-            tokens[row["token_type"]] = tokens.get(row["token_type"], 0) + int(row["tokens"])
-        return [{**dict(zip(group_by, values, strict=True)), "tokens": tokens}
-                for values, tokens in sorted(groups.items())]
+
+        def shown(name: str, value: Any) -> Any:
+            if name == "day":
+                return datetime.fromtimestamp(int(value) * 86400, UTC).date().isoformat()
+            if name == "project" and depth is not None:
+                return ".".join(value.split(".")[:depth])
+            return value
+        return [(tuple(shown(name, row[name]) for name in group_by), row) for row in rows]

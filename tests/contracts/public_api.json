@@ -1115,6 +1115,15 @@
     "move": "async (self, conversation_id: 'str', *, source: 'AgentSDK', target: 'AgentSDK') -> 'JSON'"
    }
   },
+  "Prices": {
+   "kind": "class",
+   "methods": {
+    "add": "async (self, vendor: 'str', model: 'str', prices: 'Mapping[str, str | int | Decimal]', *, currency: 'str' = 'USD', valid_from: 'datetime | None' = None, valid_to: 'datetime | None' = None, service_tier: 'str' = '', min_prompt_tokens: 'int' = 0, recurrence: 'Mapping[str, Any] | None' = None) -> 'builtins.list[JSON]'",
+    "end": "async (self, rule_id: 'str', valid_to: 'datetime') -> 'JSON'",
+    "list": "async (self, *, vendor: 'str | None' = None, model: 'str | None' = None) -> 'builtins.list[JSON]'",
+    "remove": "async (self, rule_id: 'str') -> 'None'"
+   }
+  },
   "Produced": {
    "fields": {
     "data": "JSON | None",
@@ -1754,6 +1763,7 @@
   "Usage": {
    "kind": "class",
    "methods": {
+    "costs": "async (self, *, project: 'str | None' = None, vendor: 'str | None' = None, key: 'str | None' = None, model: 'str | None' = None, since: 'datetime | None' = None, until: 'datetime | None' = None, group_by: 'Sequence[str]' = ('vendor', 'model'), depth: 'int | None' = None) -> 'list[JSON]'",
     "totals": "async (self, *, project: 'str | None' = None, vendor: 'str | None' = None, key: 'str | None' = None, model: 'str | None' = None, since: 'datetime | None' = None, until: 'datetime | None' = None, group_by: 'Sequence[str]' = ('vendor', 'model'), depth: 'int | None' = None) -> 'list[JSON]'"
    }
   },
