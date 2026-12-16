@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 
 from .config import SDKConfig
 from .errors import GenerationDeferred, ProviderConnectionError, ProviderError
-from .providers import build_chat_model
+from .providers import KeySource, build_chat_model
 from .types import ChatModel
 
 TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -43,10 +43,12 @@ def endpoint_unavailable(error: BaseException) -> bool:
 class EndpointRouter:
     """Only failures known not to generate may advance to another endpoint."""
 
-    def __init__(self, config: SDKConfig, primary: ChatModel, *, admission: bool) -> None:
+    def __init__(self, config: SDKConfig, primary: ChatModel, *, admission: bool,
+                 keys: Sequence[KeySource | None] = ()) -> None:
         self.endpoints = (config.model, *config.model_fallbacks)
-        self._clients = [build_chat_model(endpoint, defer_rate_limits=admission)
-                         for endpoint in config.model_fallbacks]
+        self._clients = [build_chat_model(endpoint, defer_rate_limits=admission,
+                                          keys=keys[index] if index < len(keys) else None)
+                         for index, endpoint in enumerate(config.model_fallbacks, 1)]
         self.models: list[ChatModel] = [primary, *self._clients]
         self.failures = [0] * len(self.endpoints)
         self.open_until = [0.0] * len(self.endpoints)

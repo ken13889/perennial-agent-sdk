@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased - model vendors, sealed API keys and the platform object
+
+- `Perennial` owns the model vendors of an application and builds agents on them
+  (docs/vendors.md). API keys are stored with envelope encryption under a master key
+  file (`PERENNIAL_SECRETS_KEY_FILE`, `manage secrets-key`), several keys per vendor
+  rotate on rate limits, and models are listed from `/models` or added by hand.
+- `AgentSDK(vendor_keys=...)` accepts a key source per endpoint.
+- Schema revision 29 adds the vendor tables.
+
 ## Unreleased - Claude Code backend: job deliveries tested, folders kept out of git
 
 - Tests and a live scenario (`scripts/claude_code_live.py`, scenario 5) for background

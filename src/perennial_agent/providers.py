@@ -8,6 +8,8 @@ import random
 import re
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -110,14 +112,31 @@ def provider_rejection(status_code: int, body: object) -> ProviderError:
         error_type=string("type"), error_code=string("code"), provider_message=string("message"))
 
 
-def _retry_after_seconds(header: str) -> float | None:
-    """Parse ``Retry-After`` (delta-seconds or HTTP-date), capped at 30 s.
+@dataclass(frozen=True, slots=True)
+class KeyLease:
+    """The API key of one request. ``secret`` is ``None`` for an endpoint without keys."""
+
+    id: str
+    secret: str | None = dataclass_field(repr=False)
+
+
+class KeySource(Protocol):
+    """Several API keys for one endpoint (``vendors.VendorKeys``)."""
+
+    async def acquire(self, excluded: set[str]) -> KeyLease | None: ...
+    async def limited(self, lease: KeyLease, retry_after_seconds: float | None) -> None: ...
+    async def refused(self, lease: KeyLease) -> None: ...
+    async def wait_seconds(self) -> float | None: ...
+
+
+def _retry_after_seconds(header: str, cap: float = 30.0) -> float | None:
+    """Parse ``Retry-After`` (delta-seconds or HTTP-date), capped at ``cap`` seconds.
 
     An unparseable value returns ``None`` so the caller falls back to its own backoff
     instead of trusting a header it cannot interpret.
     """
     try:
-        return min(30.0, max(0.0, float(header)))
+        return min(cap, max(0.0, float(header)))
     except ValueError:
         pass
     try:
@@ -126,7 +145,7 @@ def _retry_after_seconds(header: str) -> float | None:
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)
-    return min(30.0, max(0.0, (when - datetime.now(UTC)).total_seconds()))
+    return min(cap, max(0.0, (when - datetime.now(UTC)).total_seconds()))
 
 
 class OpenAICompatible:
@@ -134,8 +153,9 @@ class OpenAICompatible:
 
     def __init__(self, config: EndpointConfig, client: httpx.AsyncClient | None = None,
                  error_normalizer: ErrorNormalizer | None = None, *,
-                 defer_rate_limits: bool = False) -> None:
+                 defer_rate_limits: bool = False, keys: KeySource | None = None) -> None:
         self.config = config
+        self.keys = keys
         self.defer_rate_limits = defer_rate_limits
         self._owned = client is None
         # Host extension point: a deployment whose server reports overflow in a shape
@@ -153,9 +173,47 @@ class OpenAICompatible:
             await self.client.aclose()
 
     async def _post(self, path: str, payload: JSON) -> JSON:
+        if self.keys is None:
+            key = self.config.api_key
+            return await self._request(path, payload, key.get_secret_value() if key else None)
+        # A rate-limited or refused key was not served, so another one can take the request.
+        tried: set[str] = set()
+        rounds = 0
+        last: ProviderError | None = None
+        while True:
+            lease = await self.keys.acquire(tried)
+            if lease is None:
+                wait = await self.keys.wait_seconds()
+                if wait is None:
+                    raise last or ProviderError("No usable API key for this endpoint")
+                if self.defer_rate_limits:
+                    raise ProviderRateLimited(min(30.0, wait))
+                if rounds >= self.config.retries:
+                    raise ProviderError("Model endpoint transient failures exhausted retries",
+                                        status_code=429)
+                rounds += 1
+                await asyncio.sleep(min(30.0, wait))
+                tried.clear()
+                continue
+            try:
+                return await self._request(path, payload, lease.secret, keyed=bool(lease.id))
+            except ProviderRateLimited as exc:
+                if not lease.id:
+                    raise
+                await self.keys.limited(lease, exc.retry_after_seconds)
+                last = exc
+            except ProviderError as exc:
+                if not lease.id or exc.status_code not in {401, 403}:
+                    raise
+                await self.keys.refused(lease)
+                last = exc
+            tried.add(lease.id)
+
+    async def _request(self, path: str, payload: JSON, api_key: str | None, *,
+                       keyed: bool = False) -> JSON:
         headers = {"Content-Type": "application/json"}
-        if self.config.api_key:
-            headers["Authorization"] = "Bearer " + self.config.api_key.get_secret_value()
+        if api_key:
+            headers["Authorization"] = "Bearer " + api_key
         streaming = bool(payload.get("stream"))
         for attempt in range(self.config.retries + 1):
             retry_after = None
@@ -187,7 +245,11 @@ class OpenAICompatible:
                                 raise normalised
                             if response.status_code not in {408, 425, 429, 500, 502, 503, 504}:
                                 raise provider_rejection(response.status_code, body)
-                            retry_after = _retry_after_seconds(response.headers.get("Retry-After", ""))
+                            header = response.headers.get("Retry-After", "")
+                            if response.status_code == 429 and keyed:
+                                # Another key may be free now; this one waits as long as told.
+                                raise ProviderRateLimited(_retry_after_seconds(header, cap=86400.0))
+                            retry_after = _retry_after_seconds(header)
                             if response.status_code == 429 and self.defer_rate_limits:
                                 raise ProviderRateLimited(retry_after)
                             if attempt == self.config.retries:
@@ -637,7 +699,8 @@ class OwnedChatModel(ChatModel, Protocol):
 
 def build_chat_model(endpoint: EndpointConfig, *,
                      error_normalizer: ErrorNormalizer | None = None,
-                     defer_rate_limits: bool = False) -> OwnedChatModel:
+                     defer_rate_limits: bool = False,
+                     keys: KeySource | None = None) -> OwnedChatModel:
     """The adapter an endpoint's ``api_style`` selects."""
     if endpoint.api_style == "claude_code":
         # Imported here: it needs the optional ``claude-code`` extra.
@@ -645,7 +708,7 @@ def build_chat_model(endpoint: EndpointConfig, *,
         return ClaudeCodeModel(endpoint)
     factory = OpenAIResponses if endpoint.api_style == "responses" else OpenAICompatible
     return factory(endpoint, error_normalizer=error_normalizer,
-                   defer_rate_limits=defer_rate_limits)
+                   defer_rate_limits=defer_rate_limits, keys=keys)
 
 
 class ConservativeTokenCounter:

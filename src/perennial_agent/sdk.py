@@ -10,7 +10,7 @@ import logging
 import random
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -107,7 +107,7 @@ from .lifecycle import (
     ToolResultReceipt,
 )
 from .memory import Memory
-from .providers import ConservativeTokenCounter, OpenAICompatible, build_chat_model
+from .providers import ConservativeTokenCounter, KeySource, OpenAICompatible, build_chat_model
 from .qdrant import HistoryIndex, QdrantIndex
 from .routing import EndpointRouter, endpoint_broken, endpoint_saturated, endpoint_unavailable
 from .scopes import OwnerScope, SystemScope
@@ -372,6 +372,7 @@ class AgentSDK:
         tools: list[ToolSpec] | None = None,
         skills: list[SkillSpec] | None = None,
         job_log_readers: Mapping[str, JobLogReader] | None = None,
+        vendor_keys: Sequence[KeySource | None] = (),
     ) -> None:
         if not idempotent_executors <= {"run_command", "execute_skill"}:
             raise ValueError("Only external executors can be declared idempotent")
@@ -435,13 +436,14 @@ class AgentSDK:
         self.queue_coordinator = (QueueCoordinator(self.admission_gate, self._queue_event,
             on_queue_update, config.agent.event_callback_timeout) if self.admission_gate is not None else None)
         self.model = model or build_chat_model(
-            config.model, defer_rate_limits=self.admission_gate is not None)
+            config.model, defer_rate_limits=self.admission_gate is not None,
+            keys=vendor_keys[0] if vendor_keys else None)
         if isinstance(self.model, OpenAICompatible) and self.admission_gate is not None:
             self.model.defer_rate_limits = True
         # A single endpoint is a router of one. Omitting the router here made an outage
         # of that endpoint fail the run, while the same outage with fallbacks paused it.
         self.router = EndpointRouter(
-            config, self.model, admission=self.admission_gate is not None)
+            config, self.model, admission=self.admission_gate is not None, keys=vendor_keys)
         self.embedder = embedder or OpenAICompatible(config.embedding,
             defer_rate_limits=self.admission_gate is not None)
         if isinstance(self.embedder, OpenAICompatible) and self.admission_gate is not None:

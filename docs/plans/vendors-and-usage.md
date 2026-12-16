@@ -1,6 +1,7 @@
 # Plan: platform layer, model vendors, usage and costs
 
-Status: proposed, nothing implemented. The SDK runs in Docker.
+Status: phase 1 implemented ([vendors.md](../vendors.md)); phases 2 to 5 not started.
+The SDK runs in Docker.
 
 ## 1. Platform layer
 
@@ -100,4 +101,4 @@ Each schema change follows the upgrade rules in `AGENTS.md`.
 2. Usage totals, token mappings (including cache writes, lost today), project paths.
 3. Prices and cost queries.
 4. Budgets and notifications.
-5. UI, Docker access, documentation.
+5. HTTP API, UI, Docker access, documentation.

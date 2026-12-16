@@ -26,6 +26,7 @@ HELP = (
     "|queues [--json]|archive [--conversation ID] [--dry-run] [--json]|delete-conversation ID --yes [--json] "
     "|migrate (create, check or upgrade the schema; workers stopped)|seal-blobs (once after upgrading to revision 25; SDK stopped)|migrate-history (once after upgrading to revision 26; SDK stopped)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
     "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]"
+    "|secrets-key PATH"
     "|claude-code <login|setup-token|status|accounts|add|remove|enable|disable|retry|serve> (claude-code help)}"
 )
 
@@ -289,6 +290,15 @@ async def main(arguments: list[str] | None = None) -> int:
         print(HELP)
         return 0
     command = arguments[0]
+    if command == "secrets-key":
+        if len(arguments) != 2:
+            print("usage: secrets-key PATH", file=sys.stderr)
+            return 2
+        from .secretbox import write_key_file
+        write_key_file(arguments[1])
+        print(f"New master key written to {arguments[1]}. Keep it outside the database and its "
+              "backups; set PERENNIAL_SECRETS_KEY_FILE to its path.")
+        return 0
     if command == "claude-code":
         # Interactive sign-in for api_style='claude_code'; needs no database.
         from .claude_code import claude_code_command

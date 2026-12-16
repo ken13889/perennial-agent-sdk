@@ -759,3 +759,32 @@ timeline_derivations = Table(
 Index("ix_timeline_derivations_claim", timeline_derivations.c.state, timeline_derivations.c.retry_at,
       timeline_derivations.c.lease_until)
 Index("ix_timeline_derivations_revision", timeline_derivations.c.timeline_id, timeline_derivations.c.revision)
+
+
+# Model vendors (vendors.py). `secret` is sealed (secretbox.py) and never returned.
+vendors = Table("vendors", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("label", String(64), nullable=False, unique=True),
+    Column("kind", String(32), nullable=False),
+    Column("base_url", String(512)),
+    Column("api_style", String(16), nullable=False),
+    Column("settings", JSON, nullable=False),
+    Column("created_at", Float, nullable=False))
+vendor_keys = Table("vendor_keys", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("vendor_id", ForeignKey("vendors.id"), nullable=False),
+    Column("label", String(64), nullable=False),
+    Column("secret", Text, nullable=False),
+    Column("hint", String(4), nullable=False),
+    Column("enabled", Boolean, nullable=False),
+    Column("held_until", Float),
+    Column("held_reason", String(16)),
+    Column("created_at", Float, nullable=False),
+    UniqueConstraint("vendor_id", "label"))
+vendor_models = Table("vendor_models", metadata,
+    Column("vendor_id", ForeignKey("vendors.id"), primary_key=True),
+    Column("model", String(200), primary_key=True),
+    Column("context_window", Integer),
+    Column("input_modalities", JSON, nullable=False),
+    Column("source", String(8), nullable=False),
+    Column("created_at", Float, nullable=False))

@@ -129,7 +129,7 @@
    "kind": "class"
   },
   "AgentSDK": {
-   "constructor": "(config: 'SDKConfig', *, operator_only: 'bool' = False, partition: 'str | None' = None, profile_revision: 'str' = '1', default_tools: 'frozenset[str] | None' = None, run_command: 'ToolCallback | None' = None, execute_skill: 'ToolCallback | None' = None, idempotent_executors: 'frozenset[str]' = frozenset(), parallel_safe_callbacks: 'frozenset[str]' = frozenset(), on_event: 'EventCallback | None' = None, generation_hooks: 'GenerationHooks | None' = None, admission_gate: 'AdmissionGate | None' = None, archive_store: 'BlobStore | None' = None, attachment_store: 'BlobStore | None' = None, infrastructure_identity: 'str | None' = None, attachment_handler: 'AttachmentHandler | None' = None, context_provider: 'TurnContextProvider | None' = None, on_queue_update: 'QueueObserver | None' = None, tool_hooks: 'ToolHooks | None' = None, lifecycle_hooks: 'LifecycleHooks | None' = None, token_counter: 'TokenCounter | None' = None, model: 'ChatModel | None' = None, embedder: 'Embedder | None' = None, index: 'HistoryIndex | None' = None, tools: 'list[ToolSpec] | None' = None, skills: 'list[SkillSpec] | None' = None, job_log_readers: 'Mapping[str, JobLogReader] | None' = None) -> 'None'",
+   "constructor": "(config: 'SDKConfig', *, operator_only: 'bool' = False, partition: 'str | None' = None, profile_revision: 'str' = '1', default_tools: 'frozenset[str] | None' = None, run_command: 'ToolCallback | None' = None, execute_skill: 'ToolCallback | None' = None, idempotent_executors: 'frozenset[str]' = frozenset(), parallel_safe_callbacks: 'frozenset[str]' = frozenset(), on_event: 'EventCallback | None' = None, generation_hooks: 'GenerationHooks | None' = None, admission_gate: 'AdmissionGate | None' = None, archive_store: 'BlobStore | None' = None, attachment_store: 'BlobStore | None' = None, infrastructure_identity: 'str | None' = None, attachment_handler: 'AttachmentHandler | None' = None, context_provider: 'TurnContextProvider | None' = None, on_queue_update: 'QueueObserver | None' = None, tool_hooks: 'ToolHooks | None' = None, lifecycle_hooks: 'LifecycleHooks | None' = None, token_counter: 'TokenCounter | None' = None, model: 'ChatModel | None' = None, embedder: 'Embedder | None' = None, index: 'HistoryIndex | None' = None, tools: 'list[ToolSpec] | None' = None, skills: 'list[SkillSpec] | None' = None, job_log_readers: 'Mapping[str, JobLogReader] | None' = None, vendor_keys: 'Sequence[KeySource | None]' = ()) -> 'None'",
    "kind": "class",
    "methods": {
     "as_owner": "(self, owner_id: 'str') -> 'OwnerScope'",
@@ -1105,6 +1105,14 @@
    },
    "kind": "class"
   },
+  "Perennial": {
+   "kind": "class",
+   "methods": {
+    "agent": "async (self, name: 'str', *, vendor: 'str', model: 'str', fallbacks: 'Sequence[tuple[str, str]]' = (), endpoint_options: 'JSON | None' = None, profile_revision: 'str' = '1', **sdk_options: 'Any') -> 'AgentSDK'",
+    "close": "async (self) -> 'None'",
+    "move": "async (self, conversation_id: 'str', *, source: 'AgentSDK', target: 'AgentSDK') -> 'JSON'"
+   }
+  },
   "Produced": {
    "fields": {
     "data": "JSON | None",
@@ -1357,6 +1365,16 @@
     "timeline_id": "str"
    },
    "kind": "class"
+  },
+  "SecretBox": {
+   "kind": "class",
+   "methods": {
+    "from_env": "(cls) -> 'SecretBox | None'",
+    "from_file": "(cls, path: 'str | os.PathLike[str]') -> 'SecretBox'",
+    "open": "(self, sealed: 'str', context: 'str') -> 'str'",
+    "rewrap": "(self, sealed: 'str', context: 'str') -> 'str'",
+    "seal": "(self, secret: 'str', context: 'str') -> 'str'"
+   }
   },
   "SessionView": {
    "fields": {
@@ -1768,9 +1786,31 @@
     "to_json": "(self) -> 'JSON'"
    }
   },
+  "Vendors": {
+   "kind": "class",
+   "methods": {
+    "add": "async (self, label: 'str', *, kind: 'str' = 'openai_compatible', base_url: 'str | None' = None, api_style: 'str' = 'chat', settings: 'JSON | None' = None) -> 'JSON'",
+    "add_key": "async (self, vendor: 'str', label: 'str', secret: 'str') -> 'JSON'",
+    "endpoint": "async (self, vendor: 'str', model: 'str', **options: 'Any') -> 'EndpointConfig'",
+    "get": "async (self, label: 'str') -> 'JSON'",
+    "keys": "async (self, vendor: 'str', base_url: 'str') -> 'VendorKeys'",
+    "list": "async (self) -> 'builtins.list[JSON]'",
+    "list_keys": "async (self, vendor: 'str') -> 'builtins.list[JSON]'",
+    "list_models": "async (self, vendor: 'str') -> 'builtins.list[JSON]'",
+    "model": "async (self, vendor: 'str', model: 'str') -> 'JSON'",
+    "refresh_models": "async (self, vendor: 'str', *, client: 'httpx.AsyncClient | None' = None) -> 'builtins.list[JSON]'",
+    "remove": "async (self, label: 'str') -> 'None'",
+    "remove_key": "async (self, vendor: 'str', label: 'str') -> 'None'",
+    "remove_model": "async (self, vendor: 'str', model: 'str') -> 'None'",
+    "rewrap_secrets": "async (self) -> 'int'",
+    "set_model": "async (self, vendor: 'str', model: 'str', *, context_window: 'int | None' = None, input_modalities: 'tuple[str, ...]' = ('text',)) -> 'JSON'",
+    "update": "async (self, label: 'str', *, base_url: 'str | None' = None, api_style: 'str | None' = None, settings: 'JSON | None' = None) -> 'JSON'",
+    "update_key": "async (self, vendor: 'str', label: 'str', *, enabled: 'bool | None' = None, secret: 'str | None' = None, release: 'bool' = False) -> 'JSON'"
+   }
+  },
   "build_chat_model": {
    "kind": "function",
-   "signature": "(endpoint: 'EndpointConfig', *, error_normalizer: 'ErrorNormalizer | None' = None, defer_rate_limits: 'bool' = False) -> 'OwnedChatModel'"
+   "signature": "(endpoint: 'EndpointConfig', *, error_normalizer: 'ErrorNormalizer | None' = None, defer_rate_limits: 'bool' = False, keys: 'KeySource | None' = None) -> 'OwnedChatModel'"
   },
   "project": {
    "kind": "function",

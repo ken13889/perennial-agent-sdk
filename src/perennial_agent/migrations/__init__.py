@@ -26,7 +26,7 @@ from sqlalchemy.engine import Connection
 from .. import schema as s
 from ..errors import ConfigurationError
 
-HEAD = 28
+HEAD = 29
 OLDEST_UPGRADABLE = 22
 
 
@@ -144,10 +144,17 @@ def _upgrade28(conn: Connection) -> None:
     _reached(conn, 28)
 
 
+def _upgrade29(conn: Connection) -> None:
+    """Revision 29 added model vendors with their keys and models; no existing row changes."""
+    for table in (s.vendors, s.vendor_keys, s.vendor_models):
+        table.create(conn)
+    _reached(conn, 29)
+
+
 # Key: the revision a step produces from the one before it.
 UPGRADES: dict[int, Callable[[Connection], None]] = {
     23: _upgrade23, 24: _upgrade24, 25: _upgrade25, 26: _upgrade26, 27: _upgrade27,
-    28: _upgrade28}
+    28: _upgrade28, 29: _upgrade29}
 if set(UPGRADES) != set(range(OLDEST_UPGRADABLE + 1, HEAD + 1)):
     raise RuntimeError("every revision after OLDEST_UPGRADABLE up to HEAD needs exactly one upgrade step")
 

@@ -28,6 +28,7 @@ crashes and restarts, and compacts long contexts without losing the original tra
 - OpenAI-compatible endpoints (`chat/completions` or `responses`) with failover and
   optional Redis [admission queues](docs/admission.md).
 - [Claude Code backend](docs/claude-code.md): run on your own Claude subscription.
+- [Model vendors](docs/vendors.md): several providers and API keys, stored encrypted, with rotation.
 
 **Also** timelines and [realtime voice calls](docs/multimodal-conversations.md), an optional
 [OpenAI-compatible Responses endpoint](docs/responses-api.md), and
@@ -112,6 +113,7 @@ simulated CLI so far.
 | Document | Covers |
 | --- | --- |
 | [Guide](docs/guide.md) | Setup, configuration and examples in detail |
+| [Vendors and keys](docs/vendors.md) | The platform object, key storage, rotation |
 | [Claude Code backend](docs/claude-code.md) | Sign-in, accounts, limits, API |
 | [API](docs/api.md) | SDK, scopes, hooks and tools |
 | [Architecture](docs/architecture.md), [operations](docs/operations.md) | Storage, compaction, recovery, runbook |
