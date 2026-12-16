@@ -129,6 +129,12 @@ outcome is **known** or **unknown**, and never assert that a job succeeded, fail
 was cancelled unless its result was read. A summary is the durable record of what the
 run still owes, so a dropped job id or an invented outcome is unrecoverable.
 
+Awareness of those jobs does not depend on the summarizer. The runtime appends to each
+committed summary a list, read from the job table, of the conversation's background jobs
+that are unfinished or finished but unread: short id, tool and state, unfinished jobs
+first, at most 20 and then a count of the rest. It is a snapshot, and says so: the model
+checks current state with `background_jobs`.
+
 ## Conversations without history search
 
 Step 4 above is the expensive part: it chunks the compacted prefix and synchronizes

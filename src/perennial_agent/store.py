@@ -2833,6 +2833,23 @@ class Store:
             return rows, next_cursor
         return await self.call(operation, write=False)
 
+    async def open_jobs(self, conversation_id: str, *, limit: int) -> tuple[list[JSON], int]:
+        """Background jobs the model still has business with (unfinished, or finished
+        but never read), unfinished first, with the total before ``limit``."""
+        def operation(conn: Connection) -> tuple[list[JSON], int]:
+            open_job = and_(
+                s.async_jobs.c.conversation_id == conversation_id,
+                s.async_jobs.c.background_visible.is_(True),
+                s.async_jobs.c.archived_at.is_(None),
+                or_(s.async_jobs.c.state.notin_(list(TERMINAL_JOB_STATES)),
+                    s.async_jobs.c.retrieved_at.is_(None)))
+            total = conn.scalar(select(func.count()).select_from(s.async_jobs).where(open_job)) or 0
+            rows = conn.execute(select(s.async_jobs).where(open_job).order_by(
+                s.async_jobs.c.state.in_(list(TERMINAL_JOB_STATES)),
+                s.async_jobs.c.created_at, s.async_jobs.c.id).limit(limit)).mappings()
+            return [dict(r) for r in rows], int(total)
+        return await self.call(operation, write=False)
+
     async def unfinished_run_jobs(self, conversation_id: str, run_id: str) -> list[JSON]:
         """Executions of one run that are still queued or executing (not merely unread).
         Detached calls are not the run's: cancelling the run leaves them running."""

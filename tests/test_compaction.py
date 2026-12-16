@@ -17,6 +17,7 @@ from perennial_agent import schema as s
 from perennial_agent.compaction import (
     SUMMARY_PROMPT,
     Compactor,
+    append_open_jobs,
     extract_summary,
     render_context,
     select_boundary,
@@ -192,6 +193,33 @@ async def test_summary_tool_calls_are_never_executed(store, memory, config):
     await compactor.compact(lease, await store.conversation("c"), await store.read_messages("c"), None, run["id"])
     assert not await store.pending_tools(run["id"])
     assert len(await store.read_messages("c")) == 5
+
+
+async def test_summary_lists_open_background_jobs_the_summarizer_omitted(store, memory, config):
+    lease, run = await seed_rounds(store)
+
+    async def job(key, *, visible=True):
+        return await store.register_execution(
+            lease, "c", run_id=run["id"], execution_key=key, tool_name="run_command",
+            arguments={}, requested_mode="background", background_visible=visible)
+
+    running = await job("running")
+    hidden = await job("foreground", visible=False)
+    compactor = Compactor(store, ScriptedModel([]), memory, TestCounter(), config.agent,
+                          EventBus(store), preserve_jobs=True)
+    await compactor.compact(lease, await store.conversation("c"), await store.read_messages("c"),
+                            None, run["id"])
+    text = (await store.get_summary((await store.conversation("c"))["summary_id"]))["text"]
+    assert f"- {running['code']}: run_command, queued" in text
+    assert f"- {hidden['code']}:" not in text
+
+
+def test_open_job_listing_marks_unread_results_and_counts_the_rest():
+    done = {"code": "j1", "tool_name": "run_command", "skill_name": None, "state": "completed"}
+    text = append_open_jobs("SUMMARY", [done], 3)
+    assert "- j1: run_command, completed, result not read" in text
+    assert "- and 2 more" in text
+    assert append_open_jobs("SUMMARY", [], 0) == "SUMMARY"
 
 
 async def test_summary_chain_preserves_previous_handoff(store, memory, config):

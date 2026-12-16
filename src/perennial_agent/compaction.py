@@ -26,14 +26,17 @@ from .generation import GenerationLifecycle
 from .history import HOST_TURN
 from .memory import Memory
 from .store import Store
-from .tools import TOOL_SCHEMAS
-from .types import JSON, ChatModel, Lease, Message, TokenCounter
+from .tools import JOB_TOOL, TOOL_SCHEMAS
+from .types import JSON, TERMINAL_JOB_STATES, ChatModel, Lease, Message, TokenCounter
 
 SUMMARY_PROMPT = files("perennial_agent").joinpath("prompts/vscode_summary.txt").read_text(encoding="utf-8")
 SECTIONS = (
     "Conversation Overview", "Technical Foundation", "Codebase Status", "Problem Resolution",
     "Progress Tracking", "Active Work State", "Recent Operations", "Continuation Plan",
 )
+# Enough to name every running job (they are capped per conversation) without
+# letting a backlog of unread results crowd out the summary.
+MAX_LISTED_JOBS = 20
 SUMMARY_REQUEST = (
     "Summarize the conversation history so far, paying special attention to the most recent "
     "agent commands and tool results that triggered this summarization. Structure your summary "
@@ -176,6 +179,23 @@ def append_transcript_hint(summary: str, through_id: int, *, history_search: boo
         + guidance + "read_history with an inclusive start_id/end_id range. "
         "All original messages remain readable even after search-index eviction. "
         "Reasoning records are model-generated hypotheses, not verified facts.]"
+    )
+
+
+def append_open_jobs(summary: str, jobs: list[JSON], total: int) -> str:
+    """List open background jobs from the job table, so that knowing about them does
+    not depend on the summarizer. A snapshot: later state comes from the job tool."""
+    if not jobs:
+        return summary
+    lines = [f"- {job['code']}: {job['skill_name'] or job['tool_name']}, {job['state']}"
+             + (", result not read" if job["state"] in TERMINAL_JOB_STATES else "")
+             for job in jobs]
+    if total > len(jobs):
+        lines.append(f"- and {total - len(jobs)} more")
+    return summary + (
+        "\n\n[Background jobs open when this summary was written, recorded by the runtime. "
+        f"States may have changed since; check with {JOB_TOOL} before relying on them, "
+        "and do not start the same work again.\n" + "\n".join(lines) + "]"
     )
 
 
@@ -564,6 +584,9 @@ class Compactor:
                         raise CompactionError("Summarizer attempted to call a tool")
                     summary = append_transcript_hint(extract_summary(response.content, response.finish_reason), through_id, history_search=can_retrieve,
                                                      can_search=history_search and "search_history" in exposed)
+                    if self.preserve_jobs:
+                        summary = append_open_jobs(summary, *await self.store.open_jobs(
+                            conversation["id"], limit=MAX_LISTED_JOBS))
                     after = self.counter.count(
                         render_context(conversation["system_prompt"], summary, tail, config,
                                        history_search=can_retrieve,
