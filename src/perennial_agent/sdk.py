@@ -175,7 +175,8 @@ RESUMABLE_WAIT_REASONS = frozenset({"awaiting_background_jobs", "awaiting_genera
                                     "awaiting_usage_limit"})
 # Secrets, and how to wait out a usage limit: neither changes what a conversation is.
 UNPROFILED_ENDPOINT_FIELDS: dict[str, Any] = {
-    "api_key": True, "claude_code": {"allow_overage", "limit_probe_seconds"}}
+    "api_key": True, "claude_code": {"allow_overage", "limit_probe_seconds",
+                                   "switch_threshold"}}
 # Pause reasons produced by context recovery. They are deliberately *not* resumable: the
 # limit is a deployment property, so an automatic retry would repeat the same rejection.
 CONTEXT_PAUSE_REASONS = frozenset({"context_configuration_required"})
@@ -3570,9 +3571,9 @@ class AgentSDK:
     async def _retry_usage_limited(self) -> list[str]:
         self._require_started()
         for model in self.router.models:
-            limit = getattr(model, "usage_limit", None)
-            if limit is not None:
-                limit.clear()
+            accounts = getattr(model, "accounts", None)
+            if accounts is not None:
+                accounts.clear_limits()
         return await self._wake_usage_limited()
 
     async def _resume_unfinished(self, limit: int = 500) -> list[JSON]:

@@ -79,6 +79,9 @@ class ClaudeCodeSettings(FrozenConfig):
     # While the plan's limit is reached, one request is let through this often to see
     # whether it has been lifted early.
     limit_probe_seconds: float = Field(default=900, ge=60)
+    # With several accounts: a conversation leaves one reporting this share of a limit
+    # used, if another has more room.
+    switch_threshold: float = Field(default=0.95, gt=0, le=1)
     cli_path: str | None = None
     keyring_service: str = "perennial-agent"
     keyring_username: str = "claude-code"

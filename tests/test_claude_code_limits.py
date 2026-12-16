@@ -1,6 +1,7 @@
 """The plan's usage limit (claude_code backend) and picking runs up after a restart."""
 from __future__ import annotations
 
+import json
 import time
 
 import pytest
@@ -21,9 +22,14 @@ def rejected(**kwargs):
     return cc.RateLimitInfo("rejected", resets_at=int(time.time()) + 86_400, **kwargs)
 
 
+def limit_of(model, account="default"):
+    return model.accounts.get(account).limit
+
+
 def due(model):
     """Make the next probe due now."""
-    model.usage_limit._write({**model.usage_limit.state(), "next_try": 0})
+    path = limit_of(model).path
+    path.write_text(json.dumps({**limit_of(model).state(), "next_try": 0}), encoding="utf-8")
 
 
 async def test_a_reached_limit_stops_every_conversation_until_a_probe(tmp_path):
@@ -42,7 +48,7 @@ async def test_a_reached_limit_stops_every_conversation_until_a_probe(tmp_path):
     due(model)
     fake.rate = None
     assert (await complete(model, HELLO, conversation="B")).content == "back"
-    assert model.usage_limit.state() is None
+    assert limit_of(model).state() is None
 
 
 @pytest.mark.parametrize("allowed", [False, True])
@@ -56,14 +62,14 @@ async def test_pay_as_you_go_is_off_unless_allowed(tmp_path, allowed):
         with pytest.raises(GenerationDeferred):
             await complete(model, HELLO, conversation="B")
         assert len(fake.turns) == 1
-        assert model.usage_limit.state()["next_try"] > time.time() + 80_000, "no billed probes"
+        assert limit_of(model).state()["next_try"] > time.time() + 80_000, "no billed probes"
 
 
 async def test_the_retry_command_lifts_the_hold(tmp_path, capsys):
     model = ClaudeCodeModel(endpoint(tmp_path), runner=FakeClaude([], rate=None))
-    model.usage_limit.block(None, 900)
-    assert claude_code_command(["retry", "--data-dir", str(model.data_dir)]) == 0
-    assert model.usage_limit.state() is None and "lifted" in capsys.readouterr().out
+    limit_of(model).block(None, 900)
+    assert claude_code_command(["retry", "--config-dir", str(model.accounts.root)]) == 0
+    assert limit_of(model).state() is None and "lifted" in capsys.readouterr().out
 
 
 async def test_a_waiting_run_is_flagged_and_resumed_by_a_manual_retry(config, tmp_path):

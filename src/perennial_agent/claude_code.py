@@ -54,6 +54,7 @@ from pathlib import Path
 from typing import Any
 
 from .attachments import counting_view
+from .claude_accounts import DEFAULT_ACCOUNT, Account, ClaudeAccounts, private_folder
 from .config import ClaudeCodeSettings, EndpointConfig
 from .errors import (
     ConfigurationError,
@@ -75,69 +76,14 @@ except ImportError as exc:  # pragma: no cover - exercised only without the extr
 
 SERVER = "perennial"
 TOOL_PREFIX = f"mcp__{SERVER}__"
-_LEDGER_VERSION = 2
-# A reset time that is already past must not turn into an immediate retry loop.
-MIN_LIMIT_WAIT = 30.0
+_LEDGER_VERSION = 3
 _LIMIT_MESSAGE = re.compile(r"usage limit|hit your .{0,40}limit|limit reached", re.IGNORECASE)
 _OVERAGE_ALLOWED = frozenset({"allowed", "allowed_warning"})
 
 
-class UsageLimit:
-    """The plan's limit, shared by every request that uses this data folder.
-
-    While it holds, no CLI is started. ``next_try`` is when one request may be let
-    through again; :meth:`clear` lifts the hold at once.
-    """
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-
-    def state(self) -> JSON | None:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            return {"next_try": float(data["next_try"]), "resets_at": data.get("resets_at"),
-                    "overage": bool(data.get("overage"))}
-        except (OSError, ValueError, TypeError, KeyError):
-            return None
-
-    def admit(self, probe_seconds: float) -> None:
-        """Raise while the hold is in force; otherwise claim the next probe."""
-        state = self.state()
-        if state is None:
-            return
-        wait = state["next_try"] - time.time()
-        if wait > 0:
-            # Capped so a waiting run looks again soon after the hold is cleared by hand.
-            raise GenerationDeferred("provider_usage_limit", min(wait, probe_seconds))
-        self._write({**state, "next_try": time.time() + probe_seconds})
-
-    def block(self, resets_at: float | None, probe_seconds: float, *, overage: bool = False) -> float:
-        """Start or renew the hold; returns the seconds until a run should look again."""
-        now = time.time()
-        until = probe_seconds if resets_at is None else max(MIN_LIMIT_WAIT, resets_at - now)
-        # A probe of a rejected limit costs nothing. A probe while extra usage is on
-        # would be billed, so an overage hold waits for the reset itself.
-        wait = until if overage and resets_at is not None else min(until, probe_seconds)
-        self._write({"next_try": now + wait, "resets_at": resets_at, "overage": overage})
-        return min(wait, probe_seconds)
-
-    def clear(self) -> bool:
-        try:
-            self.path.unlink()
-        except FileNotFoundError:
-            return False
-        return True
-
-    def _write(self, state: JSON) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(state), encoding="utf-8")
-        os.replace(temporary, self.path)
-
-
 class _LimitReached(Exception):
-    def __init__(self, resets_at: float | None) -> None:
-        self.resets_at = resets_at
+    def __init__(self, resets_at: float | None, rates: list[JSON]) -> None:
+        self.resets_at, self.rates = resets_at, rates
 
 
 class ToolIsolationError(ProtocolError):
@@ -251,6 +197,8 @@ class _Segment:
     reply_content: str
     # The reply's calls, waiting for their results in the open process (if any).
     reply_call_ids: list[str]
+    # Whose config folder holds the session.
+    account: str
 
 
 @dataclass(slots=True)
@@ -273,6 +221,7 @@ class _Outcome:
     # Served from pay-as-you-go usage, beyond the plan's limit.
     overage: bool = False
     resets_at: float | None = None
+    rates: list[JSON] = field(default_factory=list)
 
 
 IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
@@ -517,22 +466,13 @@ def read_keyring_token(settings: ClaudeCodeSettings) -> str:
     return token
 
 
-def private_folder(path: Path) -> Path:
-    """Create ``path`` with a ``.gitignore`` that ignores everything in it, so a project's
-    git never picks up sign-in, sessions or replies. A folder that exists is left as it is."""
-    if not path.exists():
-        path.mkdir(parents=True)
-        (path / ".gitignore").write_text("# Created by perennial_agent: local state, never commit.\n*\n",
-                                         encoding="utf-8")
-    return path
-
-
 def config_folder(settings: ClaudeCodeSettings) -> Path:
     """The CLI's config folder for this backend: never the developer's ``~/.claude``."""
     return private_folder(Path(settings.config_dir).expanduser().resolve())
 
 
-def cli_environment(settings: ClaudeCodeSettings, *, credential: bool = True) -> dict[str, str]:
+def cli_environment(settings: ClaudeCodeSettings, *, credential: bool = True,
+                    account: Account | None = None) -> dict[str, str]:
     """Environment for the CLI: the backend's own config folder and subscription
     credential, no account connectors.
 
@@ -542,7 +482,9 @@ def cli_environment(settings: ClaudeCodeSettings, *, credential: bool = True) ->
     leaves the token out, for the sign-in commands that create it.
     """
     env = {
-        "CLAUDE_CONFIG_DIR": str(config_folder(settings)),
+        "CLAUDE_CONFIG_DIR": str(config_folder(settings) if account is None
+                                 or account.id == DEFAULT_ACCOUNT
+                                 else private_folder(account.config_dir)),
         "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
         "ANTHROPIC_API_KEY": "",
         "ANTHROPIC_AUTH_TOKEN": "",
@@ -640,6 +582,8 @@ class _Reply:
     message_id: str | None = None
     model: str | None = None
     rate: JSON | None = None
+    # The latest report of each limit window; ``rate`` is the one that decides.
+    rates: dict[str, JSON] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     result: Any = None
 
@@ -672,7 +616,10 @@ class _Reply:
                 elif isinstance(block, cc.ToolUseBlock):
                     self.calls.append(block)
         elif isinstance(message, cc.RateLimitEvent):
-            self.rate = _dump(message.rate_limit_info)  # type: ignore[assignment]
+            info: JSON = _dump(message.rate_limit_info)  # type: ignore[assignment]
+            self.rates[str(info.get("rate_limit_type") or "unknown")] = info
+            # One window's rejection is not undone by another window's report.
+            self.rate = next((r for r in self.rates.values() if r.get("status") == "rejected"), info)
         elif isinstance(message, cc.ResultMessage):
             self.result = message
         return False
@@ -690,7 +637,12 @@ class ClaudeCodeModel:
         self.data_dir = private_folder(Path(self.settings.data_dir).resolve())
         self._locks: dict[str, asyncio.Lock] = {}
         self._live: dict[str, _Process] = {}
-        self.usage_limit = UsageLimit(self.data_dir / "usage_limit.json")
+        self.accounts = ClaudeAccounts(self.settings)
+        # For spreading parallel conversations: requests running, last use, and accounts
+        # found signed out (skipped until the time given).
+        self._load_by_account: dict[str, int] = {}
+        self._last_used: dict[str, float] = {}
+        self._signed_out: dict[str, float] = {}
         # Set by the SDK: wakes the runs waiting for the limit once a probe succeeds.
         self.on_limit_cleared: Callable[[], Awaitable[object]] | None = None
         self.token_counter = CalibratedTokenCounter(self.data_dir / "calibration.json")
@@ -705,21 +657,8 @@ class ClaudeCodeModel:
 
     async def complete(self, messages: list[JSON], *, tools: list[JSON] | None = None,
                        max_output_tokens: int, summarizing: bool = False) -> Completion:
-        probe = self.settings.limit_probe_seconds
-        held = self.usage_limit.state() is not None
-        self.usage_limit.admit(probe)
-        try:
-            completion, overage, resets_at = await self._complete(
-                messages, tools=tools, max_output_tokens=max_output_tokens,
-                summarizing=summarizing)
-        except _LimitReached as exc:
-            raise GenerationDeferred(
-                "provider_usage_limit", self.usage_limit.block(exc.resets_at, probe)) from None
-        if overage and not self.settings.allow_overage:
-            # Already paid for, so the reply is kept; nothing further is sent.
-            self.usage_limit.block(resets_at, probe, overage=True)
-        elif held and self.usage_limit.clear() and self.on_limit_cleared is not None:
-            await self.on_limit_cleared()
+        completion = await self._complete_on_an_account(
+            messages, tools=tools, max_output_tokens=max_output_tokens, summarizing=summarizing)
         # The SDK counts the text view and estimates media separately; calibrate the same
         # view. Media tokens in the reported size only make the scale more cautious.
         self.token_counter.observe(counting_view(messages), tools if completion.raw["claude_code"]["mode"]
@@ -727,31 +666,89 @@ class ClaudeCodeModel:
                                    int(completion.usage.get("prompt_tokens") or 0))
         return completion
 
-    async def _complete(self, messages: list[JSON], *, tools: list[JSON] | None = None,
+    async def _complete_on_an_account(self, messages: list[JSON], *, tools: list[JSON] | None,
+                                      max_output_tokens: int, summarizing: bool) -> Completion:
+        """Send the request to one account, moving to another when that one cannot take it."""
+        probe = self.settings.limit_probe_seconds
+        scope = current_generation.get()
+        key = (hashlib.sha256(scope.conversation_id.encode()).hexdigest()[:40]
+               if scope is not None else None)
+        excluded: set[str] = set()
+        signed_out: ProviderError | None = None
+        while True:
+            segment = self._load(key) if key is not None else None
+            now = time.time()
+            account = self.accounts.choose(
+                current=segment.account if segment else None, load=self._load_by_account,
+                last_used=self._last_used,
+                exclude=excluded | {a for a, until in self._signed_out.items() if until > now})
+            if account is None:
+                if signed_out is not None:
+                    raise signed_out
+                raise GenerationDeferred("provider_usage_limit", self.accounts.next_wait(probe))
+            held = account.limit.state() is not None
+            account.limit.admit(probe)
+            self._last_used[account.id] = time.monotonic()
+            self._load_by_account[account.id] = self._load_by_account.get(account.id, 0) + 1
+            try:
+                completion, outcome = await self._complete(
+                    messages, account=account, tools=tools,
+                    max_output_tokens=max_output_tokens, summarizing=summarizing)
+            except _LimitReached as exc:
+                for rate in exc.rates:
+                    account.record_usage(rate)
+                account.limit.block(exc.resets_at, probe)
+                excluded.add(account.id)
+                continue
+            except ProviderError as exc:
+                if exc.status_code != 401 or not self.accounts.several_allowed:
+                    raise
+                self._signed_out[account.id] = now + probe
+                excluded.add(account.id)
+                signed_out = exc
+                continue
+            finally:
+                self._load_by_account[account.id] -= 1
+            self._signed_out.pop(account.id, None)
+            for rate in outcome.rates:
+                account.record_usage(rate)
+            if outcome.overage and not self.settings.allow_overage:
+                # Already paid for, so the reply is kept; nothing further is sent.
+                account.limit.block(outcome.resets_at, probe, overage=True)
+            elif held and account.limit.clear() and self.on_limit_cleared is not None:
+                await self.on_limit_cleared()
+            return completion
+
+    async def _complete(self, messages: list[JSON], account: Account, *, tools: list[JSON] | None = None,
                         max_output_tokens: int,
-                        summarizing: bool = False) -> tuple[Completion, bool, float | None]:
+                        summarizing: bool = False) -> tuple[Completion, _Outcome]:
         scope = current_generation.get()
         system, history = _split_system(messages)
         if summarizing or (scope is not None and scope.kind != "agent"):
             process, outcome = await self._start(seed_prompt(history), system, [], max_output_tokens,
-                                                 cwd=self.data_dir / "one-shot", persist=False)
+                                                 cwd=self.data_dir / "one-shot", persist=False,
+                                                 account=account)
             await process.close()
             return self._completion(outcome, "one_shot")
         if scope is None:
             # A direct call outside a run has no conversation to continue.
             process, outcome = await self._start(seed_prompt(history), system, tools or [],
-                                                 max_output_tokens, cwd=self.data_dir / "one-shot")
+                                                 max_output_tokens, cwd=self.data_dir / "one-shot",
+                                                 account=account)
             await process.close()
             return self._completion(outcome, "seeded")
         key = hashlib.sha256(scope.conversation_id.encode()).hexdigest()[:40]
         lock = self._locks.setdefault(key, asyncio.Lock())
         async with lock:
-            return await self._agent_turn(key, system, history, tools or [], max_output_tokens)
+            return await self._agent_turn(key, system, history, tools or [], max_output_tokens,
+                                          account)
 
     async def _agent_turn(self, key: str, system: str, history: list[JSON], tools: list[JSON],
-                          max_output_tokens: int) -> tuple[Completion, bool, float | None]:
+                          max_output_tokens: int, account: Account) -> tuple[Completion, _Outcome]:
         segment = self._load(key)
-        plan = resume_plan(segment, history)
+        # Another account cannot continue this session: it is seeded from the transcript.
+        moved = segment is not None and segment.account != account.id
+        plan = None if moved else resume_plan(segment, history)
         cwd = self.data_dir / "work" / key
         held = self._live.pop(key, None)
         if held is not None and held.idle is not None:
@@ -761,7 +758,7 @@ class ClaudeCodeModel:
         self._forget(key)
         process: _Process | None = None
         outcome: _Outcome | None = None
-        mode = "seeded"
+        mode = "reseeded" if moved else "seeded"
         try:
             if plan is not None and segment is not None and plan.results:
                 if held is not None and held.alive and held.session_id == segment.session_id:
@@ -776,7 +773,7 @@ class ClaudeCodeModel:
                 try:
                     process, outcome = await self._start(
                         plan.prompt, system, tools, max_output_tokens, cwd=cwd,
-                        resume=segment.session_id)
+                        resume=segment.session_id, account=account)
                     mode = "resumed"
                 except _SessionMissing:
                     mode = "reseeded"
@@ -784,7 +781,8 @@ class ClaudeCodeModel:
                 await held.close()
             if outcome is None:
                 process, outcome = await self._start(seed_prompt(history), system, tools,
-                                                     max_output_tokens, cwd=cwd)
+                                                     max_output_tokens, cwd=cwd,
+                                                     account=account)
         except BaseException:
             for leftover in (held, process):
                 if leftover is not None:
@@ -797,7 +795,7 @@ class ClaudeCodeModel:
         else:
             await process.close()
         self._save(key, _Segment(outcome.session_id, _digest(history), len(history),
-                                 outcome.content, call_ids))
+                                 outcome.content, call_ids, account.id))
         return self._completion(outcome, mode)
 
     def _hold(self, key: str, process: _Process) -> None:
@@ -813,11 +811,11 @@ class ClaudeCodeModel:
 
     def _options(self, system: str, names: list[str], mcp_tools: list[Any], hook: Any,
                  max_output_tokens: int, *, cwd: Path, resume: str | None,
-                 persist: bool) -> Any:
+                 persist: bool, account: Account) -> Any:
         # Passed inline with this start only (``--settings``); no settings file changes.
         settings: JSON = {"autoCompactEnabled": False,
                           "cleanupPeriodDays": self.settings.cleanup_period_days}
-        env = cli_environment(self.settings)
+        env = cli_environment(self.settings, account=account)
         env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_output_tokens)
         cwd.mkdir(parents=True, exist_ok=True)
         return cc.ClaudeAgentOptions(
@@ -843,8 +841,8 @@ class ClaudeCodeModel:
         )
 
     async def _start(self, prompt: list[JSON], system: str, tools: list[JSON],
-                     max_output_tokens: int, *, cwd: Path, resume: str | None = None,
-                     persist: bool = True) -> tuple[_Process, _Outcome]:
+                     max_output_tokens: int, *, cwd: Path, account: Account,
+                     resume: str | None = None, persist: bool = True) -> tuple[_Process, _Outcome]:
         """Start a CLI process and read its first reply."""
         process = _Process()
         names: list[str] = []
@@ -883,7 +881,7 @@ class ClaudeCodeModel:
             return {"hookSpecificOutput": output}
 
         options = self._options(system, names, mcp_tools, pre_tool_use, max_output_tokens,
-                                cwd=cwd, resume=resume, persist=persist)
+                                cwd=cwd, resume=resume, persist=persist, account=account)
         process.start(self.runner(Turn(prompt, options, {TOOL_PREFIX + t.name: t for t in mcp_tools})))
         try:
             return process, await self._read(process, allowed=allowed, resume=resume)
@@ -943,7 +941,7 @@ class ClaudeCodeModel:
         resets_at = float(reset) if isinstance(reset, (int, float)) else None
         # "rejected" with a successful reply means extra usage served it.
         if (rejected and not (overage and not failed)) or (failed and _LIMIT_MESSAGE.search(detail)):
-            raise _LimitReached(resets_at)
+            raise _LimitReached(resets_at, list(reply.rates.values()))
         if "rate_limit" in errors:
             raise GenerationDeferred("provider_rate_limited")
         if "authentication_failed" in errors:
@@ -989,12 +987,12 @@ class ClaudeCodeModel:
         raw = {"id": f"claude-code:{session}:{reply.message_id or (result.uuid if result else '')}",
                "model": reply.model or self.config.model, "claude_code": details}
         return _Outcome("\n\n".join(reply.texts), calls, finish, usage, raw, session,
-                        overage, resets_at)
+                        overage, resets_at, list(reply.rates.values()))
 
-    def _completion(self, outcome: _Outcome, mode: str) -> tuple[Completion, bool, float | None]:
+    def _completion(self, outcome: _Outcome, mode: str) -> tuple[Completion, _Outcome]:
         raw = {**outcome.raw, "claude_code": {**outcome.raw["claude_code"], "mode": mode}}
         return (Completion(outcome.content, "", outcome.calls, outcome.finish_reason,
-                           outcome.usage, raw), outcome.overage, outcome.resets_at)
+                           outcome.usage, raw), outcome)
 
     # -- segment record ----------------------------------------------------------------
 
@@ -1026,45 +1024,92 @@ class ClaudeCodeModel:
 # -- sign-in commands (python -m perennial_agent.manage claude-code ...) ----------------
 
 CLAUDE_CODE_HELP = (
-    "Usage: python -m perennial_agent.manage claude-code "
-    "{login|setup-token|status|retry} [--auth login|keyring|environment] [--config-dir DIR] "
-    "[--data-dir DIR]\n"
-    "  login        sign in in the browser for this backend only (auth='login')\n"
-    "  setup-token  create a one-year token in the browser and save it in the OS credential store (auth='keyring')\n"
-    "  status       show which account and plan the backend would use\n"
-    "  retry        lift the usage-limit hold after a manual reset (--data-dir of the project)")
+    "Usage: python -m perennial_agent.manage claude-code COMMAND [--account ID] "
+    "[--auth login|keyring|environment] [--config-dir DIR]\n"
+    "  login           sign an account in, in the browser, for this backend only\n"
+    "  setup-token     create a one-year token and save it in the OS credential store (auth='keyring')\n"
+    "  status          show which account and plan the backend would use\n"
+    "  accounts        list the accounts, their limits and reported usage\n"
+    "  add LABEL       register another account (then: login --account ID)\n"
+    "  remove ID       delete an added account and its sign-in\n"
+    "  enable ID       use the account again\n"
+    "  disable ID      stop using the account\n"
+    "  retry           lift the usage-limit hold after a manual reset (all accounts, or --account)")
+
+
+def _print_accounts(accounts: ClaudeAccounts) -> None:
+    for account in accounts.list():
+        state = account.limit.state()
+        held = (f"limit reached, next try in {max(0, state['next_try'] - time.time()) / 60:.0f} min"
+                if state else "available")
+        print(f"{account.id}  {account.label}  {'enabled' if account.enabled else 'disabled'}  {held}")
+        for window, entry in account.usage().items():
+            used = entry.get("utilization")
+            print(f"    {window}: {entry.get('status')}"
+                  + (f", {used:.0%} used" if isinstance(used, (int, float)) else ""))
 
 
 def claude_code_command(arguments: list[str]) -> int:
-    """Interactive sign-in helpers. The CLI's own browser flow does the signing in."""
+    """Account and sign-in helpers. The CLI's own browser flow does the signing in."""
     import getpass
     import subprocess
 
-    if not arguments or arguments[0] not in {"login", "setup-token", "status", "retry"}:
+    takes_value = {"add", "remove", "enable", "disable"}
+    plain = {"login", "setup-token", "status", "accounts", "retry"}
+    if not arguments or arguments[0] not in plain | takes_value:
         print(CLAUDE_CODE_HELP)
         return 2
     command, *rest = arguments
+    target = rest.pop(0) if command in takes_value and rest else None
     values: dict[str, str] = {}
     while rest:
         option = rest.pop(0)
-        if option not in {"--auth", "--config-dir", "--data-dir"} or not rest:
+        if option not in {"--auth", "--config-dir", "--account"} or not rest:
             print(CLAUDE_CODE_HELP)
             return 2
         values[option[2:].replace("-", "_")] = rest.pop(0)
+    chosen = values.pop("account", None)
+    if command in takes_value and target is None:
+        print(CLAUDE_CODE_HELP)
+        return 2
     settings = ClaudeCodeSettings(**values)  # type: ignore[arg-type]
-    if command == "retry":
-        cleared = UsageLimit(Path(settings.data_dir).resolve() / "usage_limit.json").clear()
-        print("Usage-limit hold lifted; waiting runs try again within "
-              f"{settings.limit_probe_seconds / 60:.0f} minutes." if cleared
-              else "No usage-limit hold in that data folder.")
-        return 0
+    accounts = ClaudeAccounts(settings)
+    try:
+        if command == "accounts":
+            _print_accounts(accounts)
+            return 0
+        if command == "add":
+            assert target is not None
+            added = accounts.add(target)
+            print(f"Added {added.id}. Sign it in: python -m perennial_agent.manage claude-code "
+                  f"login --account {added.id}")
+            return 0
+        if command in {"remove", "enable", "disable"}:
+            assert target is not None
+            if command == "remove":
+                accounts.remove(target)
+            else:
+                accounts.update(target, enabled=command == "enable")
+            print({"remove": "Removed", "enable": "Enabled", "disable": "Disabled"}[command] + f" {target}.")
+            return 0
+        if command == "retry":
+            cleared = accounts.clear_limits(chosen)
+            print("Usage-limit hold lifted; waiting runs try again within "
+                  f"{settings.limit_probe_seconds / 60:.0f} minutes." if cleared
+                  else "No usage-limit hold.")
+            return 0
+        account = accounts.get(chosen or DEFAULT_ACCOUNT)
+    except (KeyError, ValueError, ConfigurationError) as exc:
+        print(exc.args[0])
+        return 1
     cli = bundled_cli(settings)
     # Hidden variables are removed outright: a subprocess is not merged like the SDK's env.
     environment = {name: value for name, value in {
-        **os.environ, **cli_environment(settings, credential=command == "status")}.items()
+        **os.environ, **cli_environment(settings, credential=command == "status",
+                                        account=account)}.items()
         if value != ""}
     if command == "login":
-        print(f"Signing in for this backend only (config folder {config_folder(settings)}).")
+        print(f"Signing in {account.id} for this backend only (config folder {account.config_dir}).")
         return subprocess.call([cli, "auth", "login"], env=environment)
     if command == "setup-token":
         code = subprocess.call([cli, "setup-token"], env=environment)

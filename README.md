@@ -421,7 +421,11 @@ In Python, `sdk` is a started `AgentSDK`. The shell commands apply to the
 | Check the account and plan | `python -m perennial_agent.manage claude-code status` |
 | List runs stopped by the plan's usage limit | `await sdk.as_system().list_runs(reason="awaiting_usage_limit")` |
 | Resume them now, after resetting the limit by hand | `await sdk.as_system().retry_usage_limited()` |
-| Lift the limit hold from a shell | `python -m perennial_agent.manage claude-code retry --data-dir .perennial/claude-code` |
+| Lift the limit hold from a shell | `python -m perennial_agent.manage claude-code retry [--account ID]` |
+| Add another subscription of your own | `python -m perennial_agent.manage claude-code add "Second plan"` |
+| Sign that account in | `python -m perennial_agent.manage claude-code login --account second-plan` |
+| See each account's limit and usage | `python -m perennial_agent.manage claude-code accounts` |
+| Stop or resume using an account | `python -m perennial_agent.manage claude-code disable ID` (or `enable`, `remove`) |
 | Check for an early lift more or less often | `ClaudeCodeSettings(limit_probe_seconds=900)` (seconds, at least 60) |
 | Allow pay-as-you-go usage (off by default) | `ClaudeCodeSettings(allow_overage=True)` |
 | Resume what a crash or restart left behind | `await sdk.as_system().resume_unfinished()` |

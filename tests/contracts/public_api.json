@@ -356,7 +356,8 @@
     "hold_seconds": "<class 'float'>",
     "keyring_service": "<class 'str'>",
     "keyring_username": "<class 'str'>",
-    "limit_probe_seconds": "<class 'float'>"
+    "limit_probe_seconds": "<class 'float'>",
+    "switch_threshold": "<class 'float'>"
    },
    "kind": "class"
   },

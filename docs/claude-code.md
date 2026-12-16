@@ -219,10 +219,37 @@ is part of the scale. A live run learned 0.41 of the byte estimate for English t
 | `server_error` | `ProviderError` 503: transient, counts toward the circuit breaker |
 | `max_tokens`, `refusal` | `finish_reason` `length`, `content_filter` |
 
+### Several accounts
+
+For **one person's own** subscriptions on their own machine (see
+[who may use this](#who-may-use-this)); it needs `auth="login"`.
+
+```powershell
+python -m perennial_agent.manage claude-code add "Second plan"     # prints its ID
+python -m perennial_agent.manage claude-code login --account second-plan
+python -m perennial_agent.manage claude-code accounts              # limits and usage
+```
+
+`remove`, `enable` and `disable` take an ID. In Python the same is
+`perennial_agent.claude_accounts.ClaudeAccounts`.
+
+- The list is per user (`config_dir/accounts.json`). The account `default` is
+  `config_dir` itself; others live under `config_dir/accounts/<id>`.
+- **A conversation stays on its account**, because the prompt cache is there. It moves,
+  with a new session seeded from the transcript, when that account is held, signed out,
+  disabled, or reports `switch_threshold` (0.95) of a limit used while another has room.
+- **A new conversation** goes to the account with the fewest requests running, then the
+  most room, then the weekly limit that resets soonest.
+- Spreading adds no allowance. It runs the accounts' 5-hour windows side by side.
+- Usage figures are those the CLI reports with requests (`Account.usage()`): an idle
+  account's are old or absent.
+
 ### When the plan's limit is reached
 
-- **One hold for all conversations.** It is kept in `data_dir/usage_limit.json`, so it
-  survives a restart. While it is in force no CLI is started.
+- **One hold per account, for all conversations and projects.** It is kept in the
+  account's config folder, so it survives a restart. While it is in force no CLI is
+  started for that account; the others are used. Runs wait only when every account is
+  held.
 - **Waiting runs are not forgotten.** They are `paused` with reason `awaiting_usage_limit`
   (`as_system().list_runs(reason="awaiting_usage_limit")`), and there is no give-up: with
   or without a reported reset time they keep waiting until the limit lifts.
@@ -230,7 +257,7 @@ is part of the scale. A live run learned 0.41 of the byte estimate for English t
   through. When it succeeds the hold is removed and all waiting runs resume.
 - **After a manual reset**, `await sdk.as_system().retry_usage_limited()` removes the hold
   and resumes them at once. From a shell, `python -m perennial_agent.manage claude-code
-  retry --data-dir <project data_dir>` removes the hold, and the runs try again within
+  retry [--account ID]` removes the hold, and the runs try again within
   `limit_probe_seconds`. `resume(conversation_id)` alone respects the hold.
 - **Pay-as-you-go is off by default** (`allow_overage=False`). When a reply reports that
   extra usage served it, the reply is kept (it is already billed) and nothing further is

@@ -132,6 +132,7 @@ class FakeClaude:
 
 
 def endpoint(tmp_path, **settings) -> EndpointConfig:
+    settings.setdefault("config_dir", str(tmp_path / "signin"))
     return EndpointConfig(api_style="claude_code", model="haiku", context_window=200_000,
                           claude_code=ClaudeCodeSettings(data_dir=str(tmp_path / "cc"), **settings))
 
@@ -273,7 +274,7 @@ def test_resume_plan_rules():
                {"role": "tool", "tool_call_id": "toolu_1", "content": "9 units"},
                {"role": "user", "content": "and red?"}]
     from perennial_agent.claude_code import _digest, _Segment
-    segment = _Segment("s", _digest(history[:1]), 1, "", ["toolu_1"])
+    segment = _Segment("s", _digest(history[:1]), 1, "", ["toolu_1"], "default")
     plan = resume_plan(segment, history)
     assert plan is not None and plan.prompt is None
     assert plan.results == {"toolu_1": [{"type": "text", "text": (
@@ -587,7 +588,7 @@ def test_a_tool_result_with_an_image_reaches_claude_as_mcp_image_content():
                {"role": "tool", "tool_call_id": "toolu_1", "content": [
                    {"type": "text", "text": "Taken."}, image()]}]
     from perennial_agent.claude_code import _digest, _Segment
-    segment = _Segment("s", _digest(history[:1]), 1, "", ["toolu_1"])
+    segment = _Segment("s", _digest(history[:1]), 1, "", ["toolu_1"], "default")
     plan = resume_plan(segment, history)
     assert plan is not None and plan.results == {"toolu_1": [
         {"type": "text", "text": "Taken."},
