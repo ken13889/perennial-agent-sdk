@@ -147,3 +147,30 @@ await platform.usage.costs(project="acme", group_by=("project",))
 - `prices.end(rule_id, when)` stops a rule; `prices.remove(rule_id)` deletes a mistake and
   changes past costs with it.
 - Currencies are never converted. Figures are estimates, not the provider's invoice.
+
+## Budgets
+
+A budget raises an alert when the estimated cost of a period crosses 50, 80 or 100% of a
+limit. Nothing is ever blocked.
+
+```python
+async with Perennial(config, on_notification=send_email,
+                     webhook_url="https://hooks.example/perennial") as platform:
+    await platform.budgets.add(project="acme", limit="200", period="month")
+    await platform.budgets.add(vendor="openai-work", key="main", limit="10", period="day")
+
+    await platform.budgets.list()           # limit, spent, fraction, has_unpriced
+    await platform.budgets.notifications()  # the alerts raised; acknowledge(id)
+```
+
+- A budget watches a project subtree, a vendor, one of its keys, or everything. Periods
+  are calendar days, weeks (from Monday) and months in UTC.
+- The open platform looks every 60 seconds (`budget_check_seconds`); `check_budgets()`
+  looks now. An alert therefore arrives after the spending, not before it.
+- Each threshold alerts once per period, however many processes share the database. A
+  period that jumps past several raises the highest only. `update` with a new limit
+  watches the thresholds again.
+- `on_notification` and `webhook_url` get each alert at least once; a failed delivery is
+  tried again after five minutes. A webhook body is
+  `{"id", "kind": "budget_threshold", "level", "budget", "threshold", "message", "created_at"}`.
+- Usage without a price rule is not counted; `has_unpriced` and the message say so.

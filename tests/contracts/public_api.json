@@ -306,6 +306,19 @@
     "put_file": "(self, key: 'str', path: 'str | Path') -> 'None'"
    }
   },
+  "Budgets": {
+   "kind": "class",
+   "methods": {
+    "acknowledge": "async (self, identifier: 'int') -> 'bool'",
+    "add": "async (self, *, limit: 'str | int | Decimal', period: 'str', currency: 'str' = 'USD', project: 'str | None' = None, vendor: 'str | None' = None, key: 'str | None' = None) -> 'JSON'",
+    "check": "async (self) -> 'builtins.list[JSON]'",
+    "deliver": "async (self, on_notification: 'Notify | None', webhook_url: 'str | None') -> 'None'",
+    "list": "async (self) -> 'builtins.list[JSON]'",
+    "notifications": "async (self, after: 'int' = 0) -> 'builtins.list[JSON]'",
+    "remove": "async (self, budget_id: 'str') -> 'None'",
+    "update": "async (self, budget_id: 'str', *, limit: 'str | int | Decimal') -> 'JSON'"
+   }
+  },
   "CancelReceipt": {
    "fields": {
     "conversation_id": "str",
@@ -1111,6 +1124,7 @@
    "kind": "class",
    "methods": {
     "agent": "async (self, name: 'str', *, vendor: 'str', model: 'str', fallbacks: 'Sequence[tuple[str, str]]' = (), endpoint_options: 'JSON | None' = None, profile_revision: 'str' = '1', **sdk_options: 'Any') -> 'AgentSDK'",
+    "check_budgets": "async (self) -> 'list[JSON]'",
     "close": "async (self) -> 'None'",
     "move": "async (self, conversation_id: 'str', *, source: 'AgentSDK', target: 'AgentSDK') -> 'JSON'"
    }

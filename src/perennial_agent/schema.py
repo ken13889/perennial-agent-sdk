@@ -821,3 +821,28 @@ price_rules = Table("price_rules", metadata,
     Column("valid_to", BigInteger),
     Column("recurrence", JSON(none_as_null=True)),
     Column("created_at", Float, nullable=False))
+
+
+# Spending alerts (budgets.py). `amount` is the limit as decimal text.
+budgets = Table("budgets", metadata,
+    Column("id", String(36), primary_key=True),
+    Column("project", String(200), nullable=False),
+    Column("vendor", String(64), nullable=False),
+    Column("key", String(64), nullable=False),
+    Column("period", String(8), nullable=False),
+    Column("currency", String(3), nullable=False),
+    Column("amount", String(32), nullable=False),
+    Column("created_at", Float, nullable=False))
+budget_alerts = Table("budget_alerts", metadata,
+    Column("id", BigInteger().with_variant(Integer, "sqlite"), Identity(), primary_key=True),
+    Column("budget_id", ForeignKey("budgets.id"), nullable=False),
+    Column("period_start", BigInteger, nullable=False),
+    Column("amount", String(32), nullable=False),
+    Column("threshold", Integer, nullable=False),
+    Column("message", Text, nullable=False),
+    Column("created_at", Float, nullable=False),
+    Column("acknowledged", Boolean, nullable=False),
+    Column("delivered", Boolean, nullable=False),
+    Column("retry_at", Float, nullable=False),
+    UniqueConstraint("budget_id", "period_start", "amount", "threshold"),
+    sqlite_autoincrement=True)

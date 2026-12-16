@@ -15,6 +15,7 @@ from .admission_redis import RedisAdmissionGate
 from .archive import ArchiveReader
 from .attachments import AttachmentContext, AttachmentHandler
 from .blobstores import BlobStore, FilesystemBlobStore, S3BlobStore
+from .budgets import Budgets
 from .config import (
     AdmissionConfig,
     AgentConfig,
@@ -195,7 +196,7 @@ from .usage import Usage
 from .vendors import Vendors
 
 __all__ = [
-    "Perennial", "Vendors", "SecretBox", "Usage", "Prices",
+    "Perennial", "Vendors", "SecretBox", "Usage", "Prices", "Budgets",
     "ArchiveConfig", "ArchiveReader", "BlobStore", "ArchiveUnavailable", "FilesystemBlobStore",
     "S3BlobStore", "FileRef", "AttachmentContext", "AttachmentHandler",
     "Attachment", "AttachmentConfig",

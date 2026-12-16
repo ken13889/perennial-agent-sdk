@@ -18,17 +18,16 @@ import json
 import logging
 import os
 import time
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING
-
-import httpx
 
 from .claude_accounts import Account, ClaudeAccounts
 from .claude_code import bundled_cli, cli_environment
 from .claude_notifications import NotificationFeed, conditions
 from .config import ClaudeCodeSettings
+from .notify import Notify, send_notice
 from .types import JSON
 
 if TYPE_CHECKING:
@@ -37,8 +36,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger("perennial_agent")
 STATUS_TTL = 60.0
 LOGIN_TIMEOUT = 600.0
-
-Notify = Callable[[JSON], Awaitable[None]]
 
 
 @dataclass(slots=True)
@@ -270,18 +267,7 @@ class ClaudeAccountsService:
             return
         for item in self.feed.claim_undelivered():
             notice = {k: item[k] for k in ("id", "kind", "level", "account", "message", "created_at")}
-            try:
-                async with asyncio.timeout(30):
-                    if self.on_notification is not None:
-                        await self.on_notification(notice)
-                    if self.webhook_url is not None:
-                        async with httpx.AsyncClient() as client:
-                            (await client.post(self.webhook_url, json=notice)).raise_for_status()
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("claude_notification_delivery_failed",
-                               extra={"error_type": type(exc).__name__})
+            if not await send_notice(notice, self.on_notification, self.webhook_url):
                 continue
             with contextlib.suppress(OSError):
                 self.feed.delivered(item["id"])

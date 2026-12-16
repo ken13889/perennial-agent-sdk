@@ -42,18 +42,24 @@ _CURRENCY = re.compile(r"^[A-Z]{3}$")
 _CLOCK = re.compile(r"^([01]\d|2[0-3]):(00|15|30|45)$")
 
 
-def _price(value: object) -> str:
-    """A price as the canonical decimal text that is stored. Floats are refused: they
-    cannot hold most prices exactly."""
+def decimal_amount(value: object, maximum: Decimal, what: str) -> Decimal:
+    """An amount of money from the host. Floats are refused: they cannot hold most
+    amounts exactly."""
     if isinstance(value, bool) or not isinstance(value, (str, int, Decimal)):
-        raise ValueError("A price is a decimal string, int or Decimal")
+        raise ValueError(f"{what} is a decimal string, int or Decimal")
     try:
         number = Decimal(value)
     except InvalidOperation:
-        raise ValueError(f"Not a price: {value!r}") from None
-    if not number.is_finite() or number < 0 or number > MILLION:
-        raise ValueError("A price per million tokens is between 0 and 1000000")
-    return money(number)
+        raise ValueError(f"{what} is not a number: {value!r}") from None
+    if not number.is_finite() or number < 0 or number > maximum:
+        raise ValueError(f"{what} is between 0 and {maximum}")
+    return number
+
+
+def currency_code(currency: object) -> str:
+    if not isinstance(currency, str) or not _CURRENCY.match(currency):
+        raise ValueError("currency is a 3-letter code such as USD")
+    return currency
 
 
 def money(value: Decimal) -> str:
@@ -160,8 +166,7 @@ class Prices:
         or none. Without ``valid_from`` a rule also prices past usage."""
         if not prices or set(prices) - set(TOKEN_TYPES):
             raise ValueError(f"prices maps token types to prices: {', '.join(TOKEN_TYPES)}")
-        if not isinstance(currency, str) or not _CURRENCY.match(currency):
-            raise ValueError("currency is a 3-letter code such as USD")
+        currency_code(currency)
         if min_prompt_tokens not in (0, *PROMPT_BANDS):
             raise ValueError(f"min_prompt_tokens is 0 or one of {PROMPT_BANDS}")
         if not isinstance(model, str) or not 0 < len(model) <= 200 or len(service_tier) > 32:
@@ -173,7 +178,8 @@ class Prices:
             "vendor": vendor, "model": model, "currency": currency, "valid_from": start,
             "valid_to": end, "service_tier": service_tier, "min_prompt_tokens": min_prompt_tokens,
             "recurrence": _recurrence(recurrence)}
-        checked = {kind: _price(value) for kind, value in prices.items()}
+        checked = {kind: money(decimal_amount(value, MILLION, "A price per million tokens"))
+                   for kind, value in prices.items()}
         table = s.price_rules
 
         def operation(conn: Connection) -> builtins.list[JSON]:

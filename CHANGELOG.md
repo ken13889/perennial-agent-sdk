@@ -27,6 +27,12 @@
   them to the usage totals when asked.
 - Schema revision 31 adds the rules table. `tzdata` is a dependency on Windows.
 
+## Unreleased - budget alerts
+
+- `platform.budgets` watches the estimated cost of a project subtree, vendor or key per
+  day, week or month and alerts at 50, 80 and 100% through `Perennial(on_notification=,
+  webhook_url=)`. Schema revision 32 adds the budget tables.
+
 ## Unreleased - Claude Code backend: job deliveries tested, folders kept out of git
 
 - Tests and a live scenario (`scripts/claude_code_live.py`, scenario 5) for background

@@ -1,6 +1,8 @@
 # Plan: platform layer, model vendors, usage and costs
 
-Status: phases 1 to 3 implemented ([vendors.md](../vendors.md)); phases 4 and 5 not started.
+Status: phases 1 to 4 implemented ([vendors.md](../vendors.md)); phase 5 not started. Budget
+alerts are kept in the database, not in the Claude accounts' feed file; the HTTP API of phase
+5 lists both.
 The SDK runs in Docker.
 
 ## 1. Platform layer

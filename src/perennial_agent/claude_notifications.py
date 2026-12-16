@@ -15,11 +15,10 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+from .notify import DELIVERY_RETRY
 from .types import JSON
 
 KEEP = 200
-# A delivery that was claimed and not confirmed is tried again after this long.
-DELIVERY_RETRY = 300.0
 EXPIRY_WARNING = 86_400.0
 WEEKLY_HIGH = 0.9
 
