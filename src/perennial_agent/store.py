@@ -3178,7 +3178,8 @@ class Store:
             query = query.join(s.conversations,
                 s.conversations.c.id == s.conversation_work.c.conversation_id).join(
                 s.run_async_state, s.run_async_state.c.run_id == s.conversations.c.active_run_id
-            ).where(s.run_async_state.c.waiting_reason == "awaiting_generation_gate")
+            ).where(s.run_async_state.c.waiting_reason.in_(
+                ["awaiting_generation_gate", "awaiting_usage_limit"]))
         return await self.call(lambda conn: [dict(row) for row in conn.execute(
             query.order_by(s.conversation_work.c.updated_at).limit(limit)).mappings()], write=False)
 
@@ -3281,7 +3282,8 @@ class Store:
         return await self.call(operation)
 
     async def defer_generation(self, lease: Lease, conversation_id: str, run_id: str,
-                               *, attempt: int, retry_in: float, event_data: JSON) -> list[Event]:
+                               *, attempt: int, retry_in: float, event_data: JSON,
+                               reason: str) -> list[Event]:
         """Commit gate state and its wakeup together, so a crash cannot strand a pause."""
         def operation(conn: Connection) -> list[Event]:
             self._assert_scope(conn, lease, conversation_id)
@@ -3289,7 +3291,6 @@ class Store:
                 s.runs.c.conversation_id == conversation_id).with_for_update()).mappings().one()
             check_transition(run["status"], "paused")
             now = self._now(conn)
-            reason = "awaiting_generation_gate"
             conn.execute(self._insert_ignore(s.run_async_state, {
                 "run_id": run_id, "gate_attempts": 0, "required_jobs": [],
                 "created_at": now, "updated_at": now}))
@@ -3308,6 +3309,15 @@ class Store:
                 EventSpec("model.generation.deferred", event_data),
                 EventSpec("agent.run.paused", {"reason": reason})])
         return await self.call(operation)
+
+    async def usage_limited_conversations(self) -> list[str]:
+        """Conversations whose run is waiting for a model plan's usage limit."""
+        query = select(s.conversations.c.id).join(
+            s.runs, s.runs.c.id == s.conversations.c.active_run_id).where(
+            isolation.clause(self), s.conversations.c.status != "deleting",
+            s.runs.c.status == "paused", s.runs.c.reason == "awaiting_usage_limit",
+        ).order_by(s.runs.c.updated_at)
+        return await self.call(lambda conn: list(conn.scalars(query)), write=False)
 
     async def reset_gate_attempts(self, run_id: str) -> None:
         await self.call(lambda conn: conn.execute(update(s.run_async_state).where(

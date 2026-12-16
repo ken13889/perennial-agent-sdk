@@ -45,9 +45,10 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -75,6 +76,68 @@ except ImportError as exc:  # pragma: no cover - exercised only without the extr
 SERVER = "perennial"
 TOOL_PREFIX = f"mcp__{SERVER}__"
 _LEDGER_VERSION = 2
+# A reset time that is already past must not turn into an immediate retry loop.
+MIN_LIMIT_WAIT = 30.0
+_LIMIT_MESSAGE = re.compile(r"usage limit|hit your .{0,40}limit|limit reached", re.IGNORECASE)
+_OVERAGE_ALLOWED = frozenset({"allowed", "allowed_warning"})
+
+
+class UsageLimit:
+    """The plan's limit, shared by every request that uses this data folder.
+
+    While it holds, no CLI is started. ``next_try`` is when one request may be let
+    through again; :meth:`clear` lifts the hold at once.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def state(self) -> JSON | None:
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            return {"next_try": float(data["next_try"]), "resets_at": data.get("resets_at"),
+                    "overage": bool(data.get("overage"))}
+        except (OSError, ValueError, TypeError, KeyError):
+            return None
+
+    def admit(self, probe_seconds: float) -> None:
+        """Raise while the hold is in force; otherwise claim the next probe."""
+        state = self.state()
+        if state is None:
+            return
+        wait = state["next_try"] - time.time()
+        if wait > 0:
+            # Capped so a waiting run looks again soon after the hold is cleared by hand.
+            raise GenerationDeferred("provider_usage_limit", min(wait, probe_seconds))
+        self._write({**state, "next_try": time.time() + probe_seconds})
+
+    def block(self, resets_at: float | None, probe_seconds: float, *, overage: bool = False) -> float:
+        """Start or renew the hold; returns the seconds until a run should look again."""
+        now = time.time()
+        until = probe_seconds if resets_at is None else max(MIN_LIMIT_WAIT, resets_at - now)
+        # A probe of a rejected limit costs nothing. A probe while extra usage is on
+        # would be billed, so an overage hold waits for the reset itself.
+        wait = until if overage and resets_at is not None else min(until, probe_seconds)
+        self._write({"next_try": now + wait, "resets_at": resets_at, "overage": overage})
+        return min(wait, probe_seconds)
+
+    def clear(self) -> bool:
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            return False
+        return True
+
+    def _write(self, state: JSON) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(state), encoding="utf-8")
+        os.replace(temporary, self.path)
+
+
+class _LimitReached(Exception):
+    def __init__(self, resets_at: float | None) -> None:
+        self.resets_at = resets_at
 
 
 class ToolIsolationError(ProtocolError):
@@ -207,6 +270,9 @@ class _Outcome:
     usage: JSON
     raw: JSON
     session_id: str
+    # Served from pay-as-you-go usage, beyond the plan's limit.
+    overage: bool = False
+    resets_at: float | None = None
 
 
 IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
@@ -624,6 +690,9 @@ class ClaudeCodeModel:
         self.data_dir = private_folder(Path(self.settings.data_dir).resolve())
         self._locks: dict[str, asyncio.Lock] = {}
         self._live: dict[str, _Process] = {}
+        self.usage_limit = UsageLimit(self.data_dir / "usage_limit.json")
+        # Set by the SDK: wakes the runs waiting for the limit once a probe succeeds.
+        self.on_limit_cleared: Callable[[], Awaitable[object]] | None = None
         self.token_counter = CalibratedTokenCounter(self.data_dir / "calibration.json")
 
     async def close(self) -> None:
@@ -636,9 +705,21 @@ class ClaudeCodeModel:
 
     async def complete(self, messages: list[JSON], *, tools: list[JSON] | None = None,
                        max_output_tokens: int, summarizing: bool = False) -> Completion:
-        completion = await self._complete(messages, tools=tools,
-                                          max_output_tokens=max_output_tokens,
-                                          summarizing=summarizing)
+        probe = self.settings.limit_probe_seconds
+        held = self.usage_limit.state() is not None
+        self.usage_limit.admit(probe)
+        try:
+            completion, overage, resets_at = await self._complete(
+                messages, tools=tools, max_output_tokens=max_output_tokens,
+                summarizing=summarizing)
+        except _LimitReached as exc:
+            raise GenerationDeferred(
+                "provider_usage_limit", self.usage_limit.block(exc.resets_at, probe)) from None
+        if overage and not self.settings.allow_overage:
+            # Already paid for, so the reply is kept; nothing further is sent.
+            self.usage_limit.block(resets_at, probe, overage=True)
+        elif held and self.usage_limit.clear() and self.on_limit_cleared is not None:
+            await self.on_limit_cleared()
         # The SDK counts the text view and estimates media separately; calibrate the same
         # view. Media tokens in the reported size only make the scale more cautious.
         self.token_counter.observe(counting_view(messages), tools if completion.raw["claude_code"]["mode"]
@@ -647,7 +728,8 @@ class ClaudeCodeModel:
         return completion
 
     async def _complete(self, messages: list[JSON], *, tools: list[JSON] | None = None,
-                        max_output_tokens: int, summarizing: bool = False) -> Completion:
+                        max_output_tokens: int,
+                        summarizing: bool = False) -> tuple[Completion, bool, float | None]:
         scope = current_generation.get()
         system, history = _split_system(messages)
         if summarizing or (scope is not None and scope.kind != "agent"):
@@ -667,7 +749,7 @@ class ClaudeCodeModel:
             return await self._agent_turn(key, system, history, tools or [], max_output_tokens)
 
     async def _agent_turn(self, key: str, system: str, history: list[JSON], tools: list[JSON],
-                          max_output_tokens: int) -> Completion:
+                          max_output_tokens: int) -> tuple[Completion, bool, float | None]:
         segment = self._load(key)
         plan = resume_plan(segment, history)
         cwd = self.data_dir / "work" / key
@@ -852,10 +934,18 @@ class ClaudeCodeModel:
         if result is None and not reply.calls:
             raise ProviderError("Claude Code ended without a result")
         detail = (result.result or "") if result is not None and isinstance(result.result, str) else ""
-        if (rate or {}).get("status") == "rejected" or "rate_limit" in errors:
-            resets = (rate or {}).get("resets_at")
-            wait = max(0.0, float(resets) - time.time()) if isinstance(resets, (int, float)) else None
-            raise GenerationDeferred("provider_rate_limited", wait)
+        limit = rate or {}
+        rejected = limit.get("status") == "rejected"
+        overage = (bool((limit.get("raw") or {}).get("isUsingOverage"))
+                   or rejected and limit.get("overage_status") in _OVERAGE_ALLOWED)
+        failed = bool(errors) or (result is not None and result.is_error)
+        reset = limit.get("resets_at")
+        resets_at = float(reset) if isinstance(reset, (int, float)) else None
+        # "rejected" with a successful reply means extra usage served it.
+        if (rejected and not (overage and not failed)) or (failed and _LIMIT_MESSAGE.search(detail)):
+            raise _LimitReached(resets_at)
+        if "rate_limit" in errors:
+            raise GenerationDeferred("provider_rate_limited")
         if "authentication_failed" in errors:
             raise ProviderError("Claude Code is not signed in; run python -m perennial_agent.manage "
                                 "claude-code login", status_code=401,
@@ -898,12 +988,13 @@ class ClaudeCodeModel:
                             "total_cost_usd": result.total_cost_usd, "usage": _dump(result.usage or {})})
         raw = {"id": f"claude-code:{session}:{reply.message_id or (result.uuid if result else '')}",
                "model": reply.model or self.config.model, "claude_code": details}
-        return _Outcome("\n\n".join(reply.texts), calls, finish, usage, raw, session)
+        return _Outcome("\n\n".join(reply.texts), calls, finish, usage, raw, session,
+                        overage, resets_at)
 
-    def _completion(self, outcome: _Outcome, mode: str) -> Completion:
+    def _completion(self, outcome: _Outcome, mode: str) -> tuple[Completion, bool, float | None]:
         raw = {**outcome.raw, "claude_code": {**outcome.raw["claude_code"], "mode": mode}}
-        return Completion(outcome.content, "", outcome.calls, outcome.finish_reason,
-                          outcome.usage, raw)
+        return (Completion(outcome.content, "", outcome.calls, outcome.finish_reason,
+                           outcome.usage, raw), outcome.overage, outcome.resets_at)
 
     # -- segment record ----------------------------------------------------------------
 
@@ -936,10 +1027,12 @@ class ClaudeCodeModel:
 
 CLAUDE_CODE_HELP = (
     "Usage: python -m perennial_agent.manage claude-code "
-    "{login|setup-token|status} [--auth login|keyring|environment] [--config-dir DIR]\n"
+    "{login|setup-token|status|retry} [--auth login|keyring|environment] [--config-dir DIR] "
+    "[--data-dir DIR]\n"
     "  login        sign in in the browser for this backend only (auth='login')\n"
     "  setup-token  create a one-year token in the browser and save it in the OS credential store (auth='keyring')\n"
-    "  status       show which account and plan the backend would use")
+    "  status       show which account and plan the backend would use\n"
+    "  retry        lift the usage-limit hold after a manual reset (--data-dir of the project)")
 
 
 def claude_code_command(arguments: list[str]) -> int:
@@ -947,18 +1040,24 @@ def claude_code_command(arguments: list[str]) -> int:
     import getpass
     import subprocess
 
-    if not arguments or arguments[0] not in {"login", "setup-token", "status"}:
+    if not arguments or arguments[0] not in {"login", "setup-token", "status", "retry"}:
         print(CLAUDE_CODE_HELP)
         return 2
     command, *rest = arguments
     values: dict[str, str] = {}
     while rest:
         option = rest.pop(0)
-        if option not in {"--auth", "--config-dir"} or not rest:
+        if option not in {"--auth", "--config-dir", "--data-dir"} or not rest:
             print(CLAUDE_CODE_HELP)
             return 2
         values[option[2:].replace("-", "_")] = rest.pop(0)
     settings = ClaudeCodeSettings(**values)  # type: ignore[arg-type]
+    if command == "retry":
+        cleared = UsageLimit(Path(settings.data_dir).resolve() / "usage_limit.json").clear()
+        print("Usage-limit hold lifted; waiting runs try again within "
+              f"{settings.limit_probe_seconds / 60:.0f} minutes." if cleared
+              else "No usage-limit hold in that data folder.")
+        return 0
     cli = bundled_cli(settings)
     # Hidden variables are removed outright: a subprocess is not merged like the SDK's env.
     environment = {name: value for name, value in {

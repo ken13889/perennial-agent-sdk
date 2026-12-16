@@ -737,6 +737,17 @@ class SystemScope(_Scope):
         """
         return await self._sdk._list_runnable(limit)
 
+    async def retry_usage_limited(self) -> list[str]:
+        """After the plan's limit was reset by hand: lift the hold and resume every run
+        waiting for it now. Returns their conversation IDs."""
+        return await self._sdk._retry_usage_limited()
+
+    async def resume_unfinished(self, limit: int = 500) -> list[JSON]:
+        """Call after a restart: resumes queued, interrupted, abandoned and
+        limit-waiting runs in the background, and reports the ones that need a person
+        (``needs_recovery``, ``failed``). One entry per conversation."""
+        return await self._sdk._resume_unfinished(limit)
+
     async def reconcile_pending_tools(self) -> int:
         """Mark waits whose deadline passed as uncertain (never as failed or retried).
 

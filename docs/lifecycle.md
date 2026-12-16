@@ -159,3 +159,23 @@ wakeup commit atomically, including for summary requests and foreground-only
 configurations. No model invocation or step is charged to a refusing hook. Manual
 `scope.resume(conversation_id)` retries immediately. The Responses adapter keeps the
 response non-terminal and exposes `incomplete_details.reason` while the gate is closed.
+A model plan's usage limit is the same kind of pause with its own reason,
+`awaiting_usage_limit` (see [Claude Code](claude-code.md#when-the-plans-limit-is-reached)).
+
+## After a restart or crash
+
+All run state is in the database. Without any call, the scheduler still resumes paused
+runs that have a pending wake-up (generation gates, usage limits, background results).
+Runs that were executing are not restarted on their own: call
+`await sdk.as_system().resume_unfinished()` once the SDK has started.
+
+| Reported `reason` | `action` |
+| --- | --- |
+| `queued`, `interrupted`, `runner_lost`, `cancel_pending` | `resuming` in the background, `max_concurrent_resumes` at a time |
+| `leased` (still `running` under an unexpired lease) | `resuming_after_lease`: retried until the lease expires; a live runner keeps it |
+| `awaiting_usage_limit` | `resuming`: the usage-limit hold is removed |
+| `needs_recovery`, `failed` | `needs_attention`: not resumed |
+
+Suspended runs and runs waiting for a tool result or an authorization stay as they are.
+Nothing committed is repeated; a tool call whose outcome is unknown is never redispatched.
+A host with its own workers should use `list_runnable()` instead.

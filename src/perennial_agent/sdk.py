@@ -171,7 +171,11 @@ RESULT_EXEMPT_NAMES = INTERNAL_TOOL_NAMES | JOB_TOOL_NAMES
 # results follow as synthetic background_jobs calls and their outputs.
 WAKE_NOTICE = ("Background work you started earlier has finished; its results follow. "
                "Tell the user what they mean for their request.")
-RESUMABLE_WAIT_REASONS = frozenset({"awaiting_background_jobs", "awaiting_generation_gate"})
+RESUMABLE_WAIT_REASONS = frozenset({"awaiting_background_jobs", "awaiting_generation_gate",
+                                    "awaiting_usage_limit"})
+# Secrets, and how to wait out a usage limit: neither changes what a conversation is.
+UNPROFILED_ENDPOINT_FIELDS: dict[str, Any] = {
+    "api_key": True, "claude_code": {"allow_overage", "limit_probe_seconds"}}
 # Pause reasons produced by context recovery. They are deliberately *not* resumable: the
 # limit is a deployment property, so an automatic retry would repeat the same rejection.
 CONTEXT_PAUSE_REASONS = frozenset({"context_configuration_required"})
@@ -507,8 +511,9 @@ class AgentSDK:
         self.supervisor.persist_result = self._persist_application_result
         self._profile_fingerprint = isolation.digest({
             "revision": profile_revision, "agent": config.agent.model_dump(mode="json"),
-            "model": config.model.model_dump(mode="json", exclude={"api_key"}),
-            "fallbacks": [e.model_dump(mode="json", exclude={"api_key"}) for e in config.model_fallbacks],
+            "model": config.model.model_dump(mode="json", exclude=UNPROFILED_ENDPOINT_FIELDS),
+            "fallbacks": [e.model_dump(mode="json", exclude=UNPROFILED_ENDPOINT_FIELDS)
+                          for e in config.model_fallbacks],
             "schemas": self._tool_schemas,
             "tools": [(x.name, x.version, x.pass_context, x.background_supported,
                        x.execution_timeout_seconds, x.parallel_safe, x.adapter.name if x.adapter else None)
@@ -552,6 +557,10 @@ class AgentSDK:
         # One bounded task per conversation wakeup, so a slow model call in one
         # conversation cannot block every other conversation's progress.
         self._resume_tasks: dict[str, asyncio.Task[None]] = {}
+        self._recovery_tasks: dict[str, asyncio.Task[None]] = {}
+        for model in self.router.models:
+            if hasattr(model, "on_limit_cleared"):
+                model.on_limit_cleared = self._wake_usage_limited
 
     async def _register_profile(self) -> None:
         from sqlalchemy import select, update
@@ -721,7 +730,8 @@ class AgentSDK:
                         "archive_sweeper")
             self._archive_sweeper = None
         current = asyncio.current_task()
-        tasks = set(self._resume_tasks.values()) | {t for t in self._run_tasks if t is not current}
+        tasks = (set(self._resume_tasks.values()) | set(self._recovery_tasks.values())
+                 | {t for t in self._run_tasks if t is not current})
         for task in tasks:
             task.cancel()
         if tasks:
@@ -741,6 +751,7 @@ class AgentSDK:
                 logger.warning("shutdown_stage_unconfirmed",
                                extra={"stage": "task_drain"})
         self._resume_tasks.clear()
+        self._recovery_tasks.clear()
         await stage(self.supervisor.close(), "supervisor")
         self.supervisor.abandon_local()
         closed_adapters = set()
@@ -1420,8 +1431,8 @@ class AgentSDK:
                     reasons = {reason for reason, _ in saturated}
                     waits = [wait for _, wait in saturated if wait is not None]
                     deferred = GenerationDeferred(
-                        "provider_busy" if "provider_busy" in reasons
-                        else "provider_rate_limited",
+                        next(reason for reason in ("provider_busy", "provider_rate_limited",
+                                                   "provider_usage_limit") if reason in reasons),
                         min(waits) if waits else None)
                 else:
                     deferred = GenerationDeferred("no_endpoint_available")
@@ -1465,7 +1476,11 @@ class AgentSDK:
             min(maximum, self._config.agent.gate_retry_base_seconds * 2 ** min(attempt - 1, 60))
             * random.uniform(0.9, 1.1))
         events = await self.store.defer_generation(lease, conversation_id, run_id,
-            attempt=attempt, retry_in=retry_in, event_data={
+            attempt=attempt, retry_in=retry_in,
+            reason=("awaiting_usage_limit"
+                    if getattr(error, "reason", None) == "provider_usage_limit"
+                    else "awaiting_generation_gate"),
+            event_data={
                 "generation_id": error.generation_id,
                 "cause": "deferred" if isinstance(error, GenerationDeferred) else "hook_error",
                 "reason": error.reason if isinstance(error, GenerationDeferred)
@@ -3544,6 +3559,88 @@ class AgentSDK:
                 logger.warning("archive_sweep_failed",
                                extra=safe_error_metadata(exc, operation="archive_sweep"))
             await asyncio.sleep(interval)
+
+    async def _wake_usage_limited(self) -> list[str]:
+        """Let the scheduler resume every run waiting for a usage limit, now."""
+        waiting = await self.store.usage_limited_conversations()
+        for conversation_id in waiting:
+            await self.store.rearm_work(conversation_id)
+        return waiting
+
+    async def _retry_usage_limited(self) -> list[str]:
+        self._require_started()
+        for model in self.router.models:
+            limit = getattr(model, "usage_limit", None)
+            if limit is not None:
+                limit.clear()
+        return await self._wake_usage_limited()
+
+    async def _resume_unfinished(self, limit: int = 500) -> list[JSON]:
+        """Pick up what a stopped or crashed process left behind.
+
+        Runs continue in the background, ``max_concurrent_resumes`` at a time. Nothing
+        is held in memory only: a run not reached before another stop is found again.
+        """
+        self._require_started()
+        if self.operator_only:
+            raise ConfigurationError("Operator-only instances cannot execute or accept turns")
+        report: dict[str, JSON] = {}
+
+        def note(conversation_id: str, run_id: str, reason: str, action: str) -> None:
+            report.setdefault(conversation_id, {"conversation_id": conversation_id,
+                                                "run_id": run_id, "reason": reason,
+                                                "action": action})
+
+        waiting = set(await self._retry_usage_limited())
+        limit = max(1, min(int(limit), 500))
+        resume: list[str] = []
+        for row in await self.store.control.list_runnable(limit):
+            if row["run_id"] is not None:
+                note(row["conversation_id"], row["run_id"], row["reason"], "resuming")
+                resume.append(row["conversation_id"])
+        # Still "running" with a live lease: a crash moments ago leaves one behind until
+        # it expires. A runner that really is alive keeps it, and is left alone.
+        for row in await self.store.operations.runs(state="running", limit=limit):
+            if row["conversation_id"] not in report:
+                note(row["conversation_id"], row["run_id"], "leased", "resuming_after_lease")
+                resume.append(row["conversation_id"])
+        for row in await self.store.operations.runs(state="paused", limit=limit,
+                                                    reason="awaiting_usage_limit"):
+            if row["conversation_id"] in waiting:
+                note(row["conversation_id"], row["run_id"], "awaiting_usage_limit", "resuming")
+        for state in ("needs_recovery", "failed"):
+            for row in await self.store.operations.runs(state=state, limit=limit):
+                note(row["conversation_id"], row["run_id"], state, "needs_attention")
+
+        slots = asyncio.Semaphore(self._config.async_tools.max_concurrent_resumes)
+        for conversation_id in resume:
+            if conversation_id not in self._recovery_tasks:
+                task = asyncio.create_task(self._recover_run(conversation_id, slots),
+                                           name=f"recovery-{conversation_id[:12]}")
+                self._recovery_tasks[conversation_id] = task
+        return list(report.values())
+
+    async def _recover_run(self, conversation_id: str, slots: asyncio.Semaphore) -> None:
+        deadline = time.monotonic() + 1.5 * self._config.agent.lease_ttl
+        try:
+            while True:
+                try:
+                    async with slots:
+                        await self._resume(conversation_id)
+                    return
+                except ConversationBusy:
+                    if time.monotonic() >= deadline:
+                        return
+                    await asyncio.sleep(min(5.0, self._config.agent.lease_ttl / 4))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # The run's own status records the failure; this only reports it.
+            logger.warning("run_recovery_failed",
+                           extra={**safe_error_metadata(exc, operation="run_recovery"),
+                                  "agent_event": {"conversation_id": conversation_id}})
+        finally:
+            self._recovery_tasks.pop(conversation_id, None)
 
     async def _run_scheduler(self) -> None:
         """Consume durable wakeups, reconcile abandoned work, and run retention.

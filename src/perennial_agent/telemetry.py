@@ -153,6 +153,7 @@ def traced(
                     reason = getattr(result, "reason", None)
                     if reason not in {
                         "awaiting_generation_gate",
+                        "awaiting_usage_limit",
                         "awaiting_background_jobs",
                         "step_limit",
                         "context_limit",

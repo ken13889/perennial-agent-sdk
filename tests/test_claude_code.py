@@ -662,8 +662,8 @@ async def test_a_rejected_rate_limit_defers_until_the_reset(tmp_path):
     model = ClaudeCodeModel(endpoint(tmp_path), runner=fake)
     with pytest.raises(GenerationDeferred) as deferred:
         await complete(model, [{"role": "user", "content": "hi"}])
-    assert deferred.value.reason == "provider_rate_limited"
-    assert 3500 < deferred.value.retry_after_seconds <= 3600
+    assert deferred.value.reason == "provider_usage_limit"
+    assert deferred.value.retry_after_seconds == 900, "capped at the probe interval"
 
 
 async def test_a_signed_out_cli_is_an_authentication_error(tmp_path):

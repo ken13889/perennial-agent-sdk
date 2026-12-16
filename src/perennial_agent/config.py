@@ -73,6 +73,12 @@ class ClaudeCodeSettings(FrozenConfig):
     # AsyncToolConfig.foreground_yield_after_seconds (30 s by default), so results
     # normally arrive well within this. Later results seed a new session instead.
     hold_seconds: float = Field(default=300, gt=0)
+    # Pay-as-you-go ("extra usage") beyond the plan's limit. Off: the backend stops
+    # calling Claude as soon as a reply reports it was served from extra usage.
+    allow_overage: bool = False
+    # While the plan's limit is reached, one request is let through this often to see
+    # whether it has been lifted early.
+    limit_probe_seconds: float = Field(default=900, ge=60)
     cli_path: str | None = None
     keyring_service: str = "perennial-agent"
     keyring_username: str = "claude-code"

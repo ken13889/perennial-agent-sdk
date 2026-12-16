@@ -346,6 +346,7 @@
   },
   "ClaudeCodeSettings": {
    "fields": {
+    "allow_overage": "<class 'bool'>",
     "auth": "typing.Literal['login', 'keyring', 'environment']",
     "cleanup_period_days": "<class 'int'>",
     "cli_path": "str | None",
@@ -354,7 +355,8 @@
     "effort": "typing.Optional[typing.Literal['low', 'medium', 'high', 'xhigh', 'max']]",
     "hold_seconds": "<class 'float'>",
     "keyring_service": "<class 'str'>",
-    "keyring_username": "<class 'str'>"
+    "keyring_username": "<class 'str'>",
+    "limit_probe_seconds": "<class 'float'>"
    },
    "kind": "class"
   },
@@ -1453,6 +1455,8 @@
     "resolve_authorization": "async (self, conversation_id: 'str', authorization_request_id: 'str', decision: \"Literal['allow', 'deny']\", *, decided_by: 'str | None' = None, reason: 'str | None' = None) -> 'AuthorizationReceipt'",
     "resolve_tool": "async (self, conversation_id: 'str', execution_key: 'str', result: 'ToolResult | str | JSON') -> 'int'",
     "resume": "async (self, conversation_id: 'str') -> 'RunResult'",
+    "resume_unfinished": "async (self, limit: 'int' = 500) -> 'list[JSON]'",
+    "retry_usage_limited": "async (self) -> 'list[str]'",
     "run": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment | FileRef]' = ()) -> 'RunResult'",
     "status": "async (self, conversation_id: 'str') -> 'JSON'",
     "submit_signal": "async (self, conversation_id: 'str', signal: 'ExternalSignal') -> 'SignalReceipt'",

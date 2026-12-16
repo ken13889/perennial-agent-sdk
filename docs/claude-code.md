@@ -211,12 +211,35 @@ is part of the scale. A live run learned 0.41 of the byte estimate for English t
 
 | Claude Code reports | Perennial sees |
 | --- | --- |
-| rate limit rejected (`RateLimitEvent` or `rate_limit` error) | `GenerationDeferred("provider_rate_limited", seconds until reset)`: the run waits durably, or fails over to the next endpoint |
+| plan usage limit reached (`RateLimitEvent` `rejected`, or a usage-limit error) | `GenerationDeferred("provider_usage_limit")`: the run waits durably as `awaiting_usage_limit`, or fails over to the next endpoint |
+| short-term `rate_limit` error | `GenerationDeferred("provider_rate_limited")`: retried with backoff |
 | `authentication_failed` | `ProviderError` 401 naming `claude-code login` |
 | `billing_error` | `ProviderError` 402 |
 | prompt too long | `ProviderContextOverflow`: the usual recovery |
 | `server_error` | `ProviderError` 503: transient, counts toward the circuit breaker |
 | `max_tokens`, `refusal` | `finish_reason` `length`, `content_filter` |
+
+### When the plan's limit is reached
+
+- **One hold for all conversations.** It is kept in `data_dir/usage_limit.json`, so it
+  survives a restart. While it is in force no CLI is started.
+- **Waiting runs are not forgotten.** They are `paused` with reason `awaiting_usage_limit`
+  (`as_system().list_runs(reason="awaiting_usage_limit")`), and there is no give-up: with
+  or without a reported reset time they keep waiting until the limit lifts.
+- **Early lifting is detected.** Every `limit_probe_seconds` (900) one request is let
+  through. When it succeeds the hold is removed and all waiting runs resume.
+- **After a manual reset**, `await sdk.as_system().retry_usage_limited()` removes the hold
+  and resumes them at once. From a shell, `python -m perennial_agent.manage claude-code
+  retry --data-dir <project data_dir>` removes the hold, and the runs try again within
+  `limit_probe_seconds`. `resume(conversation_id)` alone respects the hold.
+- **Pay-as-you-go is off by default** (`allow_overage=False`). When a reply reports that
+  extra usage served it, the reply is kept (it is already billed) and nothing further is
+  sent until the reset, with no probes. The backend only learns this from a reply, so one
+  request per limit window can still be billed: to rule out charges, also turn extra
+  usage off in your Claude account.
+
+The automatic resume needs a running SDK; after a restart see
+[lifecycle](lifecycle.md#after-a-restart-or-crash).
 
 `usage.prompt_tokens` is the real context of the reply's API call (input + cache reads +
 cache writes), and `completion_tokens` its output, so learned budgets see the actual

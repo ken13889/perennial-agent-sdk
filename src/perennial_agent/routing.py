@@ -32,7 +32,8 @@ def endpoint_saturated(error: BaseException) -> bool:
     endpoint is broken, so they must never open the circuit breaker.
     """
     return (isinstance(error, GenerationDeferred)
-            and error.reason in {"provider_busy", "provider_rate_limited"})
+            and error.reason in {"provider_busy", "provider_rate_limited",
+                                 "provider_usage_limit"})
 
 
 def endpoint_unavailable(error: BaseException) -> bool:

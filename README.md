@@ -409,6 +409,39 @@ then resume. Only set `idempotent_executors=frozenset({...})` when your backend
 **durably deduplicates** each key and returns its original result. The SDK cannot
 make arbitrary external effects exactly-once.
 
+### Usage limits and restarts: what you can do
+
+In Python, `sdk` is a started `AgentSDK`. The shell commands apply to the
+[Claude Code backend](docs/claude-code.md).
+
+| To | Do this |
+| --- | --- |
+| Install the Claude Code backend | `pip install "perennial-agent-sdk[claude-code]"` |
+| Sign in (once per user) | `python -m perennial_agent.manage claude-code login` |
+| Check the account and plan | `python -m perennial_agent.manage claude-code status` |
+| List runs stopped by the plan's usage limit | `await sdk.as_system().list_runs(reason="awaiting_usage_limit")` |
+| Resume them now, after resetting the limit by hand | `await sdk.as_system().retry_usage_limited()` |
+| Lift the limit hold from a shell | `python -m perennial_agent.manage claude-code retry --data-dir .perennial/claude-code` |
+| Check for an early lift more or less often | `ClaudeCodeSettings(limit_probe_seconds=900)` (seconds, at least 60) |
+| Allow pay-as-you-go usage (off by default) | `ClaudeCodeSettings(allow_overage=True)` |
+| Resume what a crash or restart left behind | `await sdk.as_system().resume_unfinished()` |
+| Resume one conversation | `await user.resume("project-42")` |
+
+- **Without doing anything**, a run that reaches the limit waits, one request is let through
+  every 15 minutes, and all waiting runs resume once it succeeds. Nothing is given up.
+- **After a restart**, waiting runs wake by themselves, but runs that were executing need
+  `resume_unfinished()`. It reports runs that need a person (`needs_recovery`, `failed`)
+  without resuming them.
+- **`resume()` respects the usage-limit hold.** After a manual reset use
+  `retry_usage_limited()`. The shell command takes effect within
+  `limit_probe_seconds`.
+- **Pay-as-you-go:** the SDK learns that it was used only from a reply, so one request per
+  limit window can still be billed. To rule out charges, also turn extra usage off in your
+  Claude account.
+
+Details: [usage limits](docs/claude-code.md#when-the-plans-limit-is-reached) and
+[restarts](docs/lifecycle.md#after-a-restart-or-crash).
+
 ### Context sizing and reasoning
 
 The default counter is deliberately conservative: serialized UTF-8 bytes plus
