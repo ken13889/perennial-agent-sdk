@@ -377,7 +377,7 @@ class VendorKeys:
         row = max(usable, key=lambda r: hashlib.sha256(f"{conversation}\0{r['id']}".encode()).digest())
         secret = self.vendors._box().open(
             row["secret"], _secret_context(self.vendor_id, row["id"], self.base_url))
-        return KeyLease(row["id"], secret)
+        return KeyLease(row["id"], secret, row["label"])
 
     async def limited(self, lease: KeyLease, retry_after_seconds: float | None) -> None:
         await self._hold(lease, max(1.0, retry_after_seconds or RATE_LIMIT_HOLD_SECONDS), "rate_limited")

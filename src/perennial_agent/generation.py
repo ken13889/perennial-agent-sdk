@@ -57,6 +57,7 @@ from .errors import (
 )
 from .routing import EndpointRouter
 from .types import JSON, ChatModel, Completion, GenerationScope, TokenCounter, current_generation
+from .usage import token_types
 
 logger = logging.getLogger("perennial_agent")
 
@@ -138,6 +139,8 @@ class GenerationRequest:
     owner_id: str | None = None
     # Metadata only: id, kind, media_type, byte_size. Never bytes or base64.
     attachments: list[JSON] = field(default_factory=list)
+    # The vendor label of the selected endpoint; "" outside the platform.
+    vendor: str = ""
 
 
 def _count(value: object) -> int | None:
@@ -195,6 +198,12 @@ class UsageRecord:
     finished_at: str
     elapsed_seconds: float
     model_elapsed_seconds: float | None
+    vendor: str = ""
+    key: str = ""
+    service_tier: str = ""
+    cache_write_tokens: int | None = None
+    # Non-overlapping counts by token type (usage.token_types).
+    token_types: JSON = field(default_factory=dict)
 
     def to_json(self) -> JSON:
         return {name: getattr(self, name) for name in self.__slots__}
@@ -221,6 +230,9 @@ def build_usage_record(request: GenerationRequest, *, completion: Completion | N
     reasoning = _count(_nested(usage, "completion_tokens_details", "reasoning_tokens"))
     if reasoning is None:
         reasoning = _count(_nested(usage, "output_tokens_details", "reasoning_tokens"))
+    written = _count(_nested(usage, "prompt_tokens_details", "cache_write_tokens"))
+    if written is None:
+        written = _count(usage.get("cache_creation_input_tokens"))
     reported = any(value is not None for value in (input_tokens, output_tokens, total_tokens))
     details = request.details
     if request.kind == "summary":
@@ -256,7 +268,10 @@ def build_usage_record(request: GenerationRequest, *, completion: Completion | N
         usage_source="provider" if reported else "unavailable",
         estimated_input_tokens=request.estimated_input_tokens,
         started_at=_iso(request.started_at), finished_at=_iso(finished_at),
-        elapsed_seconds=elapsed, model_elapsed_seconds=model_elapsed)
+        elapsed_seconds=elapsed, model_elapsed_seconds=model_elapsed,
+        vendor=request.vendor, key=completion.key if completion is not None else "",
+        service_tier=tier[:32] if isinstance(tier := raw.get("service_tier"), str) else "",
+        cache_write_tokens=written, token_types=token_types(usage))
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,6 +405,7 @@ class GenerationLifecycle:
              "retry_ambiguous_transport": endpoint_config.retry_ambiguous_transport},
             copy.deepcopy(details or {}),
             copy.deepcopy(hooks.metadata) if hooks is not None else {}, correlation_id, owner_id=owner_id,
+            vendor=self.router.vendor_names[self.router.index],
             attachments=copy.deepcopy(attachments or []))
         phase: Literal["before_generation", "model"] = "before_generation"
         model_started: float | None = None

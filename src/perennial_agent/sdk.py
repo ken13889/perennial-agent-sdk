@@ -107,7 +107,7 @@ from .lifecycle import (
     ToolResultReceipt,
 )
 from .memory import Memory
-from .providers import ConservativeTokenCounter, KeySource, OpenAICompatible, build_chat_model
+from .providers import ConservativeTokenCounter, OpenAICompatible, VendorBinding, build_chat_model
 from .qdrant import HistoryIndex, QdrantIndex
 from .routing import EndpointRouter, endpoint_broken, endpoint_saturated, endpoint_unavailable
 from .scopes import OwnerScope, SystemScope
@@ -155,6 +155,7 @@ from .types import (
     TurnContextProvider,
     json_text,
 )
+from .usage import check_project
 
 logger = logging.getLogger("perennial_agent")
 JOB_LOG_READ_SECONDS = 5.0
@@ -372,7 +373,7 @@ class AgentSDK:
         tools: list[ToolSpec] | None = None,
         skills: list[SkillSpec] | None = None,
         job_log_readers: Mapping[str, JobLogReader] | None = None,
-        vendor_keys: Sequence[KeySource | None] = (),
+        vendors: Sequence[VendorBinding | None] = (),
     ) -> None:
         if not idempotent_executors <= {"run_command", "execute_skill"}:
             raise ValueError("Only external executors can be declared idempotent")
@@ -437,13 +438,13 @@ class AgentSDK:
             on_queue_update, config.agent.event_callback_timeout) if self.admission_gate is not None else None)
         self.model = model or build_chat_model(
             config.model, defer_rate_limits=self.admission_gate is not None,
-            keys=vendor_keys[0] if vendor_keys else None)
+            keys=vendors[0].keys if vendors and vendors[0] else None)
         if isinstance(self.model, OpenAICompatible) and self.admission_gate is not None:
             self.model.defer_rate_limits = True
         # A single endpoint is a router of one. Omitting the router here made an outage
         # of that endpoint fail the run, while the same outage with fallbacks paused it.
         self.router = EndpointRouter(
-            config, self.model, admission=self.admission_gate is not None, keys=vendor_keys)
+            config, self.model, admission=self.admission_gate is not None, vendors=vendors)
         self.embedder = embedder or OpenAICompatible(config.embedding,
             defer_rate_limits=self.admission_gate is not None)
         if isinstance(self.embedder, OpenAICompatible) and self.admission_gate is not None:
@@ -1090,7 +1091,8 @@ class AgentSDK:
     async def _run(self, conversation_id: str, user_message: str, *, request_id: str | None = None,
                   history_search: bool | None = None, correlation_id: str | None = None,
                   identity: ExecutionIdentity | None = None, owner_id: str,
-                  attachments: list[Attachment | FileRef] | None = None) -> RunResult:
+                  attachments: list[Attachment | FileRef] | None = None,
+                  project: str | None = None) -> RunResult:
         """Start a run and drive it until it completes or must wait.
 
         The result's ``status`` is ``completed`` or says what the run is waiting for
@@ -1112,6 +1114,7 @@ class AgentSDK:
             raise ConfigurationError("Operator-only instances cannot execute or accept turns")
         if not isinstance(user_message, str) or not user_message.strip():
             raise ValueError("user_message must be nonempty text")
+        project = check_project(project)
         # A refusing gate must leave no trace, so it runs before the conversation exists.
         await self.hooks.gate("before_run", await self._lifecycle_context(
             "before_run", conversation_id, correlation_id=correlation_id, identity=identity, owner_id=owner_id))
@@ -1121,7 +1124,7 @@ class AgentSDK:
             result = await self._with_runner(conversation_id, user_message,
                                              request_id or str(uuid4()),
                                              correlation_id=correlation_id,
-                                             attachments=prepared,
+                                             attachments=prepared, project=project,
                                              created_file_ids=created_files)
         except BaseException as exc:
             # No run was committed, so the rows this call created are ordinary
@@ -1137,20 +1140,22 @@ class AgentSDK:
 
     async def _answer(self, conversation_id: str, position: int, *, request_id: str | None = None,
                       correlation_id: str | None = None,
-                      identity: ExecutionIdentity | None = None, owner_id: str) -> RunResult:
+                      identity: ExecutionIdentity | None = None, owner_id: str,
+                      project: str | None = None) -> RunResult:
         """Start a run on a user turn the host wrote (see ``OwnerScope.answer``)."""
         self._require_started()
         if self.operator_only:
             raise ConfigurationError("Operator-only instances cannot execute or accept turns")
         if isinstance(position, bool) or not isinstance(position, int) or position < 1:
             raise ValueError("position must be a positive timeline seq")
+        project = check_project(project)
         await self.hooks.gate("before_run", await self._lifecycle_context(
             "before_run", conversation_id, correlation_id=correlation_id, identity=identity, owner_id=owner_id))
         await self._ensure_conversation(conversation_id, None, identity, owner_id)
         try:
             result = await self._with_runner(conversation_id, None, request_id or str(uuid4()),
                                              correlation_id=correlation_id,
-                                             input_position=position)
+                                             input_position=position, project=project)
         except BaseException as exc:
             if isinstance(exc, Exception):
                 await self._observe_lifecycle("on_run_error", conversation_id,
@@ -1165,7 +1170,8 @@ class AgentSDK:
                       request_id: str | None = None, history_search: bool | None = None,
                       correlation_id: str | None = None,
                       identity: ExecutionIdentity | None = None, owner_id: str,
-                      attachments: list[Attachment | FileRef] | None = None) -> RunResult | QueuedRequestReceipt:
+                      attachments: list[Attachment | FileRef] | None = None,
+                      project: str | None = None) -> RunResult | QueuedRequestReceipt:
         """Durably accept a run without executing it (``status == "queued"``).
 
         A scheduler uses this to separate *accepting* work from *running* it: the run is
@@ -1179,6 +1185,7 @@ class AgentSDK:
             raise ValueError("when_busy must be raise or queue")
         if not isinstance(user_message, str) or not user_message.strip():
             raise ValueError("user_message must be nonempty text")
+        project = check_project(project)
         await self.hooks.gate("before_run", await self._lifecycle_context(
             "before_run", conversation_id, correlation_id=correlation_id, identity=identity, owner_id=owner_id))
         await self._ensure_conversation(conversation_id, history_search, identity, owner_id)
@@ -1190,7 +1197,7 @@ class AgentSDK:
                 raise ValueError("Request and correlation IDs must have 1..128 characters")
             try:
                 accepted = await self.store.requests.accept(conversation_id, user_message, rid,
-                    files=prepared, correlation_id=correlation_id,
+                    files=prepared, correlation_id=correlation_id, project=project,
                     max_count=self._config.agent.max_queued_requests,
                     max_bytes=self._config.agent.max_queued_request_bytes)
             except BaseException:
@@ -1206,7 +1213,7 @@ class AgentSDK:
         async def operation(lease: Lease) -> RunResult:
             run = await self.store.start_run(
                 lease, conversation_id, user_message, rid, status="queued",
-                correlation_id=correlation_id, attachments=prepared,
+                correlation_id=correlation_id, attachments=prepared, project=project,
                 events=[EventSpec("agent.run.queued", {"reason": "enqueued"})])
             if not run.get("_created", True):
                 # A replayed request references its original rows; a fresh upload has
@@ -1270,7 +1277,8 @@ class AgentSDK:
                            attachments: list[JSON] | None = None,
                            created_file_ids: list[str] | None = None,
                            wake: bool = False,
-                           input_position: int | None = None) -> RunResult:
+                           input_position: int | None = None,
+                           project: str = "") -> RunResult:
         # A host call must not fail merely because this SDK's own scheduler is already
         # driving that conversation: the collision is internal, so reporting
         # ConversationBusy would push an implementation detail onto the caller. Waiting
@@ -1297,7 +1305,7 @@ class AgentSDK:
                                              correlation_id=correlation_id,
                                              attachments=attachments,
                                              created_file_ids=created_file_ids, wake=wake,
-                                             input_position=input_position)
+                                             input_position=input_position, project=project)
             result = await run_leased(self.store, "run:" + conversation_id,
                                       self._config.agent.lease_ttl, operation)
             if tracked is not None and not tracked.done():
@@ -1321,19 +1329,21 @@ class AgentSDK:
                          attachments: list[JSON] | None = None,
                          created_file_ids: list[str] | None = None,
                          wake: bool = False,
-                         input_position: int | None = None) -> RunResult:
+                         input_position: int | None = None,
+                         project: str = "") -> RunResult:
         run: JSON | None = None
         try:
             if input_position is not None:
                 run = await self.store.start_run(lease, conversation_id, "",
                                                  request_id or str(uuid4()),
                                                  correlation_id=correlation_id,
-                                                 input_position=input_position)
+                                                 input_position=input_position, project=project)
             elif user_message is not None:
                 run = await self.store.start_run(lease, conversation_id, user_message,
                                                  request_id or str(uuid4()),
                                                  correlation_id=correlation_id,
-                                                 attachments=attachments, wake=wake)
+                                                 attachments=attachments, wake=wake,
+                                                 project=project)
                 if not run.get("_created", True):
                     # The request replay found its original run; uploads made just above
                     # are referenced by nothing and would never be collected.
@@ -1588,8 +1598,7 @@ class AgentSDK:
             self.router.succeeded(self.router.index)
         if usage.model_invoked:
             await self.store.reset_gate_attempts(usage.run_id)
-        await self.events_bus.emit(usage.conversation_id, "model.usage.recorded",
-                                   usage.to_json(), usage.run_id)
+        await self.events_bus.publish([await self.store.record_usage(usage)])
 
     async def _control_boundary(self, lease: Lease, conversation_id: str, run_id: str, *,
                                 finishing_ok: bool = False) -> RunResult | None:

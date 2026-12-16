@@ -502,7 +502,7 @@ async def test_usage_reports_the_real_context_of_the_last_call(tmp_path):
     model = ClaudeCodeModel(endpoint(tmp_path), runner=fake)
     reply = await complete(model, [{"role": "user", "content": "hi"}])
     assert reply.usage == {"prompt_tokens": 115, "completion_tokens": 7, "total_tokens": 122,
-                           "cache_read_input_tokens": 100}
+                           "cache_read_input_tokens": 100, "cache_creation_input_tokens": 10}
 
 
 # -- images and documents --------------------------------------------------------------

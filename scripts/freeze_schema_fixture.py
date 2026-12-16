@@ -75,6 +75,8 @@ async def _populate(url: str) -> int:
             await populate_timelines(sdk, config)
     if HEAD >= 25:
         await populate_revision25(config)
+    if HEAD >= 29:
+        await populate_vendors(config)
     return HEAD
 
 
@@ -192,6 +194,19 @@ async def populate_revision25(config) -> None:
         await store.call(lambda c: c.execute(update(s.sdk_state).values(infrastructure=None)))
     finally:
         await store.close()
+
+
+async def populate_vendors(config) -> None:
+    """Revision 29 and later: a vendor with a sealed key and a model. The upgrade tests
+    open the key with the same master key."""
+    from perennial_agent import Perennial, SecretBox
+    from perennial_agent.blobcrypt import Keyring
+
+    box = SecretBox(Keyring({"fixture": b"f" * 32}, "fixture"))
+    async with Perennial(config, secrets=box) as platform:
+        await platform.vendors.add("fixture-vendor", base_url="https://api.example.com/v1")
+        await platform.vendors.add_key("fixture-vendor", "main", "sk-fixture-not-a-real-key")
+        await platform.vendors.set_model("fixture-vendor", "fixture-model", context_window=32768)
 
 
 def keep_archive(work: Path, out: Path | None) -> None:

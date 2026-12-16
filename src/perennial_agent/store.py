@@ -61,9 +61,11 @@ from .types import (
     ToolResult,
     json_text,
 )
+from .usage import add_call
 
 if TYPE_CHECKING:
     from .archive import ArchiveReader
+    from .generation import UsageRecord
 
 logger = logging.getLogger("perennial_agent")
 T = TypeVar("T")
@@ -1251,6 +1253,15 @@ class Store:
             return self._event(conn, conversation_id, kind, data or {}, run_id, status)
         return await self.call(operation)
 
+    async def record_usage(self, record: UsageRecord) -> Event:
+        """The ``model.usage.recorded`` event and the call's tokens, in one transaction."""
+        def operation(conn: Connection) -> Event:
+            isolation.require(self, conn, record.conversation_id)
+            project = add_call(self, conn, record)
+            return self._event(conn, record.conversation_id, "model.usage.recorded",
+                               {**record.to_json(), "project": project}, record.run_id)
+        return await self.call(operation)
+
     async def list_events(self, conversation_id: str, after: int = 0, limit: int = 200) -> list[Event]:
         return [Event(**row) for row in await self._history_rows(conversation_id, "events", max(1, after + 1), limit=limit)]
 
@@ -1258,7 +1269,7 @@ class Store:
                         status: str = "running", correlation_id: str | None = None,
                         events: list[EventSpec] | None = None,
                         attachments: list[JSON] | None = None, wake: bool = False,
-                        input_position: int | None = None) -> JSON:
+                        input_position: int | None = None, project: str = "") -> JSON:
         """Create the run and its input message, or return the run this request ID made.
 
         A ``wake`` run is started by finished detached work: its input is an SDK notice,
@@ -1278,14 +1289,15 @@ class Store:
             self._assert_scope(conn, lease, conversation_id)
             return self._start_run_conn(conn, conversation_id, text, request_id, status=status,
                 correlation_id=correlation_id, events=events, attachments=attachments, wake=wake,
-                input_position=input_position)
+                input_position=input_position, project=project)
         return await self.call(operation)
 
     def _start_run_conn(self, conn: Connection, conversation_id: str, text: str, request_id: str, *,
                         status: str, correlation_id: str | None = None,
                         events: list[EventSpec] | None = None,
                         attachments: list[JSON] | None = None, promoting: bool = False,
-                        wake: bool = False, input_position: int | None = None) -> JSON:
+                        wake: bool = False, input_position: int | None = None,
+                        project: str = "") -> JSON:
         from .requests import input_hash as hash_input
         input_hash = hash_input(text if input_position is None else f"beat:{input_position}",
                                 attachments or [])
@@ -1310,7 +1322,12 @@ class Store:
             raise PendingRun("An unfinished run exists; call resume() before submitting another request")
         run_id = str(uuid4())
         now = self._now(conn)
-        values = dict(id=run_id, conversation_id=conversation_id, request_id=request_id,
+        if wake and not project:
+            # A run the SDK starts itself belongs where the conversation last worked.
+            project = conn.scalar(select(s.runs.c.project).where(
+                s.runs.c.conversation_id == conversation_id)
+                .order_by(s.runs.c.created_at.desc()).limit(1)) or ""
+        values = dict(project=project, id=run_id, conversation_id=conversation_id, request_id=request_id,
                       input_hash=input_hash, status=status, steps=0, created_at=now,
                       correlation_id=correlation_id or run_id, updated_at=now)
         conn.execute(insert(s.runs).values(**values))

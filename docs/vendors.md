@@ -81,3 +81,32 @@ limits per organization, so two keys of one organization add no capacity.
 - Agents share the database; each has its own connections and clients.
 
 Embeddings are still configured with `EmbeddingConfig`, not through vendors.
+
+## Token usage
+
+Every model call adds its tokens to running totals, in the same transaction as its
+`model.usage.recorded` event. The totals hold no money and stay when conversations are
+archived or deleted. They are estimates: calls in flight during a crash are missed, and
+embedding, transcription and timeline-description calls are not counted.
+
+Say which project a run belongs to with a dot path; a query includes everything below it:
+
+```python
+await coder.as_owner("user-1").run("conversation-1", "Hi", project="acme.web.checkout")
+
+await platform.usage.totals(project="acme", group_by=("project", "model"))
+# [{"project": "acme.web.checkout", "model": "gpt-6-luna",
+#   "tokens": {"input": 10, "cache_read": 2000, "cache_write": 100, "output": 40}}]
+```
+
+- `run`, `enqueue` and `answer` take `project`. A resumed or queued run keeps it, as do its
+  summaries; a run the SDK starts itself (a background job finishing) takes the project of
+  the conversation's previous run. Without one, usage is unassigned (`""`).
+- `group_by` takes `project`, `vendor`, `key`, `model`, `service_tier`, `prompt_band` and
+  `day` (UTC). `depth=1` rolls subprojects up into their first name.
+- `since` and `until` apply to 15-minute UTC buckets.
+- Token types do not overlap: `input`, `cache_read`, `cache_write` (or `cache_write_5m`,
+  `_30m`, `_1h`, `_12h`), `output`, `reasoning`, `input_audio`, `output_audio`.
+  `unreported` counts calls whose provider sent no usage.
+- `prompt_band` is the highest of 32k, 128k, 200k, 256k, 272k and 512k that the call's
+  prompt exceeded, for providers that price long prompts differently.

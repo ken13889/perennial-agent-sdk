@@ -13,10 +13,12 @@ from collections.abc import Sequence
 from typing import Any
 
 from .config import SDKConfig
+from .providers import VendorBinding
 from .sdk import AgentSDK
 from .secretbox import SecretBox
 from .store import Store
 from .types import JSON
+from .usage import Usage
 from .vendors import CLAUDE_SUBSCRIPTION, Vendors, _label
 
 
@@ -25,6 +27,7 @@ class Perennial:
         self._config = config.model_copy(deep=True)
         self._store = Store(self._config.database)
         self.vendors = Vendors(self._store, secrets or SecretBox.from_env())
+        self.usage = Usage(self._store)
         self._agents: dict[str, AgentSDK] = {}
         self._building = asyncio.Lock()
         self._started = self._closed = False
@@ -74,13 +77,13 @@ class Perennial:
         async with self._building:
             if partition in self._agents:
                 return self._agents[partition]
-            keys = [None if (await self.vendors.get(v))["kind"] == CLAUDE_SUBSCRIPTION
-                    else await self.vendors.keys(v, endpoint.base_url)
-                    for (v, _), endpoint in zip(choices, endpoints, strict=True)]
+            bindings = [VendorBinding(v, None if (await self.vendors.get(v))["kind"] == CLAUDE_SUBSCRIPTION
+                                      else await self.vendors.keys(v, endpoint.base_url))
+                        for (v, _), endpoint in zip(choices, endpoints, strict=True)]
             config = self._config.model_copy(update={
                 "model": endpoints[0], "model_fallbacks": tuple(endpoints[1:])})
             agent = AgentSDK(config, partition=partition, profile_revision=profile_revision,
-                             vendor_keys=keys, **sdk_options)
+                             vendors=bindings, **sdk_options)
             await agent.__aenter__()
             self._agents[partition] = agent
             return agent

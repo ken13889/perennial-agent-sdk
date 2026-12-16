@@ -8,7 +8,7 @@ import random
 import re
 import time
 from collections.abc import AsyncIterator, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -118,6 +118,7 @@ class KeyLease:
 
     id: str
     secret: str | None = dataclass_field(repr=False)
+    label: str = ""
 
 
 class KeySource(Protocol):
@@ -127,6 +128,15 @@ class KeySource(Protocol):
     async def limited(self, lease: KeyLease, retry_after_seconds: float | None) -> None: ...
     async def refused(self, lease: KeyLease) -> None: ...
     async def wait_seconds(self) -> float | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class VendorBinding:
+    """The vendor behind one endpoint of an SDK: its name for usage and, for API
+    endpoints, its keys."""
+
+    name: str
+    keys: KeySource | None = None
 
 
 def _retry_after_seconds(header: str, cap: float = 30.0) -> float | None:
@@ -173,9 +183,13 @@ class OpenAICompatible:
             await self.client.aclose()
 
     async def _post(self, path: str, payload: JSON) -> JSON:
+        return (await self._post_keyed(path, payload))[0]
+
+    async def _post_keyed(self, path: str, payload: JSON) -> tuple[JSON, str]:
+        """The response and the label of the key that served it."""
         if self.keys is None:
             key = self.config.api_key
-            return await self._request(path, payload, key.get_secret_value() if key else None)
+            return await self._request(path, payload, key.get_secret_value() if key else None), ""
         # A rate-limited or refused key was not served, so another one can take the request.
         tried: set[str] = set()
         rounds = 0
@@ -196,7 +210,8 @@ class OpenAICompatible:
                 tried.clear()
                 continue
             try:
-                return await self._request(path, payload, lease.secret, keyed=bool(lease.id))
+                return (await self._request(path, payload, lease.secret, keyed=bool(lease.id)),
+                        lease.label)
             except ProviderRateLimited as exc:
                 if not lease.id:
                     raise
@@ -361,6 +376,8 @@ class OpenAICompatible:
                 result["id"] = chunk["id"]
             if chunk.get("model") is not None:
                 result["model"] = chunk["model"]
+            if chunk.get("service_tier") is not None:
+                result["service_tier"] = chunk["service_tier"]
             if chunk.get("usage") is not None:
                 if not isinstance(chunk["usage"], dict):
                     raise ProtocolError("Malformed streaming usage")
@@ -445,7 +462,7 @@ class OpenAICompatible:
             payload["tool_choice"] = "none" if summarizing else "auto"
         if summarizing:
             payload["temperature"] = 0
-        data = await self._post("/chat/completions", payload)
+        data, key = await self._post_keyed("/chat/completions", payload)
         try:
             choice = data["choices"][0]
             message = choice["message"]
@@ -471,7 +488,8 @@ class OpenAICompatible:
             if not isinstance(finish_reason, str):
                 raise ValueError("finish_reason")
             # Preserve the complete provider response, including any extra reasoning fields.
-            return Completion(content, reasoning, tool_calls, finish_reason, data.get("usage") or {}, data)
+            return Completion(content, reasoning, tool_calls, finish_reason, data.get("usage") or {},
+                              data, key)
         except (KeyError, IndexError, TypeError, AttributeError, ValueError) as exc:
             raise ProtocolError("Malformed Chat Completions response") from exc
 
@@ -633,12 +651,11 @@ def _completion_from_responses(data: JSON) -> Completion:
         value = usage.get(source)
         if isinstance(value, int) and not isinstance(value, bool):
             mapped[target] = value
-    cached = _mapping(usage.get("input_tokens_details")).get("cached_tokens")
-    if isinstance(cached, int) and not isinstance(cached, bool):
-        mapped["prompt_tokens_details"] = {"cached_tokens": cached}
-    reasoning_tokens = _mapping(usage.get("output_tokens_details")).get("reasoning_tokens")
-    if isinstance(reasoning_tokens, int) and not isinstance(reasoning_tokens, bool):
-        mapped["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    # Kept whole: cache writes, lifetimes and audio counts are read from them.
+    for source, target in (("input_tokens_details", "prompt_tokens_details"),
+                           ("output_tokens_details", "completion_tokens_details")):
+        if _mapping(usage.get(source)):
+            mapped[target] = usage[source]
     return Completion(
         content="".join(texts), reasoning="\n".join(text for text in reasoning if text),
         tool_calls=calls, finish_reason=finish, usage=mapped, raw=data)
@@ -682,11 +699,11 @@ class OpenAIResponses(OpenAICompatible):
             if converted:
                 payload["tools"] = converted
                 payload["tool_choice"] = "none" if summarizing else "auto"
-        data = await self._post("/responses", payload)
+        data, key = await self._post_keyed("/responses", payload)
         try:
             if not isinstance(data, dict):
                 raise ValueError("response")
-            return _completion_from_responses(data)
+            return replace(_completion_from_responses(data), key=key)
         except (KeyError, TypeError, ValueError, AttributeError) as exc:
             raise ProtocolError("Malformed Responses API response") from exc
 

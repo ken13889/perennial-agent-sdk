@@ -48,6 +48,7 @@ class RequestRepository:
         run = self.store._start_run_conn(conn, cid, row["text"], row["request_id"],
             status="queued", correlation_id=row["correlation_id"],
             attachments=[files_by_id[fid] for fid in row["file_ids"]], promoting=True,
+            project=row["project"],
             events=[EventSpec("agent.run.queued", {"reason": "request_queue", "request_id": row["request_id"]})])
         conn.execute(update(s.run_requests).where(s.run_requests.c.conversation_id == cid,
             s.run_requests.c.request_id == row["request_id"]).values(state="promoted", run_id=run["id"]))
@@ -56,7 +57,8 @@ class RequestRepository:
         return run["_events"]
 
     async def accept(self, cid: str, text: str, rid: str, *, files: list[JSON],
-                     correlation_id: str | None, max_count: int, max_bytes: int) -> JSON:
+                     correlation_id: str | None, max_count: int, max_bytes: int,
+                     project: str = "") -> JSON:
         digest = input_hash(text, files)
         def operation(conn):
             conversation = isolation.require(self.store, conn, cid)
@@ -85,7 +87,7 @@ class RequestRepository:
                     raise ProtocolError("Queued attachment is unavailable or belongs to another owner")
             row = dict(conversation_id=cid, request_id=rid, seq=conversation["next_request_seq"],
                 text=text, input_hash=digest, correlation_id=correlation_id, file_ids=[f["id"] for f in files],
-                state="queued", run_id=None, created_at=self.store._now(conn))
+                state="queued", run_id=None, created_at=self.store._now(conn), project=project)
             conn.execute(insert(s.run_requests).values(**row))
             conn.execute(update(s.conversations).where(s.conversations.c.id == cid)
                 .values(next_request_seq=s.conversations.c.next_request_seq + 1))

@@ -132,6 +132,8 @@ class Completion:
     finish_reason: str = "stop"
     usage: JSON = field(default_factory=dict)
     raw: JSON = field(default_factory=dict)
+    # The label of the API key or subscription account that served it, for usage totals.
+    key: str = ""
 
 
 EVENT_SCHEMA_VERSION = "1.0"

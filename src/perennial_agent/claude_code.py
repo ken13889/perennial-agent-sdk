@@ -719,7 +719,7 @@ class ClaudeCodeModel:
                 account.limit.block(outcome.resets_at, probe, overage=True)
             elif held and account.limit.clear() and self.on_limit_cleared is not None:
                 await self.on_limit_cleared()
-            return completion
+            return dataclasses.replace(completion, key=account.label)
 
     async def _complete(self, messages: list[JSON], account: Account, *, tools: list[JSON] | None = None,
                         max_output_tokens: int,
@@ -977,9 +977,12 @@ class ClaudeCodeModel:
         output_tokens = reply.output_tokens
         if output_tokens is None:
             output_tokens = int(((result.usage if result is not None else None) or {}).get("output_tokens") or 0)
-        usage = {"prompt_tokens": prompt_tokens, "completion_tokens": output_tokens,
+        usage: JSON = {"prompt_tokens": prompt_tokens, "completion_tokens": output_tokens,
                  "total_tokens": prompt_tokens + output_tokens,
-                 "cache_read_input_tokens": int(usage_in.get("cache_read_input_tokens") or 0)}
+                 "cache_read_input_tokens": int(usage_in.get("cache_read_input_tokens") or 0),
+                 "cache_creation_input_tokens": int(usage_in.get("cache_creation_input_tokens") or 0)}
+        if usage_in.get("cache_creation"):
+            usage["cache_creation"] = dict(usage_in["cache_creation"])
         session = session_id or (result.session_id if result is not None else "")
         details: JSON = {"session_id": session, "stop_reason": stop, "message_id": reply.message_id,
                          "rate_limit": rate}

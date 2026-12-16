@@ -140,6 +140,8 @@ runs = Table(
     Column("started_at", Float),
     Column("updated_at", Float),
     Column("created_at", Float, nullable=False),
+    # The host's cost-attribution path of this run's usage (usage.py); "" when unassigned.
+    Column("project", String(200), nullable=False, default=""),
     UniqueConstraint("conversation_id", "request_id", name="uq_run_request"),
 )
 Index("ix_runs_attention", runs.c.status, runs.c.updated_at, runs.c.id)
@@ -602,6 +604,7 @@ run_requests = Table("run_requests", metadata,
     Column("state", String(16), nullable=False),
     Column("run_id", String(36)),
     Column("created_at", Float, nullable=False),
+    Column("project", String(200), nullable=False, default=""),
     UniqueConstraint("conversation_id", "seq"))
 run_request_files = Table("run_request_files", metadata,
     Column("conversation_id", String(128), primary_key=True),
@@ -788,3 +791,17 @@ vendor_models = Table("vendor_models", metadata,
     Column("input_modalities", JSON, nullable=False),
     Column("source", String(8), nullable=False),
     Column("created_at", Float, nullable=False))
+
+
+# Running token totals (usage.py): no money, and no tie to conversations.
+usage_totals = Table("usage_totals", metadata,
+    Column("bucket", BigInteger, primary_key=True, autoincrement=False),
+    Column("project", String(200), primary_key=True),
+    Column("vendor", String(64), primary_key=True),
+    Column("key", String(64), primary_key=True),
+    Column("model", String(200), primary_key=True),
+    Column("service_tier", String(32), primary_key=True),
+    Column("prompt_band", Integer, primary_key=True, autoincrement=False),
+    Column("token_type", String(32), primary_key=True),
+    Column("tokens", BigInteger, nullable=False))
+Index("ix_usage_totals_project", usage_totals.c.project, usage_totals.c.bucket)

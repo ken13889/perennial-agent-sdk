@@ -26,7 +26,7 @@ from sqlalchemy.engine import Connection
 from .. import schema as s
 from ..errors import ConfigurationError
 
-HEAD = 29
+HEAD = 30
 OLDEST_UPGRADABLE = 22
 
 
@@ -151,10 +151,22 @@ def _upgrade29(conn: Connection) -> None:
     _reached(conn, 29)
 
 
+def _upgrade30(conn: Connection) -> None:
+    """Revision 30: a run and a queued request name their project (unassigned for every
+    existing one), and token usage is kept as running totals."""
+    for table in ("runs", "run_requests"):
+        conn.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN project VARCHAR(200) DEFAULT '' NOT NULL")
+        if conn.dialect.name == "postgresql":
+            conn.exec_driver_sql(f"ALTER TABLE {table} ALTER COLUMN project DROP DEFAULT")
+    s.usage_totals.create(conn)
+    _reached(conn, 30)
+
+
 # Key: the revision a step produces from the one before it.
 UPGRADES: dict[int, Callable[[Connection], None]] = {
     23: _upgrade23, 24: _upgrade24, 25: _upgrade25, 26: _upgrade26, 27: _upgrade27,
-    28: _upgrade28, 29: _upgrade29}
+    28: _upgrade28, 29: _upgrade29,
+    30: _upgrade30}
 if set(UPGRADES) != set(range(OLDEST_UPGRADABLE + 1, HEAD + 1)):
     raise RuntimeError("every revision after OLDEST_UPGRADABLE up to HEAD needs exactly one upgrade step")
 

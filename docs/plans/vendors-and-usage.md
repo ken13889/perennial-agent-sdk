@@ -1,6 +1,6 @@
 # Plan: platform layer, model vendors, usage and costs
 
-Status: phase 1 implemented ([vendors.md](../vendors.md)); phases 2 to 5 not started.
+Status: phases 1 and 2 implemented ([vendors.md](../vendors.md)); phases 3 to 5 not started.
 The SDK runs in Docker.
 
 ## 1. Platform layer

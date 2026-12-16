@@ -13,7 +13,10 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 
 from perennial_agent import ALL_PARTITIONS, Completion, ConfigurationError, ToolResult, migrations
 from perennial_agent import schema as s
+from perennial_agent.blobcrypt import Keyring
+from perennial_agent.secretbox import SecretBox
 from perennial_agent.store import Store
+from perennial_agent.vendors import Vendors
 from tests.helpers import ScriptedModel
 from tests.orch import PendingExecutor, make_sdk
 
@@ -59,7 +62,7 @@ def test_schema_changes_come_with_a_revision_and_an_upgrade_step():
             assert (FIXTURES / f"schema{revision}.{dialect}.sql").is_file(), (revision, dialect)
 
 
-@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26, 27, 28])
+@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26, 27, 28, 29])
 async def test_older_database_written_by_that_revision_upgrades_and_keeps_working(config, revision):
     load_sqlite_fixture(config, revision)
     await exercise_upgraded_database(config, revision)
@@ -92,6 +95,15 @@ async def exercise_upgraded_database(config, revision):
                 assert anchor["code"] == live[anchor["job_id"]]
     finally:
         await store.close()
+    if revision >= 29:
+        # The vendor's key was sealed by the old revision and still opens.
+        store = Store(config.database)
+        try:
+            box = SecretBox(Keyring({"fixture": b"f" * 32}, "fixture"))
+            pool = await Vendors(store, box).keys("fixture-vendor", "https://api.example.com/v1")
+            assert (await pool.acquire(set())).secret == "sk-fixture-not-a-real-key"
+        finally:
+            await store.close()
     if revision >= 25:
         config = await migrate_archived_history(config, revision)
 

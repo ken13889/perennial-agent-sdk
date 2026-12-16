@@ -113,6 +113,7 @@ class _Scope:
         correlation_id: str | None = None,
         identity: ExecutionIdentity | None = None,
         attachments: Sequence[Attachment | FileRef] = (),
+        project: str | None = None,
     ) -> RunResult:
         """Start a run and drive it until it completes or must wait.
 
@@ -147,6 +148,7 @@ class _Scope:
             identity=identity,
             owner_id=owner_id,
             attachments=list(attachments),
+            project=project,
         )
 
     @scoped
@@ -158,6 +160,7 @@ class _Scope:
         request_id: str | None = None,
         correlation_id: str | None = None,
         identity: ExecutionIdentity | None = None,
+        project: str | None = None,
     ) -> RunResult:
         """Answer a user turn the host wrote on the conversation's timeline itself.
 
@@ -177,7 +180,7 @@ class _Scope:
             raise ValueError("Create the conversation with an explicit owner_id first")
         return await self._sdk._answer(conversation_id, position, request_id=request_id,
                                        correlation_id=correlation_id, identity=identity,
-                                       owner_id=owner_id)
+                                       owner_id=owner_id, project=project)
 
     @scoped
     async def enqueue(
@@ -191,6 +194,7 @@ class _Scope:
         correlation_id: str | None = None,
         identity: ExecutionIdentity | None = None,
         attachments: Sequence[Attachment | FileRef] = (),
+        project: str | None = None,
     ) -> RunResult | QueuedRequestReceipt:
         """Durably accept a run without executing it (``status == "queued"``).
 
@@ -210,6 +214,7 @@ class _Scope:
             identity=identity,
             owner_id=owner_id,
             attachments=list(attachments),
+            project=project,
         )
 
     @scoped

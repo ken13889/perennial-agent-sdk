@@ -456,6 +456,7 @@ async def test_summary_usage_does_not_reset_main_endpoint_circuit(config):
         sdk.router.failures[0] = 2
         sdk.router.open_until[0] = 999999999999
         usage = SimpleNamespace(status="success", model_invoked=True, kind="tool_result_summary",
-            run_id=None, conversation_id="c", to_json=lambda: {"kind": "tool_result_summary"})
+            run_id=None, conversation_id="c", usage_source="provider", token_types={},
+            to_json=lambda: {"kind": "tool_result_summary"})
         await sdk._record_usage(usage)
         assert sdk.router.failures[0] == 2 and sdk.router.open_until[0] == 999999999999

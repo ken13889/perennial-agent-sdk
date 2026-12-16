@@ -9,6 +9,17 @@
 - `AgentSDK(vendor_keys=...)` accepts a key source per endpoint.
 - Schema revision 29 adds the vendor tables.
 
+## Unreleased - token usage totals by project
+
+- Every model call adds its non-overlapping token counts to running totals by 15-minute
+  bucket, project, vendor, key, model, service tier and prompt size band
+  (`platform.usage.totals`). `run`, `enqueue` and `answer` take a `project` dot path.
+- Cache writes are now recorded (`UsageRecord.cache_write_tokens`), including from the
+  Responses API and the Claude Code backend, whose usage also carries
+  `cache_creation_input_tokens`. `UsageRecord` gained `vendor`, `key`, `service_tier` and
+  `token_types`; the event data also names the `project`.
+- Schema revision 30: `project` on runs and queued requests, and the totals table.
+
 ## Unreleased - Claude Code backend: job deliveries tested, folders kept out of git
 
 - Tests and a live scenario (`scripts/claude_code_live.py`, scenario 5) for background

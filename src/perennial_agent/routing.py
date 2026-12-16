@@ -9,7 +9,7 @@ from contextvars import ContextVar
 
 from .config import SDKConfig
 from .errors import GenerationDeferred, ProviderConnectionError, ProviderError
-from .providers import KeySource, build_chat_model
+from .providers import VendorBinding, build_chat_model
 from .types import ChatModel
 
 TRANSIENT_STATUSES = frozenset({408, 425, 429, 500, 502, 503, 504})
@@ -44,11 +44,13 @@ class EndpointRouter:
     """Only failures known not to generate may advance to another endpoint."""
 
     def __init__(self, config: SDKConfig, primary: ChatModel, *, admission: bool,
-                 keys: Sequence[KeySource | None] = ()) -> None:
+                 vendors: Sequence[VendorBinding | None] = ()) -> None:
         self.endpoints = (config.model, *config.model_fallbacks)
+        bindings = [*vendors, *[None] * (len(self.endpoints) - len(vendors))]
+        self.vendor_names = [binding.name if binding else "" for binding in bindings]
         self._clients = [build_chat_model(endpoint, defer_rate_limits=admission,
-                                          keys=keys[index] if index < len(keys) else None)
-                         for index, endpoint in enumerate(config.model_fallbacks, 1)]
+                                          keys=binding.keys if binding else None)
+                         for endpoint, binding in zip(config.model_fallbacks, bindings[1:], strict=False)]
         self.models: list[ChatModel] = [primary, *self._clients]
         self.failures = [0] * len(self.endpoints)
         self.open_until = [0.0] * len(self.endpoints)
