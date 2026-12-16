@@ -11,6 +11,8 @@ dist/
 *.db
 *.db-shm
 *.db-wal
+# Master key and admin token of the local Compose deployment.
+/secrets/
 # Per-run gate logs are local artifacts, not deliverables.
 reports/gate-*.txt
 reports/final-*.txt

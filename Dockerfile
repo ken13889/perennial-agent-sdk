@@ -4,13 +4,17 @@ WORKDIR /build
 COPY pyproject.toml README.md LICENSE ./
 COPY vendor/vscode/LICENSE.txt ./vendor/vscode/LICENSE.txt
 COPY src ./src
-RUN python -m pip wheel --wheel-dir /wheels '.[postgres,test,s3]'
+RUN python -m pip wheel --wheel-dir /wheels '.[postgres,test,s3,responses,claude-code]'
 
 FROM python:3.13-slim AS runtime
+# responses: the server of the administration page. Add claude-code for Claude
+# subscriptions (docs/vendors.md).
+ARG PERENNIAL_EXTRAS=postgres,responses
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PIP_DISABLE_PIP_VERSION_CHECK=1
-RUN groupadd --gid 10001 agent && useradd --uid 10001 --gid agent --create-home agent
+RUN groupadd --gid 10001 agent && useradd --uid 10001 --gid agent --create-home agent \
+    && install -d -o agent -g agent /home/agent/.perennial
 COPY --from=wheels /wheels /wheels
-RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels 'perennial-agent-sdk[postgres]' && rm -rf /wheels
+RUN python -m pip install --no-cache-dir --no-index --find-links=/wheels "perennial-agent-sdk[${PERENNIAL_EXTRAS}]" && rm -rf /wheels
 WORKDIR /app
 USER 10001:10001
 CMD ["python", "-m", "perennial_agent.manage", "check"]

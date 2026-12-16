@@ -22,7 +22,7 @@ from . import schema as s
 from .config import ClaudeCodeSettings, EndpointConfig
 from .errors import ConfigurationError, ProviderError
 from .providers import KeyLease
-from .secretbox import KEY_FILE_VARIABLE, SecretBox
+from .secretbox import KEY_FILE_VARIABLE, SecretKeeper
 from .store import Store
 from .types import JSON, current_generation
 
@@ -50,11 +50,11 @@ def _secret_context(vendor_id: str, key_id: str, base_url: str) -> str:
 class Vendors:
     """The vendor registry of one database."""
 
-    def __init__(self, store: Store, box: SecretBox | None) -> None:
+    def __init__(self, store: Store, box: SecretKeeper | None) -> None:
         self.store = store
         self.box = box
 
-    def _box(self) -> SecretBox:
+    def _box(self) -> SecretKeeper:
         if self.box is None:
             raise ConfigurationError(f"API keys need a master key: set {KEY_FILE_VARIABLE}")
         return self.box

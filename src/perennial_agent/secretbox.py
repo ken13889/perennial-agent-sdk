@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import os
 from pathlib import Path
+from typing import Protocol
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -43,6 +44,15 @@ def _decrypt(key: bytes, sealed: str, aad: str) -> bytes:
     return AESGCM(key).decrypt(raw[:_NONCE], raw[_NONCE:], aad.encode())
 
 
+class SecretKeeper(Protocol):
+    """What the vendor registry needs to keep keys. ``SecretBox`` is the built-in one;
+    a host can put a KMS or Vault behind the same three calls."""
+
+    def seal(self, secret: str, context: str) -> str: ...
+    def open(self, sealed: str, context: str) -> str: ...
+    def rewrap(self, sealed: str, context: str) -> str: ...
+
+
 class SecretBox:
     def __init__(self, keys: Keyring) -> None:
         self._keys = keys
@@ -50,7 +60,7 @@ class SecretBox:
     @classmethod
     def from_file(cls, path: str | os.PathLike[str]) -> SecretBox:
         try:
-            lines = Path(path).read_text(encoding="utf-8").split()
+            lines = Path(path).read_text(encoding="utf-8-sig").split()
             return cls(Keyring.parse(",".join(lines)))
         except (OSError, UnicodeDecodeError, ConfigurationError) as exc:
             raise ConfigurationError(

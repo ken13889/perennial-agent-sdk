@@ -3,19 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Claude accounts</title>
+  <title>Perennial administration</title>
   <style>
     :root { color-scheme: light dark; }
-    body { font-family: system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+    body { font-family: system-ui, sans-serif; max-width: 1040px; margin: 2rem auto; padding: 0 1rem; }
   </style>
 </head>
 <body>
-  <h1>Claude accounts</h1>
-  <p>Local testing page. Open it with the address the <code>serve</code> command prints.</p>
+  <h1>Perennial administration</h1>
+  <p id="hint" hidden>Open it with the address the <code>serve</code> command prints, or add <code>#token=...</code>.</p>
   <script type="module">
-    import "./claude-accounts.js";
-    const element = document.createElement("claude-accounts");
-    element.setAttribute("token", new URLSearchParams(location.hash.slice(1)).get("token") || "");
+    import "./perennial-admin.js";
+    const options = new URLSearchParams(location.hash.slice(1));
+    const element = document.createElement("perennial-admin");
+    element.setAttribute("token", options.get("token") || "");
+    element.setAttribute("tab", options.get("tab") || "");
+    document.getElementById("hint").hidden = options.has("token");
     document.body.append(element);
   </script>
 </body>

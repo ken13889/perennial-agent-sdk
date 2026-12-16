@@ -5,7 +5,7 @@
     ...
     await service.close()
 
-:mod:`perennial_agent.claude_http` puts it behind HTTP. Sign-in is the CLI's own
+:mod:`perennial_agent.admin_http` puts it behind HTTP. Sign-in is the CLI's own
 ``auth login``: Anthropic's page opens in the browser on this machine, and no password,
 code or token passes through this process.
 """

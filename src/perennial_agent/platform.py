@@ -19,7 +19,7 @@ from .notify import Notify
 from .prices import Prices
 from .providers import VendorBinding
 from .sdk import AgentSDK
-from .secretbox import SecretBox
+from .secretbox import SecretBox, SecretKeeper
 from .store import Store
 from .types import JSON
 from .usage import Usage
@@ -29,7 +29,7 @@ logger = logging.getLogger("perennial_agent")
 
 
 class Perennial:
-    def __init__(self, config: SDKConfig, *, secrets: SecretBox | None = None,
+    def __init__(self, config: SDKConfig, *, secrets: SecretKeeper | None = None,
                  on_notification: Notify | None = None, webhook_url: str | None = None,
                  budget_check_seconds: float = 60.0) -> None:
         """Budget alerts go to ``on_notification`` and ``webhook_url``, looked for every

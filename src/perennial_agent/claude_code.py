@@ -1040,7 +1040,7 @@ CLAUDE_CODE_HELP = (
     "  enable ID       use the account again\n"
     "  disable ID      stop using the account\n"
     "  retry           lift the usage-limit hold after a manual reset (all accounts, or --account)\n"
-    "  serve           the accounts page and API on 127.0.0.1 ([--port N]; needs uvicorn)")
+    "The page and API are served by: python -m perennial_agent.manage serve")
 
 
 def _print_accounts(accounts: ClaudeAccounts) -> None:
@@ -1055,28 +1055,13 @@ def _print_accounts(accounts: ClaudeAccounts) -> None:
                   + (f", {used:.0%} used" if isinstance(used, (int, float)) else ""))
 
 
-def _serve(settings: ClaudeCodeSettings, port: int) -> int:
-    try:
-        import uvicorn
-    except ImportError:
-        print("serve needs uvicorn: pip install 'perennial-agent-sdk[responses]'")
-        return 1
-    from .claude_http import ClaudeAccountsApp
-    from .claude_service import ClaudeAccountsService
-
-    app = ClaudeAccountsApp(ClaudeAccountsService(settings))
-    print(f"Open http://127.0.0.1:{port}/#token={app.token}", flush=True)
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
-    return 0
-
-
 def claude_code_command(arguments: list[str]) -> int:
     """Account and sign-in helpers. The CLI's own browser flow does the signing in."""
     import getpass
     import subprocess
 
     takes_value = {"add", "remove", "enable", "disable"}
-    plain = {"login", "setup-token", "status", "accounts", "retry", "serve"}
+    plain = {"login", "setup-token", "status", "accounts", "retry"}
     if not arguments or arguments[0] not in plain | takes_value:
         print(CLAUDE_CODE_HELP)
         return 2
@@ -1085,22 +1070,16 @@ def claude_code_command(arguments: list[str]) -> int:
     values: dict[str, str] = {}
     while rest:
         option = rest.pop(0)
-        if option not in {"--auth", "--config-dir", "--account", "--port"} or not rest:
+        if option not in {"--auth", "--config-dir", "--account"} or not rest:
             print(CLAUDE_CODE_HELP)
             return 2
         values[option[2:].replace("-", "_")] = rest.pop(0)
     chosen = values.pop("account", None)
-    port = values.pop("port", "8765")
-    if not port.isdigit():
-        print(CLAUDE_CODE_HELP)
-        return 2
     if command in takes_value and target is None:
         print(CLAUDE_CODE_HELP)
         return 2
     settings = ClaudeCodeSettings(**values)  # type: ignore[arg-type]
     accounts = ClaudeAccounts(settings)
-    if command == "serve":
-        return _serve(settings, int(port))
     try:
         if command == "accounts":
             _print_accounts(accounts)

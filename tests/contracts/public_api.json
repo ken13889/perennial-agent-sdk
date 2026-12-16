@@ -12,6 +12,12 @@
    },
    "kind": "class"
   },
+  "AdminApp": {
+   "kind": "class",
+   "methods": {
+    "__call__": "async (self, scope: 'dict[str, Any]', receive: 'Any', send: 'Any') -> 'None'"
+   }
+  },
   "AdmissionBusy": {
    "kind": "class"
   },
@@ -1396,6 +1402,14 @@
    "methods": {
     "from_env": "(cls) -> 'SecretBox | None'",
     "from_file": "(cls, path: 'str | os.PathLike[str]') -> 'SecretBox'",
+    "open": "(self, sealed: 'str', context: 'str') -> 'str'",
+    "rewrap": "(self, sealed: 'str', context: 'str') -> 'str'",
+    "seal": "(self, secret: 'str', context: 'str') -> 'str'"
+   }
+  },
+  "SecretKeeper": {
+   "kind": "class",
+   "methods": {
     "open": "(self, sealed: 'str', context: 'str') -> 'str'",
     "rewrap": "(self, sealed: 'str', context: 'str') -> 'str'",
     "seal": "(self, secret: 'str', context: 'str') -> 'str'"

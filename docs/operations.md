@@ -331,6 +331,10 @@ namespace, protect executor endpoints, and never expose raw admin/Store methods
 to the model. Historical content is labeled as data; this labeling alone is not a
 complete prompt-injection defense for an unrestricted executor.
 
+The administration page (`manage serve`, [vendors](vendors.md#administration-page-and-http-api))
+gives full control over vendors and keys to whoever holds its token. Keep it on the host or
+behind a TLS proxy, and back up the master key separately from the database.
+
 The supplied Compose file is a local development deployment. It is not TLS,
 RBAC, a production secrets manager, a cluster, or a sandbox. Add your deployment's
 network/authentication controls. `run_command` and `execute_skill` remain entirely

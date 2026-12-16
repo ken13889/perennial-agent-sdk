@@ -1,4 +1,5 @@
 """Perennial Agent SDK: durable autonomous agents with conversation-scoped memory."""
+from .admin_http import AdminApp
 from .admission import (
     AdmissionBusy,
     AdmissionEstimate,
@@ -139,7 +140,7 @@ from .realtime import (
 )
 from .scopes import OwnerScope, SystemScope
 from .sdk import AgentSDK
-from .secretbox import SecretBox
+from .secretbox import SecretBox, SecretKeeper
 from .signals import ExternalSignal, SignalReceipt
 from .timeline import (
     Beat,
@@ -196,7 +197,7 @@ from .usage import Usage
 from .vendors import Vendors
 
 __all__ = [
-    "Perennial", "Vendors", "SecretBox", "Usage", "Prices", "Budgets",
+    "Perennial", "Vendors", "SecretBox", "SecretKeeper", "AdminApp", "Usage", "Prices", "Budgets",
     "ArchiveConfig", "ArchiveReader", "BlobStore", "ArchiveUnavailable", "FilesystemBlobStore",
     "S3BlobStore", "FileRef", "AttachmentContext", "AttachmentHandler",
     "Attachment", "AttachmentConfig",

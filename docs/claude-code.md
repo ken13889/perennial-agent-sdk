@@ -247,16 +247,18 @@ python -m perennial_agent.manage claude-code accounts              # limits and 
 ### Accounts page, API and notifications
 
 ```powershell
-python -m perennial_agent.manage claude-code serve   # needs uvicorn; prints the address
+python -m perennial_agent.manage serve --accounts-only   # needs uvicorn; prints the address
 ```
 
-It shows each account's state, sign-in time left, usage and reset times, and can add,
-sign in and out, enable, remove and retry accounts.
+Without `--accounts-only` it is one tab of the
+[administration page](vendors.md#administration-page-and-http-api), which needs a database.
+It shows each account's state, sign-in time left, usage and reset times, and can add, sign in
+and out, enable, remove and retry accounts.
 
 To build it into your own local app:
 
 ```python
-from perennial_agent.claude_http import ClaudeAccountsApp
+from perennial_agent import AdminApp
 from perennial_agent.claude_service import ClaudeAccountsService
 
 async def send_email(notice):   # {"id", "kind", "level", "account", "message", "created_at"}
@@ -264,20 +266,20 @@ async def send_email(notice):   # {"id", "kind", "level", "account", "message", 
 
 service = ClaudeAccountsService(settings, sdk=sdk, on_notification=send_email,
                                 webhook_url=None)
-app = ClaudeAccountsApp(service, token=my_token)   # ASGI; routes in the module docstring
+app = AdminApp(accounts=service, token=my_token)    # ASGI; routes in admin_http's docstring
 ```
 
-- **Local only.** The app refuses other machines and non-local host names, and every API
-  call needs `Authorization: Bearer <token>`. Serve it on `127.0.0.1`.
-- **Component.** `/claude-accounts.js` defines `<claude-accounts base="..." token="...">`
-  (table, usage bars, countdowns, notifications). It fires `claude-accounts-updated`.
-  The API sends no CORS headers: serve the page from the same origin, or proxy it.
+- **Local only by default.** The app refuses other machines and non-local host names unless
+  you list `allowed_hosts`, and every API call needs `Authorization: Bearer <token>`.
+- **Component.** `/perennial-admin.js` defines `<perennial-admin base="..." token="...">`.
+  It fires `perennial-updated`. The API sends no CORS headers: serve the page from the same
+  origin, or proxy it.
 - **Sign-in** is `claude auth login`: the browser opens on the machine running the
   service, so it does not work from a browser elsewhere.
 - **Notifications**: `login_expiring` (a day or less), `login_expired`,
   `all_accounts_exhausted`, `capacity_restored`, `account_exhausted`,
   `weekly_usage_high` (90%), `overage_used`, `no_enabled_account`, and, with `sdk`,
-  `runs_need_attention`. Read them from `GET /api/notifications?after=ID`, follow
+  `runs_need_attention`. Read them from `GET /api/notifications`, follow
   `GET /api/events`, or receive them in `on_notification` / `webhook_url`. Each is raised
   once while its condition lasts; a failed delivery is tried again. They are checked
   only while the service runs (`service.start()`, which the app does on ASGI startup).

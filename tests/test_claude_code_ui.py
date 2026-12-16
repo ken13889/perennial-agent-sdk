@@ -11,11 +11,12 @@ import pytest
 
 pytest.importorskip("claude_agent_sdk")
 
-from perennial_agent.claude_http import ClaudeAccountsApp  # noqa: E402
+from perennial_agent.admin_http import AdminApp  # noqa: E402
 from perennial_agent.claude_service import ClaudeAccountsService  # noqa: E402
 from tests.test_async_jobs import until  # noqa: E402
 from tests.test_claude_code import endpoint  # noqa: E402
 
+TOKEN = "secret-token-for-tests"
 # Plays `claude auth ...`: signed in once the folder holds auth.json.
 FAKE_CLI = """
 import json, os, pathlib, sys, time
@@ -121,17 +122,17 @@ async def test_a_failed_delivery_is_owed(service, monkeypatch):
 
 
 async def test_the_http_api_is_local_and_needs_the_token(service):
-    app = ClaudeAccountsApp(service, token="secret")
+    app = AdminApp(accounts=service, token=TOKEN)
 
     def client(address="127.0.0.1", host="127.0.0.1"):
         return httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=(address, 1)),
                                  base_url=f"http://{host}")
 
-    auth = {"Authorization": "Bearer secret"}
+    auth = {"Authorization": f"Bearer {TOKEN}"}
     async with client() as local:
         assert (await local.get("/api/accounts")).status_code == 401
-        assert "claude-accounts" in (await local.get("/")).text
-        assert "customElements" in (await local.get("/claude-accounts.js")).text
+        assert "perennial-admin" in (await local.get("/")).text
+        assert "customElements" in (await local.get("/perennial-admin.js")).text
         added = await local.post("/api/accounts", json={"label": "Work"}, headers=auth)
         assert added.json()["id"] == "work"
         patched = await local.patch("/api/accounts/work", json={"enabled": False}, headers=auth)
@@ -142,7 +143,7 @@ async def test_the_http_api_is_local_and_needs_the_token(service):
         assert [a["id"] for a in listed] == ["default", "work"]
         await service.check()
         notices = (await local.get("/api/notifications", headers=auth)).json()["notifications"]
-        assert (await local.post(f"/api/notifications/{notices[0]['id']}/ack",
+        assert (await local.post(f"/api/notifications/accounts/{notices[0]['id']}/ack",
                                  headers=auth)).status_code == 200
         assert (await local.delete("/api/accounts/work", headers=auth)).status_code == 200
     async with client(address="192.168.1.5") as remote:
@@ -152,7 +153,7 @@ async def test_the_http_api_is_local_and_needs_the_token(service):
 
 
 async def test_the_event_stream_ends_when_the_client_leaves(service):
-    app = ClaudeAccountsApp(service, token="secret")
+    app = AdminApp(accounts=service, token=TOKEN)
     await service.check()
     sent, leave = [], asyncio.Event()
 
@@ -167,7 +168,7 @@ async def test_the_event_stream_ends_when_the_client_leaves(service):
 
     scope = {"type": "http", "method": "GET", "path": "/api/events", "query_string": b"",
              "client": ("127.0.0.1", 1),
-             "headers": [(b"host", b"localhost"), (b"authorization", b"Bearer secret")]}
+             "headers": [(b"host", b"localhost"), (b"authorization", f"Bearer {TOKEN}".encode())]}
     async with asyncio.timeout(5):
         await app(scope, receive, send)
     assert b"login_expired" in sent[1]["body"]

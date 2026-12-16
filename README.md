@@ -29,6 +29,9 @@ crashes and restarts, and compacts long contexts without losing the original tra
   optional Redis [admission queues](docs/admission.md).
 - [Claude Code backend](docs/claude-code.md): run on your own Claude subscription.
 - [Model vendors](docs/vendors.md): several providers and API keys, stored encrypted, with rotation.
+- Token usage per project and model, costs from your own price rules, and budget alerts.
+- A local [administration page and HTTP API](docs/vendors.md#administration-page-and-http-api)
+  for all of it.
 
 **Also** timelines and [realtime voice calls](docs/multimodal-conversations.md), an optional
 [OpenAI-compatible Responses endpoint](docs/responses-api.md), and
@@ -80,22 +83,22 @@ Claude sign-in to its users
 ```sh
 pip install '.[claude-code,responses]'
 python -m perennial_agent.manage claude-code login    # once, in your browser
-python -m perennial_agent.manage claude-code serve    # accounts page, on this machine only
+python -m perennial_agent.manage serve --accounts-only    # accounts page, this machine only
 ```
 
 Then use `EndpointConfig(api_style="claude_code", model="sonnet")`
 ([setup](docs/claude-code.md#set-up)).
 
-![The accounts page: state, sign-in time left, usage bars and reset times for three accounts](docs/images/claude-accounts.png)
+![The accounts tab: state, sign-in time left, usage bars and reset times for three accounts](docs/images/admin-accounts.png)
 
-<sub>Made-up accounts. Regenerate with `python scripts/screenshot_claude_accounts.py`.</sub>
+<sub>Made-up data. Regenerate with `python scripts/screenshot_admin.py`.</sub>
 
 - **Usage limits:** runs wait and resume by themselves; pay-as-you-go is off by default.
 - **Several subscriptions of your own:** conversations are spread across them and move when
   one is exhausted. Pooling accounts may be judged as getting around usage limits.
 - **Notifications:** expiring sign-in, exhausted usage and more, by polling, event stream,
   Python callback or webhook.
-- **In your own app:** a local [HTTP API and web component](docs/claude-code.md#accounts-page-api-and-notifications).
+- **In your own app:** an [HTTP API and web component](docs/claude-code.md#accounts-page-api-and-notifications).
 
 | To | Command or call |
 | --- | --- |
@@ -108,12 +111,22 @@ Then use `EndpointConfig(api_style="claude_code", model="sonnet")`
 they can be old or missing. Switching between several accounts is tested only with a
 simulated CLI so far.
 
+## Usage, costs and budgets
+
+`python -m perennial_agent.manage serve` needs the database settings above, and a
+[master key](docs/vendors.md#master-key) to store API keys. It manages vendors, keys,
+models, prices and budgets, and shows usage by project, vendor, key or model.
+
+![The usage tab: tokens and estimated cost by vendor and model](docs/images/admin-usage.png)
+
+With Docker Compose, see [running it in Docker](docs/vendors.md#docker).
+
 ## Documentation
 
 | Document | Covers |
 | --- | --- |
 | [Guide](docs/guide.md) | Setup, configuration and examples in detail |
-| [Vendors and keys](docs/vendors.md) | The platform object, key storage, rotation |
+| [Vendors and keys](docs/vendors.md) | Keys, usage, prices, budgets, administration page, Docker |
 | [Claude Code backend](docs/claude-code.md) | Sign-in, accounts, limits, API |
 | [API](docs/api.md) | SDK, scopes, hooks and tools |
 | [Architecture](docs/architecture.md), [operations](docs/operations.md) | Storage, compaction, recovery, runbook |

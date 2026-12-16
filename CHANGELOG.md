@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased - administration page, HTTP API and Docker access
+
+- `python -m perennial_agent.manage serve` and `AdminApp` serve one page and HTTP API for
+  vendors, keys, models, usage and costs, prices, budgets, notifications and the Claude
+  accounts. `allowed_hosts` opens it beyond this machine; Compose gained an `admin` service
+  and the image a `PERENNIAL_EXTRAS` build argument.
+- Removed, replaced by the above: `claude-code serve`, `perennial_agent.claude_http`
+  (`ClaudeAccountsApp`) and the `<claude-accounts>` component.
+  `serve --accounts-only` shows the Claude accounts without a database. Acknowledging a
+  notification is now `POST /api/notifications/{accounts|budgets}/{id}/ack`, and the
+  `after` cursor is `<accounts id>.<budgets id>`.
+- `SecretKeeper` names what a custom secret store implements.
+
 ## Unreleased - model vendors, sealed API keys and the platform object
 
 - `Perennial` owns the model vendors of an application and builds agents on them

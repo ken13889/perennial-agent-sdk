@@ -174,3 +174,65 @@ async with Perennial(config, on_notification=send_email,
   tried again after five minutes. A webhook body is
   `{"id", "kind": "budget_threshold", "level", "budget", "threshold", "message", "created_at"}`.
 - Usage without a price rule is not counted; `has_unpriced` and the message say so.
+
+## Administration page and HTTP API
+
+```bash
+pip install 'perennial-agent-sdk[responses,postgres]'
+python -m perennial_agent.manage serve      # prints http://127.0.0.1:8766/#token=...
+```
+
+The page manages vendors, keys, models, prices and budgets, shows usage and costs, and
+lists notifications. With the `claude-code` extra installed it also has the
+[Claude accounts](claude-code.md#accounts-page-api-and-notifications) (`--no-claude` leaves
+them out; `--accounts-only` serves only them and needs no database). Run
+`manage initialize` first; `serve` takes the database settings from the
+environment like the other commands, and:
+
+| Variable | Meaning |
+| --- | --- |
+| `PERENNIAL_SECRETS_KEY_FILE` | Master key; without it API keys cannot be stored |
+| `PERENNIAL_ADMIN_TOKEN_FILE` | Bearer token, at least 16 characters. Without it a new one is printed at each start |
+| `PERENNIAL_ADMIN_ALLOWED_HOSTS` | `Host` values to serve, comma-separated. Required to listen beyond this machine |
+| `PERENNIAL_WEBHOOK_URL` | Where notifications are posted |
+
+Whoever holds the token can replace keys and remove vendors: it is for the operator, not for
+your application's users. The server speaks plain HTTP. To reach it from another machine,
+put it behind a reverse proxy that terminates TLS and name the public host in
+`PERENNIAL_ADMIN_ALLOWED_HOSTS`.
+
+To serve it from your own ASGI server, or next to your agents:
+
+```python
+from perennial_agent import AdminApp
+
+app = AdminApp(platform, token=token)      # add accounts=ClaudeAccountsService(...) for Claude
+```
+
+The routes are listed in the `perennial_agent.admin_http` docstring. `/perennial-admin.js`
+defines `<perennial-admin base="..." token="...">`, to place the page inside your own.
+
+## Docker
+
+The Compose file has an `admin` service. It listens on `127.0.0.1:8766` of the host and reads
+two files from `secrets/` (ignored by git and the image build):
+
+```bash
+mkdir secrets
+python -m perennial_agent.manage secrets-key secrets/master.key
+python -c "import secrets; print(secrets.token_urlsafe(32), end='')" > secrets/admin.token
+docker compose --profile admin up -d --build admin
+```
+
+Then open `http://127.0.0.1:8766/#token=` followed by the token.
+
+- The container runs as user 10001, which must be able to read both files. On Linux:
+  `sudo chown 10001 secrets/*`.
+- `PERENNIAL_ADMIN_PORT` changes the port, `ADMIN_SECRETS_DIRECTORY` the folder.
+- Your application container needs the same `DATABASE_URL` and master key to use the
+  vendors stored through the page.
+- Claude subscriptions: set `PERENNIAL_EXTRAS=postgres,responses,claude-code` and rebuild.
+  Accounts are kept in the `claude_config` volume, which an application using them must
+  mount too. The page's sign-in button opens a browser on the server, so in a container use
+  `docker compose exec admin python -m perennial_agent.manage claude-code login`. Signing
+  in inside a container has not been tested.

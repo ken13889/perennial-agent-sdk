@@ -4,6 +4,8 @@ x-sdk: &sdk
   build:
     context: .
     target: runtime
+    args:
+      PERENNIAL_EXTRAS: ${PERENNIAL_EXTRAS:-postgres,responses}
   image: perennial-agent-sdk:local
   environment: &sdk-env
     DATABASE_URL: postgresql+psycopg://agent:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/agent
@@ -68,6 +70,35 @@ services:
     restart: unless-stopped
     stop_grace_period: 30s
 
+  # The administration page and API (docs/vendors.md). It needs the two files under
+  # ADMIN_SECRETS_DIRECTORY and listens on this machine only.
+  admin:
+    <<: *sdk
+    profiles: [admin]
+    command: [python, -m, perennial_agent.manage, serve, --host, 0.0.0.0]
+    environment:
+      <<: *sdk-env
+      PERENNIAL_SECRETS_KEY_FILE: /run/secrets/perennial_master_key
+      PERENNIAL_ADMIN_TOKEN_FILE: /run/secrets/perennial_admin_token
+      PERENNIAL_ADMIN_ALLOWED_HOSTS: localhost:${PERENNIAL_ADMIN_PORT:-8766},127.0.0.1:${PERENNIAL_ADMIN_PORT:-8766}
+      PERENNIAL_WEBHOOK_URL: ${PERENNIAL_WEBHOOK_URL:-}
+    secrets: [perennial_master_key, perennial_admin_token]
+    ports:
+      - 127.0.0.1:${PERENNIAL_ADMIN_PORT:-8766}:8766
+    volumes:
+      - claude_config:/home/agent/.perennial
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+secrets:
+  perennial_master_key:
+    file: ${ADMIN_SECRETS_DIRECTORY:-./secrets}/master.key
+  perennial_admin_token:
+    file: ${ADMIN_SECRETS_DIRECTORY:-./secrets}/admin.token
+
 volumes:
   postgres_data:
   qdrant_data:
+  claude_config:
