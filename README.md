@@ -425,6 +425,7 @@ In Python, `sdk` is a started `AgentSDK`. The shell commands apply to the
 | Add another subscription of your own | `python -m perennial_agent.manage claude-code add "Second plan"` |
 | Sign that account in | `python -m perennial_agent.manage claude-code login --account second-plan` |
 | See each account's limit and usage | `python -m perennial_agent.manage claude-code accounts` |
+| Manage accounts in a browser, with usage bars and notifications | `python -m perennial_agent.manage claude-code serve` ([API and component](docs/claude-code.md#accounts-page-api-and-notifications)) |
 | Stop or resume using an account | `python -m perennial_agent.manage claude-code disable ID` (or `enable`, `remove`) |
 | Check for an early lift more or less often | `ClaudeCodeSettings(limit_probe_seconds=900)` (seconds, at least 60) |
 | Allow pay-as-you-go usage (off by default) | `ClaudeCodeSettings(allow_overage=True)` |

@@ -26,7 +26,7 @@ HELP = (
     "|queues [--json]|archive [--conversation ID] [--dry-run] [--json]|delete-conversation ID --yes [--json] "
     "|migrate (create, check or upgrade the schema; workers stopped)|seal-blobs (once after upgrading to revision 25; SDK stopped)|migrate-history (once after upgrading to revision 26; SDK stopped)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
     "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]"
-    "|claude-code <login|setup-token|status> [--auth login|keyring|environment] [--config-dir DIR]}"
+    "|claude-code <login|setup-token|status|accounts|add|remove|enable|disable|retry|serve> (claude-code help)}"
 )
 
 
@@ -405,6 +405,10 @@ if __name__ == "__main__":
     logging.getLogger("perennial_agent").addHandler(handler)
     logging.getLogger("perennial_agent").setLevel(logging.INFO)
     try:
+        if sys.argv[1:2] == ["claude-code"]:
+            # No event loop here: `claude-code serve` runs its own.
+            from .claude_code import claude_code_command
+            raise SystemExit(claude_code_command(sys.argv[2:]))
         raise SystemExit(asyncio.run(main()))
     except Exception as exc:
         # URLs may contain database credentials; do not log full exception strings here.

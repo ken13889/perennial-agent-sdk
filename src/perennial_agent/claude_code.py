@@ -704,12 +704,14 @@ class ClaudeCodeModel:
                 if exc.status_code != 401 or not self.accounts.several_allowed:
                     raise
                 self._signed_out[account.id] = now + probe
+                account.mark_signed_out(True)
                 excluded.add(account.id)
                 signed_out = exc
                 continue
             finally:
                 self._load_by_account[account.id] -= 1
             self._signed_out.pop(account.id, None)
+            account.mark_signed_out(False)
             for rate in outcome.rates:
                 account.record_usage(rate)
             if outcome.overage and not self.settings.allow_overage:
@@ -1034,7 +1036,8 @@ CLAUDE_CODE_HELP = (
     "  remove ID       delete an added account and its sign-in\n"
     "  enable ID       use the account again\n"
     "  disable ID      stop using the account\n"
-    "  retry           lift the usage-limit hold after a manual reset (all accounts, or --account)")
+    "  retry           lift the usage-limit hold after a manual reset (all accounts, or --account)\n"
+    "  serve           the accounts page and API on 127.0.0.1 ([--port N]; needs uvicorn)")
 
 
 def _print_accounts(accounts: ClaudeAccounts) -> None:
@@ -1049,13 +1052,28 @@ def _print_accounts(accounts: ClaudeAccounts) -> None:
                   + (f", {used:.0%} used" if isinstance(used, (int, float)) else ""))
 
 
+def _serve(settings: ClaudeCodeSettings, port: int) -> int:
+    try:
+        import uvicorn
+    except ImportError:
+        print("serve needs uvicorn: pip install 'perennial-agent-sdk[responses]'")
+        return 1
+    from .claude_http import ClaudeAccountsApp
+    from .claude_service import ClaudeAccountsService
+
+    app = ClaudeAccountsApp(ClaudeAccountsService(settings))
+    print(f"Open http://127.0.0.1:{port}/#token={app.token}", flush=True)
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+    return 0
+
+
 def claude_code_command(arguments: list[str]) -> int:
     """Account and sign-in helpers. The CLI's own browser flow does the signing in."""
     import getpass
     import subprocess
 
     takes_value = {"add", "remove", "enable", "disable"}
-    plain = {"login", "setup-token", "status", "accounts", "retry"}
+    plain = {"login", "setup-token", "status", "accounts", "retry", "serve"}
     if not arguments or arguments[0] not in plain | takes_value:
         print(CLAUDE_CODE_HELP)
         return 2
@@ -1064,16 +1082,22 @@ def claude_code_command(arguments: list[str]) -> int:
     values: dict[str, str] = {}
     while rest:
         option = rest.pop(0)
-        if option not in {"--auth", "--config-dir", "--account"} or not rest:
+        if option not in {"--auth", "--config-dir", "--account", "--port"} or not rest:
             print(CLAUDE_CODE_HELP)
             return 2
         values[option[2:].replace("-", "_")] = rest.pop(0)
     chosen = values.pop("account", None)
+    port = values.pop("port", "8765")
+    if not port.isdigit():
+        print(CLAUDE_CODE_HELP)
+        return 2
     if command in takes_value and target is None:
         print(CLAUDE_CODE_HELP)
         return 2
     settings = ClaudeCodeSettings(**values)  # type: ignore[arg-type]
     accounts = ClaudeAccounts(settings)
+    if command == "serve":
+        return _serve(settings, int(port))
     try:
         if command == "accounts":
             _print_accounts(accounts)

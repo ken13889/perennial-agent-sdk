@@ -71,6 +71,10 @@ def test_no_builtin_shell_execution_or_argument_parser():
     # this check pass vacuously there.
     forbidden = {"parse_args", "create_subprocess_exec", "create_subprocess_shell", "Popen"}
     package = Path(perennial_agent.__file__).resolve().parent
+    # The one process the SDK starts itself: the Claude CLI's own `auth` commands, with
+    # fixed arguments, for the account owner's sign-in page. Nothing a model writes
+    # reaches it.
+    allowed = {("claude_service.py", "create_subprocess_exec")}
     scanned = 0
     for path in package.rglob("*.py"):
         scanned += 1
@@ -78,7 +82,7 @@ def test_no_builtin_shell_execution_or_argument_parser():
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Attribute):
-                    assert node.func.attr not in forbidden
+                    assert node.func.attr not in forbidden or (path.name, node.func.attr) in allowed
                     assert not (isinstance(node.func.value, ast.Name) and node.func.value.id == "os" and node.func.attr in {"system", "popen"})
     assert scanned > 0, "no package modules were scanned"
 

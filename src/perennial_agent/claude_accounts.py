@@ -128,10 +128,32 @@ class Account:
                 if isinstance(entry, dict)
                 and not (isinstance(entry.get("resets_at"), (int, float)) and entry["resets_at"] <= now)}
 
+    def signed_out(self) -> bool:
+        """A request found the account signed out, and none has succeeded since."""
+        return (self.config_dir / "signed_out").is_file()
+
+    def mark_signed_out(self, signed_out: bool) -> None:
+        marker = self.config_dir / "signed_out"
+        if signed_out:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        else:
+            marker.unlink(missing_ok=True)
+
+    def clear_state(self) -> None:
+        """Forget the hold, the figures and the signed-out mark (after a new sign-in)."""
+        self.limit.clear()
+        (self.config_dir / "usage.json").unlink(missing_ok=True)
+        self.mark_signed_out(False)
+
     def record_usage(self, rate: JSON) -> None:
         """Keep one rate-limit report of the CLI (``RateLimitInfo`` as a dict)."""
         window = str(rate.get("rate_limit_type") or "unknown")
+        overage = (bool((rate.get("raw") or {}).get("isUsingOverage"))
+                   or rate.get("status") == "rejected"
+                   and rate.get("overage_status") in {"allowed", "allowed_warning"})
         _write(self.config_dir / "usage.json", {**self.usage(), window: {
+            "overage": overage,
             "status": rate.get("status"), "utilization": rate.get("utilization"),
             "resets_at": rate.get("resets_at"), "observed_at": time.time()}})
 
