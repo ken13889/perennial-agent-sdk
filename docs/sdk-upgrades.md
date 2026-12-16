@@ -33,6 +33,13 @@ upgrade to 26 of a database with archived message history requires
 `perennial-agent manage migrate-history`, which writes the beats of archived user turns
 and answers. The SDK refuses to start until each has run. Both can be repeated.
 
+The sealing report lists missing blob keys and leaves startup blocked until they are
+restored and the pass is rerun. Only for permanently lost blobs, use
+`python -m perennial_agent.manage seal-blobs --accept-missing` to allow startup despite
+the unavailable data. If an earlier version incorrectly marked sealing complete with
+missing blobs, stop all workers, back up the database, reset `blobs_sealed_at` to NULL
+in the single `sdk_state` row, restore the blobs, and rerun the sealing pass.
+
 **Adding a schema change.** Freeze the current revision first with
 `scripts/freeze_schema_fixture.py` (SQLite and PostgreSQL fixtures written by that
 revision's own code), then change `schema.py`, bump `migrations.HEAD`, add one step to

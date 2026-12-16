@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from .async_utils import wait_uncancelled
 from .blobstores import BlobStore
 
 logger = logging.getLogger("perennial_agent")
@@ -27,6 +28,10 @@ pending row for the grace sweep instead.
         await asyncio.shield(task)
         return await ready()
     except asyncio.CancelledError:
+        try:
+            await wait_uncancelled(task)
+        except Exception:
+            pass
         async def clean() -> None:
             try:
                 await task

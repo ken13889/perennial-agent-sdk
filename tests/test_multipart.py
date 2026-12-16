@@ -124,3 +124,44 @@ async def test_cancellation_cleans_up_the_spool(spool):
         await parse_multipart_file(
             receive, f"multipart/form-data; boundary={BOUNDARY}", 1024)
     assert list(spool.iterdir()) == []
+
+
+@pytest.mark.parametrize("suffix", [b"", b"\r\n--boundary-123"])
+async def test_missing_closing_boundary_is_rejected(spool, suffix):
+    body = (b'--boundary-123\r\nContent-Disposition: form-data; name="file"; '
+            b'filename="a.txt"\r\n\r\nhello' + suffix)
+    with pytest.raises(ResponsesError) as error:
+        await parse_multipart_file(receiver(body), f"multipart/form-data; boundary={BOUNDARY}", 1024)
+    assert error.value.status == 400
+    assert error.value.code == "invalid_multipart"
+    assert list(spool.iterdir()) == []
+
+
+async def test_cancellation_waits_for_parser_worker(spool, monkeypatch):
+    import threading
+
+    from python_multipart.multipart import MultipartParser
+
+    entered, release = threading.Event(), threading.Event()
+    original = MultipartParser.write
+
+    def blocked(self, data):
+        entered.set()
+        assert release.wait(10)
+        return original(self, data)
+
+    monkeypatch.setattr(MultipartParser, "write", blocked)
+    body = build([("file", "a.txt", "text/plain", b"private")])
+    task = asyncio.create_task(parse_multipart_file(
+        receiver(body), f"multipart/form-data; boundary={BOUNDARY}", 1024))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        assert not task.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert list(spool.iterdir()) == []

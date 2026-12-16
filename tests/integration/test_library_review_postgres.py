@@ -100,3 +100,58 @@ async def test_delete_waits_for_concurrent_staged_file_reservation(review_pg_con
             release.set()
             await asyncio.gather(creating, *([deleting] if deleting else []), return_exceptions=True)
             event.remove(b.store.engine, "after_cursor_execute", locked)
+
+
+async def test_file_reservation_waits_for_blob_cleanup(review_pg_config, tmp_path):
+    import hashlib
+
+    from perennial_agent.attachments import owner_prefix
+    from tests.integration.test_sdk_audit_fixes_postgres import wait_for_database_lock
+
+    config = probes.attached(review_pg_config, tmp_path)
+    async with make_sdk(config, ScriptedModel([])) as sdk:
+        await stop_scheduler(sdk)
+        data = b"same owner and bytes"
+        key = sdk.files.keyring.blob_name(owner_prefix("owner"), hashlib.sha256(data).hexdigest())
+        entered, release = threading.Event(), threading.Event()
+        original = sdk.attachment_store.blobs.delete
+
+        def blocked(key):
+            entered.set()
+            assert release.wait(10)
+            original(key)
+
+        sdk.attachment_store.blobs.delete = blocked
+        cleanup = asyncio.create_task(sdk.files.remove_if_unreferenced(key))
+        upload = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            upload = asyncio.create_task(sdk.files.as_owner("owner").upload(
+                data, media_type="application/octet-stream"))
+            await asyncio.wait_for(wait_for_database_lock(sdk.store), 5)
+            release.set()
+            assert await cleanup
+            row = await asyncio.wait_for(upload, 10)
+            assert await sdk.files.as_owner("owner").read(row["id"]) == data
+        finally:
+            release.set()
+            await asyncio.gather(cleanup, *([upload] if upload else []), return_exceptions=True)
+
+
+@pytest.mark.parametrize("name", [
+    "test_stale_scan_does_not_remove_upload_that_became_ready",
+    "test_adopt_old_file_is_not_stale_while_uploading",
+])
+async def test_file_cleanup_regressions_on_postgres(name, review_pg_config, tmp_path, monkeypatch):
+    from tests import test_attachments
+
+    probe = getattr(test_attachments, name)
+    available = {"config": review_pg_config, "tmp_path": tmp_path, "monkeypatch": monkeypatch}
+    await probe(**{key: available[key] for key in inspect.signature(probe).parameters})
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_file_cleanup_retry_on_postgres(review_pg_config, tmp_path, monkeypatch, refused):
+    from tests.test_attachments import test_failed_file_cleanup_is_retried
+
+    await test_failed_file_cleanup_is_retried(review_pg_config, tmp_path, monkeypatch, refused)

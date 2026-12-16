@@ -768,8 +768,7 @@ class Store:
         so a concurrent upload cannot insert its row between the check and the delete.
         SQLite is single-process and serializes writers itself.
 
-        Uploads do not use this: a blob write must never run inside a database
-        transaction (see ``AgentSDK._store_upload``).
+        Blob writes themselves never run inside a database transaction.
         """
         def run(conn: Connection) -> T:
             if not self.sqlite:
@@ -788,10 +787,10 @@ class Store:
         The quota is checked under a per-owner advisory lock, so concurrent uploads
         cannot both observe room for the last slot. Pending rows count towards it.
         """
+        if not self.sqlite:
+            conn.exec_driver_sql("SELECT pg_advisory_xact_lock(hashtext(%s))", ("blob:" + key,))
         if max_total_bytes is not None:
             if not self.sqlite:
-                # Taken after the blob lock (cleanup path) is released, so the lock
-                # order is always blob-then-quota; uploads take only this one.
                 conn.exec_driver_sql("SELECT pg_advisory_xact_lock(hashtext(%s))",
                                      ("files-quota:" + owner_id,))
             total = conn.scalar(select(func.coalesce(func.sum(s.files.c.byte_size), 0)).where(
@@ -819,12 +818,15 @@ class Store:
             state="pending", max_total_bytes=max_total_bytes, file_id=file_id,
             created_at=created_at))
 
-    async def mark_file_ready(self, file_id: str) -> bool:
+    async def mark_file_ready(self, file_id: str, *, created_at: float | None = None) -> bool:
         """Mark a pending row ready. ``False`` means the row no longer exists."""
         def operation(conn: Connection) -> bool:
+            values: JSON = {"state": "ready"}
+            if created_at is not None:
+                values["created_at"] = float(created_at)
             return bool(conn.execute(update(s.files).where(
                 s.files.c.id == file_id, s.files.c.state == "pending",
-            ).values(state="ready")).rowcount)
+            ).values(**values)).rowcount)
         return await self.call(operation)
 
     async def delete_file_row(self, file_id: str) -> None:

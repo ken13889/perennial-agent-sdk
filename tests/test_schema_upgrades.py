@@ -305,6 +305,55 @@ async def exercise_upgraded_timelines(config, store, mine, revision):
     assert (await seal_blobs(store, attachments=attachments, archive=attachments)).as_dict()["done"]
 
 
+@pytest.mark.parametrize("accept_missing", [False, True])
+async def test_sealing_missing_blob_requires_explicit_acceptance(store, config, accept_missing):
+    from sqlalchemy import update
+
+    from perennial_agent.blobcrypt import EncryptedBlobStore, Keyring
+    from perennial_agent.blobstores import FilesystemBlobStore
+    from perennial_agent.files import Files
+    from perennial_agent.sealing import blobs_sealed, seal_blobs
+
+    data = b"legacy content"
+    key = "owner/legacy"
+    row = await store.create_pending_file(
+        owner_id="owner", kind="other", media_type="application/octet-stream",
+        filename=None, purpose="user_data", sha256=hashlib.sha256(data).hexdigest(),
+        key=key, byte_size=len(data))
+    await store.call(lambda conn: conn.execute(update(s.sdk_state).values(blobs_sealed_at=None)))
+    inner = FilesystemBlobStore(config.attachments.directory)
+    blobs = EncryptedBlobStore(inner, Keyring.from_env())
+    report = await seal_blobs(store, attachments=blobs, archive=blobs,
+                              accept_missing=accept_missing)
+    assert report.as_dict()["missing_keys"] == [key]
+    assert await blobs_sealed(store) is accept_missing
+    if not accept_missing:
+        inner.put(key, data)
+        assert (await seal_blobs(store, attachments=blobs, archive=blobs)).as_dict()["done"]
+        await store.mark_file_ready(row["id"])
+        assert await Files(store, blobs, config.attachments).as_owner("owner").read(row["id"]) == data
+
+
+async def test_seal_blobs_cli_reports_missing_and_accepts_override(store, config, monkeypatch, capsys):
+    from sqlalchemy import update
+
+    from perennial_agent.manage import main
+
+    await store.create_pending_file(
+        owner_id="owner", kind="other", media_type="application/octet-stream",
+        filename=None, purpose="user_data", sha256="a" * 64, key="owner/missing",
+        byte_size=4)
+    await store.call(lambda conn: conn.execute(update(s.sdk_state).values(blobs_sealed_at=None)))
+    monkeypatch.setattr("perennial_agent.manage.SDKConfig.from_env", lambda: config)
+    assert await main(["seal-blobs"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["missing_keys"] == ["owner/missing"] and not result["done"]
+    assert await main(["seal-blobs", "--accept-missing"]) == 0
+    assert json.loads(capsys.readouterr().out)["done"]
+    with pytest.raises(ValueError):
+        await main(["seal-blobs", "--unknown"])
+
+
 @pytest.mark.parametrize("damage", [
     "DROP INDEX ix_pending_external_job",
     "UPDATE sdk_state SET feed_ready = 0, feed_origin = 'pending'",

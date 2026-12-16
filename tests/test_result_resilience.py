@@ -325,6 +325,27 @@ async def test_expired_file_upload_reservation_is_not_recreated(config, tmp_path
         assert not [p for p in (tmp_path / "files").rglob("*") if p.is_file()]
 
 
+async def test_expired_upload_retains_retry_when_blob_deletion_fails(config, tmp_path, monkeypatch):
+    async with make_sdk(isolated(config, tmp_path), ScriptedModel([])) as sdk:
+        async def expired(file_id):
+            await sdk.store.delete_file_row(file_id)
+            return False
+        original = sdk.attachment_store.blobs.delete
+
+        def fail(key):
+            raise OSError("storage unavailable")
+
+        monkeypatch.setattr(sdk.store, "mark_file_ready", expired)
+        monkeypatch.setattr(sdk.attachment_store.blobs, "delete", fail)
+        with pytest.raises(RuntimeError, match="reservation expired"):
+            await sdk.as_owner("test-owner").upload_file(
+                b"text content", filename="content.txt", media_type="text/plain")
+        assert len(await sdk.store.stale_pending_files(sdk.config.attachments.pending_grace_seconds)) == 1
+        monkeypatch.setattr(sdk.attachment_store.blobs, "delete", original)
+        assert await sdk.files.sweep_stale_uploads() == 1
+        assert not [path for path in (tmp_path / "files").rglob("*") if path.is_file()]
+
+
 async def test_notice_event_failure_cannot_discard_a_successful_generation(config):
     class Model:
         calls = 0

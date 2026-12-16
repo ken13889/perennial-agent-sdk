@@ -9,15 +9,16 @@ not refreshed by changing dates.
 
 ## Current implementation
 
-Schema 23 uses fresh-start setup with exact schema validation and no upgrade path.
-Large application results use bounded reference envelopes and scoped read/RE2 search.
-Optional result summarization runs through the generation lifecycle. Automatic background
-results use synthetic tool-call/output pairs with endpoint-specific notice fallback.
+Schema 32 supports in-place upgrades from revisions 22 through 31 and validates the
+resulting structure. Upgrades preserve existing work and may require the separate blob
+sealing and archived-history migration passes; see [SDK upgrades](sdk-upgrades.md).
+File uploads use owner-scoped encrypted storage and retryable pending-upload cleanup.
+Large application results use bounded reference envelopes and scoped read/RE2 search;
+optional summaries and background result delivery use the generation lifecycle.
 
-Regression coverage is in test_schema_setup.py, test_tool_results.py,
-test_synthetic_delivery.py and the existing execution/orchestration suites. The current
-validation report is reports/plan-implementation.txt. Historical audit reports below
-remain scoped to their original revisions.
+Current regression coverage includes schema upgrades, file cleanup and upload parsing,
+tool results, synthetic delivery and the execution/orchestration suites. Historical
+validation reports below remain scoped to their original revisions.
 
 Validation on 2026-11-15: **875 non-integration tests passed with 87.20% coverage**,
 plus **74 live PostgreSQL/Qdrant/MinIO integration tests**. Lint, types,
@@ -27,9 +28,9 @@ PostgreSQL regressions, including parallel cancellation, staging, reconfiguratio
 and file-reservation races. See the [full-library review and evidence](audits/2026-11-15-full-library-review.md).
 The [preceding audit closure](audits/2026-11-15-sdk-audit-fixes.md) remains historical.
 
-The optional Redis admission integration modules were excluded. The harness's Linux
-sandbox/Git/MCP release gate remains separate. Existing project databases were not
-migrated, and no release manifest or publication was produced.
+That validation excluded the optional Redis admission integration modules and did not
+migrate existing project databases or produce a release. The harness's Linux
+sandbox/Git/MCP release gate remains separate.
 
 ## Verified in this checkout
 

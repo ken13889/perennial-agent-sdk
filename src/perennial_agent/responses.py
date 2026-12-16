@@ -40,6 +40,7 @@ from urllib.parse import parse_qs, quote
 from uuid import uuid4
 
 from . import isolation
+from .async_utils import blocking
 from .attachments import AttachmentUnavailable
 from .errors import (
     AgentError,
@@ -1218,7 +1219,7 @@ async def parse_multipart_file(receive: Receive, content_type: str, max_bytes: i
         "name": None, "file": None, "temporary": None, "hasher": hashlib.sha256(),
         "size": 0, "filename": None, "media_type": None, "purpose": bytearray(),
         "file_started": False, "multiple_files": False, "too_large": False,
-        "header_too_large": False, "field_too_large": False, "keep": False,
+        "header_too_large": False, "field_too_large": False, "keep": False, "ended": False,
     }
 
     def part_begin() -> None:
@@ -1296,11 +1297,14 @@ async def parse_multipart_file(receive: Receive, content_type: str, max_bytes: i
             state["file"] = None
         state["name"] = None
 
+    def end() -> None:
+        state["ended"] = True
+
     parser = MultipartParser(boundary, {
         "on_part_begin": part_begin, "on_header_field": header_field,
         "on_header_value": header_value, "on_header_end": header_end,
         "on_headers_finished": headers_finished, "on_part_data": part_data,
-        "on_part_end": part_end,
+        "on_part_end": part_end, "on_end": end,
     })
 
     def cleanup() -> None:
@@ -1329,7 +1333,7 @@ async def parse_multipart_file(receive: Receive, content_type: str, max_bytes: i
                                      "The multipart body is too large")
             # Writes and hashing happen off the event loop. Callbacks inspect shared
             # state, but nothing else touches it while this thread runs.
-            await asyncio.to_thread(parser.write, chunk)
+            await blocking(parser.write, chunk)
             if state["multiple_files"]:
                 raise ResponsesError(400, "multiple_files",
                                      "Exactly one 'file' part is accepted", param="file")
@@ -1343,7 +1347,9 @@ async def parse_multipart_file(receive: Receive, content_type: str, max_bytes: i
                 raise ResponsesError(400, "invalid_field", "A multipart field is too large")
             if not message.get("more_body"):
                 break
-        await asyncio.to_thread(parser.finalize)
+        await blocking(parser.finalize)
+        if not state["ended"]:
+            raise ResponsesError(400, "invalid_multipart", "The multipart body is incomplete")
         state["keep"] = True
     except ResponsesError:
         raise

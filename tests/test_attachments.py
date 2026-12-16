@@ -801,3 +801,195 @@ async def test_a_crashed_pending_upload_is_collected_after_the_grace_period(conf
         assert await sdk.store.key_referenced(key) is True
         assert sdk.attachment_store.blobs.get(key) == b"content"
         assert (await sdk.store.get_file(ready["id"], "owner"))["filename"] == "ready.bin"
+
+
+async def test_stale_scan_does_not_remove_upload_that_became_ready(config, tmp_path, monkeypatch):
+    cfg = attached_config(config, tmp_path, pending_grace_seconds=60)
+    async with sdk_for(cfg, ScriptedModel([])) as sdk:
+        row = await sdk.store.create_pending_file(
+            owner_id="owner", kind="other", media_type="application/octet-stream",
+            filename=None, purpose="user_data", sha256="a" * 64, key="owner/stale",
+            byte_size=4, created_at=1)
+        sdk.attachment_store.blobs.put(row["key"], b"data")
+        scan = sdk.store.stale_pending_files
+
+        async def promote(*args, **kwargs):
+            rows = await scan(*args, **kwargs)
+            assert await sdk.store.mark_file_ready(row["id"])
+            return rows
+
+        monkeypatch.setattr(sdk.store, "stale_pending_files", promote)
+        assert await sdk.files.sweep_stale_uploads() == 0
+        assert await sdk.store.get_file(row["id"], "owner") is not None
+        assert sdk.attachment_store.blobs.get(row["key"]) == b"data"
+
+
+async def test_adopt_old_file_is_not_stale_while_uploading(config, tmp_path):
+    import threading
+
+    cfg = attached_config(config, tmp_path, pending_grace_seconds=60)
+    async with sdk_for(cfg, ScriptedModel([])) as sdk:
+        entered, release = threading.Event(), threading.Event()
+        original = sdk.attachment_store.blobs.put_file
+
+        def blocked(key, path):
+            entered.set()
+            assert release.wait(10)
+            original(key, path)
+
+        sdk.attachment_store.blobs.put_file = blocked
+        task = asyncio.create_task(sdk.files.as_owner("owner").adopt(
+            b"old content", file_id="old-file", media_type="application/octet-stream", created_at=1))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            assert await sdk.files.sweep_stale_uploads() == 0
+        finally:
+            release.set()
+        row = await asyncio.wait_for(task, 10)
+        assert row["created_at"] == 1
+        assert (await sdk.store.get_file(row["id"], "owner"))["created_at"] == 1
+        assert await sdk.files.as_owner("owner").read(row["id"]) == b"old content"
+
+
+@pytest.mark.parametrize("refused", [False, True])
+async def test_failed_file_cleanup_is_retried(config, tmp_path, monkeypatch, refused):
+    cfg = attached_config(config, tmp_path, pending_grace_seconds=60)
+    async with sdk_for(cfg, ScriptedModel([])) as sdk:
+        row = await sdk.files.as_owner("owner").upload(b"content", media_type="application/octet-stream")
+        original = sdk.attachment_store.blobs.delete
+
+        def fail(key):
+            raise OSError("storage unavailable")
+
+        monkeypatch.setattr(sdk.attachment_store.blobs, "delete", fail)
+        if refused:
+            await sdk.files._discard_uploads([row["id"]])
+        else:
+            from sqlalchemy import update
+
+            from perennial_agent import schema as s
+            await sdk.store.call(lambda conn: conn.execute(update(s.files).where(
+                s.files.c.id == row["id"]).values(state="pending", created_at=1)))
+            assert await sdk.files.sweep_stale_uploads() == 0
+        assert len(await sdk.store.stale_pending_files(60)) == 1
+        monkeypatch.setattr(sdk.attachment_store.blobs, "delete", original)
+        assert await sdk.files.sweep_stale_uploads() == 1
+        assert not blob_files(tmp_path)
+
+
+async def test_cancelled_spool_waits_for_worker_and_removes_plaintext(config, tmp_path, monkeypatch):
+    import tempfile
+    import threading
+
+    import perennial_agent.files as files_module
+
+    spool_dir = tmp_path / "spool"
+    spool_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(spool_dir))
+    entered, release = threading.Event(), threading.Event()
+    original = files_module.spool
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(10)
+        return original(*args)
+
+    monkeypatch.setattr(files_module, "spool", blocked)
+    async with sdk_for(attached_config(config, tmp_path), ScriptedModel([])) as sdk:
+        task = asyncio.create_task(sdk.files.as_owner("owner").upload(
+            b"private", media_type="application/octet-stream"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert list(spool_dir.iterdir()) == []
+
+
+async def test_cancelled_blob_write_keeps_spool_until_worker_finishes(config, tmp_path):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+    async with sdk_for(attached_config(config, tmp_path), ScriptedModel([])) as sdk:
+        original = sdk.attachment_store.blobs.put_file
+
+        def blocked(key, path):
+            entered.set()
+            assert release.wait(10)
+            assert Path(path).exists()
+            original(key, path)
+
+        sdk.attachment_store.blobs.put_file = blocked
+        task = asyncio.create_task(sdk.files.as_owner("owner").upload(
+            b"private", media_type="application/octet-stream"))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+async def test_cancelled_ready_commit_does_not_leave_a_published_upload(config, tmp_path, monkeypatch):
+    from perennial_agent.blob_lifecycle import _cleanup_tasks
+
+    async with sdk_for(attached_config(config, tmp_path), ScriptedModel([])) as sdk:
+        committed = asyncio.Event()
+        original = sdk.store.mark_file_ready
+
+        async def blocked(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            committed.set()
+            await asyncio.Event().wait()
+            return result
+
+        monkeypatch.setattr(sdk.store, "mark_file_ready", blocked)
+        task = asyncio.create_task(sdk.files.as_owner("owner").upload(
+            b"private", media_type="application/octet-stream"))
+        await asyncio.wait_for(committed.wait(), 10)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.gather(*list(_cleanup_tasks))
+        assert await sdk.store.list_files("owner") == []
+        assert blob_files(tmp_path) == []
+
+
+@pytest.mark.parametrize("use_path", [False, True])
+async def test_oversized_upload_is_rejected_before_spooling(config, tmp_path, monkeypatch, use_path):
+    import perennial_agent.files as files_module
+
+    def unexpected(*args):
+        raise AssertionError("oversized upload was spooled")
+
+    monkeypatch.setattr(files_module, "spool", unexpected)
+    path = tmp_path / "large.bin"
+    path.write_bytes(b"x" * 1025)
+    async with sdk_for(attached_config(config, tmp_path, max_bytes_per_file=1024), ScriptedModel([])) as sdk:
+        with pytest.raises(ValueError, match="at most 1024 bytes"):
+            await sdk.files.as_owner("owner").upload(
+                None if use_path else b"x" * 1025, path=str(path) if use_path else None,
+                media_type="application/octet-stream")
+
+
+def test_spool_caps_file_that_grows_after_size_check(tmp_path, monkeypatch):
+    import tempfile
+
+    from perennial_agent.attachments import spool
+
+    spool_dir = tmp_path / "spool"
+    spool_dir.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(spool_dir))
+    path = tmp_path / "growing.bin"
+    path.write_bytes(b"x" * 1025)
+    with pytest.raises(ValueError, match="at most 1024 bytes"):
+        spool(None, path, 1024)
+    assert list(spool_dir.iterdir()) == []

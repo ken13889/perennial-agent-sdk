@@ -974,10 +974,7 @@ class AgentSDK:
     async def _delete_uploaded_files(self, file_ids: list[str]) -> None:
         """Remove file rows created by a refused request and any now-unreferenced blob.
 
-        The rows go in one short transaction; each blob is then removed under the
-        per-key cleanup guard only when no row (pending or ready) references it. This
-        runs for ordinary refused and replayed requests, not only for an operator
-        action, and never touches the blob store while a transaction holds a worker.
+        Cleanup retains a pending row when blob removal fails so maintenance can retry.
         """
         if not file_ids:
             return
@@ -985,10 +982,7 @@ class AgentSDK:
         # not the continued existence of a conversation, govern their deletion.
         token = isolation.access.set(None)
         try:
-            keys = await self.store.file_blob_keys(file_ids)
-            await self.store.delete_file_rows(file_ids)
-            for key in keys:
-                await self._remove_blob_if_unreferenced(key)
+            await self.files._discard_uploads(file_ids)
         finally:
             isolation.access.reset(token)
 

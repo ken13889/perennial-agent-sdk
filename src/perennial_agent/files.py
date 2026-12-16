@@ -12,13 +12,17 @@ conversations in timelines can store uploads, voice notes and images without run
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 
+from .async_utils import blocking
 from .attachments import classify, clean_name, owner_prefix, spool
 from .blobcrypt import EncryptedBlobStore, Keyring
 from .blobstores import BlobStore, select_attachment_store
@@ -33,6 +37,7 @@ if TYPE_CHECKING:
 # Checks a spooled upload before it is stored: (declared media type, path, size) ->
 # the media type to store. Raise ValueError to refuse the file.
 _FILE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+logger = logging.getLogger("perennial_agent")
 
 Validator = Callable[[str, str, int], Awaitable[str] | str]
 
@@ -145,9 +150,22 @@ class Files:
         temporary: str | None = None
         try:
             if sha256 is None or byte_size is None:
-                temporary, sha256, byte_size = await asyncio.to_thread(spool, data, path)
+                if data is None:
+                    assert path is not None
+                    size = await asyncio.to_thread(os.path.getsize, path)
+                else:
+                    size = len(data)
+                if size > config.max_bytes_per_file:
+                    raise ValueError(f"A file may be at most {config.max_bytes_per_file} bytes")
+                def remove_spool(result: tuple[str, str, int]) -> None:
+                    Path(result[0]).unlink(missing_ok=True)
+                spooled: tuple[str, str, int] = await blocking(
+                    spool, data, path, config.max_bytes_per_file,
+                    on_cancel=remove_spool)
+                temporary, sha256, byte_size = spooled
                 source = temporary
             else:
+                assert path is not None
                 source = path
             assert source is not None and sha256 is not None and byte_size is not None
             if int(byte_size) > config.max_bytes_per_file:
@@ -158,31 +176,34 @@ class Files:
                 existing = await self.store.owner_total_bytes(owner_id)
                 if existing + int(byte_size) > config.max_total_bytes_per_owner:
                     raise ValueError("The owner's total upload quota would be exceeded")
-            head = await asyncio.to_thread(_head, source)
+            head = await blocking(_head, source)
             media_type = intake_media_type(media_type, head)
             if self.validator is not None:
                 checked = self.validator(media_type, str(source), int(byte_size))
                 media_type = await checked if asyncio.iscoroutine(checked) else checked  # type: ignore[assignment]
                 if not isinstance(media_type, str) or not media_type:
                     raise ValueError("The file validator returned no media type")
-            kind = await asyncio.to_thread(classify, media_type, source, config)
+            kind = await blocking(classify, media_type, source, config)
             key = self.keyring.blob_name(owner_prefix(owner_id), sha256)
             row = await self.store.create_pending_file(
                 owner_id=owner_id, kind=kind, media_type=media_type,
                 filename=clean_name(filename), purpose=purpose, sha256=sha256, key=key,
                 byte_size=int(byte_size), max_total_bytes=config.max_total_bytes_per_owner,
-                file_id=file_id, created_at=created_at)
+                file_id=file_id)
             from .blob_lifecycle import write_pending
 
             async def ready() -> None:
-                if not await self.store.mark_file_ready(row["id"]):
+                marked = (await self.store.mark_file_ready(row["id"]) if created_at is None else
+                          await self.store.mark_file_ready(row["id"], created_at=created_at))
+                if not marked:
                     raise RuntimeError("File upload reservation expired; retry the upload.")
 
             async def discard() -> None:
-                await self.store.delete_file_row(row["id"])
-                await self.remove_if_unreferenced(key)
+                discarded = await self._discard_uploads([row["id"]], expected_key=key)
+                if row["id"] not in discarded:
+                    await self._discard_unreserved(row)
             await write_pending(write=lambda: self.blobs.put_file(key, source), ready=ready, discard=discard)
-            return {**row, "state": "ready"}
+            return {**row, "state": "ready", "created_at": created_at if created_at is not None else row["created_at"]}
         finally:
             if temporary is not None:
                 await asyncio.to_thread(Path(temporary).unlink, missing_ok=True)
@@ -199,10 +220,75 @@ class Files:
     async def sweep_stale_uploads(self, limit: int = 100) -> int:
         """Collect pending rows left behind by a crash, after the configured grace."""
         rows = await self.store.stale_pending_files(self.config.pending_grace_seconds, limit=limit)
+        removed = 0
         for row in rows:
-            await self.store.delete_file_row(row["id"])
-            await self.remove_if_unreferenced(row["key"])
-        return len(rows)
+            try:
+                removed += int(await self._collect_pending(row["id"], row["key"], stale=True))
+            except Exception as exc:
+                logger.warning("file_cleanup_pending", extra={"error_type": type(exc).__name__})
+        return removed
+
+    async def _collect_pending(self, file_id: str, key: str, *, stale: bool = False) -> bool:
+        from . import schema as s
+
+        def collect(conn):
+            row = conn.execute(select(s.files).where(s.files.c.id == file_id,
+                s.files.c.key == key, s.files.c.state == "pending").with_for_update()).mappings().first()
+            if row is None or (stale and row["created_at"] > self.store._now(conn) - self.config.pending_grace_seconds):
+                return False
+            referenced = any(conn.scalar(select(table.c.file_id).where(
+                table.c.file_id == file_id).limit(1)) is not None
+                for table in (s.run_request_files, s.response_input_files, s.attachments))
+            if referenced:
+                return False
+            if conn.scalar(select(s.files.c.id).where(s.files.c.key == key,
+                                                       s.files.c.id != file_id).limit(1)) is None:
+                self.blobs.delete(key)
+            conn.execute(delete(s.files).where(s.files.c.id == file_id))
+            return True
+        return await self.store.blob_guard(key, collect)
+
+    async def _discard_unreserved(self, row: JSON) -> None:
+        from . import schema as s
+
+        def reserve(conn):
+            if conn.scalar(select(s.files.c.id).where(s.files.c.key == row["key"]).limit(1)) is not None:
+                return None
+            return self.store.create_file_row(
+                conn, owner_id=row["owner_id"], kind=row["kind"], media_type=row["media_type"],
+                filename=row["filename"], purpose=row["purpose"], sha256=row["sha256"],
+                key=row["key"], byte_size=row["byte_size"],
+                created_at=self.store._now(conn) - self.config.pending_grace_seconds)["id"]
+        file_id = await self.store.blob_guard(row["key"], reserve)
+        if file_id is not None:
+            await self._collect_pending(file_id, row["key"])
+
+    async def _discard_uploads(self, file_ids: list[str], *, expected_key: str | None = None) -> set[str]:
+        from . import schema as s
+
+        def find(conn):
+            query = select(s.files.c.id, s.files.c.key).where(s.files.c.id.in_(file_ids))
+            if expected_key is not None:
+                query = query.where(s.files.c.key == expected_key)
+            return [dict(row) for row in conn.execute(query).mappings()]
+        rows = await self.store.call(find, write=False)
+        for row in rows:
+            def mark(conn, file_id=row["id"], key=row["key"]):
+                current = conn.execute(select(s.files.c.id).where(
+                    s.files.c.id == file_id, s.files.c.key == key).with_for_update()).first()
+                if current is None or any(conn.scalar(select(table.c.file_id).where(
+                        table.c.file_id == file_id).limit(1)) is not None
+                        for table in (s.run_request_files, s.response_input_files, s.attachments)):
+                    return False
+                conn.execute(update(s.files).where(s.files.c.id == file_id).values(
+                    state="pending", created_at=self.store._now(conn) - self.config.pending_grace_seconds))
+                return True
+            if await self.store.blob_guard(row["key"], mark):
+                try:
+                    await self._collect_pending(row["id"], row["key"])
+                except Exception as exc:
+                    logger.warning("file_cleanup_pending", extra={"error_type": type(exc).__name__})
+        return {row["id"] for row in rows}
 
     # ---------------------------------------------------------------- reading
     async def _row(self, owner_id: str, file_id: str) -> JSON:

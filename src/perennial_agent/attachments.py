@@ -122,7 +122,7 @@ def classify(media_type: str, path: str | Path, config: AttachmentConfig) -> str
     return "other"
 
 
-def spool(data: bytes | None, path: str | Path | None) -> tuple[str, str, int]:
+def spool(data: bytes | None, path: str | Path | None, max_bytes: int) -> tuple[str, str, int]:
     """Copy content to a temporary file while hashing it.
 
     Returns ``(temporary_path, sha256, byte_size)``. The caller owns deletion.
@@ -133,6 +133,8 @@ def spool(data: bytes | None, path: str | Path | None) -> tuple[str, str, int]:
     try:
         with os.fdopen(fd, "wb") as output:
             if data is not None:
+                if len(data) > max_bytes:
+                    raise ValueError(f"A file may be at most {max_bytes} bytes")
                 digest.update(data)
                 size = len(data)
                 output.write(data)
@@ -140,11 +142,13 @@ def spool(data: bytes | None, path: str | Path | None) -> tuple[str, str, int]:
                 assert path is not None
                 with open(path, "rb") as source:
                     while True:
-                        chunk = source.read(1024 * 1024)
+                        chunk = source.read(min(1024 * 1024, max_bytes - size + 1))
                         if not chunk:
                             break
-                        digest.update(chunk)
                         size += len(chunk)
+                        if size > max_bytes:
+                            raise ValueError(f"A file may be at most {max_bytes} bytes")
+                        digest.update(chunk)
                         output.write(chunk)
             output.flush()
             os.fsync(output.fileno())

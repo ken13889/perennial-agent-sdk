@@ -45,7 +45,8 @@ class SealReport:
     def as_dict(self) -> dict[str, object]:
         return {"files": self.files, "tool_results": self.tool_results,
                 "archive_segments": self.archive_segments, "already_sealed": self.already_sealed,
-                "missing": len(self.missing), "done": self.sealed_at is not None}
+                "missing": len(self.missing), "missing_keys": self.missing,
+                "done": self.sealed_at is not None}
 
 
 async def blobs_sealed(store: Store) -> bool:
@@ -85,7 +86,8 @@ def _verify(sealed: EncryptedBlobStore, key: str) -> None:
         pass
 
 
-async def seal_blobs(store: Store, *, attachments: EncryptedBlobStore, archive: EncryptedBlobStore) -> SealReport:
+async def seal_blobs(store: Store, *, attachments: EncryptedBlobStore, archive: EncryptedBlobStore,
+                     accept_missing: bool = False) -> SealReport:
     """Seal every blob the database references, then record ``blobs_sealed_at``."""
     report = SealReport()
     if await blobs_sealed(store):
@@ -147,11 +149,14 @@ async def seal_blobs(store: Store, *, attachments: EncryptedBlobStore, archive: 
     report.tool_results = await in_place(s.tool_results, attachments)
     report.archive_segments = await in_place(s.archive_segments, archive)
 
+    if report.missing:
+        logger.warning("seal_blobs_missing", extra={"count": len(report.missing)})
+        if not accept_missing:
+            return report
+
     def finish(conn) -> float:
         now = store._now(conn)
         conn.execute(update(s.sdk_state).where(s.sdk_state.c.id == 1).values(blobs_sealed_at=now))
         return now
     report.sealed_at = await store.call(finish)
-    if report.missing:
-        logger.warning("seal_blobs_missing", extra={"count": len(report.missing)})
     return report

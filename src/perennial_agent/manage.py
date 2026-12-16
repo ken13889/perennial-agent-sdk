@@ -24,7 +24,7 @@ HELP = (
     "Usage: python -m perennial_agent.manage "
     "{runs [--state S] [--reason R] [--older-than SECONDS] [--owner ID] [--limit N] [--json] "
     "|queues [--json]|archive [--conversation ID] [--dry-run] [--json]|delete-conversation ID --yes [--json] "
-    "|migrate (create, check or upgrade the schema; workers stopped)|seal-blobs (once after upgrading to revision 25; SDK stopped)|migrate-history (once after upgrading to revision 26; SDK stopped)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
+    "|migrate (create, check or upgrade the schema; workers stopped)|seal-blobs [--accept-missing] (SDK stopped)|migrate-history (once after upgrading to revision 26; SDK stopped)|rotate-event-epoch|initialize|check|worker|probe-model|jobs <status|reconcile|cleanup> [--dry-run] [--conversation ID]"
     "|orchestration <status|prune> [--dry-run] [--older-than-seconds N]"
     "|secrets-key PATH"
     "|serve [--host H --port N] (serve --help)"
@@ -327,8 +327,8 @@ async def main(arguments: list[str] | None = None) -> int:
             await store.close()
         return 0
     if command == "seal-blobs":
-        if len(arguments) != 1:
-            raise ValueError("seal-blobs takes no arguments")
+        if arguments[1:] not in ([], ["--accept-missing"]):
+            raise ValueError("seal-blobs accepts only --accept-missing")
         from .blobcrypt import EncryptedBlobStore, Keyring
         from .blobstores import FilesystemBlobStore, select_attachment_store
         from .sealing import seal_blobs
@@ -339,11 +339,12 @@ async def main(arguments: list[str] | None = None) -> int:
             await store.check_schema()
             report = await seal_blobs(
                 store, attachments=EncryptedBlobStore(select_attachment_store(config.attachments.directory), keyring),
-                archive=EncryptedBlobStore(FilesystemBlobStore(config.archive.directory), keyring))
+                archive=EncryptedBlobStore(FilesystemBlobStore(config.archive.directory), keyring),
+                accept_missing="--accept-missing" in arguments)
         finally:
             await store.close()
         print(json.dumps({"command": command, **report.as_dict()}))
-        return 0
+        return 0 if report.sealed_at is not None else 1
     if command == "migrate-history":
         if len(arguments) != 1:
             raise ValueError("migrate-history takes no arguments")
