@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased - durable recovery for runs and nested agent tools
+
+- `SDKConfig.execution_scheduling` selects standalone SDK scheduling or host-managed
+  execution. Host mode keeps maintenance and discovery but never starts, reattaches,
+  restarts or wakes work implicitly; `resume_unfinished()` and bulk usage-hold clearing
+  are rejected there. See docs/durable-recovery.md.
+- `SystemScope.list_recovery_work()` and `execute_recovery_work()` expose exact, paged
+  recovery work for runs, wake revisions and tool jobs; owner `resume()` accepts
+  `expected_run_id` so an orchestrator never starts a newer turn.
+- Async tool jobs persist a dispatch journal: `launch_number`, `dispatch_intent_at`,
+  `recovery_due_at`, `recovery_policy`, `max_launches` and `observation_policy`.
+  `ToolSpec` and `AsyncToolConfig` declare `manual`, `deduplicated_launch` and
+  `restart_if_stopped` policies, active or passive observation, and bounded recovery
+  backoff. Recoverable adapters implement `recover(ToolAttemptRef)` returning `Attached`,
+  `Finished`, `Unavailable`, `ConfirmedAbsent`, `ConfirmedStopped` or `UnknownOutcome`.
+- Blocking adapter-backed calls park a resumed parent without spinning and wake it when
+  the job settles; background and detached delivery keep their existing behavior.
+- Reference durable child-agent host store and adapter in
+  `examples/orchestration/child_agent_host.py`, with a runnable
+  `examples/orchestration/j_child_agent_adapter.py` nested main -> review -> tests demo.
+- Schema revision 33 adds the dispatch journal fields and conservative backfill for
+  previously started jobs; existing results, waiting calls, authorizations and transcript
+  anchors are preserved.
+
 ## Unreleased - administration page, HTTP API and Docker access
 
 - `python -m perennial_agent.manage serve` and `AdminApp` serve one page and HTTP API for

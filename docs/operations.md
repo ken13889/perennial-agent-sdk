@@ -1,5 +1,9 @@
 # Operations
 
+See [durable recovery and host-managed scheduling](durable-recovery.md) for
+`execution_scheduling`, host-driven work discovery, adapter recovery policies and
+passive observation.
+
 ## Deployment and configuration
 
 Use PostgreSQL for multiple application processes or many simultaneous agents.

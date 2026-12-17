@@ -153,7 +153,8 @@ class ControlRepository:
     # external tool continuations
     # ------------------------------------------------------------------ #
     async def park_pending(self, job_id: str, owner: str, generation: int,
-                           pending: ToolPending) -> JSON | None:
+                           pending: ToolPending, *,
+                           expected_launch: int | None = None) -> JSON | None:
         """Persist the executor's job reference, then park the job without an owner.
 
         One transaction: the continuation row, the job's ``pending`` state, the tool
@@ -178,7 +179,9 @@ class ControlRepository:
                 return {"job": dict(job), "record": continuation_record(dict(existing)), "events": []}
             if (job["state"] != "running" or job["owner"] != owner
                     or float(job["lease_until"] or 0) <= now
-                    or int(job["claim_generation"] or 0) != generation):
+                    or int(job["claim_generation"] or 0) != generation
+                    or (expected_launch is not None
+                        and int(job["launch_number"] or 0) != expected_launch)):
                 return None
             tool = conn.execute(select(s.tool_executions).where(
                 s.tool_executions.c.key == job["execution_key"])).mappings().one()

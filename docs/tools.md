@@ -1,5 +1,9 @@
 # Asynchronous tools, hooks and usage accounting
 
+Recovery policies (`manual`, `deduplicated_launch`, `restart_if_stopped`), passive
+observation and the block/background/detached recovery behavior are described in
+[durable recovery and host-managed scheduling](durable-recovery.md).
+
 Conversation operations live on `sdk.as_owner(owner_id)`. The host obtains the owner
 from its authenticated session; ownership is immutable and checked on every call.
 `SystemScope` is for trusted schedulers and operators and bypasses owner checks.

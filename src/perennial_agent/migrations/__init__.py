@@ -15,8 +15,10 @@ from sqlalchemy import (
     CheckConstraint,
     DefaultClause,
     UniqueConstraint,
+    func,
     insert,
     inspect,
+    or_,
     select,
     text,
     update,
@@ -26,7 +28,7 @@ from sqlalchemy.engine import Connection
 from .. import schema as s
 from ..errors import ConfigurationError
 
-HEAD = 32
+HEAD = 33
 OLDEST_UPGRADABLE = 22
 
 
@@ -175,12 +177,50 @@ def _upgrade32(conn: Connection) -> None:
     _reached(conn, 32)
 
 
+def _upgrade33(conn: Connection) -> None:
+    """Revision 33 added the dispatch journal and recovery policy to jobs.
+
+    Backfill conservatively: a job that was ever started (or whose attempt/history
+    permits a prior dispatch) keeps a nonzero launch and a dispatch-intent marker, while
+    an untouched queued row starts at launch zero with no intent. Unknown old replay
+    contracts become ``manual`` recovery.
+    """
+    postgres = conn.dialect.name == "postgresql"
+    conn.exec_driver_sql("ALTER TABLE async_jobs ADD COLUMN launch_number INTEGER DEFAULT 0 NOT NULL")
+    conn.exec_driver_sql("ALTER TABLE async_jobs ADD COLUMN dispatch_intent_at "
+                         + ("DOUBLE PRECISION" if postgres else "FLOAT"))
+    conn.exec_driver_sql("ALTER TABLE async_jobs ADD COLUMN recovery_due_at "
+                         + ("DOUBLE PRECISION" if postgres else "FLOAT"))
+    conn.exec_driver_sql("ALTER TABLE async_jobs ADD COLUMN recovery_policy VARCHAR(32) DEFAULT 'manual' NOT NULL")
+    conn.exec_driver_sql("ALTER TABLE async_jobs ADD COLUMN max_launches INTEGER DEFAULT 1 NOT NULL")
+    conn.exec_driver_sql("ALTER TABLE async_jobs ADD COLUMN observation_policy VARCHAR(16) DEFAULT 'active' NOT NULL")
+    if postgres:
+        for column in ("launch_number", "recovery_policy", "max_launches", "observation_policy"):
+            conn.exec_driver_sql(f"ALTER TABLE async_jobs ALTER COLUMN {column} DROP DEFAULT")
+    table = s.async_jobs
+    may_have_dispatched = or_(
+        table.c.started_at.is_not(None),
+        table.c.attempts > 0,
+        table.c.remote_operation_id.is_not(None),
+        table.c.state.in_(["running", "awaiting_external", "pending", "completed", "failed",
+                           "cancelled", "uncertain"]),
+    )
+    conn.execute(update(table).where(may_have_dispatched).values(
+        launch_number=1,
+        dispatch_intent_at=func.coalesce(table.c.started_at, table.c.created_at),
+    ))
+    conn.execute(update(table).where(~may_have_dispatched).values(
+        launch_number=0, dispatch_intent_at=None))
+    next(index for index in s.async_jobs.indexes if index.name == "ix_async_job_recovery").create(conn)
+    _reached(conn, 33)
+
+
 # Key: the revision a step produces from the one before it.
 UPGRADES: dict[int, Callable[[Connection], None]] = {
     23: _upgrade23, 24: _upgrade24, 25: _upgrade25, 26: _upgrade26, 27: _upgrade27,
     28: _upgrade28, 29: _upgrade29,
     30: _upgrade30, 31: _upgrade31,
-    32: _upgrade32}
+    32: _upgrade32, 33: _upgrade33}
 if set(UPGRADES) != set(range(OLDEST_UPGRADABLE + 1, HEAD + 1)):
     raise RuntimeError("every revision after OLDEST_UPGRADABLE up to HEAD needs exactly one upgrade step")
 

@@ -2261,6 +2261,9 @@ class Store:
         delivery: str = "origin",
         timeout_seconds: float | None = None,
         limits: AsyncToolConfig | None = None,
+        recovery_policy: str = "manual",
+        max_launches: int = 1,
+        observation_policy: str = "active",
     ) -> JSON:
         """Create (or locate) the execution record before any side effect.
 
@@ -2284,7 +2287,10 @@ class Store:
             if limits:
                 if not self.sqlite:
                     conn.exec_driver_sql("SELECT pg_advisory_xact_lock(478614838)")
-                active = s.async_jobs.c.state.in_(["queued", "running", "awaiting_external"])
+                active = and_(s.async_jobs.c.state.in_(["queued", "running", "awaiting_external"]),
+                              or_(s.async_jobs.c.state == "queued",
+                                  s.async_jobs.c.owner.is_not(None),
+                                  s.async_jobs.c.lease_until > 0))
                 local = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                     active, s.async_jobs.c.conversation_id == conversation_id)) or 0
                 queued = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
@@ -2315,6 +2321,9 @@ class Store:
                 created_at=now, progress={}, progress_revision=0,
                 side_effects_certain=True, result_bytes=0, result_revision=0,
                 is_error=False, retrieved_revision=0, result_truncated=False,
+                launch_number=0, dispatch_intent_at=None, recovery_due_at=None,
+                recovery_policy=recovery_policy, max_launches=max_launches,
+                observation_policy=observation_policy,
             )
             conn.execute(insert(s.async_jobs).values(**values))
             return dict(conn.execute(select(s.async_jobs).where(
@@ -2322,11 +2331,12 @@ class Store:
         return await self.call(operation)
 
     async def reopen_job(self, job_id: str, *, expected_generation: int) -> JSON | None:
-        """Re-open an uncertain job for an explicitly idempotent executor.
+        """Re-open an uncertain job for a policy-approved same-launch retransmission.
 
-        Only a caller that declared the same execution key safe to replay may reach
-        this path. Attempts are recorded, the fencing generation is preserved, and the
-        claim that started the uncertain attempt must still be the current one.
+        The policy decision belongs to the common recovery engine; this transaction only
+        applies a deduplicated same-launch retransmission. The original launch identity,
+        dispatch marker and absolute deadline are preserved, and the fencing generation
+        and claim examined must still be current.
         """
         def operation(conn: Connection) -> JSON | None:
             job = conn.execute(select(s.async_jobs).where(
@@ -2335,7 +2345,12 @@ class Store:
                 return dict(job) if job is not None else None
             if int(job["claim_generation"] or 0) != expected_generation:
                 return dict(job)
+            if job.get("recovery_policy") != "deduplicated_launch":
+                return dict(job)
+            if job.get("cancel_requested_at") is not None:
+                return dict(job)
             now = self._now(conn)
+            launch = max(1, int(job.get("launch_number") or 0))
             conn.execute(update(s.async_jobs).where(
                 s.async_jobs.c.id == job_id,
                 s.async_jobs.c.state == "uncertain",
@@ -2344,13 +2359,16 @@ class Store:
                 state="queued", state_revision=s.async_jobs.c.state_revision + 1,
                 attempts=s.async_jobs.c.attempts + 1,
                 owner=None, lease_until=0, heartbeat_at=0,
-                started_at=None, finished_at=None, deadline_at=None,
+                started_at=func.coalesce(s.async_jobs.c.started_at, now),
+                finished_at=None, deadline_at=job["deadline_at"],
+                launch_number=launch,
+                dispatch_intent_at=job["dispatch_intent_at"] or now,
+                recovery_due_at=None,
+                remote_operation_id=None,
                 result=None, result_bytes=0, result_revision=s.async_jobs.c.result_revision + 1,
                 is_error=False, error_type=None, side_effects_certain=True,
                 retrieved_at=None, retrieved_revision=0, archived_at=None, purge_after=None,
-                cancel_requested_at=None, cancel_reason=None, cancel_confirmed_at=None,
                 awaiting_detail=None, progress={}, progress_revision=0,
-                transcript_message_id=None,
             ))
             updated = conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.id == job_id).with_for_update()).mappings().one()
@@ -2367,23 +2385,30 @@ class Store:
         def operation(conn: Connection) -> JSON | None:
             now = self._now(conn)
             row = conn.execute(select(s.async_jobs).where(s.async_jobs.c.id == job_id).with_for_update()).mappings().one()
-            started = row["started_at"] is not None
+            never_dispatched = (row["dispatch_intent_at"] is None
+                                and int(row["launch_number"] or 0) == 0)
             claimable = row["state"] == "queued" or (
                 row["state"] in {"running", "awaiting_external"}
-                and not started and float(row["lease_until"] or 0) <= now
+                and never_dispatched and float(row["lease_until"] or 0) <= now
             )
             if not claimable:
                 return None
             budget = row["timeout_seconds"]
+            # The absolute deadline is fixed at the first claim and preserved on every
+            # later reclaim; a never-dispatched attempt does not earn a fresh budget.
+            deadline = row["deadline_at"]
+            if deadline is None and budget:
+                deadline = now + float(budget)
             conn.execute(update(s.async_jobs).where(
                 s.async_jobs.c.id == job_id,
                 s.async_jobs.c.state.in_(["queued", "running", "awaiting_external"]),
             ).values(
                 state="running", owner=owner, lease_until=now + ttl, heartbeat_at=now,
                 error_type=None,
-                attempts=s.async_jobs.c.attempts + 1, started_at=now,
+                attempts=s.async_jobs.c.attempts + 1,
+                started_at=func.coalesce(s.async_jobs.c.started_at, now),
                 claim_generation=s.async_jobs.c.claim_generation + 1,
-                deadline_at=(now + float(budget)) if budget else None,
+                deadline_at=deadline,
                 state_revision=s.async_jobs.c.state_revision + 1,
             ))
             claimed = dict(conn.execute(select(s.async_jobs).where(
@@ -2394,17 +2419,324 @@ class Store:
             return self._job_snapshot(conn, claimed)
         return await self.call(operation)
 
-    async def job_heartbeat(self, job_id: str, owner: str, generation: int,
-                            ttl: float) -> bool:
-        """Renew the lease of the *current* claim only."""
+    async def abandon_observation(self, job_id: str, owner: str, generation: int,
+                                  launch_number: int) -> bool:
+        """Drop this observer's lease without discarding work or writing a result."""
         def operation(conn: Connection) -> bool:
             now = self._now(conn)
             result = conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.owner == owner,
+                s.async_jobs.c.claim_generation == generation,
+                s.async_jobs.c.launch_number == launch_number,
+                s.async_jobs.c.state.in_(["running", "awaiting_external"]),
+            ).values(
+                owner=None, lease_until=0, heartbeat_at=now, recovery_due_at=now,
+            ))
+            return bool(result.rowcount)
+        return await self.call(operation)
+
+    async def job_heartbeat(self, job_id: str, owner: str, generation: int,
+                            ttl: float, *, launch_number: int | None = None) -> bool:
+        """Renew the lease of the *current* claim (and launch) only."""
+        def operation(conn: Connection) -> bool:
+            now = self._now(conn)
+            conditions = [
                 s.async_jobs.c.id == job_id, s.async_jobs.c.owner == owner,
                 s.async_jobs.c.claim_generation == generation,
                 s.async_jobs.c.lease_until > now,
                 s.async_jobs.c.state.in_(["running", "awaiting_external"]),
-            ).values(lease_until=now + ttl, heartbeat_at=now))
+            ]
+            if launch_number is not None:
+                conditions.append(s.async_jobs.c.launch_number == launch_number)
+            result = conn.execute(update(s.async_jobs).where(*conditions).values(
+                lease_until=now + ttl, heartbeat_at=now))
+            return bool(result.rowcount)
+        return await self.call(operation)
+
+    async def reserve_dispatch(self, job_id: str, owner: str, generation: int, *,
+                               launch_number: int | None = None,
+                               new_launch: bool = False,
+                               clear_handle: bool = False) -> JSON | None:
+        """Reserve the physical launch and commit dispatch intent before any I/O.
+
+        The first dispatch reserves launch 1. A replacement increments the launch once
+        after the caller holds a ``ConfirmedStopped`` verdict and the stored policy
+        permits it. A deduplicated retransmission reuses the same launch and marker.
+        """
+        def operation(conn: Connection) -> JSON | None:
+            now = self._now(conn)
+            job = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().first()
+            if job is None:
+                return None
+            authority = and_(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.owner == owner,
+                s.async_jobs.c.claim_generation == generation,
+                s.async_jobs.c.lease_until > now,
+                s.async_jobs.c.state.in_(["running", "awaiting_external"]),
+            )
+            if (job["owner"] != owner or int(job["claim_generation"] or 0) != generation
+                    or float(job["lease_until"] or 0) <= now
+                    or job["state"] not in {"running", "awaiting_external"}):
+                return None
+            if launch_number is not None and int(job["launch_number"] or 0) != launch_number:
+                return None
+            if job["cancel_requested_at"] is not None:
+                return None
+            current_launch = int(job["launch_number"] or 0)
+            if new_launch and current_launch > 0:
+                may_replace = and_(
+                    authority,
+                    s.async_jobs.c.cancel_requested_at.is_(None),
+                    or_(s.async_jobs.c.deadline_at.is_(None), s.async_jobs.c.deadline_at > now),
+                    s.async_jobs.c.launch_number < s.async_jobs.c.max_launches,
+                )
+                updated = conn.execute(update(s.async_jobs).where(may_replace).values(
+                    launch_number=s.async_jobs.c.launch_number + 1,
+                    dispatch_intent_at=now,
+                    remote_operation_id=None,
+                    recovery_due_at=None,
+                    progress={}, progress_revision=0,
+                    awaiting_detail=None,
+                    state_revision=s.async_jobs.c.state_revision + 1,
+                ))
+                if not updated.rowcount:
+                    return None
+                row = dict(conn.execute(select(s.async_jobs).where(
+                    s.async_jobs.c.id == job_id)).mappings().one())
+                self._event(conn, row["conversation_id"], "job.recovery_launch", {
+                    "job_id": job_id, "execution_key": row["execution_key"],
+                    "previous_launch": current_launch, "launch_number": int(row["launch_number"]),
+                    "reason": "confirmed_stopped_restart",
+                }, row["run_id"])
+                return self._job_snapshot(conn, row)
+            if current_launch == 0:
+                updated = conn.execute(update(s.async_jobs).where(
+                    authority, s.async_jobs.c.launch_number == 0,
+                    s.async_jobs.c.cancel_requested_at.is_(None),
+                ).values(
+                    launch_number=1, dispatch_intent_at=now,
+                    state_revision=s.async_jobs.c.state_revision + 1,
+                ))
+                if not updated.rowcount:
+                    return None
+            else:
+                # Same-launch retransmission (deduplicated / confirmed absent): the
+                # marker and launch identity stay unchanged.
+                values: JSON = {}
+                if job["dispatch_intent_at"] is None:
+                    values["dispatch_intent_at"] = now
+                if clear_handle:
+                    values["remote_operation_id"] = None
+                    values["recovery_due_at"] = None
+                if values:
+                    conn.execute(update(s.async_jobs).where(authority).values(**values))
+            row = dict(conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id)).mappings().one())
+            return self._job_snapshot(conn, row)
+        return await self.call(operation)
+
+    async def claim_recovery_job(self, examined: Mapping[str, Any], owner: str,
+                                 ttl: float) -> JSON | None:
+        """Atomically claim one exactly examined job for recovery.
+
+        Compare-and-swap over ID, generation, launch number, state revision, lease expiry
+        and allowed states. A moved or superseded item returns ``None``.
+        """
+        def operation(conn: Connection) -> JSON | None:
+            now = self._now(conn)
+            job_id = examined["id"]
+            row = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().first()
+            if row is None:
+                return None
+            if int(row["state_revision"] or 0) != int(examined["state_revision"] or 0):
+                return None
+            if int(row["claim_generation"] or 0) != int(examined["claim_generation"] or 0):
+                return None
+            if int(row["launch_number"] or 0) != int(examined["launch_number"] or 0):
+                return None
+            if row["state"] == "queued":
+                live = conn.scalar(select(s.leases.c.resource).where(
+                    s.leases.c.resource == "run:" + row["conversation_id"],
+                    s.leases.c.expires_at > now).limit(1))
+                if live is not None:
+                    return None
+                if row["recovery_due_at"] is not None and float(row["recovery_due_at"]) > now:
+                    return None
+                budget = row["timeout_seconds"]
+                deadline = row["deadline_at"]
+                if deadline is None and budget:
+                    deadline = now + float(budget)
+                updated = conn.execute(update(s.async_jobs).where(
+                    s.async_jobs.c.id == job_id, s.async_jobs.c.state == "queued",
+                    s.async_jobs.c.state_revision == row["state_revision"],
+                    s.async_jobs.c.recovery_due_at.is_(None)
+                        | (s.async_jobs.c.recovery_due_at <= now),
+                ).values(
+                    state="running", owner=owner, lease_until=now + ttl, heartbeat_at=now,
+                    error_type=None, attempts=s.async_jobs.c.attempts + 1,
+                    started_at=func.coalesce(s.async_jobs.c.started_at, now),
+                    claim_generation=s.async_jobs.c.claim_generation + 1,
+                    deadline_at=deadline,
+                    state_revision=s.async_jobs.c.state_revision + 1,
+                ))
+                if not updated.rowcount:
+                    return None
+            elif row["state"] in {"running", "awaiting_external"}:
+                if float(row["lease_until"] or 0) > now:
+                    return None
+                if row["recovery_due_at"] is not None and float(row["recovery_due_at"]) > now:
+                    return None
+                updated = conn.execute(update(s.async_jobs).where(
+                    s.async_jobs.c.id == job_id,
+                    s.async_jobs.c.claim_generation == row["claim_generation"],
+                    s.async_jobs.c.launch_number == row["launch_number"],
+                    s.async_jobs.c.state_revision == row["state_revision"],
+                    s.async_jobs.c.state.in_(["running", "awaiting_external"]),
+                    s.async_jobs.c.lease_until <= now,
+                    or_(s.async_jobs.c.recovery_due_at.is_(None),
+                        s.async_jobs.c.recovery_due_at <= now),
+                ).values(
+                    owner=owner, claim_generation=s.async_jobs.c.claim_generation + 1,
+                    attempts=s.async_jobs.c.attempts + 1,
+                    lease_until=now + ttl, heartbeat_at=now,
+                    recovery_due_at=None,
+                    state_revision=s.async_jobs.c.state_revision + 1,
+                ))
+                if not updated.rowcount:
+                    return None
+            else:
+                return None
+            claimed = dict(conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id)).mappings().one())
+            return self._job_snapshot(conn, claimed)
+        return await self.call(operation)
+
+    async def park_passive(self, job_id: str, owner: str, generation: int,
+                           launch_number: int, *,
+                           retry_delay_seconds: float | None = None,
+                           awaiting_detail: str | None = None) -> JSON | None:
+        """Hand back an operational job without holding a live observer lease."""
+        def operation(conn: Connection) -> JSON | None:
+            now = self._now(conn)
+            job = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().first()
+            if job is None:
+                return None
+            if (job["owner"] != owner or int(job["claim_generation"] or 0) != generation
+                    or int(job["launch_number"] or 0) != launch_number
+                    or job["state"] not in {"running", "awaiting_external"}
+                    or float(job["lease_until"] or 0) <= now):
+                return None
+            when = now + max(0.0, float(retry_delay_seconds or 0))
+            due = min(when, float(job["deadline_at"])) if job["deadline_at"] is not None else when
+            values: JSON = dict(
+                state="awaiting_external", owner=None, lease_until=0, heartbeat_at=now,
+                recovery_due_at=due,
+                state_revision=s.async_jobs.c.state_revision + 1,
+            )
+            if awaiting_detail is not None:
+                values["awaiting_detail"] = awaiting_detail[:200]
+            conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.owner == owner,
+                s.async_jobs.c.claim_generation == generation,
+                s.async_jobs.c.launch_number == launch_number,
+            ).values(**values))
+            return self._job_snapshot(conn, dict(conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id)).mappings().one()))
+        return await self.call(operation)
+
+    async def release_recovery(self, job_id: str, owner: str, generation: int, *,
+                               launch_number: int,
+                               retry_at: float | None = None,
+                               retry_delay_seconds: float | None = None,
+                               awaiting_detail: str | None = None) -> JSON | None:
+        """Release an owner after an unavailable probe, preserving handle and launch."""
+        def operation(conn: Connection) -> JSON | None:
+            now = self._now(conn)
+            job = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().first()
+            if job is None:
+                return None
+            if (job["owner"] != owner or int(job["claim_generation"] or 0) != generation
+                    or int(job["launch_number"] or 0) != launch_number
+                    or job["state"] not in {"running", "awaiting_external"}
+                    or float(job["lease_until"] or 0) <= now):
+                return None
+            when = float(retry_at) if retry_at is not None else now + float(retry_delay_seconds or 0)
+            due = min(when, float(job["deadline_at"])) if job["deadline_at"] is not None else when
+            conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.owner == owner,
+                s.async_jobs.c.claim_generation == generation,
+                s.async_jobs.c.launch_number == launch_number,
+            ).values(
+                owner=None, lease_until=0, heartbeat_at=now, recovery_due_at=due,
+                state_revision=s.async_jobs.c.state_revision + 1,
+            ))
+            return self._job_snapshot(conn, dict(conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id)).mappings().one()))
+        return await self.call(operation)
+
+    async def release_owner_unavailable(self, job_id: str, owner: str, generation: int,
+                                        launch_number: int, *,
+                                        retry_delay_seconds: float) -> JSON | None:
+        """Release an expired owner without a claim when its target is unavailable."""
+        def operation(conn: Connection) -> JSON | None:
+            now = self._now(conn)
+            job = conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id).with_for_update()).mappings().first()
+            if job is None:
+                return None
+            if (job["owner"] != owner or int(job["claim_generation"] or 0) != generation
+                    or int(job["launch_number"] or 0) != launch_number
+                    or job["state"] not in {"running", "awaiting_external"}
+                    or float(job["lease_until"] or 0) > now):
+                # An expired-owner probe must not withdraw a live lease: a heartbeat
+                # keeps the same generation and revision, so only lease expiry proves
+                # the owner is gone.
+                return None
+            when = now + max(0.0, retry_delay_seconds)
+            due = min(when, float(job["deadline_at"])) if job["deadline_at"] is not None else when
+            conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.owner == owner,
+                s.async_jobs.c.claim_generation == generation,
+                s.async_jobs.c.launch_number == launch_number,
+            ).values(owner=None, lease_until=0, heartbeat_at=now,
+                     recovery_due_at=due,
+                     state_revision=s.async_jobs.c.state_revision + 1))
+            return self._job_snapshot(conn, dict(conn.execute(select(s.async_jobs).where(
+                s.async_jobs.c.id == job_id)).mappings().one()))
+        return await self.call(operation)
+
+    async def set_recovery_due(self, job_id: str, *, expected_state_revision: int,
+                               expected_launch_number: int,
+                               retry_at: float | None = None,
+                               retry_delay_seconds: float | None = None) -> bool:
+        """Defer an unowned recovery item without acquiring a claim."""
+        def operation(conn: Connection) -> bool:
+            now = self._now(conn)
+            job = conn.execute(select(s.async_jobs.c.deadline_at).where(
+                s.async_jobs.c.id == job_id)).first()
+            if job is None:
+                return False
+            when = float(retry_at) if retry_at is not None else now + float(retry_delay_seconds or 0)
+            due = min(when, float(job[0])) if job[0] is not None else when
+            result = conn.execute(update(s.async_jobs).where(
+                s.async_jobs.c.id == job_id,
+                s.async_jobs.c.state_revision == expected_state_revision,
+                s.async_jobs.c.launch_number == expected_launch_number,
+                s.async_jobs.c.owner.is_(None),
+                s.async_jobs.c.state.in_(["queued", "running", "awaiting_external"]),
+                or_(s.async_jobs.c.recovery_due_at.is_(None),
+                    s.async_jobs.c.recovery_due_at <= now),
+            ).values(recovery_due_at=due,
+                     state_revision=s.async_jobs.c.state_revision + 1))
             return bool(result.rowcount)
         return await self.call(operation)
 
@@ -2433,7 +2765,8 @@ class Store:
         return dict(row) if row else None
 
     async def set_remote_operation(self, job_id: str, owner: str, generation: int,
-                                   operation_id: str) -> None:
+                                   operation_id: str, *,
+                                   launch_number: int | None = None) -> None:
         """Persist the backend handle exactly, before polling it.
 
         The handle is opaque: slicing it to fit an old column produced a different (or
@@ -2448,6 +2781,7 @@ class Store:
                 "Remote operation handle exceeds the supported durable length; the "
                 "outcome must be reconciled with the backend")
         def operation(conn: Connection) -> None:
+            now = self._now(conn)
             # A handle is append-only evidence, not a renewal or result write. The
             # originating generation may publish it after expiry until a successor
             # takes over; otherwise a slow start can lose its only recovery identity.
@@ -2455,12 +2789,25 @@ class Store:
                           s.async_jobs.c.state.in_(["running", "awaiting_external"]))
             unresolved = and_(s.async_jobs.c.state == "uncertain",
                               s.async_jobs.c.owner.is_(None))
-            conn.execute(update(s.async_jobs).where(
+            conditions = [
                 s.async_jobs.c.id == job_id,
                 s.async_jobs.c.claim_generation == generation,
                 s.async_jobs.c.remote_operation_id.is_(None),
                 or_(active, unresolved),
-            ).values(remote_operation_id=operation_id))
+            ]
+            if launch_number is not None:
+                conditions.append(s.async_jobs.c.launch_number == launch_number)
+            values: JSON = {"remote_operation_id": operation_id}
+            # Direct journal users may record a handle without reserving a launch. A
+            # handle proves a physical launch existed, so the journal is upgraded
+            # conservatively rather than pretending the operation was never sent.
+            current = conn.execute(select(
+                s.async_jobs.c.launch_number, s.async_jobs.c.dispatch_intent_at,
+            ).where(s.async_jobs.c.id == job_id)).first()
+            if current is not None and int(current[0] or 0) == 0:
+                values["launch_number"] = 1
+                values["dispatch_intent_at"] = current[1] or now
+            conn.execute(update(s.async_jobs).where(*conditions).values(**values))
         await self.call(operation)
 
     async def record_execution_refusal(self, job_id: str, generation: int,
@@ -2543,7 +2890,9 @@ class Store:
                          side_effects_certain: bool = True,
                          error_type: str | None = None,
                          transcript_message_id: int | None = None,
-                         notify: bool = True) -> JSON | None:
+                         notify: bool = True,
+                         expected_launch: int | None = None,
+                         recovery_reason: str | None = None) -> JSON | None:
         """Commit exactly one terminal outcome, fenced by owner and claim generation.
 
         One operation replaces four separate settlement paths, so the stored state, the
@@ -2568,6 +2917,9 @@ class Store:
                 return None
             if generation is not None and int(job["claim_generation"] or 0) != generation:
                 # A successor claimed the job after this attempt expired.
+                return None
+            if expected_launch is not None and int(job["launch_number"] or 0) != expected_launch:
+                # A replacement launch owns the job now; the old attempt cannot win.
                 return None
             result_bytes = self._result_size(conn, content, job["conversation_id"], job["execution_key"])
             revision = int(job["result_revision"]) + 1
@@ -2597,16 +2949,27 @@ class Store:
                 existing = job["cancel_requested_at"]
                 values["cancel_requested_at"] = existing if existing is not None else now
                 values["cancel_confirmed_at"] = now
-            conn.execute(update(s.async_jobs).where(
+            conditions = [
                 s.async_jobs.c.id == job_id,
                 s.async_jobs.c.owner == owner,
                 s.async_jobs.c.claim_generation == job["claim_generation"],
                 s.async_jobs.c.lease_until > now,
                 s.async_jobs.c.state.in_(["running", "awaiting_external"]),
-            ).values(**values))
+            ]
+            if expected_launch is not None:
+                conditions.append(s.async_jobs.c.launch_number == expected_launch)
+            changed = conn.execute(update(s.async_jobs).where(*conditions).values(**values))
+            if not changed.rowcount:
+                return None
             event = {"completed": "job_completed", "failed": "job_failed",
                      "cancelled": "job_cancelled", "uncertain": "job_uncertain"}[state]
             self._job_outbox(conn, dict(job), event, payload, revision, now)
+            if recovery_reason:
+                self._event(conn, job["conversation_id"], "job.recovery_terminal", {
+                    "job_id": job_id, "execution_key": job["execution_key"],
+                    "launch_number": int(job["launch_number"] or 0),
+                    "state": state, "reason": recovery_reason,
+                }, job["run_id"])
             if notify:
                 self._bump_job_work(conn, job, now)
             return dict(conn.execute(select(s.async_jobs).where(
@@ -2657,7 +3020,9 @@ class Store:
         )
 
     async def mark_job_uncertain(self, job_id: str, owner: str | None, error_type: str,
-                                 expected_generation: int | None = None) -> JSON | None:
+                                 expected_generation: int | None = None, *,
+                                 expected_launch: int | None = None,
+                                 recovery_reason: str | None = None) -> JSON | None:
         """Record an unknown outcome.
 
         ``owner=None`` is the reconciliation path: the caller does not own the job and
@@ -2680,18 +3045,29 @@ class Store:
                     return None
                 if float(job["lease_until"] or 0) > now:
                     return None
-            conn.execute(update(s.async_jobs).where(
+            conditions = [
                 s.async_jobs.c.id == job_id,
                 s.async_jobs.c.claim_generation == job["claim_generation"],
                 s.async_jobs.c.lease_until <= now if owner is None else s.async_jobs.c.owner == owner,
                 s.async_jobs.c.state.notin_(list(TERMINAL_JOB_STATES) + ["uncertain"]),
-            ).values(
+            ]
+            if expected_launch is not None:
+                conditions.append(s.async_jobs.c.launch_number == expected_launch)
+            changed = conn.execute(update(s.async_jobs).where(*conditions).values(
                 state="uncertain", error_type=error_type[:100], side_effects_certain=False,
                 finished_at=now, owner=None, lease_until=0,
                 state_revision=s.async_jobs.c.state_revision + 1,
             ))
+            if not changed.rowcount:
+                return None
             self._job_outbox(conn, dict(job), "job_uncertain",
                              {"job_id": job_id, "error_type": error_type[:100]}, 0, now)
+            if recovery_reason:
+                self._event(conn, job["conversation_id"], "job.recovery_terminal", {
+                    "job_id": job_id, "execution_key": job["execution_key"],
+                    "launch_number": int(job["launch_number"] or 0),
+                    "state": "uncertain", "reason": recovery_reason,
+                }, job["run_id"])
             self._bump_job_work(conn, job, now)
             return dict(conn.execute(select(s.async_jobs).where(
                 s.async_jobs.c.id == job_id).with_for_update()).mappings().one())
@@ -2806,7 +3182,8 @@ class Store:
         def operation(conn: Connection) -> JSON:
             conversation_running = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                 s.async_jobs.c.conversation_id == conversation_id,
-                s.async_jobs.c.state.in_(["running", "awaiting_external"]))) or 0
+                s.async_jobs.c.state.in_(["running", "awaiting_external"]),
+                or_(s.async_jobs.c.owner.is_not(None), s.async_jobs.c.lease_until > 0))) or 0
             queued = conn.scalar(select(func.count()).select_from(s.async_jobs).where(
                 s.async_jobs.c.state == "queued")) or 0
             return {"conversation_running": int(conversation_running),
@@ -3186,6 +3563,196 @@ class Store:
             s.conversation_work.c.conversation_id == conversation_id)).mappings().first(), write=False)
         return dict(row) if row else None
 
+    async def list_recovery_work(self, *, agent_id: str | None = None, limit: int = 50,
+                                 after: tuple[float, str, str] | None = None,
+                                 ) -> tuple[list[JSON], bool]:
+        """Advisory, deterministically paged recovery work across run, wake and tool sources.
+
+        Scope, agent and due-time filters run in SQL before the per-source limit. The
+        caller merges the bounded per-source pages by the stable total order
+        ``(eligible_at, kind, unique_id)``; the result says whether more rows exist.
+        """
+        limit = max(1, min(int(limit), 500))
+
+        def operation(conn: Connection) -> tuple[list[JSON], bool]:
+            now = self._now(conn)
+            if self.sqlite:
+                def agent_filter():
+                    return func.json_extract(s.conversations.c.context,
+                                             "$.identity.agent_id") == agent_id
+            else:
+                def agent_filter():
+                    return s.conversations.c.context.op("->")("identity").op("->>")(
+                        "agent_id") == agent_id
+
+            def after_clause(eligible, kind: str, unique):
+                if after is None:
+                    return None
+                t, k, uid = after
+                if kind > k:
+                    return eligible >= t
+                if kind == k:
+                    return or_(eligible > t, and_(eligible == t, unique > uid))
+                return eligible > t
+
+            rows: list[JSON] = []
+
+            no_runner = ~select(s.leases.c.resource).where(
+                s.leases.c.resource == "run:" + s.conversations.c.id,
+                s.leases.c.expires_at > now).exists()
+            run_eligible = func.coalesce(s.runs.c.updated_at, s.runs.c.created_at)
+            run_query = select(
+                s.runs.c.id.label("run_id"), s.runs.c.conversation_id,
+                s.runs.c.status, s.runs.c.cancel_requested_at,
+                s.conversations.c.partition, s.conversations.c.context,
+                run_eligible.label("eligible_at"),
+            ).select_from(s.conversations.join(
+                s.runs, s.runs.c.id == s.conversations.c.active_run_id)).where(
+                s.conversations.c.status != "deleting",
+                isolation.clause(self, column=s.conversations.c.id),
+                or_(s.runs.c.status == "queued",
+                    and_(s.runs.c.status.in_(["running", "interrupted"]), no_runner),
+                    and_(s.runs.c.cancel_requested_at.is_not(None), no_runner)),
+            )
+            if agent_id is not None:
+                run_query = run_query.where(agent_filter())
+            cursor = after_clause(run_eligible, "run", s.runs.c.id)
+            if cursor is not None:
+                run_query = run_query.where(cursor)
+            for row in conn.execute(run_query.order_by(
+                    run_eligible, s.runs.c.id).limit(limit + 1)).mappings():
+                if row["cancel_requested_at"] is not None:
+                    reason = "cancel_pending"
+                elif row["status"] == "queued":
+                    reason = "queued"
+                elif row["status"] == "interrupted":
+                    reason = "interrupted"
+                else:
+                    reason = "runner_lost"
+                rows.append({
+                    "kind": "run", "eligible_at": float(row["eligible_at"]),
+                    "unique_id": row["run_id"], "conversation_id": row["conversation_id"],
+                    "partition": row["partition"],
+                    "agent_id": ((row["context"] or {}).get("identity") or {}).get("agent_id"),
+                    "run_id": row["run_id"], "reason": reason, "source": "run",
+                    "signal_seq": None,
+                })
+
+            oldest = select(func.min(s.signals.c.received_at)).where(
+                s.signals.c.conversation_id == s.conversations.c.id,
+                s.signals.c.status == "pending").correlate(s.conversations).scalar_subquery()
+            signal_query = select(
+                s.conversations.c.id, s.conversations.c.partition,
+                s.conversations.c.context, oldest.label("eligible_at"),
+            ).where(
+                isolation.clause(self, column=s.conversations.c.id),
+                s.conversations.c.status != "deleting",
+                s.conversations.c.active_run_id.is_(None),
+                oldest.is_not(None),
+            )
+            if agent_id is not None:
+                signal_query = signal_query.where(agent_filter())
+            cursor = after_clause(oldest, "run", s.conversations.c.id)
+            if cursor is not None:
+                signal_query = signal_query.where(cursor)
+            for row in conn.execute(signal_query.order_by(
+                    oldest, s.conversations.c.id).limit(limit + 1)).mappings():
+                rows.append({
+                    "kind": "run", "eligible_at": float(row["eligible_at"]),
+                    "unique_id": row["id"], "conversation_id": row["id"],
+                    "partition": row["partition"],
+                    "agent_id": ((row["context"] or {}).get("identity") or {}).get("agent_id"),
+                    "run_id": None, "reason": "signals_pending", "source": "signal",
+                    "signal_seq": None,
+                })
+
+            work_eligible = func.coalesce(s.conversation_work.c.retry_at,
+                                          s.conversation_work.c.updated_at)
+            work_query = select(
+                s.conversation_work.c.conversation_id,
+                s.conversation_work.c.pending_revision,
+                s.conversation_work.c.eligible_run_id,
+                s.conversation_work.c.retry_at,
+                s.conversations.c.partition, s.conversations.c.context,
+                work_eligible.label("eligible_at"),
+            ).select_from(s.conversation_work.join(
+                s.conversations, s.conversations.c.id == s.conversation_work.c.conversation_id,
+            )).where(
+                s.conversation_work.c.pending_revision > s.conversation_work.c.handled_revision,
+                s.conversation_work.c.retry_at <= now,
+                isolation.clause(self, column=s.conversation_work.c.conversation_id),
+                s.conversations.c.status != "deleting",
+            )
+            if agent_id is not None:
+                work_query = work_query.where(agent_filter())
+            cursor = after_clause(work_eligible, "wake",
+                                  s.conversation_work.c.conversation_id)
+            if cursor is not None:
+                work_query = work_query.where(cursor)
+            for row in conn.execute(work_query.order_by(
+                    work_eligible, s.conversation_work.c.conversation_id
+            ).limit(limit + 1)).mappings():
+                rows.append({
+                    "kind": "wake", "eligible_at": float(row["eligible_at"]),
+                    "unique_id": row["conversation_id"],
+                    "conversation_id": row["conversation_id"],
+                    "partition": row["partition"],
+                    "agent_id": ((row["context"] or {}).get("identity") or {}).get("agent_id"),
+                    "revision": int(row["pending_revision"]),
+                    "eligible_run_id": row["eligible_run_id"],
+                })
+
+            live_run = ~select(s.leases.c.resource).where(
+                s.leases.c.resource == "run:" + s.async_jobs.c.conversation_id,
+                s.leases.c.expires_at > now).exists()
+            tool_eligible = func.coalesce(s.async_jobs.c.recovery_due_at,
+                                          s.async_jobs.c.created_at)
+            tool_query = select(
+                s.async_jobs.c.id, s.async_jobs.c.conversation_id,
+                s.async_jobs.c.claim_generation, s.async_jobs.c.launch_number,
+                s.async_jobs.c.state_revision, s.async_jobs.c.state,
+                s.conversations.c.partition, s.conversations.c.context,
+                tool_eligible.label("eligible_at"),
+            ).select_from(s.async_jobs.join(
+                s.conversations,
+                s.conversations.c.id == s.async_jobs.c.conversation_id,
+            )).where(
+                isolation.clause(self, column=s.async_jobs.c.conversation_id),
+                s.conversations.c.status != "deleting",
+                s.async_jobs.c.archived_at.is_(None),
+                or_(
+                    and_(s.async_jobs.c.state == "queued",
+                         live_run,
+                         or_(s.async_jobs.c.recovery_due_at.is_(None),
+                             s.async_jobs.c.recovery_due_at <= now)),
+                    and_(s.async_jobs.c.state.in_(["running", "awaiting_external"]),
+                         s.async_jobs.c.lease_until <= now,
+                         or_(s.async_jobs.c.recovery_due_at.is_(None),
+                             s.async_jobs.c.recovery_due_at <= now)),
+                ),
+            )
+            if agent_id is not None:
+                tool_query = tool_query.where(agent_filter())
+            cursor = after_clause(tool_eligible, "tool", s.async_jobs.c.id)
+            if cursor is not None:
+                tool_query = tool_query.where(cursor)
+            for row in conn.execute(tool_query.order_by(
+                    tool_eligible, s.async_jobs.c.id).limit(limit + 1)).mappings():
+                rows.append({
+                    "kind": "tool", "eligible_at": float(row["eligible_at"]),
+                    "unique_id": row["id"], "conversation_id": row["conversation_id"],
+                    "partition": row["partition"],
+                    "agent_id": ((row["context"] or {}).get("identity") or {}).get("agent_id"),
+                    "job_id": row["id"], "claim_generation": int(row["claim_generation"] or 0),
+                    "launch_number": int(row["launch_number"] or 0),
+                    "state_revision": int(row["state_revision"] or 0),
+                    "state": row["state"],
+                })
+
+            rows.sort(key=lambda item: (item["eligible_at"], item["kind"], item["unique_id"]))
+            return rows[:limit], len(rows) > limit
+        return await self.call(operation, write=False)
+
     async def pending_work_conversations(self, limit: int = 50, *, gate_only: bool = False) -> list[JSON]:
         now_expr = ((func.julianday("now") - 2440587.5) * 86400
                     if self.sqlite else func.extract("epoch", func.clock_timestamp()))
@@ -3237,6 +3804,20 @@ class Store:
                     "eligible_run_id": current["eligible_run_id"]}
         return await self.call(operation)
 
+    async def renew_work_claim(self, conversation_id: str, generation: int,
+                               window: float) -> bool:
+        """Extend the caller's live wake claim while a model call is in progress."""
+        def operation(conn: Connection) -> bool:
+            now = self._now(conn)
+            result = conn.execute(update(s.conversation_work).where(
+                s.conversation_work.c.conversation_id == conversation_id,
+                s.conversation_work.c.claim_generation == generation,
+                s.conversation_work.c.claim_until > now,
+                s.conversation_work.c.pending_revision > s.conversation_work.c.handled_revision,
+            ).values(claim_until=now + window, updated_at=now))
+            return bool(result.rowcount)
+        return await self.call(operation)
+
     async def ack_work(self, conversation_id: str, revision: int,
                        generation: int | None = None) -> None:
         """Mark handled, but only while this claimant is still the current one."""
@@ -3249,6 +3830,60 @@ class Store:
             conn.execute(update(s.conversation_work).where(*conditions).values(
                 handled_revision=revision, claim_until=0, attempts=0))
         await self.call(operation)
+
+    async def claim_work_exact(self, conversation_id: str, *, revision: int,
+                               eligible_run_id: str | None,
+                               generation_window: float) -> JSON:
+        """Claim one exact wake revision and expected target in one transaction.
+
+        Unlike the coalescing SDK claim, a superseded revision or a changed target is
+        reported as stale; a busy lease or pending backoff is reported distinctly so the
+        host can retry without acknowledging unhandled work.
+        """
+        def operation(conn: Connection) -> JSON:
+            now = self._now(conn)
+            row = conn.execute(select(s.conversation_work).where(
+                s.conversation_work.c.conversation_id == conversation_id,
+            ).with_for_update()).mappings().first()
+            if row is None:
+                return {"outcome": "stale", "reason": "missing"}
+            if int(row["handled_revision"] or 0) >= revision:
+                return {"outcome": "stale", "reason": "handled"}
+            if int(row["pending_revision"] or 0) != revision:
+                return {"outcome": "stale", "reason": "superseded"}
+            if row["pending_revision"] <= row["handled_revision"]:
+                return {"outcome": "stale", "reason": "handled"}
+            if row["eligible_run_id"] != eligible_run_id:
+                return {"outcome": "stale", "reason": "target_changed"}
+            if float(row["claim_until"] or 0) > now:
+                return {"outcome": "busy", "reason": "claimed"}
+            if float(row["retry_at"] or 0) > now:
+                return {"outcome": "deferred", "reason": "backoff",
+                        "retry_at": float(row["retry_at"])}
+            result = conn.execute(update(s.conversation_work).where(
+                s.conversation_work.c.conversation_id == conversation_id,
+                s.conversation_work.c.pending_revision == revision,
+                s.conversation_work.c.handled_revision < revision,
+                s.conversation_work.c.eligible_run_id == eligible_run_id
+                    if eligible_run_id is not None else
+                    s.conversation_work.c.eligible_run_id.is_(None),
+                s.conversation_work.c.claim_until <= now,
+                s.conversation_work.c.retry_at <= now,
+            ).values(
+                claim_generation=s.conversation_work.c.claim_generation + 1,
+                claim_until=now + generation_window,
+                attempts=s.conversation_work.c.attempts + 1,
+                updated_at=now,
+            ))
+            if not result.rowcount:
+                return {"outcome": "busy", "reason": "contended"}
+            current = conn.execute(select(s.conversation_work).where(
+                s.conversation_work.c.conversation_id == conversation_id,
+            )).mappings().one()
+            return {"outcome": "claimed", "conversation_id": conversation_id,
+                    "generation": int(current["claim_generation"]), "revision": revision,
+                    "eligible_run_id": current["eligible_run_id"]}
+        return await self.call(operation)
 
     async def defer_work(self, conversation_id: str, *, retry_in: float,
                          generation: int | None = None, revision: int | None = None) -> None:
@@ -3267,9 +3902,14 @@ class Store:
         """
         def operation(conn: Connection) -> None:
             now = self._now(conn)
-            conn.execute(update(s.conversation_work).where(
-                s.conversation_work.c.conversation_id == conversation_id,
-            ).values(claim_until=0, updated_at=now))
+            # Release only the caller's own claim generation. Releasing unconditionally
+            # let a stale worker clear a successor's live claim, which looked exactly
+            # like a lost wakeup for the rest of the lease window.
+            release = [s.conversation_work.c.conversation_id == conversation_id]
+            if generation is not None:
+                release.append(s.conversation_work.c.claim_generation == generation)
+            conn.execute(update(s.conversation_work).where(*release).values(
+                claim_until=0, updated_at=now))
             conditions = [s.conversation_work.c.conversation_id == conversation_id]
             if generation is not None:
                 conditions.append(s.conversation_work.c.claim_generation == generation)
@@ -3753,14 +4393,18 @@ class Store:
             if row is None:
                 return None
             budget = row["timeout_seconds"]
+            deadline = row["deadline_at"]
+            if deadline is None and budget:
+                deadline = now + float(budget)
             changed = conn.execute(update(s.async_jobs).where(
                 s.async_jobs.c.id == row["id"], s.async_jobs.c.state == "queued",
             ).values(
                 state="running", owner=owner, lease_until=now + ttl, heartbeat_at=now,
                 error_type=None,
-                attempts=s.async_jobs.c.attempts + 1, started_at=now,
+                attempts=s.async_jobs.c.attempts + 1,
+                started_at=func.coalesce(s.async_jobs.c.started_at, now),
                 claim_generation=s.async_jobs.c.claim_generation + 1,
-                deadline_at=(now + float(budget)) if budget else None,
+                deadline_at=deadline,
                 state_revision=s.async_jobs.c.state_revision + 1,
             ))
             if not changed.rowcount:
@@ -3783,8 +4427,12 @@ class Store:
                 s.async_jobs.c.conversation_id == conversation_id if conversation_id else true(),
                 or_(
                     and_(s.async_jobs.c.state.in_(["running", "awaiting_external"]),
-                         s.async_jobs.c.lease_until <= now),
+                         s.async_jobs.c.lease_until <= now,
+                         or_(s.async_jobs.c.recovery_due_at.is_(None),
+                             s.async_jobs.c.recovery_due_at <= now)),
                     and_(s.async_jobs.c.state == "queued",
+                         or_(s.async_jobs.c.recovery_due_at.is_(None),
+                             s.async_jobs.c.recovery_due_at <= now),
                          ~select(s.leases.c.resource).where(
                              s.leases.c.resource == "run:" + s.async_jobs.c.conversation_id,
                              s.leases.c.expires_at > now).exists()),
@@ -3929,23 +4577,3 @@ class Store:
                 conn.execute(insert(s.run_async_state).values(run_id=job["run_id"],
                     required_jobs=required, created_at=now, updated_at=now))
         await self.call(operation)
-
-
-    async def reclaim_remote_job(self, examined: JSON, owner: str, ttl: float) -> JSON | None:
-        """Reattach only to the exact expired attempt, without restarting its effect."""
-        def operation(conn: Connection) -> JSON | None:
-            now = self._now(conn)
-            row = conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == examined["id"]).with_for_update()).mappings().first()
-            if not row or row["state"] not in {"running", "awaiting_external"} or row["lease_until"] > now:
-                return None
-            if row["claim_generation"] != examined["claim_generation"] or not row["remote_operation_id"]:
-                return None
-            conn.execute(update(s.async_jobs).where(s.async_jobs.c.id == row["id"]).values(
-                owner=owner, claim_generation=s.async_jobs.c.claim_generation + 1,
-                attempts=s.async_jobs.c.attempts + 1, lease_until=now + ttl, heartbeat_at=now))
-            claimed = dict(conn.execute(select(s.async_jobs).where(
-                s.async_jobs.c.id == row["id"])).mappings().one())
-            # A reconnect keeps the *original* deadline; it must not get a fresh budget.
-            return self._job_snapshot(conn, claimed)
-        return await self.call(operation)

@@ -166,7 +166,7 @@ async def test_reconnect_keeps_the_original_remaining_budget(store):
     await store.call(lambda conn: conn.execute(schema_module.async_jobs.update().where(
         schema_module.async_jobs.c.id == job["id"]).values(lease_until=0, deadline_at=0)))
     examined = await store.get_job("c", job["id"])
-    reclaimed = await store.reclaim_remote_job(examined, "owner2", 30)
+    reclaimed = await store.claim_recovery_job(examined, "owner2", 30)
     assert reclaimed is not None
     assert reclaimed["deadline_remaining"] == 0
 

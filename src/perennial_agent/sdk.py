@@ -102,9 +102,14 @@ from .lifecycle import (
     PendingAuthorization,
     PendingWork,
     QueuedRequestReceipt,
+    RecoveryReceipt,
+    RecoveryWorkPage,
     RunnableConversation,
+    RunWork,
     SuspendReceipt,
     ToolResultReceipt,
+    ToolWork,
+    WakeWork,
 )
 from .memory import Memory
 from .providers import ConservativeTokenCounter, OpenAICompatible, VendorBinding, build_chat_model
@@ -310,6 +315,13 @@ class _Blocked:
     decision: ToolDecision | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _RunParked:
+    """The run parked with a blocking external call still open; settlement will wake it."""
+
+    result: RunResult
+
+
 @dataclass(slots=True)
 class _Call:
     """One prepared call inside a batch: arguments, authorization and its outcome.
@@ -332,7 +344,7 @@ class _Call:
     outcome: ToolResult | None = None
     blocked: _Blocked | None = None
     started: float = 0.0
-    result: ToolResult | PendingToolRecord | None = None
+    result: _RunParked | ToolResult | PendingToolRecord | None = None
     error: BaseException | None = None
 
 
@@ -2823,13 +2835,24 @@ class AgentSDK:
         if (job["state"] == "queued" and job["started_at"] is None
                 and not job["background_visible"]):
             return None, False
-        if job["state"] == "uncertain" and name in self.idempotent_executors:
-            # This executor contract says replaying the same idempotency key is safe.
-            # Re-open the durable job so the one lifecycle can run it again instead of
-            # requiring host resolution.
-            await self.store.reopen_job(
-                job["id"], expected_generation=int(job["claim_generation"] or 0))
-            job = await self.store.get_job(conversation_id, job["id"]) or job
+        if (job["state"] in {"running", "awaiting_external"}
+                and (job.get("dispatch_intent_at") is not None
+                     or int(job.get("launch_number") or 0) > 0)
+                and await self.supervisor.adapter_backed(job)):
+            # A blocking adapter-backed call that already crossed dispatch intent may
+            # still be running or deferred elsewhere. Park without discarding the tool
+            # call; settlement writes a wakeup through the same durable transaction.
+            await self._record_required_job(lease, run_id, job["id"])
+            paused = await self._pause_for_background(
+                lease, conversation_id, run_id, None,
+                reason="awaiting_background_jobs", rearm=False)
+            return paused, True
+        # Replay of an uncertain launch is decided solely by the common recovery engine
+        # from the job's persisted policy.
+        if job["state"] == "uncertain":
+            reopened = await self.supervisor.prepare_retransmission(job)
+            if reopened is not None and reopened.get("state") == "queued":
+                return None, False
         if job["state"] == "pending":
             stop = await self._continue_waiting(lease, conversation_id, run_id, tool)
             return stop, True
@@ -3033,6 +3056,8 @@ class AgentSDK:
                     continue
                 raise call.error
             result = call.result
+            if isinstance(result, _RunParked):
+                return result.result
             if isinstance(result, PendingToolRecord):
                 stop = await self._continue_waiting(
                     lease, conversation_id, run_id, call.tool,
@@ -3073,7 +3098,7 @@ class AgentSDK:
     @telemetry.traced('agent.tool.dispatch', fields=('conversation_id', 'run_id'))
     async def _dispatch_external(self, lease: Lease, conversation_id: str, run_id: str,
                                  name: str, arguments: JSON, mode: str, tool: JSON,
-                                 context: ToolContext) -> ToolResult | PendingToolRecord:
+                                 context: ToolContext) -> ToolResult | PendingToolRecord | _RunParked:
         """Run an external call through the one supervised execution lifecycle.
 
         Returns the reply, or the durable record of an operation the executor accepted and
@@ -3104,6 +3129,15 @@ class AgentSDK:
             lease, conversation_id=conversation_id, run_id=run_id,
             execution_key=tool["key"], arguments=arguments, target=target, mode=mode,
         )
+        if outcome.awaiting_external:
+            # A blocking adapter-backed call crossed dispatch intent and is now observed
+            # passively elsewhere. Keep the tool call open, release the run lease, and
+            # let the settlement wakeup resume this exact run.
+            await self._record_required_job(lease, run_id, outcome.job_id)
+            parked = await self._pause_for_background(
+                lease, conversation_id, run_id, None,
+                reason="awaiting_background_jobs", rearm=False)
+            return _RunParked(parked)
         if outcome.pending is not None:
             tool["_external_job_id"] = outcome.pending.external_job_id
             return outcome.pending
@@ -3144,8 +3178,19 @@ class AgentSDK:
             tool["_error_type"] = "DispatchRefused"
         return answer
 
+    def _recovery_policy_for(self, name: str,
+                             declared: str | None = None) -> tuple[str, int]:
+        policy = declared or ("deduplicated_launch" if name in self.idempotent_executors
+                              else "manual")
+        if policy in {"deduplicated_launch", "restart_if_stopped"}:
+            return policy, max(1, int(self._config.async_tools.max_launches))
+        return policy, 1
+
     def _static_target(self, name: str, spec: ToolSpec) -> ExecutionTarget:
         """A context-free target used only to relaunch never-started recovered work."""
+        policy, launches = self._recovery_policy_for(name, spec.recovery_policy)
+        if spec.max_launches is not None:
+            launches = int(spec.max_launches)
         return ExecutionTarget(
             tool_name=name, skill_name=None, handler=spec.handler,
             adapter=cast(ExecutionAdapter | None, spec.adapter),
@@ -3154,6 +3199,8 @@ class AgentSDK:
             background_supported=spec.background_supported, handler_version=spec.version,
             arguments_contract=_arguments_contract(spec.arguments),
             fork_delivery=spec.fork_delivery or self._config.async_tools.fork_delivery,
+            recovery_policy=policy, max_launches=launches,
+            observation_policy=spec.observation_policy,
         )
 
     def _execution_target(self, name: str, business: JSON, mode: str,
@@ -3162,6 +3209,7 @@ class AgentSDK:
             callback = self.callbacks["run_command"]
             if callback is None:
                 return ToolResult("The application has not configured this executor. No action was taken.", True)
+            policy, launches = self._recovery_policy_for(name)
             return ExecutionTarget(
                 tool_name=name, skill_name=None,
                 handler=_callback_handler(callback, context),
@@ -3171,6 +3219,7 @@ class AgentSDK:
                 # this deployment permits background execution.
                 background_supported=self._config.async_tools.enabled,
                 fork_delivery=self._config.async_tools.fork_delivery,
+                recovery_policy=policy, max_launches=launches,
             )
         if name == "execute_skill":
             skill_name = str(business.get("skill") or "")
@@ -3188,6 +3237,10 @@ class AgentSDK:
                 return ToolResult("The application has not configured this executor. No action was taken.", True)
             handler = _registered_handler(spec.handler, context, spec.pass_context) if spec is not None and spec.handler is not None else (
                 _callback_handler(callback, context) if callback is not None else None)
+            policy, launches = self._recovery_policy_for(
+                name, getattr(spec, "recovery_policy", None) if spec is not None else None)
+            if spec is not None and getattr(spec, "max_launches", None) is not None:
+                launches = int(spec.max_launches)
             return ExecutionTarget(
                 tool_name=name, skill_name=skill_name or None, handler=handler,
                 adapter=_context_adapter(spec.adapter, context) if spec else None,
@@ -3200,6 +3253,9 @@ class AgentSDK:
                                       and bool(spec.background_supported)),
                 fork_delivery=(spec.fork_delivery if spec is not None and spec.fork_delivery
                                else self._config.async_tools.fork_delivery),
+                recovery_policy=policy, max_launches=launches,
+                observation_policy=(getattr(spec, "observation_policy", "active")
+                                    if spec is not None else "active"),
             )
         tool_spec = self._tool_index.get(name)
         if tool_spec is None:
@@ -3222,6 +3278,9 @@ class AgentSDK:
                 arguments_contract=static.arguments_contract,
                 background_supported=False,
                 fork_delivery=static.fork_delivery,
+                recovery_policy=static.recovery_policy,
+                max_launches=static.max_launches,
+                observation_policy=static.observation_policy,
             )
         return replace(static,
             handler=_registered_handler(static.handler, context, tool_spec.pass_context) if static.handler else None,
@@ -3575,6 +3634,10 @@ class AgentSDK:
 
     async def _retry_usage_limited(self) -> list[str]:
         self._require_started()
+        if self._config.execution_scheduling == "host":
+            raise ConfigurationError(
+                "Bulk usage-hold clearing is disabled in host scheduling mode; "
+                "discover and execute the exact wake item instead")
         for model in self.router.models:
             accounts = getattr(model, "accounts", None)
             if accounts is not None:
@@ -3590,6 +3653,10 @@ class AgentSDK:
         self._require_started()
         if self.operator_only:
             raise ConfigurationError("Operator-only instances cannot execute or accept turns")
+        if self._config.execution_scheduling == "host":
+            raise ConfigurationError(
+                "Bulk resume_unfinished is disabled in host scheduling mode; "
+                "use list_recovery_work and execute_recovery_work")
         report: dict[str, JSON] = {}
 
         def note(conversation_id: str, run_id: str, reason: str, action: str) -> None:
@@ -3599,17 +3666,17 @@ class AgentSDK:
 
         waiting = set(await self._retry_usage_limited())
         limit = max(1, min(int(limit), 500))
-        resume: list[str] = []
+        resume: dict[str, str] = {}
         for row in await self.store.control.list_runnable(limit):
             if row["run_id"] is not None:
                 note(row["conversation_id"], row["run_id"], row["reason"], "resuming")
-                resume.append(row["conversation_id"])
+                resume[row["conversation_id"]] = row["run_id"]
         # Still "running" with a live lease: a crash moments ago leaves one behind until
         # it expires. A runner that really is alive keeps it, and is left alone.
         for row in await self.store.operations.runs(state="running", limit=limit):
             if row["conversation_id"] not in report:
                 note(row["conversation_id"], row["run_id"], "leased", "resuming_after_lease")
-                resume.append(row["conversation_id"])
+                resume[row["conversation_id"]] = row["run_id"]
         for row in await self.store.operations.runs(state="paused", limit=limit,
                                                     reason="awaiting_usage_limit"):
             if row["conversation_id"] in waiting:
@@ -3619,20 +3686,22 @@ class AgentSDK:
                 note(row["conversation_id"], row["run_id"], state, "needs_attention")
 
         slots = asyncio.Semaphore(self._config.async_tools.max_concurrent_resumes)
-        for conversation_id in resume:
+        for conversation_id, run_id in resume.items():
             if conversation_id not in self._recovery_tasks:
-                task = asyncio.create_task(self._recover_run(conversation_id, slots),
-                                           name=f"recovery-{conversation_id[:12]}")
+                task = asyncio.create_task(
+                    self._recover_run(conversation_id, run_id, slots),
+                    name=f"recovery-{conversation_id[:12]}")
                 self._recovery_tasks[conversation_id] = task
         return list(report.values())
 
-    async def _recover_run(self, conversation_id: str, slots: asyncio.Semaphore) -> None:
+    async def _recover_run(self, conversation_id: str, run_id: str | None,
+                           slots: asyncio.Semaphore) -> None:
         deadline = time.monotonic() + 1.5 * self._config.agent.lease_ttl
         try:
             while True:
                 try:
                     async with slots:
-                        await self._resume(conversation_id)
+                        await self._resume(conversation_id, expected_run_id=run_id)
                     return
                 except ConversationBusy:
                     if time.monotonic() >= deadline:
@@ -3658,20 +3727,22 @@ class AgentSDK:
         poll = self._config.async_tools.scheduler_poll_seconds
         interval = max(poll, self._config.async_tools.reconcile_interval_seconds)
         background = self._config.async_tools.enabled
+        host_mode = self._config.execution_scheduling == "host"
         next_sweep = 0.0
         next_publish = 0.0
         while not self._closed:
             try:
-                rows = await self.store.pending_work_conversations(gate_only=not background)
-                for row in rows:
-                    conversation_id = row["conversation_id"]
-                    if conversation_id in self._resume_tasks:
-                        continue
-                    if len(self._resume_tasks) >= self._config.async_tools.max_concurrent_resumes:
-                        break
-                    task = asyncio.create_task(
-                        self._guarded_work(row), name=f"wakeup-{conversation_id[:12]}")
-                    self._resume_tasks[conversation_id] = task
+                if not host_mode:
+                    rows = await self.store.pending_work_conversations(gate_only=not background)
+                    for row in rows:
+                        conversation_id = row["conversation_id"]
+                        if conversation_id in self._resume_tasks:
+                            continue
+                        if len(self._resume_tasks) >= self._config.async_tools.max_concurrent_resumes:
+                            break
+                        task = asyncio.create_task(
+                            self._guarded_work(row), name=f"wakeup-{conversation_id[:12]}")
+                        self._resume_tasks[conversation_id] = task
                 now = asyncio.get_running_loop().time()
                 # At most one maintenance cycle per tick. A full sweep already publishes
                 # before it archives/purges (purge refuses a job whose completion event
@@ -3687,7 +3758,7 @@ class AgentSDK:
                     await self._sweep_stale_uploads()
                     await self.tool_results.sweep()
                     await self._reconcile_pending_tools()
-                    if background:
+                    if background and not host_mode:
                         await self.supervisor.reconcile_expired()
                     # Storage hygiene applies to foreground-only deployments too.
                     await self.supervisor.maintain()
@@ -3749,18 +3820,59 @@ class AgentSDK:
                 generation=generation, revision=revision)
 
     async def _resume_claimed_work(self, conversation_id: str, run_id: str | None,
-                                   revision: int, generation: int) -> None:
+                                   revision: int, generation: int) -> JSON:
+        return await self._execute_wake_claim(conversation_id, run_id, revision, generation)
+
+    async def _renew_wake_claim(self, conversation_id: str, generation: int,
+                                stop: asyncio.Event) -> None:
+        window = max(1.0, float(self._config.agent.lease_ttl))
+        interval = max(0.05, window / 3)
+        while not stop.is_set():
+            await asyncio.sleep(interval)
+            if stop.is_set():
+                break
+            if not await self.store.renew_work_claim(conversation_id, generation, window):
+                return
+
+    async def _execute_wake_claim(self, conversation_id: str, run_id: str | None,
+                                  revision: int, generation: int) -> JSON:
         conversation = await self.store.conversation(conversation_id)
         active: str | None = conversation.get("active_run_id")
         if not active:
-            # An idle conversation: finished detached work starts a run of its own.
-            await self._wake_for_results(conversation_id)
+            # An idle conversation: finished detached work starts a run of its own. The
+            # wake claim is renewed while that model turn runs, then acknowledged only
+            # after the durable wake request was created or the delivery explicitly
+            # decided not to start one.
+            stop = asyncio.Event()
+            renewer = asyncio.create_task(
+                self._renew_wake_claim(conversation_id, generation, stop),
+                name=f"wake-claim-{conversation_id[:12]}")
+            try:
+                await self._wake_for_results(conversation_id, raise_errors=True)
+            except ConversationBusy:
+                await self.store.defer_work(
+                    conversation_id,
+                    retry_in=max(0.05, 10 * self._config.async_tools.scheduler_poll_seconds),
+                    generation=generation, revision=revision)
+                return {"outcome": "deferred", "reason": "conversation_busy"}
+            except PendingRun:
+                # A run became active between the idle check and the wake request; it
+                # receives the results at its own boundary. Leave delivery intact.
+                await self.store.defer_work(
+                    conversation_id,
+                    retry_in=max(0.05, 10 * self._config.async_tools.scheduler_poll_seconds),
+                    generation=generation, revision=revision)
+                return {"outcome": "deferred", "reason": "run_became_active"}
+            finally:
+                stop.set()
+                renewer.cancel()
+                await asyncio.gather(renewer, return_exceptions=True)
             await self.store.ack_work(conversation_id, revision, generation)
-            return
+            return {"outcome": "handled", "reason": "idle_wake"}
         run_id = run_id or active
         if active != run_id:
             await self.store.ack_work(conversation_id, revision, generation)
-            return
+            return {"outcome": "handled", "reason": "different_run"}
         run = await self.store.get_run(run_id)
         state = await self.store.run_async_state(run_id)
         reason = (state or {}).get("waiting_reason")
@@ -3770,7 +3882,7 @@ class AgentSDK:
                 run["status"] == "paused" and reason not in RESUMABLE_WAIT_REASONS):
             # Retire the wakeup, not the result. Explicit resume still reads SQL jobs.
             await self.store.ack_work(conversation_id, revision, generation)
-            return
+            return {"outcome": "handled", "reason": "run_not_resumable"}
         if reason in RESUMABLE_WAIT_REASONS and conversation.get("status") == "paused":
             try:
                 await self.events_bus.emit(conversation_id, "background_wakeup", {
@@ -3782,9 +3894,13 @@ class AgentSDK:
                 # Observability must never block the resume it is describing.
                 logger.warning("background_wakeup_emit_failed",
                                extra={"agent_event": {"run_id": run_id}})
-            # Acknowledge only after the resume actually happened. Acknowledge-then-run
-            # loses the wakeup when a live runner still holds the lease
-            # (ConversationBusy), which is exactly the case this scheduler exists for.
+            # Renew the claim while the model call is in progress, then acknowledge only
+            # after the resume actually happened. Acknowledge-then-run loses the wakeup
+            # when a live runner still holds the lease (ConversationBusy).
+            stop = asyncio.Event()
+            renewer = asyncio.create_task(
+                self._renew_wake_claim(conversation_id, generation, stop),
+                name=f"wake-claim-{conversation_id[:12]}")
             try:
                 await self._with_runner(conversation_id, None, None, automatic=True,
                                         join_scheduler=False, expected_run_id=run_id)
@@ -3796,19 +3912,163 @@ class AgentSDK:
                     conversation_id,
                     retry_in=max(0.05, 10 * self._config.async_tools.scheduler_poll_seconds),
                     generation=generation, revision=revision)
-                return
+                return {"outcome": "deferred", "reason": "conversation_busy"}
+            finally:
+                stop.set()
+                renewer.cancel()
+                await asyncio.gather(renewer, return_exceptions=True)
             await self.store.ack_work(conversation_id, revision, generation)
-            return
+            return {"outcome": "handled", "reason": "resumed"}
         # Keep the intent, do not spin. A run that is mid-transition (still `running`
         # while its waiting reason is resumable) will pause in milliseconds, so the full
         # retry floor would add a needless second to every resume. A genuinely live run
         # that will collect the results itself gets the slower floor.
         fast = reason in RESUMABLE_WAIT_REASONS
+        retry_in = (max(0.05, 10 * self._config.async_tools.scheduler_poll_seconds)
+                    if fast else max(1.0, self._config.async_tools.scheduler_poll_seconds))
         await self.store.defer_work(
-            conversation_id,
-            retry_in=(max(0.05, 10 * self._config.async_tools.scheduler_poll_seconds)
-                      if fast else max(1.0, self._config.async_tools.scheduler_poll_seconds)),
+            conversation_id, retry_in=retry_in,
             generation=generation, revision=revision)
+        return {"outcome": "deferred", "reason": "run_not_ready"}
+
+    async def _list_recovery_work(self, *, agent_id: str | None = None, limit: int = 50,
+                                  after: str | None = None) -> RecoveryWorkPage:
+        from . import cursors, isolation
+        self._require_started()
+        scope = isolation.digest(["recovery-work", self.partition, agent_id])
+        key = cursors.decode(after, scope) if after else None
+        if key is not None and (len(key) != 3
+                                or not isinstance(key[0], (int, float)) or isinstance(key[0], bool)
+                                or not isinstance(key[1], str) or not isinstance(key[2], str)):
+            raise ValueError("Invalid recovery-work cursor")
+        rows, has_more = await self.store.list_recovery_work(
+            agent_id=agent_id, limit=limit,
+            after=(float(key[0]), key[1], key[2]) if key else None)
+        items: list = []
+        last: tuple[float, str, str] | None = None
+        for row in rows:
+            kind = row["kind"]
+            if kind == "run":
+                item = RunWork(
+                    conversation_id=row["conversation_id"], partition=row["partition"],
+                    agent_id=row["agent_id"], run_id=row.get("run_id"),
+                    reason=row["reason"], source=row.get("source", "run"),
+                    signal_seq=row.get("signal_seq"), eligible_at=row["eligible_at"])
+                unique = (row["run_id"] if row.get("source") != "signal"
+                          else row["conversation_id"])
+            elif kind == "wake":
+                item = WakeWork(
+                    conversation_id=row["conversation_id"], partition=row["partition"],
+                    agent_id=row["agent_id"], revision=int(row["revision"]),
+                    eligible_run_id=row.get("eligible_run_id"),
+                    eligible_at=row["eligible_at"])
+                unique = row["conversation_id"]
+            else:
+                item = ToolWork(
+                    conversation_id=row["conversation_id"], partition=row["partition"],
+                    agent_id=row["agent_id"], job_id=row["job_id"],
+                    claim_generation=int(row["claim_generation"]),
+                    launch_number=int(row["launch_number"]),
+                    state_revision=int(row["state_revision"]),
+                    eligible_at=row["eligible_at"])
+                unique = row["job_id"]
+            items.append(item)
+            last = (float(row["eligible_at"]), kind, str(unique))
+        next_cursor = (cursors.encode(scope, list(last))
+                       if has_more and last is not None else None)
+        return RecoveryWorkPage(items, next_cursor)
+
+    async def _execute_recovery_work(self, item) -> RecoveryReceipt:
+        self._require_started()
+        if self.operator_only:
+            raise ConfigurationError("Operator-only instances cannot execute recovery work")
+        if isinstance(item, RunWork):
+            return await self._execute_run_work(item)
+        if isinstance(item, WakeWork):
+            if int(item.revision) < 1:
+                raise ValueError("WakeWork revision must be positive")
+            claim = await self.store.claim_work_exact(
+                item.conversation_id, revision=int(item.revision),
+                eligible_run_id=item.eligible_run_id,
+                generation_window=self._config.agent.lease_ttl)
+            outcome = claim.get("outcome")
+            if outcome == "stale":
+                return RecoveryReceipt(item, "stale", claim.get("reason") or "stale")
+            if outcome == "busy":
+                return RecoveryReceipt(item, "busy", claim.get("reason") or "claimed")
+            if outcome == "deferred":
+                return RecoveryReceipt(item, "deferred", claim.get("reason") or "backoff",
+                                       claim.get("retry_at"))
+            generation = int(claim["generation"])
+            try:
+                result = await self._execute_wake_claim(
+                    item.conversation_id, claim.get("eligible_run_id"),
+                    int(claim["revision"]), generation)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("recovery_wake_failed",
+                               extra=safe_error_metadata(exc, operation="recovery_wake"))
+                retry_in = max(1.0, self._config.async_tools.scheduler_poll_seconds)
+                await self.store.defer_work(
+                    item.conversation_id, retry_in=retry_in,
+                    generation=generation, revision=int(claim["revision"]))
+                return RecoveryReceipt(item, "deferred", "error",
+                                       await self._db_now() + retry_in)
+            status = result.get("outcome", "handled")
+            return RecoveryReceipt(item, status=status,
+                                   reason=result.get("reason") or status,
+                                   retry_at=result.get("retry_at"))
+        if isinstance(item, ToolWork):
+            result = await self.supervisor.recover_job({
+                "id": item.job_id, "conversation_id": item.conversation_id,
+                "claim_generation": item.claim_generation,
+                "launch_number": item.launch_number,
+                "state_revision": item.state_revision,
+            })
+            return RecoveryReceipt(item, status=result.get("outcome", "stale"),
+                                   reason=result.get("reason") or "stale",
+                                   retry_at=result.get("retry_at"))
+        raise TypeError("execute_recovery_work requires RunWork, WakeWork or ToolWork")
+
+    async def _db_now(self) -> float:
+        return float(await self.store.call(self.store._now, write=False))
+
+    async def _execute_run_work(self, item: RunWork) -> RecoveryReceipt:
+        try:
+            conversation = await self.store.conversation(item.conversation_id)
+        except UnknownConversation:
+            return RecoveryReceipt(item, "stale", "missing")
+        if item.source == "signal":
+            pending = await self.store.signals.list(
+                item.conversation_id, status="pending", limit=1)
+            if not pending:
+                return RecoveryReceipt(item, "stale", "signal_consumed")
+            if conversation.get("active_run_id"):
+                return RecoveryReceipt(item, "stale", "run_active")
+            seq = int(pending[0]["seq"])
+            try:
+                await self._run(
+                    item.conversation_id, "Handle the new events.",
+                    request_id=f"signal-{seq}",
+                    correlation_id=pending[0].get("correlation_id"),
+                    owner_id=conversation["owner_id"])
+            except ConversationBusy:
+                return RecoveryReceipt(item, "busy", "conversation_busy")
+            except PendingRun:
+                return RecoveryReceipt(item, "stale", "run_active")
+            except UnknownConversation:
+                return RecoveryReceipt(item, "stale", "missing")
+            return RecoveryReceipt(item, "handled", "signals_started")
+        if not item.run_id:
+            return RecoveryReceipt(item, "stale", "missing_run_id")
+        try:
+            await self._resume(item.conversation_id, expected_run_id=item.run_id)
+        except ConversationBusy:
+            return RecoveryReceipt(item, "busy", "conversation_busy")
+        except (PendingRun, UnknownConversation):
+            return RecoveryReceipt(item, "stale", "run_not_available")
+        return RecoveryReceipt(item, "handled", "resumed")
 
     async def _job_not_here(self, conversation_id: str, job_id: str, *,
                             cancel: bool = False) -> str:
@@ -3826,7 +4086,8 @@ class AgentSDK:
         return ("This job belongs to the conversation this one was forked from, and its "
                 "result is delivered only there. Run the work again here if you need it.")
 
-    async def _wake_for_results(self, conversation_id: str) -> RunResult | None:
+    async def _wake_for_results(self, conversation_id: str, *,
+                                raise_errors: bool = False) -> RunResult | None:
         """Start a run for finished detached results while the conversation is idle.
 
         The run's input is an SDK notice, not a user turn: the results themselves arrive
@@ -3847,12 +4108,15 @@ class AgentSDK:
         try:
             return await self._with_runner(conversation_id, WAKE_NOTICE, request_id, wake=True)
         except (PendingRun, ConversationBusy):
+            if raise_errors:
+                raise
             # A run started in the meantime; it receives the results at a boundary.
             return None
 
     async def _pause_for_background(self, lease: Lease, conversation_id: str, run_id: str,
                                     draft: Message | None, *,
-                                    reason: str = "awaiting_background_jobs") -> RunResult:
+                                    reason: str = "awaiting_background_jobs",
+                                    rearm: bool = True) -> RunResult:
         state = await self.store.run_async_state(run_id)
         required = list((state or {}).get("required_jobs") or [])
         await self.store.set_run_waiting(
@@ -3864,9 +4128,12 @@ class AgentSDK:
             events=[EventSpec("agent.run.paused", {
                 "reason": reason, "draft_message_id": draft.id if draft else None})])
         await self.events_bus.publish(events)
-        # This run can no longer collect results itself, so any deferral recorded while
-        # it was still live is stale. Re-arm the wakeup instead of waiting it out.
-        await self.store.rearm_work(conversation_id)
+        if rearm:
+            # This run can no longer collect results itself, so any deferral recorded
+            # while it was still live is stale. Re-arm the wakeup instead of waiting it
+            # out. A parked recovery wait keeps its settlement wakeup instead of forcing
+            # an immediate spin while the external operation is still active.
+            await self.store.rearm_work(conversation_id)
         return await self._result(await self.store.get_run(run_id), reason=reason)
 
     async def _resolve_tool(self, conversation_id: str, execution_key: str, result: ToolResult | str | JSON) -> int:
@@ -4516,16 +4783,21 @@ class AgentSDK:
     async def _recovery_target(self, job: JSON) -> ExecutionTarget | None:
         # Recovery must honour the same registry the run used, so a job that belongs to
         # a conversation whose configuration no longer exposes its tool is not relaunched.
+        from .errors import RecoveryTargetUnavailable
         try:
             conversation = await self.store.conversation(job["conversation_id"])
-        except Exception:
+        except KeyError:
             return None
+        except Exception as exc:
+            raise RecoveryTargetUnavailable("Conversation could not be loaded") from exc
         if not self._is_exposed(job["tool_name"], bool(conversation.get("history_search", True))):
             return None
         try:
             tool = await self.store.tool_execution(job["execution_key"])
-        except Exception:
+        except KeyError:
             return None
+        except Exception as exc:
+            raise RecoveryTargetUnavailable("Tool journal could not be loaded") from exc
         run = await self.store.get_run(job["run_id"])
         context = ToolContext(job["conversation_id"], job["run_id"],
             tool["assistant_message_id"], tool["call_id"], job["execution_key"],

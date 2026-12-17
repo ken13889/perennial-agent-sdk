@@ -57,6 +57,10 @@ class PendingRun(AgentError):
     """Resume or explicitly abandon the existing run before adding a new request."""
 
 
+class RecoveryTargetUnavailable(AgentError):
+    """The pinned target cannot be loaded right now; recovery must defer, not refuse."""
+
+
 class ContextBudgetExceeded(AgentError):
     """No safe context reduction can fit the configured model window."""
 

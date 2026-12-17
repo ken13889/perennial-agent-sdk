@@ -247,7 +247,8 @@ class _Scope:
         return await self._sdk._reconfigure_history_search(conversation_id, enabled)
 
     @scoped
-    async def resume(self, conversation_id: str) -> RunResult:
+    async def resume(self, conversation_id: str, *,
+                     expected_run_id: str | None = None) -> RunResult:
         """Continue the conversation's unfinished run from its exact stored position.
 
         Nothing already committed is repeated: a committed tool call is not regenerated,
@@ -255,9 +256,14 @@ class _Scope:
         is not requested again and an applied tool result is not applied twice. A run
         that is still waiting (for a tool result or an authorization) returns its
         waiting status without calling the model.
+
+        ``expected_run_id`` pins the resume to one exact run under the acquired lease.
+        A newer active run is never executed in its place; if the requested run already
+        finished its recorded result is returned. Orchestrators always use an exact
+        target.
         """
         await self._authorize(conversation_id)
-        return await self._sdk._resume(conversation_id)
+        return await self._sdk._resume(conversation_id, expected_run_id=expected_run_id)
 
     @scoped
     async def resolve_tool(
@@ -741,6 +747,28 @@ class SystemScope(_Scope):
         waiting for a tool result or an authorization, and runs needing recovery.
         """
         return await self._sdk._list_runnable(limit)
+
+    async def list_recovery_work(self, *, agent_id: str | None = None,
+                                 limit: int = 50,
+                                 after: str | None = None):
+        """Advisory, deterministic page of work discoverable by a host scheduler.
+
+        Read-only and routed through the existing partition and owner rules. The host
+        must still present current persisted identity when executing an item; listing
+        data never authorizes execution.
+        """
+        self._sdk._require_started()
+        if agent_id is not None and (not isinstance(agent_id, str) or not agent_id
+                                     or len(agent_id) > 256):
+            raise ValueError("agent_id must be 1..256 characters")
+        if not 1 <= int(limit) <= 500:
+            raise ValueError("limit must be between 1 and 500")
+        return await self._sdk._list_recovery_work(
+            agent_id=agent_id, limit=int(limit), after=after)
+
+    async def execute_recovery_work(self, item):
+        """Re-read and claim one exact listed item, then handle it."""
+        return await self._sdk._execute_recovery_work(item)
 
     async def retry_usage_limited(self) -> list[str]:
         """After the plan's limit was reset by hand: lift the hold and resume every run

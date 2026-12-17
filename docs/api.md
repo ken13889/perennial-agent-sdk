@@ -1,5 +1,9 @@
 # Public integration API
 
+See [durable recovery and host-managed scheduling](durable-recovery.md) for exact
+run resume, `list_recovery_work` / `execute_recovery_work`, recovery policies and the
+host scheduling mode.
+
 Conversation operations live on `sdk.as_owner(owner_id)`. The host obtains the owner
 from its authenticated session; ownership is immutable and checked on every call.
 `SystemScope` is for trusted schedulers and operators and bypasses owner checks.

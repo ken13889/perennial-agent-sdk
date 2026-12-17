@@ -62,7 +62,7 @@ def test_schema_changes_come_with_a_revision_and_an_upgrade_step():
             assert (FIXTURES / f"schema{revision}.{dialect}.sql").is_file(), (revision, dialect)
 
 
-@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26, 27, 28, 29, 30, 31])
+@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32])
 async def test_older_database_written_by_that_revision_upgrades_and_keeps_working(config, revision):
     load_sqlite_fixture(config, revision)
     await exercise_upgraded_database(config, revision)
@@ -303,6 +303,75 @@ async def exercise_upgraded_timelines(config, store, mine, revision):
     files = Files(store, attachments, config.attachments)
     assert await files.as_owner("fixture-owner").read(row["id"]) == FIXTURE_IMAGE
     assert (await seal_blobs(store, attachments=attachments, archive=attachments)).as_dict()["done"]
+
+
+async def test_revision33_backfills_dispatch_journal_conservatively(config):
+    load_sqlite_fixture(config, 32)
+    path = config.database.url.removeprefix("sqlite:///")
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    try:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(async_jobs)")]
+        row = dict(conn.execute(
+            "SELECT * FROM async_jobs WHERE state = 'completed' LIMIT 1").fetchone())
+        queued = dict(row)
+        queued.update({
+            "id": "queued-unstarted-job", "state": "queued", "state_revision": 1,
+            "execution_key": "queued-unstarted-execution",
+            "started_at": None, "finished_at": None, "attempts": 0, "owner": None,
+            "lease_until": 0.0, "heartbeat_at": 0.0, "deadline_at": None,
+            "claim_generation": 0, "remote_operation_id": None, "result": None,
+            "result_bytes": 0, "result_digest": None, "result_revision": 0,
+            "is_error": 0, "retrieved_at": None, "retrieved_revision": 0,
+            "archived_at": None, "purge_after": None, "transcript_message_id": None,
+            "cancel_requested_at": None, "cancel_confirmed_at": None,
+            "cancel_reason": None, "progress": "{}", "progress_revision": 0,
+            "awaiting_detail": None, "error_type": None, "side_effects_certain": 1,
+        })
+        # Give the new queued row a unique job code within its conversation.
+        used = {r[0] for r in conn.execute(
+            "SELECT code FROM async_jobs WHERE conversation_id = ?",
+            (queued["conversation_id"],))}
+        code = "aaf"
+        while code in used:
+            code = code[:-1] + chr(ord(code[-1]) + 1)
+        queued["code"] = code
+        placeholders = ",".join("?" for _ in columns)
+        conn.execute(
+            f"INSERT INTO async_jobs ({','.join(columns)}) VALUES ({placeholders})",
+            [queued[name] for name in columns])
+        conn.commit()
+    finally:
+        conn.close()
+    store = Store(config.database)
+    try:
+        await store.migrate()
+        rows = await store.call(lambda c: [dict(r) for r in c.execute(select(
+            s.async_jobs.c.id, s.async_jobs.c.state, s.async_jobs.c.launch_number,
+            s.async_jobs.c.dispatch_intent_at, s.async_jobs.c.recovery_policy,
+            s.async_jobs.c.max_launches, s.async_jobs.c.observation_policy,
+            s.async_jobs.c.started_at, s.async_jobs.c.created_at,
+            s.async_jobs.c.remote_operation_id)).mappings()], write=False)
+        by_id = {row["id"]: row for row in rows}
+        unstarted = by_id["queued-unstarted-job"]
+        assert unstarted["launch_number"] == 0
+        assert unstarted["dispatch_intent_at"] is None
+        assert unstarted["recovery_policy"] == "manual"
+        assert unstarted["max_launches"] == 1
+        assert unstarted["observation_policy"] == "active"
+        for job in rows:
+            if job["id"] == "queued-unstarted-job":
+                continue
+            assert job["launch_number"] == 1, job
+            assert job["dispatch_intent_at"] == (job["started_at"] or job["created_at"])
+            assert job["recovery_policy"] == "manual"
+            assert job["max_launches"] == 1
+            assert job["observation_policy"] == "active"
+        pending = by_id["880d85d6-cb83-45c3-b451-48141e298102"]
+        assert pending["remote_operation_id"] == "job-1"
+        assert pending["launch_number"] == 1
+    finally:
+        await store.close()
 
 
 @pytest.mark.parametrize("accept_missing", [False, True])

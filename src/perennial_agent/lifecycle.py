@@ -235,3 +235,67 @@ class GlobalEventPage:
 class PendingToolPage:
     records: list[PendingToolRecord]
     next_cursor: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RunWork:
+    """A run that a worker can execute (or an idle signal that needs a run)."""
+
+    conversation_id: str
+    partition: str | None
+    agent_id: str | None
+    run_id: str | None
+    reason: str
+    source: Literal["run", "signal"] = "run"
+    signal_seq: int | None = None
+    kind: Literal["run"] = "run"
+    eligible_at: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class WakeWork:
+    """A due, unhandled conversation wakeup revision."""
+
+    conversation_id: str
+    partition: str | None
+    agent_id: str | None
+    revision: int
+    eligible_run_id: str | None
+    kind: Literal["wake"] = "wake"
+    eligible_at: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class ToolWork:
+    """A due unstarted or expired tool job."""
+
+    conversation_id: str
+    partition: str | None
+    agent_id: str | None
+    job_id: str
+    claim_generation: int
+    launch_number: int
+    state_revision: int
+    kind: Literal["tool"] = "tool"
+    eligible_at: float = 0.0
+
+
+RecoveryWorkItem = RunWork | WakeWork | ToolWork
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryWorkPage:
+    """A deterministic page of advisory recovery work discovered by a host worker."""
+
+    items: list[RecoveryWorkItem]
+    next_cursor: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class RecoveryReceipt:
+    """The result of attempting one exact recovery item."""
+
+    item: RecoveryWorkItem
+    status: Literal["handled", "stale", "busy", "deferred", "needs_attention"]
+    reason: str
+    retry_at: float | None = None

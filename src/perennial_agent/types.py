@@ -380,6 +380,15 @@ ToolDispatchResult = ToolCompleted | ToolPending | ToolRejected
 
 
 @dataclass(frozen=True, slots=True)
+class ToolAttemptRef:
+    """Identity of one physical backend launch passed to a recovery probe."""
+
+    execution_key: str
+    launch_number: int
+    remote_operation_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class PendingToolRecord:
     """Durable reference to an external operation the run is waiting on."""
 
@@ -415,7 +424,8 @@ class AsyncJobController:
     path; it must never call ``complete()`` itself.
     """
 
-    __slots__ = ("job_id", "idempotency_key", "attempt", "_cancelled", "_deadline", "_reporter")
+    __slots__ = ("job_id", "idempotency_key", "attempt", "launch_number",
+                 "_cancelled", "_deadline", "_reporter")
 
     def __init__(
         self,
@@ -424,13 +434,20 @@ class AsyncJobController:
         attempt: int,
         deadline: float | None = None,
         reporter: Callable[[str | None, float | None], Awaitable[None]] | None = None,
+        launch_number: int = 0,
     ) -> None:
         self.job_id = job_id
         self.idempotency_key = idempotency_key
         self.attempt = attempt
+        self.launch_number = int(launch_number)
         self._cancelled = False
         self._deadline = deadline
         self._reporter = reporter
+
+    @property
+    def launch_key(self) -> str:
+        """Stable identity of one physical launch: ``execution_key:launch_number``."""
+        return f"{self.idempotency_key}:{self.launch_number}"
 
     @property
     def deadline(self) -> float | None:

@@ -296,6 +296,16 @@ async_jobs = Table(
     # Fencing token for the current claim. Every terminal/progress/lease write must
     # match it, so a stale claimant cannot overwrite a successor's outcome.
     Column("claim_generation", Integer, nullable=False, default=0),
+    # Physical launch identity and dispatch journal. `launch_number` is zero before the
+    # first launch is reserved and increments once per permitted replacement; a
+    # reconnect reuses it unchanged. `dispatch_intent_at` is committed before any
+    # backend I/O, so a crash after it is treated as "may have been sent".
+    Column("launch_number", Integer, nullable=False, default=0),
+    Column("dispatch_intent_at", Float),
+    Column("recovery_due_at", Float),
+    Column("recovery_policy", String(32), nullable=False, default="manual"),
+    Column("max_launches", Integer, nullable=False, default=1),
+    Column("observation_policy", String(16), nullable=False, default="active"),
     Column("progress", JSON, nullable=False),
     Column("progress_revision", Integer, nullable=False, default=0),
     Column("cancel_requested_at", Float),
@@ -323,6 +333,8 @@ async_jobs = Table(
 Index("ix_async_job_scope", async_jobs.c.conversation_id, async_jobs.c.archived_at,
       async_jobs.c.created_at, async_jobs.c.id)
 Index("ix_async_job_claim", async_jobs.c.state, async_jobs.c.lease_until, async_jobs.c.created_at)
+Index("ix_async_job_recovery", async_jobs.c.state, async_jobs.c.recovery_due_at,
+      async_jobs.c.lease_until)
 Index("ix_async_job_retention", async_jobs.c.conversation_id, async_jobs.c.state,
       async_jobs.c.retrieved_at)
 Index("ix_async_job_purge", async_jobs.c.archived_at, async_jobs.c.purge_after)

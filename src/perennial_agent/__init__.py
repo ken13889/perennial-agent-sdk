@@ -107,9 +107,24 @@ from .lifecycle import (
     EventPublicationStatus,
     PendingAuthorization,
     PendingWork,
+    RecoveryReceipt,
+    RecoveryWorkPage,
     RunnableConversation,
+    RunWork,
     SuspendReceipt,
     ToolResultReceipt,
+    ToolWork,
+    WakeWork,
+)
+from .recovery import (
+    Attached,
+    ConfirmedAbsent,
+    ConfirmedStopped,
+    Finished,
+    RecoveryDecision,
+    RecoverableExecutionAdapter,
+    Unavailable,
+    UnknownOutcome,
 )
 from .platform import Perennial
 from .prices import Prices
@@ -184,6 +199,7 @@ from .types import (
     ReconnectableExecutionAdapter,
     RemoteOperation,
     RunResult,
+    ToolAttemptRef,
     ToolCompleted,
     ToolContext,
     ToolDispatchResult,

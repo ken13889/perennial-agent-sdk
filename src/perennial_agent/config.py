@@ -285,6 +285,13 @@ class AsyncToolConfig(FrozenConfig):
     expose_job_tools: bool = True
     allow_model_cancel: bool = True
     heartbeat_seconds: float = Field(default=5, gt=0)
+    # Capped automatic replacement launches for a recovery policy that permits them.
+    max_launches: int = Field(default=3, ge=1, le=100)
+    # Bounded probe/backoff for recovering a dispatched operation.
+    recovery_probe_timeout_seconds: float = Field(default=5, gt=0, le=60)
+    recovery_retry_base_seconds: float = Field(default=2, gt=0)
+    recovery_retry_max_seconds: float = Field(default=300, gt=0)
+    recovery_backoff_jitter: float = Field(default=0.2, ge=0, le=1)
 
     @model_validator(mode="after")
     def validate_async(self) -> AsyncToolConfig:
@@ -518,6 +525,10 @@ class SDKConfig(FrozenConfig):
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
     async_tools: AsyncToolConfig = Field(default_factory=AsyncToolConfig)
+    # Who claims and dispatches recoverable work. ``sdk`` is the standalone default;
+    # set every worker serving the same host-managed partitions to ``host`` so the SDK
+    # only maintains durable facts and never starts model turns or tool operations.
+    execution_scheduling: Literal["sdk", "host"] = "sdk"
 
     @model_validator(mode="after")
     def validate_cross_section(self) -> SDKConfig:

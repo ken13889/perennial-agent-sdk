@@ -285,10 +285,24 @@ class ToolSpec:
     # call: ``origin`` only to the conversation that made it, ``follow`` also to every
     # fork whose history holds the call. None uses ``AsyncToolConfig.fork_delivery``.
     fork_delivery: str | None = None
+    # Recovery contract for a backend operation that outlived its worker. Only trusted
+    # registration may declare replay; user/model arguments can never opt in.
+    recovery_policy: Literal["manual", "deduplicated_launch", "restart_if_stopped"] | None = None
+    max_launches: int | None = None
+    observation_policy: Literal["active", "passive"] = "active"
 
     def __post_init__(self) -> None:
         _validate_context_handler(self.handler, self.pass_context)
         _check_fork_delivery("ToolSpec", self.fork_delivery)
+        if self.recovery_policy is not None and self.recovery_policy not in {
+                "manual", "deduplicated_launch", "restart_if_stopped"}:
+            raise ValueError(
+                "ToolSpec.recovery_policy must be 'manual', 'deduplicated_launch' or "
+                "'restart_if_stopped'")
+        if self.max_launches is not None and not 1 <= self.max_launches <= 100:
+            raise ValueError("ToolSpec.max_launches must be between 1 and 100")
+        if self.observation_policy not in {"active", "passive"}:
+            raise ValueError("ToolSpec.observation_policy must be 'active' or 'passive'")
         if self.summarize_large_results is not None and not isinstance(self.summarize_large_results, bool):
             raise ValueError("summarize_large_results must be boolean or None")
         # Provider-facing names are restricted: a Unicode or overlong identifier is

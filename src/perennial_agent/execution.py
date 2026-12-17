@@ -36,6 +36,18 @@ from .control import continuation_record
 from .errors import ExecutionIdentityError, RecoveryRequired
 from .events import EventBus
 from .json_logging import safe_error_metadata
+from .recovery import (
+    Attached,
+    ConfirmedAbsent,
+    ConfirmedStopped,
+    Finished,
+    RecoveryProbe,
+    ToolAttemptRef,
+    Unavailable,
+    UnknownOutcome,
+    backoff_seconds,
+    decide_recovery,
+)
 from .store import Store
 from .types import (
     JSON,
@@ -82,6 +94,11 @@ class ExecutionTarget:
     background_supported: bool = True
     # Where a detached call's result goes after a fork: ``origin`` or ``follow``.
     fork_delivery: str = "origin"
+    # Recovery contract declared by trusted tool registration. It is persisted with the
+    # job and compared separately from the stable identity fingerprint.
+    recovery_policy: str = "manual"
+    max_launches: int = 1
+    observation_policy: str = "active"
 
     @property
     def identity_hash(self) -> str:
@@ -121,9 +138,11 @@ class ExecutionOutcome:
     # Host records the reply names (ToolResult.refers), kept in memory like usage: the
     # foreground reply carries them; a result recovered from the job record does not.
     refers: tuple[str, ...] = ()
+    # Passive observation: how long until the next bounded poll.
+    next_observation_seconds: float | None = None
 
     def __post_init__(self) -> None:
-        if self.state not in OUTCOME_STATES and self.state != "pending":
+        if self.state not in OUTCOME_STATES and self.state not in {"pending", "awaiting_external"}:
             raise ValueError(f"Unknown execution state {self.state!r}")
 
     @classmethod
@@ -153,6 +172,8 @@ class DispatchOutcome:
     job_id: str | None = None
     # The executor accepted the work but has not finished: the call is waiting externally.
     pending: PendingToolRecord | None = None
+    # Passive observation handed an operational job back without a live observer lease.
+    awaiting_external: bool = False
     usage: JSON = field(default_factory=dict)
     refers: tuple[str, ...] = ()
 
@@ -181,6 +202,7 @@ class _Running:
     # The claim this task holds. Shutdown settlement must present it, or the fence
     # rejects the write and the job stays `running` instead of becoming `uncertain`.
     generation: int = 0
+    launch_number: int = 0
     adapter_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     cancel_outcome: ExecutionOutcome | None = None
     # Set when renewal can no longer be confirmed before the granted lease elapses.
@@ -316,6 +338,9 @@ class ExecutionSupervisor:
                 delivery=target.fork_delivery,
                 timeout_seconds=target.timeout_seconds or self._execution_timeout(),
                 limits=self.config,
+                recovery_policy=target.recovery_policy,
+                max_launches=target.max_launches,
+                observation_policy=target.observation_policy,
             )
         except ExecutionIdentityError as exc:
             # The durable journal and the live registry disagree. Never dispatch the
@@ -357,15 +382,39 @@ class ExecutionSupervisor:
                 envelope=self.envelope(current, reason="already_running"), job_id=job["id"]
             )
 
+        generation = int(claimed["claim_generation"] or 0)
+        reserved = await self.store.reserve_dispatch(
+            claimed["id"], self.owner, generation, new_launch=False)
+        if reserved is None:
+            current = await self.store.get_job(conversation_id, job["id"]) or claimed
+            if current["state"] in TERMINAL_JOB_STATES or current["state"] in {"uncertain", "pending"}:
+                return await self._foreground_verdict(
+                    conversation_id, job["id"], execution_key)
+            if current.get("cancel_requested_at") is not None:
+                # The claim succeeded but cancellation revoked dispatch before any
+                # launch was reserved; confirm the cancellation durably instead of
+                # leaving a live-lease row with no supervisor.
+                settled = await self.store.settle_job(
+                    job["id"], self.owner, generation, state="cancelled",
+                    content="Execution was cancelled before it started.",
+                    is_error=True)
+                result = (result_from_job(settled) if settled is not None
+                          else ToolResult("Execution was cancelled before it started.", True))
+                return DispatchOutcome(result=result, job_id=job["id"])
+            return DispatchOutcome(
+                envelope=self.envelope(current, reason="already_running"), job_id=job["id"])
+        claimed = reserved
+        launch = int(claimed.get("launch_number") or 0)
         running = _Running(job_id=job["id"], conversation_id=conversation_id,
-                           adapter=target.adapter,
-                           generation=int(claimed["claim_generation"] or 0),
+                           adapter=target.adapter, generation=generation,
+                           launch_number=launch,
                            authority_until=claimed.get("_lease_monotonic"))
         running.controller = AsyncJobController(
             claimed["id"], execution_key, int(claimed["attempts"]),
             deadline=None,  # a monotonic deadline is established inside _supervise
             reporter=self._progress_reporter(
-                claimed["id"], conversation_id, int(claimed["claim_generation"] or 0)),
+                claimed["id"], conversation_id, generation),
+            launch_number=launch,
         )
         running.task = asyncio.create_task(
             self._supervise(claimed, arguments, target, running), name=f"job-{job['id'][:8]}"
@@ -465,6 +514,10 @@ class ExecutionSupervisor:
             return DispatchOutcome(result=result, job_id=job_id, usage=usage or {})
         if job["state"] == "pending":
             return await self._pending_verdict(job, usage or {})
+        if job["state"] == "awaiting_external" and self.config.enabled:
+            # Passive observation returned the operation to the parent without holding a
+            # live observer lease; the parent parks and is woken when it settles.
+            return DispatchOutcome(awaiting_external=True, job_id=job_id)
         if job["state"] == "uncertain" and self.config.enabled:
             # Background execution is enabled, so the uncertain outcome has a delivery
             # path: report it and let the run pause at the next safe boundary for host
@@ -501,6 +554,8 @@ class ExecutionSupervisor:
         job_id = job["id"]
         conversation_id = job["conversation_id"]
         generation = int(job["claim_generation"] or 0)
+        launch = int(job.get("launch_number") or running.launch_number or 0)
+        running.launch_number = launch
         # One clock domain. `deadline_remaining` was computed by the database in the same
         # transaction that set `deadline_at`; subtracting the host clock from a database
         # epoch timestamp let clock drift extend or truncate the budget. The resulting
@@ -531,23 +586,38 @@ class ExecutionSupervisor:
                 raise WaitBudgetExceeded
             settlement = await bounded(self._invoke(target, arguments, running, job), remaining)
         except asyncio.CancelledError:
-            self._request_stop(running)
-            # Local cancellation of the SDK: the external effect may continue.
-            authoritative = await self._settle(job_id, generation, ExecutionOutcome(
-                "Execution was interrupted; the external outcome is unknown.",
-                True, "uncertain", False, "Cancelled"))
-            outcome = ToolResult("Execution was interrupted; outcome unknown.", True)
+            # Shutdown or lost authority abandons a recoverable external observation
+            # without discarding its handle, cancelling the backend, or writing a
+            # terminal result: another worker recovers the operation. Unrecoverable
+            # in-process work stays conservative.
+            if self._is_recoverable_external(running) and (
+                    self._stop.is_set() or running.authority_expired):
+                try:
+                    await bounded(self.store.abandon_observation(
+                        job_id, self.owner, generation, launch), 0.5)
+                except Exception:
+                    logger.warning("observation_abandon_unconfirmed",
+                                   extra={"job_id": job_id})
+                authoritative = None
+                outcome = ToolResult("Execution observation abandoned; recovery owns it.", True)
+            else:
+                self._request_stop(running)
+                # Local cancellation of the SDK: the external effect may continue.
+                authoritative = await self._settle(job_id, generation, ExecutionOutcome(
+                    "Execution was interrupted; the external outcome is unknown.",
+                    True, "uncertain", False, "Cancelled"), launch_number=launch)
+                outcome = ToolResult("Execution was interrupted; outcome unknown.", True)
             raise
         except WaitBudgetExceeded:
             self._request_stop(running)
             authoritative = await self._settle(job_id, generation, ExecutionOutcome(
                 "Execution exceeded its deadline; the outcome is uncertain.",
-                True, "uncertain", False, "ExecutionTimeout"))
+                True, "uncertain", False, "ExecutionTimeout"), launch_number=launch)
             outcome = ToolResult("Execution exceeded its deadline; the outcome is uncertain.", True)
         except JobCancelled:
             # Only certain when the backend confirmed termination (see _invoke_adapter).
             authoritative = await self._settle(job_id, generation, ExecutionOutcome(
-                "Execution was cancelled.", True, "cancelled", True))
+                "Execution was cancelled.", True, "cancelled", True), launch_number=launch)
             outcome = ToolResult("Execution was cancelled.", True)
         except Exception as exc:
             self._request_stop(running)
@@ -557,15 +627,24 @@ class ExecutionSupervisor:
             state = "uncertain"
             authoritative = await self._settle(job_id, generation, ExecutionOutcome(
                 f"Execution failed: {type(exc).__name__}", True, state, certain,
-                type(exc).__name__))
+                type(exc).__name__), launch_number=launch)
             await self._emit_failure(conversation_id, job_id, exc)
             outcome = ToolResult(f"Execution failed: {type(exc).__name__}", True)
         else:
             running.execution_done.set()
             running.usage = settlement.usage
             running.refers = settlement.refers
-            authoritative = await self._settle(job_id, generation, settlement)
-            outcome = _job_outcome(authoritative) if authoritative else outcome
+            if settlement.state == "awaiting_external":
+                # Passive observation hands back an operational job without holding a
+                # live observer lease; the next bounded probe is scheduled durably.
+                await self.store.park_passive(
+                    job_id, self.owner, generation, launch,
+                    retry_delay_seconds=settlement.next_observation_seconds)
+                outcome = ToolResult("Execution is awaiting external observation.")
+            else:
+                authoritative = await self._settle(job_id, generation, settlement,
+                                                   launch_number=launch)
+                outcome = _job_outcome(authoritative) if authoritative else outcome
         finally:
             # Waiter completion must never depend on the terminal SQL write succeeding:
             # a foreground caller would otherwise wait for an event that never arrives.
@@ -614,7 +693,8 @@ class ExecutionSupervisor:
             sent_at = loop.time()
             try:
                 alive: bool | None = await bounded(
-                    self.store.job_heartbeat(job_id, self.owner, generation, ttl),
+                    self.store.job_heartbeat(job_id, self.owner, generation, ttl,
+                                             launch_number=running.launch_number),
                     min(round_trip_budget, max(0.0, authority_until - loop.time())))
             except asyncio.CancelledError:
                 raise
@@ -672,7 +752,13 @@ class ExecutionSupervisor:
         running.authority_expired = True
         logger.warning("job_authority_revoked", extra={
             "job_execution_key": running.job_id, "reason": reason})
-        self._request_stop(running)
+        if self._is_recoverable_external(running):
+            # The lost claim does not authorize cancelling the external operation.
+            # The task is stopped locally and recovery decides what happens next.
+            if running.controller is not None:
+                running.controller.request_cancel()
+        else:
+            self._request_stop(running)
         task = running.task
         if task is not None and not task.done():
             task.cancel()
@@ -752,18 +838,33 @@ class ExecutionSupervisor:
         """
         generation = int(job["claim_generation"] or 0)
         assert running.controller is not None
-        if running.controller.cancel_requested:
+        if running.operation is None and running.controller.cancel_requested:
+            # Cancellation arrived before any backend dispatch: there is no external
+            # effect to confirm. A recovered/attached operation now exists and must be
+            # cancelled through the adapter instead.
             return ExecutionOutcome("Execution stopped before backend dispatch.", True,
                                     "uncertain", False, "Cancelled")
         operation = running.operation or await adapter.start(arguments, running.controller)
         running.operation = operation
         operation_id = getattr(operation, "operation_id", None)
         if operation_id:
-            await self.store.set_remote_operation(job["id"], self.owner, generation,
-                                                 operation_id)
+            await self.store.set_remote_operation(
+                job["id"], self.owner, generation, operation_id,
+                launch_number=running.launch_number)
+        if job.get("observation_policy") == "passive":
+            next_poll = getattr(adapter, "poll_interval_seconds", None)
+            if next_poll is None:
+                next_poll = max(1.0, self.config.scheduler_poll_seconds)
+            return ExecutionOutcome("", False, "awaiting_external", True, None, {}, None, (),
+                                    max(0.0, float(next_poll)))
         poll = max(0.05, min(1.0, self.config.scheduler_poll_seconds))
         while True:
             if running.settled or running.authority_expired or self._stop.is_set():
+                if self._is_recoverable_external(running) and (
+                        self._stop.is_set() or running.authority_expired):
+                    # Shutdown or lost authority abandons observation without cancelling
+                    # the backend operation or writing a terminal result; recovery owns it.
+                    raise asyncio.CancelledError
                 self._request_stop(running)
                 return ExecutionOutcome("Execution ownership ended; reconcile the backend.",
                                         True, "uncertain", False, "OwnerLost")
@@ -819,8 +920,19 @@ class ExecutionSupervisor:
         )
 
     # -- terminal writes ---------------------------------------------------
+    @staticmethod
+    def _is_recoverable_external(running: _Running) -> bool:
+        """Whether the operation can be recovered by another worker from the journal."""
+        adapter = running.adapter
+        if adapter is None:
+            return False
+        return (callable(getattr(adapter, "recover", None))
+                or callable(getattr(adapter, "reconnect", None)))
+
     async def _settle(self, job_id: str, generation: int,
-                      outcome: ExecutionOutcome | None) -> JSON | None:
+                      outcome: ExecutionOutcome | None, *,
+                      launch_number: int | None = None,
+                      recovery_reason: str | None = None) -> JSON | None:
         """Commit exactly one terminal outcome under the current claim generation."""
         if self._stop.is_set() and job_id not in self._running:
             return None
@@ -838,7 +950,8 @@ class ExecutionSupervisor:
             # The reference is made durable before anything waits on it. If the claim was
             # lost meanwhile, nothing is recorded and reconciliation decides.
             parked = await self.store.control.park_pending(
-                job_id, self.owner, generation, outcome.pending)
+                job_id, self.owner, generation, outcome.pending,
+                expected_launch=launch_number)
             if parked is None:
                 return None
             await self.events.publish(parked["events"])
@@ -868,6 +981,8 @@ class ExecutionSupervisor:
             state=outcome.state, content=outcome.content, is_error=outcome.is_error,
             side_effects_certain=outcome.side_effects_certain,
             error_type=outcome.error_type,
+            expected_launch=launch_number,
+            recovery_reason=recovery_reason,
         )
         if job is None:
             logger.debug("job_settlement_ignored", extra={"job_id": job_id})
@@ -1064,13 +1179,337 @@ class ExecutionSupervisor:
         except ExecutionIdentityError:
             return None, "ExecutionIdentityMismatch"
 
-    async def reconcile_expired(self) -> JSON:
-        """Resolve work whose owner disappeared.
+    async def adapter_backed(self, job: JSON) -> bool:
+        """Whether the job has an adapter capable of owning an out-of-process operation."""
+        target, refusal, temporary = await self._resolve_target_for_recovery(job)
+        return temporary is False and refusal is None and target is not None and target.adapter is not None
 
-        A job that was never dispatched can be picked up again by this supervisor. A job
-        that had already started may have produced side effects, so its outcome becomes
-        `uncertain` and waits for the host; it is never silently re-run.
+    async def prepare_retransmission(self, job: JSON) -> JSON | None:
+        """Apply the common recovery policy to a same-launch uncertain retransmission."""
+        target, refusal, temporary = await self._resolve_target_for_recovery(job)
+        if temporary or refusal is not None:
+            return None
+        policy = job.get("recovery_policy") or "manual"
+        max_launches = int(job.get("max_launches") or 1)
+        db_now = float(job.get("db_now") or time.time())
+        deadline_passed = (job.get("deadline_at") is not None
+                           and float(job["deadline_at"]) <= db_now)
+        adapter = target.adapter if target is not None else None
+        declared_dedup = getattr(adapter, "deduplicates_launch", None) if adapter is not None else None
+        backend_dedup = (policy == "deduplicated_launch" if declared_dedup is None
+                         else bool(declared_dedup))
+        decision = decide_recovery(
+            UnknownOutcome(), policy=policy,
+            launch_number=int(job.get("launch_number") or 0),
+            max_launches=max_launches,
+            cancel_requested=job.get("cancel_requested_at") is not None,
+            deadline_passed=deadline_passed,
+            backend_deduplicates=backend_dedup,
+            replay_effects_allowed=(policy == "restart_if_stopped"),
+        )
+        if decision.action != "same_launch":
+            return None
+        return await self.store.reopen_job(
+            job["id"], expected_generation=int(job["claim_generation"] or 0))
+
+    async def _resolve_target_for_recovery(
+            self, job: JSON) -> tuple[ExecutionTarget | None, str | None, bool]:
+        """Return ``(target, refusal, temporarily_unavailable)``.
+
+        A temporary inability to load a pinned target is distinct from a definitive
+        identity mismatch: the former defers untouched, the latter is recorded through
+        the existing refusal/uncertainty path.
         """
+        try:
+            target = (await self.target_resolver(job) if self.target_resolver
+                      else self.launch_targets.get(job["tool_name"]))
+            return target, None, False
+        except ExecutionIdentityError as exc:
+            return None, getattr(exc, "code", None) or "ExecutionIdentityMismatch", False
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return None, None, True
+
+    async def _probe_recovery(self, job: JSON, target: ExecutionTarget | None) -> RecoveryProbe:
+        """Query the backend about one exact launch without starting or cancelling it."""
+        adapter = target.adapter if target is not None else None
+        if adapter is None:
+            return UnknownOutcome()
+        attempt = ToolAttemptRef(
+            execution_key=job["execution_key"],
+            launch_number=int(job.get("launch_number") or 0),
+            remote_operation_id=job.get("remote_operation_id"),
+        )
+        recover = getattr(adapter, "recover", None)
+        if callable(recover):
+            try:
+                probe = await bounded(recover(attempt),
+                                      self.config.recovery_probe_timeout_seconds)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Timeout, unavailability and absent local configuration cannot prove
+                # absence or a stop; the verdict is an inconclusive lookup.
+                return UnknownOutcome()
+            if isinstance(probe, (Attached, Finished, Unavailable, ConfirmedAbsent,
+                                  ConfirmedStopped, UnknownOutcome)):
+                if isinstance(probe, Attached) and not getattr(probe.operation, "operation_id", None):
+                    return UnknownOutcome()
+                return probe
+            return UnknownOutcome()
+        reconnect = getattr(adapter, "reconnect", None)
+        if callable(reconnect) and job.get("remote_operation_id"):
+            try:
+                operation = await bounded(
+                    reconnect(RemoteOperation(job["remote_operation_id"])),
+                    min(1.0, self.config.recovery_probe_timeout_seconds))
+                if operation:
+                    return Attached(operation)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("job_reconnect_failed", extra={
+                    "job_execution_key": job["id"], "error_type": "reconnect"})
+            return UnknownOutcome()
+        return UnknownOutcome()
+
+    def _recovery_delay(self, job: JSON, override: float | None = None) -> float:
+        return backoff_seconds(
+            int(job.get("attempts") or 0),
+            base=self.config.recovery_retry_base_seconds,
+            maximum=self.config.recovery_retry_max_seconds,
+            jitter=self.config.recovery_backoff_jitter,
+            override=override,
+        )
+
+    async def recover_job(self, examined: JSON) -> JSON:
+        """Apply the common recovery classifier to one exact job item.
+
+        Shared by SDK automatic recovery and host-driven ``ToolWork`` execution. Every
+        mutation after claiming is fenced on owner, generation, launch and state revision.
+        """
+        job_id = examined["id"]
+        conversation_id = examined["conversation_id"]
+        if job_id in self._running:
+            return {"outcome": "busy", "reason": "locally_owned"}
+        job = await self.store.get_job(conversation_id, job_id)
+        if job is None:
+            return {"outcome": "stale", "reason": "missing"}
+        if job["state"] in {"completed", "failed", "cancelled", "uncertain", "pending"}:
+            return {"outcome": "stale", "reason": "terminal"}
+        if (int(job["claim_generation"] or 0) != int(examined.get("claim_generation") or 0)
+                or int(job["launch_number"] or 0) != int(examined.get("launch_number") or 0)
+                or int(job["state_revision"] or 0) != int(examined.get("state_revision") or 0)):
+            return {"outcome": "stale", "reason": "changed"}
+        never_dispatched = (job["dispatch_intent_at"] is None
+                            and int(job["launch_number"] or 0) == 0)
+        target, refusal, temporary = await self._resolve_target_for_recovery(job)
+        if temporary:
+            if job["state"] == "running" or job["state"] == "awaiting_external":
+                if job.get("owner") is not None:
+                    await self.store.release_owner_unavailable(job_id, job["owner"],
+                        int(job["claim_generation"] or 0), int(job["launch_number"] or 0),
+                        retry_delay_seconds=self._recovery_delay(job))
+                else:
+                    await self.store.set_recovery_due(
+                        job_id, expected_state_revision=int(job["state_revision"] or 0),
+                        expected_launch_number=int(job["launch_number"] or 0),
+                        retry_delay_seconds=self._recovery_delay(job))
+            else:
+                await self.store.set_recovery_due(
+                    job_id, expected_state_revision=int(job["state_revision"] or 0),
+                    expected_launch_number=int(job["launch_number"] or 0),
+                    retry_delay_seconds=self._recovery_delay(job))
+            return {"outcome": "deferred", "reason": "target_unavailable"}
+        if refusal is not None:
+            if job["state"] == "queued" and job["started_at"] is None and int(job["attempts"] or 0) == 0:
+                if await self.store.record_execution_refusal(
+                        job_id, int(job["claim_generation"] or 0), refusal):
+                    return {"outcome": "needs_attention", "reason": refusal, "refused": True}
+                return {"outcome": "stale", "reason": "changed"}
+            claimed = await self.store.claim_recovery_job(examined, self.owner, self._lease_ttl())
+            if claimed is None:
+                return {"outcome": "stale", "reason": "changed"}
+            marked = await self.store.mark_job_uncertain(
+                job_id, self.owner, refusal,
+                expected_launch=int(claimed["launch_number"] or 0),
+                recovery_reason=refusal)
+            if marked is None:
+                return {"outcome": "stale", "reason": "changed"}
+            return {"outcome": "needs_attention", "reason": refusal, "uncertain": True}
+
+        if job["state"] == "queued" or never_dispatched:
+            if target is None or not target.background_supported:
+                return {"outcome": "stale", "reason": "foreground_only_or_unregistered"}
+            claimed = await self.store.claim_recovery_job(examined, self.owner, self._lease_ttl())
+            if claimed is None:
+                return {"outcome": "stale", "reason": "changed"}
+            generation = int(claimed["claim_generation"] or 0)
+            reserved = await self.store.reserve_dispatch(
+                job_id, self.owner, generation, new_launch=False)
+            if reserved is None:
+                if claimed.get("cancel_requested_at") is not None:
+                    await self._settle(job_id, generation, ExecutionOutcome(
+                        "Execution was cancelled before it started.", True, "cancelled", True),
+                        launch_number=int(claimed["launch_number"] or 0))
+                    return {"outcome": "handled", "reason": "cancelled"}
+                await self.store.release_recovery(
+                    job_id, self.owner, generation,
+                    launch_number=int(claimed["launch_number"] or 0),
+                    retry_delay_seconds=self._recovery_delay(claimed))
+                return {"outcome": "deferred", "reason": "reservation_raced"}
+            launch = int(reserved["launch_number"] or 0)
+            self._resume_claimed(reserved, target, launch_number=launch)
+            return {"outcome": "handled", "reason": "started", "recovered": True}
+
+        # Dispatched or possibly dispatched: claim before probing.
+        claimed = await self.store.claim_recovery_job(examined, self.owner, self._lease_ttl())
+        if claimed is None:
+            current = await self.store.get_job(conversation_id, job_id)
+            if current is not None and float(current.get("lease_until") or 0) > float(
+                    current.get("db_now") or 0):
+                return {"outcome": "busy", "reason": "claimed"}
+            if current is not None and current.get("recovery_due_at") is not None:
+                return {"outcome": "deferred", "reason": "backoff",
+                        "retry_at": current.get("recovery_due_at")}
+            return {"outcome": "stale", "reason": "changed"}
+        generation = int(claimed["claim_generation"] or 0)
+        launch = int(claimed["launch_number"] or 0)
+        policy = claimed.get("recovery_policy") or "manual"
+        max_launches = int(claimed.get("max_launches") or 1)
+        db_now = float(claimed.get("db_now") or time.time())
+        deadline_passed = (claimed.get("deadline_at") is not None
+                           and float(claimed["deadline_at"]) <= db_now)
+        cancel_requested = claimed.get("cancel_requested_at") is not None
+        adapter = target.adapter if target is not None else None
+        declared_dedup = getattr(adapter, "deduplicates_launch", None) if adapter is not None else None
+        backend_dedup = (policy == "deduplicated_launch" if declared_dedup is None
+                         else bool(declared_dedup))
+        probe = await self._probe_recovery(claimed, target)
+        decision = decide_recovery(
+            probe,
+            policy=policy,
+            launch_number=launch,
+            max_launches=max_launches,
+            cancel_requested=cancel_requested,
+            deadline_passed=deadline_passed,
+            backend_deduplicates=backend_dedup,
+            replay_effects_allowed=(policy == "restart_if_stopped"),
+        )
+        if decision.action == "attach" and decision.operation is not None:
+            operation_id = getattr(decision.operation, "operation_id", None)
+            if operation_id and not claimed.get("remote_operation_id"):
+                await self.store.set_remote_operation(
+                    job_id, self.owner, generation, operation_id, launch_number=launch)
+            if claimed.get("observation_policy") == "passive" and adapter is not None:
+                # One bounded observation under this short claim; no live poller lease.
+                detail = None
+                try:
+                    if cancel_requested and callable(getattr(adapter, "cancel", None)):
+                        status = await bounded(
+                            adapter.cancel(decision.operation),
+                            self.config.recovery_probe_timeout_seconds)
+                    else:
+                        status = await bounded(
+                            adapter.status(decision.operation),
+                            self.config.recovery_probe_timeout_seconds)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    status = None
+                if status is not None and getattr(status, "state", None) in {
+                        "completed", "failed", "cancelled", "uncertain"}:
+                    settled = await self._settle(
+                        job_id, generation, self._adapter_outcome(status),
+                        launch_number=launch, recovery_reason="passive_observation")
+                    if settled is None:
+                        return {"outcome": "stale", "reason": "authority_lost"}
+                    return {"outcome": "handled", "reason": decision.reason,
+                            "recovered": True}
+                if status is not None:
+                    status_detail = getattr(status, "detail", None)
+                    if isinstance(status_detail, dict):
+                        attention = status_detail.get("attention") or status_detail.get("message")
+                        if isinstance(attention, str) and attention:
+                            detail = attention
+                    state = getattr(status, "state", None)
+                    if isinstance(state, str) and not cancel_requested:
+                        detail = detail or f"awaiting:{state}"
+                    poll = getattr(adapter, "poll_interval_seconds", None)
+                    if cancel_requested and poll is None:
+                        poll = max(0.05, self.config.scheduler_poll_seconds)
+                    if poll is None:
+                        poll = max(1.0, self.config.scheduler_poll_seconds)
+                else:
+                    # A failed or timed-out observation is inconclusive, not proof of
+                    # progress: back off durably instead of hot-polling the backend.
+                    poll = self._recovery_delay(claimed)
+                    detail = "observation_failed"
+                released = await self.store.park_passive(
+                    job_id, self.owner, generation, launch,
+                    retry_delay_seconds=max(0.0, float(poll)),
+                    awaiting_detail=detail or ("cancellation requested" if cancel_requested
+                                              else "external operation in progress"))
+                if released is None:
+                    return {"outcome": "stale", "reason": "authority_lost"}
+                return {"outcome": "deferred",
+                        "reason": "cancellation_pending" if cancel_requested else "in_progress",
+                        "retry_at": released.get("recovery_due_at")}
+            refreshed = await self.store.get_job(conversation_id, job_id) or claimed
+            self._resume_claimed(refreshed, target, operation=decision.operation,
+                                 launch_number=launch)
+            return {"outcome": "handled", "reason": decision.reason, "recovered": True}
+        if decision.action == "settle" and decision.status is not None:
+            outcome = self._adapter_outcome(decision.status)
+            settled = await self._settle(job_id, generation, outcome,
+                                         launch_number=launch,
+                                         recovery_reason=decision.reason)
+            if settled is None:
+                return {"outcome": "stale", "reason": "authority_lost"}
+            return {"outcome": "handled", "reason": decision.reason, "recovered": True}
+        if decision.action == "unavailable":
+            delay = self._recovery_delay(claimed, decision.retry_after_seconds)
+            released = await self.store.release_recovery(
+                job_id, self.owner, generation, launch_number=launch,
+                retry_delay_seconds=delay)
+            if released is None:
+                return {"outcome": "stale", "reason": "authority_lost"}
+            return {"outcome": "deferred", "reason": decision.reason,
+                    "retry_at": released.get("recovery_due_at")}
+        if decision.action == "same_launch":
+            reserved = await self.store.reserve_dispatch(
+                job_id, self.owner, generation, launch_number=launch,
+                new_launch=False, clear_handle=True)
+            if reserved is None:
+                await self.store.release_recovery(
+                    job_id, self.owner, generation, launch_number=launch,
+                    retry_delay_seconds=self._recovery_delay(claimed))
+                return {"outcome": "deferred", "reason": "reservation_raced"}
+            self._resume_claimed(reserved, target, launch_number=launch)
+            return {"outcome": "handled", "reason": decision.reason, "recovered": True}
+        if decision.action == "replace_launch":
+            reserved = await self.store.reserve_dispatch(
+                job_id, self.owner, generation, launch_number=launch,
+                new_launch=True)
+            if reserved is None:
+                await self.store.release_recovery(
+                    job_id, self.owner, generation, launch_number=launch,
+                    retry_delay_seconds=self._recovery_delay(claimed))
+                return {"outcome": "deferred", "reason": "reservation_raced"}
+            new_launch = int(reserved["launch_number"] or 0)
+            self._resume_claimed(reserved, target, launch_number=new_launch)
+            return {"outcome": "handled", "reason": decision.reason, "recovered": True}
+        # Manual reconciliation / conservative uncertainty.
+        marked = await self.store.mark_job_uncertain(
+            job_id, self.owner, decision.reason,
+            expected_launch=launch, recovery_reason=decision.reason)
+        if marked is None:
+            return {"outcome": "stale", "reason": "authority_lost"}
+        return {"outcome": "needs_attention", "reason": decision.reason, "uncertain": True}
+
+    async def reconcile_expired(self) -> JSON:
+        """Resolve work whose owner disappeared through the common recovery engine."""
         expired = await self.store.expired_jobs(limit=self.config.cleanup_batch_size)
         recovered: list[str] = []
         uncertain: list[str] = []
@@ -1078,49 +1517,13 @@ class ExecutionSupervisor:
         for job in expired:
             if job["id"] in self._running:
                 continue
-            target, refusal = await self._resolve_target(job)
-            if refusal is not None:
-                if job["started_at"] is None and int(job["attempts"] or 0) == 0:
-                    if await self.store.record_execution_refusal(
-                            job["id"], int(job["claim_generation"] or 0), refusal):
-                        refused.append(job["id"])
-                    continue
-                marked = await self.store.mark_job_uncertain(
-                    job["id"], None, refusal,
-                    expected_generation=int(job["claim_generation"] or 0))
-                if marked is not None:
-                    uncertain.append(job["id"])
-                continue
-            if job["started_at"] is None and int(job["attempts"] or 0) == 0:
-                if target is None or not target.background_supported:
-                    continue
-                claimed = await self.store.claim_next_queued(
-                    self.owner, self._lease_ttl(), conversation_id=job["conversation_id"],
-                    job_id=job["id"],
-                )
-                if claimed is not None and claimed["id"] == job["id"]:
-                    recovered.append(job["id"])
-                    self._resume_claimed(claimed, target)
-                    continue
-            reconnect = getattr(target.adapter, "reconnect", None) if target else None
-            if target and job.get("remote_operation_id") and callable(reconnect):
-                try:
-                    operation = await bounded(reconnect(RemoteOperation(job["remote_operation_id"])),
-                                              min(1.0, self.config.heartbeat_seconds))
-                    if operation:
-                        claimed = await self.store.reclaim_remote_job(job, self.owner, self._lease_ttl())
-                        if claimed:
-                            self._resume_claimed(claimed, target, operation=operation)
-                            recovered.append(job["id"])
-                            continue
-                except Exception:
-                    logger.warning("job_reconnect_failed", extra={
-                        "job_execution_key": job["id"], "error_type": "reconnect"})
-            marked = await self.store.mark_job_uncertain(
-                job["id"], None, "OwnerLost",
-                expected_generation=int(job["claim_generation"] or 0))
-            if marked is not None:
+            result = await self.recover_job(job)
+            if result.get("recovered"):
+                recovered.append(job["id"])
+            elif result.get("uncertain"):
                 uncertain.append(job["id"])
+            elif result.get("refused"):
+                refused.append(job["id"])
         if uncertain or recovered or refused:
             # Durable, not just a log line: `manage jobs reconcile` and the report both
             # need this to be observable after the fact.
@@ -1139,23 +1542,30 @@ class ExecutionSupervisor:
                 )
         return {"recovered": recovered, "uncertain": uncertain, "refused": refused}
 
-    def _resume_claimed(self, job: JSON, target: ExecutionTarget | None = None, *, operation: Any = None) -> None:
-        """Restart a never-started job we just re-claimed, through the registered target."""
+    def _resume_claimed(self, job: JSON, target: ExecutionTarget | None = None, *,
+                        operation: Any = None,
+                        launch_number: int | None = None) -> None:
+        """Restart or reattach a job we just claimed, through the registered target."""
         target = target or self.launch_targets.get(job["tool_name"])
         if target is None:
             # No local target for this name: leave it running under our ownership so the
             # next sweep treats it as expired rather than silently dropping it.
             logger.warning("recovered_job_without_target", extra={"job_id": job["id"]})
             return
+        generation = int(job["claim_generation"] or 0)
+        launch = int(launch_number if launch_number is not None
+                     else (job.get("launch_number") or 0))
         running = _Running(job_id=job["id"], conversation_id=job["conversation_id"],
                            adapter=target.adapter, operation=operation,
-                           generation=int(job["claim_generation"] or 0),
+                           generation=generation, launch_number=launch,
                            authority_until=job.get("_lease_monotonic"))
-        generation = int(job["claim_generation"] or 0)
         running.controller = AsyncJobController(
             job["id"], job["execution_key"], int(job["attempts"]),
             reporter=self._progress_reporter(job["id"], job["conversation_id"], generation),
+            launch_number=launch,
         )
+        if job.get("cancel_requested_at") is not None:
+            running.controller.request_cancel()
         running.task = asyncio.create_task(
             self._supervise(job, job["arguments"], target, running),
             name=f"job-recovered-{job['id'][:8]}")
@@ -1310,7 +1720,8 @@ class ExecutionSupervisor:
     def abandon_local(self) -> None:
         self._stop.set()
         for item in list(self._running.values()):
-            self._request_stop(item)
+            if not self._is_recoverable_external(item):
+                self._request_stop(item)
             if item.heartbeat:
                 item.heartbeat.cancel()
             if item.task:
@@ -1328,6 +1739,10 @@ class ExecutionSupervisor:
         running = list(self._running.values())
         deadline = time.monotonic() + max(0.0, self.config.shutdown_grace_seconds) + 0.15
         for item in running:
+            if self._is_recoverable_external(item):
+                # Shutdown abandons observation of recoverable external work; it must
+                # not cancel the backend operation or manufacture a terminal outcome.
+                continue
             if item.controller:
                 item.controller.request_cancel()
             try:
@@ -1347,13 +1762,23 @@ class ExecutionSupervisor:
             if item.task:
                 item.task.cancel()
                 item.task.add_done_callback(_consume_task)
-            try:
-                await bounded(self._settle(item.job_id, item.generation,
-                    ExecutionOutcome("Shutdown interrupted execution; outcome unknown.",
-                                     True, "uncertain", False, "Shutdown")),
-                              max(0, deadline - time.monotonic()))
-            except Exception:
-                logger.warning("close_settlement_pending", extra={"job_id": item.job_id})
+            if self._is_recoverable_external(item):
+                try:
+                    await bounded(self.store.abandon_observation(
+                        item.job_id, self.owner, item.generation, item.launch_number),
+                        max(0, deadline - time.monotonic()))
+                except Exception:
+                    logger.warning("close_observation_abandon_pending",
+                                   extra={"job_id": item.job_id})
+            else:
+                try:
+                    await bounded(self._settle(item.job_id, item.generation,
+                        ExecutionOutcome("Shutdown interrupted execution; outcome unknown.",
+                                         True, "uncertain", False, "Shutdown"),
+                        launch_number=item.launch_number),
+                                  max(0, deadline - time.monotonic()))
+                except Exception:
+                    logger.warning("close_settlement_pending", extra={"job_id": item.job_id})
             item.outcome = item.outcome or ToolResult("Execution interrupted; outcome unknown.", True)
             item.done.set()
             self._running.pop(item.job_id, None)
