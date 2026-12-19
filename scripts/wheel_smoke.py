@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import pathlib
 import tempfile
 
@@ -17,6 +18,10 @@ def main() -> int:
     parser.add_argument("--checkout", type=pathlib.Path, required=True)
     args = parser.parse_args()
     checkout = args.checkout.resolve()
+
+    # A clean wheel environment has no service configuration. The smoke only creates and
+    # closes a throwaway database, so a synthetic sealing key is enough.
+    os.environ.setdefault("PERENNIAL_BLOB_KEYS", "test:" + "A" * 43)
 
     import perennial_agent
     from perennial_agent import (
@@ -54,8 +59,10 @@ def main() -> int:
     prompt = files("perennial_agent").joinpath("prompts/vscode_summary.txt").read_text(
         encoding="utf-8")
     assert prompt.strip()
-    baseline = json.loads(files("perennial_agent.migrations").joinpath("baseline19.json").read_text(encoding="utf-8"))
-    assert {"conversations", "runs", "events", "tool_continuations"} <= set(baseline)
+    page = files("perennial_agent").joinpath("web/index.html").read_text(encoding="utf-8")
+    assert page.strip()
+    from perennial_agent import migrations
+    assert isinstance(migrations.HEAD, int) and migrations.HEAD >= migrations.OLDEST_UPGRADABLE
     from perennial_agent import ContextAwareExecutionAdapter, GlobalEventPage, QueuedRequestReceipt
     assert GlobalEventPage([], None).coverage == "complete"
     assert QueuedRequestReceipt("c", "r", 1, "queued_behind_run").run_id is None

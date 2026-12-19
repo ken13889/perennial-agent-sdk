@@ -22,6 +22,7 @@ from perennial_agent import (
 from perennial_agent.attachments import AttachmentContext, counting_view, token_estimate
 from perennial_agent.responses import ResponsesConfig, ResponsesService
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
+from tests.test_async_jobs import _stop_scheduler
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"IMAGE-SENTINEL-" + b"x" * 64
 PDF = b"%PDF-1.7\n" + b"pdf" * 10
@@ -770,6 +771,7 @@ async def test_a_crashed_pending_upload_is_collected_after_the_grace_period(conf
     model = ScriptedModel([])
     cfg = attached_config(config, tmp_path, pending_grace_seconds=60)
     async with sdk_for(cfg, model) as sdk:
+        await _stop_scheduler(sdk)
         sha = "a" * 64
         key = sdk.files.keyring.blob_name(owner_prefix("owner"), sha)
         crashed = await sdk.store.create_pending_file(
@@ -806,28 +808,24 @@ async def test_a_crashed_pending_upload_is_collected_after_the_grace_period(conf
 async def test_stale_scan_does_not_remove_upload_that_became_ready(config, tmp_path, monkeypatch):
     cfg = attached_config(config, tmp_path, pending_grace_seconds=60)
     async with sdk_for(cfg, ScriptedModel([])) as sdk:
+        await _stop_scheduler(sdk)
         row = await sdk.store.create_pending_file(
             owner_id="owner", kind="other", media_type="application/octet-stream",
             filename=None, purpose="user_data", sha256="a" * 64, key="owner/stale",
             byte_size=4, created_at=1)
         sdk.attachment_store.blobs.put(row["key"], b"data")
         scan = sdk.store.stale_pending_files
-        lock = asyncio.Lock()
-        promoted: list[dict] = []
 
         async def promote(*args, **kwargs):
-            # The scheduler runs the same sweep on startup, so serializing the scan and
-            # the promotion keeps both sweeps from racing to promote the same row.
-            async with lock:
-                rows = await scan(*args, **kwargs)
-                if rows:
-                    assert await sdk.store.mark_file_ready(row["id"])
-                    promoted.extend(rows)
-                return rows
+            # The scan observes the row as pending, and the upload marks it ready before
+            # cleanup collects it. The scheduler is stopped so this promotion is the only one.
+            rows = await scan(*args, **kwargs)
+            assert rows == [{"id": row["id"], "key": row["key"]}]
+            assert await sdk.store.mark_file_ready(row["id"])
+            return rows
 
         monkeypatch.setattr(sdk.store, "stale_pending_files", promote)
         assert await sdk.files.sweep_stale_uploads() == 0
-        assert promoted == [{"id": row["id"], "key": row["key"]}]
         assert await sdk.store.get_file(row["id"], "owner") is not None
         assert sdk.attachment_store.blobs.get(row["key"]) == b"data"
 
@@ -837,6 +835,7 @@ async def test_adopt_old_file_is_not_stale_while_uploading(config, tmp_path):
 
     cfg = attached_config(config, tmp_path, pending_grace_seconds=60)
     async with sdk_for(cfg, ScriptedModel([])) as sdk:
+        await _stop_scheduler(sdk)
         entered, release = threading.Event(), threading.Event()
         original = sdk.attachment_store.blobs.put_file
 
@@ -863,6 +862,7 @@ async def test_adopt_old_file_is_not_stale_while_uploading(config, tmp_path):
 async def test_failed_file_cleanup_is_retried(config, tmp_path, monkeypatch, refused):
     cfg = attached_config(config, tmp_path, pending_grace_seconds=60)
     async with sdk_for(cfg, ScriptedModel([])) as sdk:
+        await _stop_scheduler(sdk)
         row = await sdk.files.as_owner("owner").upload(b"content", media_type="application/octet-stream")
         original = sdk.attachment_store.blobs.delete
 

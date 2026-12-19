@@ -15,6 +15,7 @@ from perennial_agent.blobstores import FilesystemBlobStore
 from perennial_agent.tool_results import SummaryContext, ToolResultStore
 from tests.helpers import ScriptedModel, tool_completion
 from tests.orch import make_sdk
+from tests.test_async_jobs import _stop_scheduler
 from tests.test_synthetic_delivery import complete, lifecycle
 
 
@@ -327,6 +328,7 @@ async def test_expired_file_upload_reservation_is_not_recreated(config, tmp_path
 
 async def test_expired_upload_retains_retry_when_blob_deletion_fails(config, tmp_path, monkeypatch):
     async with make_sdk(isolated(config, tmp_path), ScriptedModel([])) as sdk:
+        await _stop_scheduler(sdk)
         async def expired(file_id):
             await sdk.store.delete_file_row(file_id)
             return False
