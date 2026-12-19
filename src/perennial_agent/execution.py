@@ -452,11 +452,11 @@ class ExecutionSupervisor:
             # so a bounded settlement grace is added. It is a grace, not a retry: nothing
             # is re-executed, and a genuinely unresolved job still pauses the run.
             budget = max(0.1, target.timeout_seconds or self._execution_timeout())
-            settled = await _wait_event(running.done, budget + self._settlement_grace())
-            if not settled and running.execution_done.is_set():
+            finished_wait = await _wait_event(running.done, budget + self._settlement_grace())
+            if not finished_wait and running.execution_done.is_set():
                 await running.done.wait()
-                settled = True
-            if not settled:
+                finished_wait = True
+            if not finished_wait:
                 # The supervisor is still waiting for settlement (for example a delayed
                 # terminal write). A foreground reply must never invent an outcome, and
                 # the pending tool journal is what recovery needs, so the run pauses.
@@ -728,8 +728,7 @@ class ExecutionSupervisor:
                         and running.controller is not None:
                     running.controller.request_cancel()
                     self._request_stop(running)
-                    if running.persistence_task is not None:
-                        running.persistence_task.cancel()
+                    self._cancel_persistence(running)
                 continue
             # The write raised or exceeded its round-trip budget. Authority is derived
             # from the last *confirmed* renewal; when that window passes, local work stops.
@@ -773,6 +772,19 @@ class ExecutionSupervisor:
                 name=f"job-cancel-{running.job_id[:8]}")
             running.cancel_task = forward
             forward.add_done_callback(_consume_task)
+
+    @staticmethod
+    def _cancel_persistence(running: _Running) -> None:
+        """Cancel the result digest at most once.
+
+        The digest records a cancelled summary in its ready row before returning. A
+        second cancellation while that row is being committed would discard the failed
+        status, and the settlement retry would then reuse a row still marked ``none``.
+        """
+        task = running.persistence_task
+        if task is not None:
+            running.persistence_task = None
+            task.cancel()
 
     async def _forward_cancel(self, job_id: str, generation: int,
                               running: _Running) -> ExecutionOutcome | None:
@@ -1129,8 +1141,7 @@ class ExecutionSupervisor:
         running = self._running.get(job_id)
         if running is not None and running.controller is not None:
             running.controller.request_cancel()
-            if running.persistence_task is not None:
-                running.persistence_task.cancel()
+            self._cancel_persistence(running)
             # A terminable adapter is asked immediately rather than waiting for the next
             # heartbeat tick; the confirmation still requires observed termination.
             await self._forward_cancel(
@@ -1406,9 +1417,10 @@ class ExecutionSupervisor:
                 # One bounded observation under this short claim; no live poller lease.
                 detail = None
                 try:
-                    if cancel_requested and callable(getattr(adapter, "cancel", None)):
+                    cancel = getattr(adapter, "cancel", None)
+                    if cancel_requested and callable(cancel):
                         status = await bounded(
-                            adapter.cancel(decision.operation),
+                            cancel(decision.operation),
                             self.config.recovery_probe_timeout_seconds)
                     else:
                         status = await bounded(

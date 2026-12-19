@@ -27,15 +27,12 @@ from perennial_agent import (
     RemoteOperation,
     ToolAttemptRef,
     ToolContext,
-    ToolResult,
 )
 from perennial_agent.recovery import (
     Attached,
     ConfirmedAbsent,
-    Finished,
     RecoveryProbe,
     Unavailable,
-    UnknownOutcome,
 )
 
 
@@ -657,8 +654,8 @@ class ChildAgentAdapter:
                 identity=identity,
                 correlation_id=correlation_id,
             )
-        except (ChildEnvironmentOffline, ConnectionError, OSError, TimeoutError):
-            raise ChildEnvironmentOffline("Child environment is offline")
+        except (ChildEnvironmentOffline, ConnectionError, OSError, TimeoutError) as exc:
+            raise ChildEnvironmentOffline("Child environment is offline") from exc
         return await self.host.bind_child_run(
             link["owner_id"], link["parent_execution_key"], run_id)
 

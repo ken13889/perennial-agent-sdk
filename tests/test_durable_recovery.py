@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from contextlib import suppress
 
 import pytest
 from pydantic import Field
-from sqlalchemy import select, update
+from sqlalchemy import update
 
 from perennial_agent import (
     AdapterStatus,
@@ -19,13 +18,11 @@ from perennial_agent import (
     ConfirmedAbsent,
     ConfirmedStopped,
     Finished,
-    RecoveryReceipt,
+    PendingRun,
     RemoteOperation,
     RunWork,
     ToolAttemptRef,
-    ToolPending,
     ToolSpec,
-    ToolWork,
     Unavailable,
     UnknownOutcome,
     WakeWork,
@@ -65,7 +62,8 @@ async def create_waiting_tool_job(sdk, conversation="c"):
 
 
 async def registered(store, conversation="c", *, finish=False, recovery_policy="manual",
-                     max_launches=1, timeout=30, observation_policy="active"):
+                     max_launches=1, timeout=30,  # noqa: ASYNC109 -- test fixture budget
+                     observation_policy="active"):
     await store.create_conversation(conversation, "system", owner_id="test-owner")
     lease = await store.acquire("run:" + conversation, 30)
     run = await store.start_run(lease, conversation, "task", "req")
@@ -122,7 +120,7 @@ async def test_exact_run_resume_with_a_newer_active_run_returns_old_result(confi
         assert again.run_id == first.run_id and again.content == "one done"
         assert len(sdk.model.calls) == calls_before
         assert (await owner.status("c"))["run_state"] == "waiting_tool"
-        with pytest.raises(Exception):
+        with pytest.raises(PendingRun, match="no longer exists"):
             await owner.resume("c", expected_run_id="missing-run-id")
 
 
@@ -479,10 +477,6 @@ async def test_passive_observation_parks_without_a_live_lease(config):
 
 async def test_blocking_parent_parks_and_settlement_wakes_it_once(config):
     from tests.test_async_jobs import async_config, until
-    from examples.orchestration.child_agent_host import (
-        ChildAgentAdapter, ChildRouteConfig, HostStore, SDKChildRoute,
-    )
-    from perennial_agent import ExecutionIdentity
     adapter = ProbeAdapter(probe=Finished(AdapterStatus("completed", "job result")),
                            statuses=[AdapterStatus("completed", "job result")])
     spec = ToolSpec("job", "d", Args, None, True, adapter=adapter,
@@ -656,7 +650,7 @@ async def test_expired_owner_cannot_release_a_live_lease(store):
     lease, run, job, _ = await registered(store)
     await store.release(lease)
     claim = await store.claim_job(job["id"], "live-owner", 30)
-    reserved = await store.reserve_dispatch(
+    await store.reserve_dispatch(
         job["id"], "live-owner", claim["claim_generation"], new_launch=False)
     # A heartbeat extends the same generation and revision without changing them.
     assert await store.job_heartbeat(job["id"], "live-owner", claim["claim_generation"], 30,
@@ -670,8 +664,6 @@ async def test_expired_owner_cannot_release_a_live_lease(store):
 
 
 async def test_blocking_passive_call_parks_the_parent_and_wakes_it(config):
-    from tests.test_async_jobs import until
-
     class PassiveAdapter(ProbeAdapter):
         poll_interval_seconds = 0.01
         deduplicates_launch = True
@@ -774,8 +766,8 @@ async def test_shutdown_abandons_recoverable_external_without_cancelling(config)
 
 
 async def test_recovery_work_pagination_and_agent_filter(config):
-    from tests.test_async_jobs import async_config
     from perennial_agent import ExecutionIdentity, RunWork
+    from tests.test_async_jobs import async_config
     base = async_config(config)
     async with make_sdk(base, ScriptedModel([])) as sdk:
         await stop_scheduler(sdk)

@@ -116,16 +116,6 @@ from .lifecycle import (
     ToolWork,
     WakeWork,
 )
-from .recovery import (
-    Attached,
-    ConfirmedAbsent,
-    ConfirmedStopped,
-    Finished,
-    RecoveryDecision,
-    RecoverableExecutionAdapter,
-    Unavailable,
-    UnknownOutcome,
-)
 from .platform import Perennial
 from .prices import Prices
 from .projection import (
@@ -152,6 +142,16 @@ from .realtime import (
     RealtimeEvent,
     RealtimeSession,
     RealtimeSetup,
+)
+from .recovery import (
+    Attached,
+    ConfirmedAbsent,
+    ConfirmedStopped,
+    Finished,
+    RecoverableExecutionAdapter,
+    RecoveryDecision,
+    Unavailable,
+    UnknownOutcome,
 )
 from .scopes import OwnerScope, SystemScope
 from .sdk import AgentSDK
@@ -251,6 +251,10 @@ __all__ = [
     "RunStateError", "SignalConflict", "SignalError", "SignalInboxFull", "ToolCompletionError",
     "ToolCompletionRejected", "ToolNotAwaiting", "ToolResultConflict",
     "UnknownAuthorization", "UnknownConversation", "UnknownExecution",
+    # durable recovery and host-managed scheduling
+    "RecoveryReceipt", "RecoveryWorkPage", "RunWork", "ToolWork", "WakeWork",
+    "Attached", "ConfirmedAbsent", "ConfirmedStopped", "Finished", "RecoveryDecision",
+    "RecoverableExecutionAdapter", "Unavailable", "UnknownOutcome", "ToolAttemptRef",
 ]
 
 from .errors import EventCursorExpired, RequestQueueFull

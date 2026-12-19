@@ -19,18 +19,6 @@ import json
 from contextlib import suppress
 from pathlib import Path
 
-from pydantic import Field
-
-from common import (
-    NullEmbedder,
-    NullIndex,
-    ScriptedModel,
-    CharCounter,
-    make_config,
-    make_worker,
-    scratch_directory,
-    tool_call,
-)
 from child_agent_host import (
     Attached,
     ChildAgentAdapter,
@@ -38,11 +26,19 @@ from child_agent_host import (
     HostStore,
     SDKChildRoute,
 )
+from common import (
+    ScriptedModel,
+    make_config,
+    make_worker,
+    scratch_directory,
+    tool_call,
+)
+from pydantic import Field
+
 from perennial_agent import (
     AsyncToolConfig,
     Completion,
     ExecutionIdentity,
-    RemoteOperation,
     ToolAttemptRef,
     ToolContext,
     ToolSpec,

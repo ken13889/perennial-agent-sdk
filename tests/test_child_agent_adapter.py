@@ -10,13 +10,11 @@ import pytest
 from examples.orchestration.child_agent_host import (
     ChildAgentAdapter,
     ChildContractViolation,
-    ChildEnvironmentOffline,
     ChildRouteConfig,
     HostStore,
     SDKChildRoute,
 )
 from perennial_agent import (
-    AdapterStatus,
     AgentSDK,
     Attached,
     Completion,
@@ -230,17 +228,17 @@ async def test_depth_and_fan_out_budgets_allow_nested_children(config, tmp_path)
         host, ChildRouteConfig(route=route, max_depth=3, max_children_per_run=2),
         poll_interval_seconds=0.01)
     # main -> review (depth 1)
-    op1 = await adapter.start({"task": "review"}, None, context=context(
+    await adapter.start({"task": "review"}, None, context=context(
         key="level-1", conversation="main", run="r1"))
     link1 = await host.get("test-owner", "level-1")
     assert link1["depth"] == 1
     # review -> tests (depth 2): nested child invocation must be allowed.
-    op2 = await adapter.start({"task": "tests"}, None, context=context(
+    await adapter.start({"task": "tests"}, None, context=context(
         key="level-2", conversation=link1["child_conversation_id"], run="r2"))
     link2 = await host.get("test-owner", "level-2")
     assert link2["depth"] == 2
     # tests -> leaf (depth 3)
-    op3 = await adapter.start({"task": "leaf"}, None, context=context(
+    await adapter.start({"task": "leaf"}, None, context=context(
         key="level-3", conversation=link2["child_conversation_id"], run="r3"))
     link3 = await host.get("test-owner", "level-3")
     assert link3["depth"] == 3
@@ -268,7 +266,6 @@ async def test_depth_and_fan_out_budgets_allow_nested_children(config, tmp_path)
 
 
 async def test_nested_main_review_tests_with_one_worker_slot(config, tmp_path):
-    from pydantic import Field
     from perennial_agent import AsyncToolConfig, ToolSpec
     from perennial_agent.tools import Arguments
     from tests.helpers import tool_completion

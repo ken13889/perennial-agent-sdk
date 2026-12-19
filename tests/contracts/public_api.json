@@ -215,6 +215,12 @@
     "validate_async": "(self) -> 'AsyncToolConfig'"
    }
   },
+  "Attached": {
+   "fields": {
+    "operation": "RemoteOperation"
+   },
+   "kind": "class"
+  },
   "Attachment": {
    "fields": {
     "data": "bytes",
@@ -414,6 +420,14 @@
    "kind": "class"
   },
   "ConfigurationError": {
+   "kind": "class"
+  },
+  "ConfirmedAbsent": {
+   "fields": {},
+   "kind": "class"
+  },
+  "ConfirmedStopped": {
+   "fields": {},
    "kind": "class"
   },
   "ConservativeTokenCounter": {
@@ -693,6 +707,12 @@
     "put": "(self, key: 'str', data: 'bytes') -> 'None'",
     "put_file": "(self, key: 'str', path: 'str | Path') -> 'None'"
    }
+  },
+  "Finished": {
+   "fields": {
+    "status": "AdapterStatus"
+   },
+   "kind": "class"
   },
   "GenerationDeferred": {
    "kind": "class"
@@ -1302,7 +1322,39 @@
     "reconnect": "async (self, operation: 'RemoteOperation') -> 'RemoteOperation | None'"
    }
   },
+  "RecoverableExecutionAdapter": {
+   "kind": "class",
+   "methods": {
+    "recover": "async (self, attempt: 'ToolAttemptRef') -> 'RecoveryProbe'"
+   }
+  },
+  "RecoveryDecision": {
+   "fields": {
+    "action": "Literal['attach', 'settle', 'unavailable', 'same_launch', 'replace_launch', 'uncertain']",
+    "operation": "RemoteOperation | None",
+    "reason": "str",
+    "retry_after_seconds": "float | None",
+    "status": "AdapterStatus | None"
+   },
+   "kind": "class"
+  },
+  "RecoveryReceipt": {
+   "fields": {
+    "item": "RecoveryWorkItem",
+    "reason": "str",
+    "retry_at": "float | None",
+    "status": "Literal['handled', 'stale', 'busy', 'deferred', 'needs_attention']"
+   },
+   "kind": "class"
+  },
   "RecoveryRequired": {
+   "kind": "class"
+  },
+  "RecoveryWorkPage": {
+   "fields": {
+    "items": "list[RecoveryWorkItem]",
+    "next_cursor": "str | None"
+   },
    "kind": "class"
   },
   "RedisAdmissionGate": {
@@ -1351,6 +1403,20 @@
    "kind": "class"
   },
   "RunStateError": {
+   "kind": "class"
+  },
+  "RunWork": {
+   "fields": {
+    "agent_id": "str | None",
+    "conversation_id": "str",
+    "eligible_at": "float",
+    "kind": "Literal['run']",
+    "partition": "str | None",
+    "reason": "str",
+    "run_id": "str | None",
+    "signal_seq": "int | None",
+    "source": "Literal['run', 'signal']"
+   },
    "kind": "class"
   },
   "RunnableConversation": {
@@ -1583,6 +1649,14 @@
     "stale_pending": "async (self, *, older_than: 'float', limit: 'int' = 100) -> 'list[tuple[str, Beat]]'"
    }
   },
+  "ToolAttemptRef": {
+   "fields": {
+    "execution_key": "str",
+    "launch_number": "int",
+    "remote_operation_id": "str | None"
+   },
+   "kind": "class"
+  },
   "ToolCompleted": {
    "fields": {
     "result": "ToolResult"
@@ -1775,6 +1849,20 @@
     "schema": "(self) -> 'JSON'"
    }
   },
+  "ToolWork": {
+   "fields": {
+    "agent_id": "str | None",
+    "claim_generation": "int",
+    "conversation_id": "str",
+    "eligible_at": "float",
+    "job_id": "str",
+    "kind": "Literal['tool']",
+    "launch_number": "int",
+    "partition": "str | None",
+    "state_revision": "int"
+   },
+   "kind": "class"
+  },
   "TurnContext": {
    "fields": {
     "conversation_id": "str",
@@ -1787,6 +1875,12 @@
   "TurnContextProvider": {
    "kind": "_CallableGenericAlias"
   },
+  "Unavailable": {
+   "fields": {
+    "retry_after_seconds": "float | None"
+   },
+   "kind": "class"
+  },
   "UnknownAuthorization": {
    "kind": "class"
   },
@@ -1794,6 +1888,10 @@
    "kind": "class"
   },
   "UnknownExecution": {
+   "kind": "class"
+  },
+  "UnknownOutcome": {
+   "fields": {},
    "kind": "class"
   },
   "UnknownTimeline": {
@@ -1869,6 +1967,18 @@
     "update": "async (self, label: 'str', *, base_url: 'str | None' = None, api_style: 'str | None' = None, settings: 'JSON | None' = None) -> 'JSON'",
     "update_key": "async (self, vendor: 'str', label: 'str', *, enabled: 'bool | None' = None, secret: 'str | None' = None, release: 'bool' = False) -> 'JSON'"
    }
+  },
+  "WakeWork": {
+   "fields": {
+    "agent_id": "str | None",
+    "conversation_id": "str",
+    "eligible_at": "float",
+    "eligible_run_id": "str | None",
+    "kind": "Literal['wake']",
+    "partition": "str | None",
+    "revision": "int"
+   },
+   "kind": "class"
   },
   "build_chat_model": {
    "kind": "function",

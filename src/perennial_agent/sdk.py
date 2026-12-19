@@ -3239,8 +3239,9 @@ class AgentSDK:
                 _callback_handler(callback, context) if callback is not None else None)
             policy, launches = self._recovery_policy_for(
                 name, getattr(spec, "recovery_policy", None) if spec is not None else None)
-            if spec is not None and getattr(spec, "max_launches", None) is not None:
-                launches = int(spec.max_launches)
+            configured_launches = getattr(spec, "max_launches", None)
+            if spec is not None and configured_launches is not None:
+                launches = int(configured_launches)
             return ExecutionTarget(
                 tool_name=name, skill_name=skill_name or None, handler=handler,
                 adapter=_context_adapter(spec.adapter, context) if spec else None,
@@ -3948,6 +3949,7 @@ class AgentSDK:
         last: tuple[float, str, str] | None = None
         for row in rows:
             kind = row["kind"]
+            item: RunWork | WakeWork | ToolWork
             if kind == "run":
                 item = RunWork(
                     conversation_id=row["conversation_id"], partition=row["partition"],

@@ -45,7 +45,9 @@ def main() -> int:
     if origin.is_relative_to(checkout):
         raise SystemExit(f"wheel smoke imported the checkout source: {origin}")
     names = [schema["function"]["name"] for schema in TOOL_SCHEMAS]
-    assert names == ["search_history", "read_history", "run_command", "execute_skill"], names
+    assert names == [
+        "search_history", "read_history", "read_tool_result", "run_command", "execute_skill",
+    ], names
     assert any("execution_mode" in json.dumps(schema) for schema in TOOL_SCHEMAS)
 
     from importlib.resources import files

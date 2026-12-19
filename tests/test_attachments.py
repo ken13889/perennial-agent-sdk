@@ -812,14 +812,22 @@ async def test_stale_scan_does_not_remove_upload_that_became_ready(config, tmp_p
             byte_size=4, created_at=1)
         sdk.attachment_store.blobs.put(row["key"], b"data")
         scan = sdk.store.stale_pending_files
+        lock = asyncio.Lock()
+        promoted: list[dict] = []
 
         async def promote(*args, **kwargs):
-            rows = await scan(*args, **kwargs)
-            assert await sdk.store.mark_file_ready(row["id"])
-            return rows
+            # The scheduler runs the same sweep on startup, so serializing the scan and
+            # the promotion keeps both sweeps from racing to promote the same row.
+            async with lock:
+                rows = await scan(*args, **kwargs)
+                if rows:
+                    assert await sdk.store.mark_file_ready(row["id"])
+                    promoted.extend(rows)
+                return rows
 
         monkeypatch.setattr(sdk.store, "stale_pending_files", promote)
         assert await sdk.files.sweep_stale_uploads() == 0
+        assert promoted == [{"id": row["id"], "key": row["key"]}]
         assert await sdk.store.get_file(row["id"], "owner") is not None
         assert sdk.attachment_store.blobs.get(row["key"]) == b"data"
 

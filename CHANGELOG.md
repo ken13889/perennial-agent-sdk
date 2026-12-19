@@ -20,6 +20,9 @@
 - Reference durable child-agent host store and adapter in
   `examples/orchestration/child_agent_host.py`, with a runnable
   `examples/orchestration/j_child_agent_adapter.py` nested main -> review -> tests demo.
+- The durable recovery types (`RunWork`, `WakeWork`, `ToolWork`, `RecoveryReceipt`,
+  `RecoveryWorkPage`, `RecoveryDecision`, the `RecoveryProbe` variants,
+  `RecoverableExecutionAdapter` and `ToolAttemptRef`) are exported from the package root.
 - Schema revision 33 adds the dispatch journal fields and conservative backfill for
   previously started jobs; existing results, waiting calls, authorizations and transcript
   anchors are preserved.
