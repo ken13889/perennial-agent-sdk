@@ -77,5 +77,5 @@ check_untyped_defs = true
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-module = ["websockets", "websockets.*", "transformers", "jsonschema", "jsonschema.*", "essential_rate_limiter", "essential_rate_limiter.*", "boto3", "boto3.*"]
+module = ["websockets", "websockets.*", "transformers", "jsonschema", "jsonschema.*", "essential_rate_limiter", "essential_rate_limiter.*", "boto3", "boto3.*", "keyring", "keyring.*"]
 ignore_missing_imports = true

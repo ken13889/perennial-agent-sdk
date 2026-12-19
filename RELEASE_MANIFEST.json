@@ -153,7 +153,7 @@
     "local_testing/tests/test_lifecycle.py": "28e5159d1288c87c4adc97d0879ea2ae4d928a2ebb73107ef927efa462a90f24",
     "local_testing/tests/test_retained_boundaries.py": "ae40394df954f85b6bf940cd7da47ebaf811e93cc85ca5f69381a15a98cbbd27",
     "local_testing/tests/test_review_failures.py": "f0a1289d5a7bb1fc4af279caf9477d66499f037de7ad16354a1b711262c2393d",
-    "pyproject.toml": "c1627cf38b9389efaba46f76ce90957428c763a49a2c9005f1d2d34d2ad1461d",
+    "pyproject.toml": "5b9473fb2756f4c01fdd9b4280b39020f036446b7882bd7b06a74b2dda68d59b",
     "requirements-tested.txt": "9119998ed3357ee084a8e557b4348148c786f4b2478c6d9d099bcb0e7ec22c39",
     "scripts/build_release.py": "e03d53901f573a7681df855791bd719fd1701611f7ff88f8374597dc5370a85d",
     "scripts/claude_code_live.py": "1b75b9716254e5f90effb51df387141b70f3ebf79e8acda40e8408b43af49819",
@@ -170,7 +170,7 @@
     "src/perennial_agent/attachments.py": "c535953b3e689211d9f6116fe2bf540e0a0e6c34a52c84fccb7ce33cb6d2e05c",
     "src/perennial_agent/blob_lifecycle.py": "39e0088333f59ba41fc5c153881c86d80c0773901bec0d88569bd952f8695efb",
     "src/perennial_agent/blobcrypt.py": "b157548123420f207c30113b147935d4c785c2fb856918350c9a117692736976",
-    "src/perennial_agent/blobstores.py": "42f530a1055c49463e16e0b21a83d2055362522d4d214453947d94f3ae46a623",
+    "src/perennial_agent/blobstores.py": "68903e9c5761a4d5e0e635f20476efa732301eabd25dfc1d27f634c0fed08df0",
     "src/perennial_agent/budgets.py": "a49612ff2f46bb13943739181cf2b299bd9b8ef8c07e60b646f32cacba1e1b05",
     "src/perennial_agent/claude_accounts.py": "2a296498a4442596491a8614dca295827ddb5c76c56ec5e3e2a534c9a8a4222f",
     "src/perennial_agent/claude_code.py": "1762c1c88c8cc1f178756014605af79013e13320e129ba86779bfb9fcf5f4baa",
@@ -411,7 +411,7 @@
     "commit": "1cb264738c41abe3c4300e5cbbff665fd1de1bbd",
     "commit_subject": "One job tool and short job codes (schema revision 28)",
     "file_count": 392,
-    "tree_sha256": "b661186bf308fead6776b179d6cd63b98272e812ec15da842a3d76ae35e46ff3",
+    "tree_sha256": "4b98eb45ea84658cb4216797ea0ef122f5040541894dc90e7ecbadfc31820f17",
     "working_tree_dirty": true
   },
   "version": "0.1.1"

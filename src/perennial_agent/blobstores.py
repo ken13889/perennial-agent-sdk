@@ -42,7 +42,9 @@ def _private(path: Path) -> None:
     import ctypes
     from ctypes import wintypes
 
-    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    # WinDLL is defined by typeshed only on Windows; _private only reaches this branch on nt.
+    win_dll = getattr(ctypes, "WinDLL")  # noqa: B009 -- platform-specific attribute
+    security = win_dll("advapi32", use_last_error=True)
     descriptor = wintypes.LPVOID()
     convert = security.ConvertStringSecurityDescriptorToSecurityDescriptorW
     convert.argtypes = [
@@ -60,7 +62,7 @@ def _private(path: Path) -> None:
         if not apply(str(path), 0x80000004, descriptor):
             raise OSError("Cannot set private blob permissions")
     finally:
-        free = ctypes.WinDLL("kernel32").LocalFree
+        free = win_dll("kernel32").LocalFree
         free.argtypes = [wintypes.LPVOID]
         free(descriptor)
 
