@@ -4,7 +4,9 @@ A small working application that combines the **current sibling source trees**:
 Perennial SDK, perennial-observer, perennial-authorization, and the single
 authorization-owned contracts 1.2.0 artifact. It uses no imports from their tests.
 All run data, SQLite databases, snapshots, archives and local publication effects
-live under this folder's ignored `data/` directory.
+live under this folder's ignored `data/` directory. Application and test logs and
+JUnit XML files live under the ignored `log/` directory; the app writes
+`log/local_testing.log` when it runs.
 
 ## Start on this machine
 

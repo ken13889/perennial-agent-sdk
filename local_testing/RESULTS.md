@@ -101,7 +101,7 @@ dependency inventory. These local files are ignored by Git.
   identities, exact evaluation, actual effective-input/event retention, separate
   service instances across approval retries, no duplicate file effect, immutable
   decisions, denial preventing publication, and HTTP token/origin/path controls.
-  See `test-results.xml` and the source under `tests/`.
+  See `log/test-results.xml` and the source under `tests/`.
 - Ruff: passed for the complete `local_testing` Python implementation.
 - Browser JavaScript: Node syntax check passed.
 - `setup.ps1`: executed successfully; dependency check reports all **50**

@@ -6,36 +6,50 @@ crashes and restarts, and compacts long contexts without losing the original tra
 
 ## Features
 
-**Agent loop and memory**
-
-- Tool-calling loop with built-in history, result, command and skill tools, plus your own
-  registered tools, parallel tool calls and background jobs.
-- Automatic context compaction, derived from VS Code's agent
-  ([provenance](docs/upstream.md)). Open background jobs are never forgotten by a summary.
-- Permanent SQL transcript (PostgreSQL or SQLite) with BM25 and embedding search over
-  history in Qdrant.
-- Files of any type, with local or S3 storage ([attachments](docs/attachments.md)).
-
-**Durability and control**
-
-- Resumable runs, idempotent requests, and no blind retry of a command that may have run.
-- Suspend, resume, cancel, approval hooks, external tool results and a replayable event
-  log for your own scheduler ([orchestration](docs/orchestration.md)).
-- Owner isolation, conversation branching and deletion, cold storage for old history.
-
-**Models**
-
-- OpenAI-compatible endpoints (`chat/completions` or `responses`) with failover and
-  optional Redis [admission queues](docs/admission.md).
-- [Claude Code backend](docs/claude-code.md): run on your own Claude subscription.
-- [Model vendors](docs/vendors.md): several providers and API keys, stored encrypted, with rotation.
-- Token usage per project and model, costs from your own price rules, and budget alerts.
-- A local [administration page and HTTP API](docs/vendors.md#administration-page-and-http-api)
-  for all of it.
-
-**Also** timelines and [realtime voice calls](docs/multimodal-conversations.md), an optional
-[OpenAI-compatible Responses endpoint](docs/responses-api.md), and
-[OpenTelemetry](docs/observability.md) with operator commands.
+- **Durable agent runs that survive crashes and restarts.** Every turn is checkpointed;
+  the same request id returns the same run; a command that may have run is never retried
+  blindly.
+- **Async tool calls that wake the model up.** A tool can hand back a job and the model
+  keeps working; the SDK tells it when the job finishes, stalls or fails, so it never
+  sleeps forever or has to poll with a timeout. A call waiting on another service
+  releases the worker and resumes when the result arrives.
+- **Results from outside the agent.** Other services or nested child agents can complete
+  a tool call later, with duplicate, conflicting and late results handled safely.
+- **Human approval inside a run.** Pause before a tool call, resolve it from anywhere
+  and resume where the run stopped; suspend, cancel and external signals work the same
+  way ([orchestration](docs/orchestration.md), [events](docs/events.md)).
+- **Compaction that keeps the original transcript.** Long conversations are summarized
+  in the style of VS Code's agent ([provenance](docs/upstream.md)); the full transcript
+  stays stored and open background jobs are never forgotten.
+- **One timeline per conversation.** History, files, retries, forks and host-written
+  turns are one durable record, with background derivations (transcript, description,
+  extraction) and [realtime voice calls](docs/multimodal-conversations.md).
+- **Bring your own timeline.** If your application already stores its own turns, the SDK
+  answers a turn in place, accepts changing turn context and links results back to your
+  records ([host runs](docs/host-runs.md)).
+- **Search across conversation history.** BM25 and embedding search in Qdrant over a
+  permanent PostgreSQL or SQLite transcript.
+- **Files of any type, stored securely.** Images, PDFs, text and binary files, local or
+  on S3, encrypted at rest and described or extracted for the model
+  ([attachments](docs/attachments.md)).
+- **Cold storage for old history.** Summarized turns move to sealed archive segments and
+  page back transparently.
+- **Any model, several at once.** OpenAI-compatible chat or responses endpoints with
+  failover and Redis [admission queues](docs/admission.md); your own Claude subscription
+  through the [Claude Code backend](docs/claude-code.md); multiple
+  [vendors and keys](docs/vendors.md) with rotation.
+- **Usage, costs and budgets.** Token totals per project, vendor, key and model; your
+  own price rules; budget alerts; a local
+  [administration page and HTTP API](docs/vendors.md#administration-page-and-http-api).
+- **Credit and quota gates.** Generation hooks can reserve before a model call, defer a
+  generation and retry when capacity returns, surviving restarts.
+- **Recovery driven by your own scheduler.** List exact recovery work for runs, wakeups
+  and nested child-agent tool jobs, and choose whether a failed operation is observed or
+  retried ([durable recovery](docs/durable-recovery.md)).
+- **In-place schema upgrades** that preserve waiting tool calls, authorizations and
+  transcripts ([SDK upgrades](docs/sdk-upgrades.md)).
+- **Optional extras:** an OpenAI-compatible [Responses endpoint](docs/responses-api.md)
+  and [OpenTelemetry](docs/observability.md) spans and metrics.
 
 The SDK has no built-in shell or sandbox: commands run through your code.
 
@@ -131,7 +145,10 @@ With Docker Compose, see [running it in Docker](docs/vendors.md#docker).
 | [API](docs/api.md) | SDK, scopes, hooks and tools |
 | [Architecture](docs/architecture.md), [operations](docs/operations.md) | Storage, compaction, recovery, runbook |
 | [Orchestration](docs/orchestration.md), [lifecycle](docs/lifecycle.md) | External schedulers and run states |
+| [Durable recovery](docs/durable-recovery.md), [host runs](docs/host-runs.md) | Recovery work, host scheduling, host timelines |
 | [Tools](docs/tools.md), [events](docs/events.md), [admission](docs/admission.md) | Execution, events and signals, queues |
+| [Attachments](docs/attachments.md), [multimodal conversations](docs/multimodal-conversations.md) | Files, timelines, derivations, realtime calls |
+| [Schemas and upgrades](docs/sdk-upgrades.md), [Responses endpoint](docs/responses-api.md), [observability](docs/observability.md) | Upgrades, OpenAI-compatible API, OpenTelemetry |
 | [Status](docs/status.md) | What has actually been verified |
 
 Runnable examples are in [examples/](examples/).

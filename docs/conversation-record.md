@@ -186,9 +186,8 @@ tables, because Relay does not use SDK runs today.
   sealed every blob (repeatable; file blobs move to keyed names). Nothing reads plaintext
   blobs at run time, so there is no "version 0" read path.
 
-**Revision 26: runs on the timeline.** Implemented as designed in
-`docs/revision-26-plan.md` (implementation design): positions on the conversation's
-timeline, user turns and answers as beats, run detail as `run_items`, fork timelines,
+**Revision 26: runs on the timeline.** Implemented as designed: positions on the
+conversation's timeline, user turns and answers as beats, run detail as `run_items`, fork timelines,
 the `migrate-history` pass and tool steps. Still open: removing the request text from
 `run_requests` and the Responses store, moving attachment notes to derivations, and
 archiving beat content.

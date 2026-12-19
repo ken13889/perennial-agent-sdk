@@ -8,10 +8,30 @@ Commands:
 import argparse
 import asyncio
 import json
+import logging
 
-from .engine import DATA, read_json, run_experiment
+from .engine import DATA, HERE, read_json, run_experiment
 from .review import decide, request_review, revoke_process_credentials
 from .state import AppState
+
+LOG_DIR = HERE / "log"
+
+
+def _configure_logging() -> None:
+    """Write application logs under local_testing/log so run output stays in one place."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    root = logging.getLogger()
+    if root.level == logging.NOTSET or root.level > logging.INFO:
+        root.setLevel(logging.INFO)
+    if any(isinstance(handler, logging.FileHandler)
+           and getattr(handler, "baseFilename", None) == str(LOG_DIR / "local_testing.log")
+           for handler in root.handlers):
+        return
+    handler = logging.FileHandler(LOG_DIR / "local_testing.log", encoding="utf-8")
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    root.addHandler(handler)
 
 
 def _report(summary: dict, directory: str | None = None) -> dict:
@@ -90,6 +110,7 @@ async def review_retry(args):
 
 
 def main():
+    _configure_logging()
     parser = argparse.ArgumentParser(description="Local SDK + observer + authorization integration app")
     parser.add_argument("command", choices=["serve", "run", "review-retry"], nargs="?", default="serve")
     parser.add_argument("--offline", action="store_true", help="Explicit scripted model; never contacts a provider")
