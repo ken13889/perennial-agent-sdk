@@ -13,7 +13,7 @@ from perennial_observer.contracts import Actor, OperationContext, RunLink
 from local_testing.assurance import RetainedPublicationProvider
 from local_testing.state import AppState, UnsupportedAppSchema
 
-FIXTURE = Path(__file__).resolve().parents[2] / "docs/audits/fixtures/app-state-v1-actual.sql"
+FIXTURE = Path(__file__).resolve().parents[1] / "fixtures/app-state-v1-actual.sql"
 
 
 def test_original_v1_upgrade_preserves_rows_and_reopens(tmp_path):

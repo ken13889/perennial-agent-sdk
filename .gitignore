@@ -20,3 +20,5 @@ reports/owner-*.txt
 reports/limiter-*.txt
 reports/
 attachments/
+# Developer-local model verification script, not a deliverable.
+lab/models/verify_minicpm_config.ps1

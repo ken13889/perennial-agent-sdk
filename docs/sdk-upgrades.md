@@ -238,8 +238,6 @@ key actions, check constraints, and the feed allocator before execution. They re
 structural drift without resetting the database. Prompt truncation and summary hints
 follow the actual read/search tool subset independently of history-indexing policy.
 
-See [audit fixes and validation](audits/2026-11-15-sdk-audit-fixes.md).
-
 ## Further library review: adapters and staging
 
 Responses and Conversations API reads, idempotency replay, restart scans and mutations
@@ -264,8 +262,7 @@ permanent response failure.
 Provider-reported response usage is projected from retained event-feed records, so hot
 event archival does not erase it. Historical usage is limited by the feed's declared
 bootstrap coverage. Purge reports count only jobs actually removed by that transaction.
-See the [full-library review](audits/2026-11-15-full-library-review.md) for regression
-coverage and verification boundaries.
+Regression coverage and verification boundaries are enforced by the current test suite.
 
 An unbound queued/in-progress response is also pending work for idle profile,
 execution identity and history-tool reconfiguration. Complete or cancel its staging

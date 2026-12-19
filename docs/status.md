@@ -25,8 +25,7 @@ plus **74 live PostgreSQL/Qdrant/MinIO integration tests**. Lint, types,
 API/event contracts and a freshly installed wheel smoke test passed. The additional
 full-library review closes 13 findings with 20 new unit regressions and 22 focused
 PostgreSQL regressions, including parallel cancellation, staging, reconfiguration
-and file-reservation races. See the [full-library review and evidence](audits/2026-11-15-full-library-review.md).
-The [preceding audit closure](audits/2026-11-15-sdk-audit-fixes.md) remains historical.
+and file-reservation races.
 
 That validation excluded the optional Redis admission integration modules and did not
 migrate existing project databases or produce a release. The harness's Linux
@@ -65,7 +64,6 @@ races). Streaming for the Responses endpoint is deferred; see [responses-api](re
 
 ## Documents
 
-- [2026-11-08 structure audit](audits/2026-11-08-structure.md)
 - [Architecture](architecture.md)
 - [Operations](operations.md)
 - [Public API](api.md)
