@@ -233,7 +233,7 @@ __all__ = [
     "EndpointConfig", "ClaudeCodeSettings", "EmbeddingConfig", "MemoryConfig", "ToolContext", "ToolResult",
     "TurnContext", "TurnContextProvider",
     "ContextAwareExecutionAdapter", "RunResult", "Event", "EVENT_SCHEMA_VERSION", "Message", "Completion", "TOOL_SCHEMAS",
-    "JOB_TOOL_SCHEMAS", "ToolSpec", "ToolDisplay", "SkillSpec",
+    "JOB_TOOL_SCHEMAS", "ToolSpec", "ToolDisplay", "task_tool", "SkillSpec",
     "AsyncJobController", "JobCancelled", "ExecutionAdapter", "RemoteOperation",
     "JobLogPage", "JobLogReader",
     "AdapterStatus", "OpenAICompatible", "OpenAIResponses", "build_chat_model",
@@ -276,6 +276,7 @@ from .lifecycle import (
     QueuedRequestPage,
     QueuedRequestReceipt,
 )
+from .presets import task_tool
 
 __all__ += ["ALL_PARTITIONS", "GlobalEventPage", "PendingToolPage", "QueueCancellationReceipt",
             "QueuedRequestPage", "QueuedRequestReceipt", "EventCursorExpired", "RequestQueueFull"]

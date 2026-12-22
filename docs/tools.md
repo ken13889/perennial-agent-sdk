@@ -221,6 +221,13 @@ way it receives any user message that arrives then ("[Message received while the
 **Hooks are not a sandbox.** The gateway behind your executor must still enforce its own
 authorization, network policy and filesystem permissions.
 
+## Delegating work
+
+`task_tool(name, description, arguments, adapter=..., **options)` is a `ToolSpec` for a tool
+that hands work to another agent or service through an execution adapter. It has kind `task`,
+the `task` card and the tag `delegation`; `options` are any other `ToolSpec` settings (see
+`examples/orchestration/j_child_agent_adapter.py`).
+
 ## Changing an agent's tools
 
 An agent's tool list is part of its profile fingerprint. Workers only run conversations of

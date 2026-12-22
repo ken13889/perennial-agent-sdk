@@ -34,6 +34,8 @@
   cited code changed. Host API: `list_notes`, `read_note`, `delete_note`; event
   `notebook.changed`. Schema revision 35 adds four `notebook_*` tables; existing rows are
   unchanged. See [the notebook](docs/notebook.md).
+- `task_tool(name, description, arguments, adapter=...)` builds the `ToolSpec` of a tool that
+  hands work to another agent or service: kind `task`, card `task`, tag `delegation`.
 
 ## Unreleased - durable recovery for runs and nested agent tools
 

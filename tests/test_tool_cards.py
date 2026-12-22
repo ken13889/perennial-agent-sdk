@@ -143,3 +143,30 @@ async def test_a_task_spec_shows_a_task_card_and_changes_the_profile(config):
     finally:
         await a.store.close()
         await b.store.close()
+
+
+def test_task_tool_is_a_delegation_tool_with_a_task_card():
+    from pydantic import BaseModel
+
+    from perennial_agent import task_tool
+    from perennial_agent.tool_registry import builtin_definitions
+
+    class Args(BaseModel):
+        task: str
+
+    class Adapter:
+        name = "child"
+
+        async def start(self, arguments, controller): ...
+
+        async def status(self, operation): ...
+
+    adapter = Adapter()
+    spec = task_tool("review", "delegate a review", Args, adapter=adapter,  # type: ignore[arg-type]
+                     max_launches=3)
+    assert (spec.kind, spec.display.card, spec.tags, spec.handler, spec.max_launches) == (
+        "task", "task", frozenset({"delegation"}), None, 3)
+    (definition,) = [d for d in builtin_definitions(
+        default_tools=frozenset(), tool_specs=[spec], parallel_safe_callbacks=frozenset(),
+        job_tools_enabled=False, allow_model_cancel=True) if d.name == "review"]
+    assert definition.kind == "task" and definition.display.card == "task"

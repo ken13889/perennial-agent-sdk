@@ -41,7 +41,7 @@ from perennial_agent import (
     ExecutionIdentity,
     ToolAttemptRef,
     ToolContext,
-    ToolSpec,
+    task_tool,
 )
 from perennial_agent.tools import Arguments
 
@@ -124,12 +124,12 @@ async def nested_graph(directory: Path) -> dict:
         host, ChildRouteConfig(route=tests, prompt_template="Run the tests."),
         poll_interval_seconds=0.02)
     tools = [
-        ToolSpec("review", "delegate review", DelegateArgs, None, True,
-                 adapter=review_adapter, recovery_policy="deduplicated_launch",
-                 max_launches=3, observation_policy="passive"),
-        ToolSpec("tests", "delegate tests", DelegateArgs, None, True,
-                 adapter=tests_adapter, recovery_policy="deduplicated_launch",
-                 max_launches=3, observation_policy="passive"),
+        task_tool("review", "delegate review", DelegateArgs, adapter=review_adapter,
+                  recovery_policy="deduplicated_launch", max_launches=3,
+                  observation_policy="passive"),
+        task_tool("tests", "delegate tests", DelegateArgs, adapter=tests_adapter,
+                  recovery_policy="deduplicated_launch", max_launches=3,
+                  observation_policy="passive"),
     ]
     model = ScriptedModel([
         tool_call("review", {"task": "review", "execution_mode": "background"}, "r"),

@@ -2089,6 +2089,10 @@
    "kind": "function",
    "signature": "(projection: 'Projection', *, header: 'str' = '') -> 'str'"
   },
+  "task_tool": {
+   "kind": "function",
+   "signature": "(name: 'str', description: 'str', arguments: 'type[BaseModel] | JSON', *, adapter: 'ExecutionAdapter | ContextAwareExecutionAdapter', **options: 'Any') -> 'ToolSpec'"
+  },
   "to_chat_messages": {
    "kind": "function",
    "signature": "(projection: 'Projection', load: 'MediaLoader | None' = None, *, system: 'str | None' = None) -> 'list[JSON]'"
