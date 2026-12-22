@@ -150,17 +150,16 @@ DESCRIPTIONS = {
         "individual skill definitions are not loaded into this agent's default tool context."
     ),
 }
-# Only these can be handed off: they are the application-owned external executors.
-EXECUTOR_NAMES = frozenset({"run_command", "execute_skill"})
-# Built-in checks that may run concurrently: they read the durable transcript and
-# index and have no external effect. Job-management tools are deliberately excluded
-# because they mutate job state (cancel, retrieval marks).
-PARALLEL_SAFE_BUILTINS = frozenset({"search_history", "read_history", "read_tool_result"})
+# Built-ins whose schema carries the reserved `execution_mode`: the application-owned
+# external executors. What each built-in *is* lives in `tool_registry`.
+_EXECUTOR_SCHEMAS = frozenset({"run_command", "execute_skill"})
 
 JOB_TOOL = "background_jobs"
 _CANCEL_TEXT = ("cancel: request cancellation; reports whether it was confirmed, is pending, or is "
                 "uncertain because an external effect may continue. ")
 JOB_TOOL_MODELS: dict[str, type[Arguments]] = {JOB_TOOL: BackgroundJobsArgs}
+# Names the SDK owns: a host tool may not reuse them.
+BUILTIN_NAMES: frozenset[str] = frozenset(ARGUMENT_MODELS) | frozenset(JOB_TOOL_MODELS)
 JOB_TOOL_DESCRIPTIONS = {
     JOB_TOOL: (
         "Manage this conversation's background jobs by their short ids (\"aab\"). "
@@ -224,7 +223,7 @@ def _schema(name: str, model: type[BaseModel], description: str, *,
 # the reserved `execution_mode` argument; whether a background capability is currently
 # allowed is an execution policy, not a second schema dialect.
 TOOL_SCHEMAS: list[JSON] = [
-    _schema(name, model, DESCRIPTIONS[name], execution_mode=name in EXECUTOR_NAMES)
+    _schema(name, model, DESCRIPTIONS[name], execution_mode=name in _EXECUTOR_SCHEMAS)
     for name, model in ARGUMENT_MODELS.items()
 ]
 JOB_TOOL_SCHEMAS: list[JSON] = [
@@ -313,10 +312,10 @@ class ToolSpec:
         if not self.name or not _TOOL_NAME.fullmatch(self.name):
             raise ValueError(
                 "ToolSpec.name must match [a-zA-Z0-9_-]{1,64} so providers accept it")
-        if self.name in {"search_history", "read_history", "read_tool_result", *EXECUTOR_NAMES}:
-            raise ValueError(f"ToolSpec.name {self.name!r} is reserved by the SDK")
         if self.name in JOB_TOOL_MODELS:
             raise ValueError(f"ToolSpec.name {self.name!r} collides with a job tool")
+        if self.name in BUILTIN_NAMES:
+            raise ValueError(f"ToolSpec.name {self.name!r} is reserved by the SDK")
         if isinstance(self.arguments, dict):
             from jsonschema.validators import validator_for
             validator_for(self.arguments).check_schema(self.arguments)

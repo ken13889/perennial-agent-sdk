@@ -306,12 +306,14 @@ async def test_per_tool_summary_override(config, tmp_path, global_flag, override
 
 
 async def test_sdk_tools_are_exempt_and_executors_are_not(config):
-    from perennial_agent import ToolResult
-    from perennial_agent.sdk import RESULT_EXEMPT_NAMES
-    assert {"search_history", "read_history", "read_tool_result", "background_jobs"} == RESULT_EXEMPT_NAMES
-    assert not {"run_command", "execute_skill"} & RESULT_EXEMPT_NAMES
-    async with make_sdk(config, ScriptedModel([])) as sdk:
-        for name in RESULT_EXEMPT_NAMES:
+    from perennial_agent import AsyncToolConfig, ToolResult
+    async with make_sdk(config.model_copy(update={"async_tools": AsyncToolConfig(enabled=True)}),
+                        ScriptedModel([]), run_command=lambda *a: "ok",
+                        execute_skill=lambda *a: "ok") as sdk:
+        exempt = {d.name for d in sdk.registry if not d.stores_large_results}
+        assert {"search_history", "read_history", "read_tool_result", "background_jobs"} == exempt
+        assert not {"run_command", "execute_skill"} & exempt
+        for name in exempt:
             result = ToolResult("x" * 13000)
             assert await sdk._persist_application_result({"name": name}, result) is result
 

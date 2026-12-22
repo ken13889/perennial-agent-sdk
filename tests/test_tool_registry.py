@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 
+import pytest
 from pydantic import BaseModel
 
 from perennial_agent import SkillSpec, ToolResult, ToolSpec
@@ -96,3 +97,47 @@ async def test_tool_surface_is_unchanged(config):
 def test_snapshot_covers_the_matrix():
     expected = json.loads(SNAPSHOT.read_text(encoding="utf-8"))
     assert len(expected) >= 8
+
+
+async def test_registry_describes_every_tool(config):
+    jobs_on = config.model_copy(update={"async_tools": AsyncToolConfig(enabled=True)})
+    sdk = make_sdk(jobs_on, ScriptedModel([]), tools=[_spec(parallel_safe=True)],
+                   run_command=_noop, parallel_safe_callbacks=frozenset({"run_command"}))
+    try:
+        seen = {d.name: (d.family, d.kind, d.parallel_safe, d.needs_history, d.stores_large_results)
+                for d in sdk.registry}
+        assert seen == {
+            "search_history": ("internal", "history", True, True, False),
+            "read_history": ("internal", "history", True, True, False),
+            "read_tool_result": ("internal", "result", True, False, False),
+            "run_command": ("executor", "command", True, False, True),
+            "execute_skill": ("executor", "skill", False, False, True),
+            "echo": ("executor", "tool", True, False, True),
+            "background_jobs": ("jobs", "jobs", False, False, False),
+        }
+        assert list(seen) == [s["function"]["name"] for s in sdk.tool_schemas]
+        assert sdk._is_parallel_safe("read_history") and sdk._is_parallel_safe("run_command")
+        assert not sdk._is_parallel_safe("background_jobs")
+        assert not sdk._is_parallel_safe("no_such_tool")
+    finally:
+        await sdk.store.close()
+
+
+def test_registry_rejects_duplicates_and_bad_values():
+    from perennial_agent.tool_registry import ToolDefinition, ToolRegistry
+
+    def make(name="a", kind="tool"):
+        return ToolDefinition(name=name, family="executor", kind=kind, schema={}, arguments={})
+    with pytest.raises(ValueError, match="Duplicate"):
+        ToolRegistry([make(), make()])
+    with pytest.raises(ValueError, match="family"):
+        ToolDefinition(name="a", family="other", kind="tool", schema={}, arguments={})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="kind"):
+        make(kind="Bad Kind")
+
+
+def test_builtin_names_are_reserved():
+    for name in ("search_history", "read_history", "read_tool_result", "run_command",
+                 "execute_skill", "background_jobs"):
+        with pytest.raises(ValueError, match="reserved|collides"):
+            ToolSpec(name, "d", Echo, _echo)

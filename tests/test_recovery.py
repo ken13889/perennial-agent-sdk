@@ -7,7 +7,14 @@ import logging
 import pytest
 from sqlalchemy import update
 
-from perennial_agent import AgentSDK, Completion, ConfigurationError, DatabaseConfig, ProtocolError
+from perennial_agent import (
+    AgentSDK,
+    Completion,
+    ConfigurationError,
+    DatabaseConfig,
+    ProtocolError,
+    ToolContext,
+)
 from perennial_agent import schema as s
 from perennial_agent.events import EventBus
 from perennial_agent.json_logging import JsonEventFormatter
@@ -101,7 +108,7 @@ async def test_history_reader_never_loses_page_offsets_to_context_truncation(con
         args={"start_id":1,"end_id":1,"offset":0,"max_chars":24000}
         collected=[]
         while True:
-            page=await sdk._history_result("c","read_history",args)
+            page=await sdk._read_history(ToolContext("c","r",1,"call","key"),args)
             assert len(json.dumps(page,ensure_ascii=False,separators=(",",":")))<=config.agent.max_tool_context_chars
             collected.append(page["text"])
             if page["next_offset"] is None:

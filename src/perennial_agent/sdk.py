@@ -10,7 +10,7 @@ import logging
 import random
 import time
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -118,10 +118,10 @@ from .routing import EndpointRouter, endpoint_broken, endpoint_saturated, endpoi
 from .scopes import OwnerScope, SystemScope
 from .signals import ExternalSignal, SignalReceipt, signal_view
 from .store import Store
+from .tool_registry import ToolRegistry, builtin_definitions
 from .tools import (
     EXECUTION_MODE_FIELD,
     JOB_TOOL,
-    TOOL_SCHEMAS,
     ExecuteSkillArgs,
     RunCommandArgs,
     SkillSpec,
@@ -129,7 +129,6 @@ from .tools import (
     decode_arguments,
     execution_mode_schema,
     extract_execution_mode,
-    job_tool_schemas,
     validate_arguments,
     validate_registration,
 )
@@ -165,12 +164,6 @@ from .usage import check_project
 logger = logging.getLogger("perennial_agent")
 JOB_LOG_READ_SECONDS = 5.0
 
-JOB_TOOL_NAMES = frozenset({JOB_TOOL})
-# History retrieval tools. A conversation with history search disabled is never shown
-# these, because they would return nothing and the index they read is never built.
-HISTORY_TOOL_NAMES = frozenset({"search_history", "read_history"})
-INTERNAL_TOOL_NAMES = HISTORY_TOOL_NAMES | {"read_tool_result"}
-RESULT_EXEMPT_NAMES = INTERNAL_TOOL_NAMES | JOB_TOOL_NAMES
 # Runs that may be resumed automatically. Anything else (user input, recovery,
 # exhausted budgets) waits for the host.
 # The input of a run started by finished detached work. It carries no result text: the
@@ -407,7 +400,7 @@ class AgentSDK:
         self._default_tools = defaults if default_tools is None else frozenset(default_tools)
         if not config.memory.enabled:
             # Without memory there is nothing for the history tools to search or read.
-            self._default_tools -= HISTORY_TOOL_NAMES
+            self._default_tools -= {"search_history", "read_history"}
         self.parallel_safe_callbacks = frozenset(parallel_safe_callbacks)
         config = config.model_copy(deep=True)
         from .infrastructure import describe
@@ -491,20 +484,26 @@ class AgentSDK:
         # The effective registry is used for inference, token accounting, AND the
         # compactor, so none of the three can disagree about what the model can call.
         # It is built before the compactor, which needs it.
+        self.registry = ToolRegistry(builtin_definitions(
+            default_tools=self._default_tools, tool_specs=self._tool_specs,
+            parallel_safe_callbacks=self.parallel_safe_callbacks,
+            job_tools_enabled=config.async_tools.job_tools_enabled,
+            allow_model_cancel=config.async_tools.allow_model_cancel))
+        self._internal: dict[str, Callable[[ToolContext, JSON], Awaitable[JSON | ToolResult]]] = {
+            "search_history": self._search_history,
+            "read_history": self._read_history,
+            "read_tool_result": self._read_tool_result,
+        }
         self._tool_schemas = self._build_schemas()
         # Names the runtime will actually execute. Anything else is rejected as an
-        # unavailable tool, whether or not it appeared in history. Two registries exist
+        # unavailable tool, whether or not it appeared in history. Two sets exist
         # because history search is per conversation: the full one, and the one a
         # conversation without history search is shown.
-        self._schemas_without_history = [
-            schema for schema in self.tool_schemas
-            if schema["function"]["name"] not in HISTORY_TOOL_NAMES
-        ]
+        self._schemas_without_history = self._build_schemas(history_search=False)
         # Immutable sets: a caller could otherwise mutate the registry's exposure through
         # the accessor, and mypy (correctly) refuses to call a mutable set a frozenset.
-        self._exposed: frozenset[str] = frozenset(
-            schema["function"]["name"] for schema in self.tool_schemas)
-        self._exposed_without_history: frozenset[str] = self._exposed - HISTORY_TOOL_NAMES
+        self._exposed: frozenset[str] = self.registry.names(history_search=True)
+        self._exposed_without_history: frozenset[str] = self.registry.names(history_search=False)
         # Effective request capacity, learned per endpoint profile and request kind. It is
         # per conversation so one conversation's rejection cannot shrink another's.
         self._budgets: OrderedDict[str, ContextBudgetPolicy] = OrderedDict()
@@ -658,17 +657,11 @@ class AgentSDK:
         """An independent snapshot; mutations never change the registered tool surface."""
         return copy.deepcopy(self._tool_schemas)
 
-    def _build_schemas(self) -> list[JSON]:
+    def _build_schemas(self, *, history_search: bool = True) -> list[JSON]:
         # One schema surface for every execution path. Whether background execution is
         # currently permitted is an execution policy checked at dispatch, not a second
         # dialect of the tool contract.
-        schemas = [copy.deepcopy(x) for x in TOOL_SCHEMAS
-                   if x["function"]["name"] in self.default_tools or (x["function"]["name"] == "read_tool_result" and (self.default_tools or self.tool_specs or self._config.async_tools.job_tools_enabled))]
-        schemas.extend(spec.schema() for spec in self.tool_specs)
-        if self._config.async_tools.job_tools_enabled:
-            schemas.extend(job_tool_schemas(
-                allow_cancel=self._config.async_tools.allow_model_cancel,
-            ))
+        schemas = self.registry.schemas(history_search=history_search)
         offered = execution_mode_schema(self._config.async_tools.model_modes)
         for schema in schemas:
             properties = schema["function"].get("parameters", {}).get("properties", {})
@@ -909,7 +902,7 @@ class AgentSDK:
     def _system_prompt(self, history_search: bool = True) -> str:
         names = [schema["function"]["name"] for schema in self._schemas_for(history_search)]
         sentences = [f"These tools are exposed: {', '.join(names)}. "]
-        external = [name for name in names if name not in RESULT_EXEMPT_NAMES]
+        external = [name for name in names if self._stores_large_results(name)]
         if external:
             if self.background_enabled:
                 # Only the modes the model is offered (AsyncToolConfig.model_modes).
@@ -2418,7 +2411,7 @@ class AgentSDK:
                       spans: list[JSON] | None = None,
                       extra: JSON | None = None) -> Message:
         """Commit a tool's reply together with its ``tool.completed``/``tool.failed`` event."""
-        if name not in RESULT_EXEMPT_NAMES:
+        if self._stores_large_results(name):
             result = await self._persist_application_result(tool, result)
         sink: list[Event] = []
         message = await self.store.finish_tool(
@@ -2431,7 +2424,7 @@ class AgentSDK:
     async def _persist_application_result(self, source: JSON, result: ToolResult) -> ToolResult:
         from .tool_results import SummaryContext
         name = str(source.get("tool_name", source.get("name", "")))
-        if name in RESULT_EXEMPT_NAMES or len(result.content) <= self._config.tool_results.inline_max_chars:
+        if not self._stores_large_results(name) or len(result.content) <= self._config.tool_results.inline_max_chars:
             return result
         cid = source["conversation_id"]
         key = source.get("execution_key", source.get("key"))
@@ -2762,7 +2755,7 @@ class AgentSDK:
         while index < len(pending):
             tool = pending[index]
             name = tool["name"]
-            internal = name in INTERNAL_TOOL_NAMES
+            internal = self._family_of(name) == "internal"
             # Schema exposure is not an allowlist. A model can emit any name, so
             # membership is validated against the effective registry before a tool is
             # marked running or any capability (read, archive, cancel) is exercised.
@@ -2863,15 +2856,10 @@ class AgentSDK:
 
     def _is_parallel_safe(self, name: str, raw: str | None = None) -> bool:
         """Whether concurrent calls of this specific call are non-interfering."""
-        if name in INTERNAL_TOOL_NAMES:
-            return True
-        if name in JOB_TOOL_NAMES:
+        definition = self.registry.get(name)
+        if definition is None:
             return False
-        if name == "run_command":
-            return "run_command" in self.parallel_safe_callbacks
-        if name == "execute_skill":
-            if "execute_skill" in self.parallel_safe_callbacks:
-                return True
+        if name == "execute_skill" and not definition.parallel_safe:
             if raw is None:
                 return False
             try:
@@ -2881,8 +2869,7 @@ class AgentSDK:
                 return False
             skill_spec = self._skill_index.get(skill)
             return bool(skill_spec is not None and skill_spec.parallel_safe)
-        tool_spec = self._tool_index.get(name)
-        return bool(tool_spec is not None and tool_spec.parallel_safe)
+        return definition.parallel_safe
 
     async def _run_prepared_batch(
         self, lease: Lease, conversation_id: str, run_id: str, run: JSON,
@@ -2902,8 +2889,9 @@ class AgentSDK:
         stop_after: RunResult | None = None
         for tool in calls:
             name = tool["name"]
-            internal = name in INTERNAL_TOOL_NAMES
-            job_tool = name in JOB_TOOL_NAMES
+            family = self._family_of(name)
+            internal = family == "internal"
+            job_tool = family == "jobs"
             call = _Call(tool=tool, name=name, internal=internal, job_tool=job_tool)
             if name not in allowed:
                 call.outcome = ToolResult(
@@ -2962,8 +2950,8 @@ class AgentSDK:
                 try:
                     if call.internal:
                         try:
-                            value = await self._history_result(
-                                conversation_id, call.name, call.arguments or {})
+                            value = await self._internal[call.name](
+                                cast(ToolContext, call.context), call.arguments or {})
                             call.result = value if isinstance(value, ToolResult) else ToolResult(json_text(value))
                         except asyncio.CancelledError:
                             # Classified by the outer handler: a handler-raised
@@ -3316,8 +3304,7 @@ class AgentSDK:
                                      extra={"recovered_from_job": job["id"], "via": via})
         if job["state"] in TERMINAL_JOB_STATES:
             await self.store.anchor_job_archive(job["id"], message.id)
-            if self.hooks.tool_hooks is not None and tool["name"] not in (
-                    INTERNAL_TOOL_NAMES | JOB_TOOL_NAMES):
+            if self.hooks.tool_hooks is not None and self._family_of(tool["name"]) == "executor":
                 request = request or await self._request_from_row(tool)
                 await self._report_tool(
                     request, tool, result, message.id, duration, via,
@@ -3336,24 +3323,39 @@ class AgentSDK:
                 draft_message_id=(state or {}).get("draft_message_id"),
             )
 
+    def _family_of(self, name: str) -> str:
+        """How a call of this tool executes. A name the registry does not know is treated
+        as an application tool: it is never an SDK-internal operation."""
+        definition = self.registry.get(name)
+        return definition.family if definition is not None else "executor"
+
+    def _stores_large_results(self, name: str) -> bool:
+        definition = self.registry.get(name)
+        return definition is None or definition.stores_large_results
+
     @telemetry.traced("agent.tool.execute", fields=("conversation_id",))
-    async def _history_result(self, conversation_id: str, name: str, arguments: JSON) -> JSON | ToolResult:
+    async def _read_tool_result(self, context: ToolContext, arguments: JSON) -> JSON | ToolResult:
+        return await self.tool_results.read(context.conversation_id, **arguments)
+
+    @telemetry.traced("agent.tool.execute", fields=("conversation_id",))
+    async def _read_history(self, context: ToolContext, arguments: JSON) -> JSON | ToolResult:
         # Preserve valid JSON and read pagination when a caller requests a page larger
         # than the model-facing preview. Original messages are never shortened.
         budget = self._config.agent.max_tool_context_chars
-        if name == "read_tool_result":
-            return await self.tool_results.read(conversation_id, **arguments)
-        if name == "read_history":
-            page = dict(arguments)
-            page["max_chars"] = min(page.get("max_chars", 12000), budget)
-            while True:
-                value = await self.memory.read(conversation_id, **page)
-                if len(json_text(value)) <= budget or page["max_chars"] <= 1:
-                    return value
-                page["max_chars"] = max(1, page["max_chars"] // 2)
+        page = dict(arguments)
+        page["max_chars"] = min(page.get("max_chars", 12000), budget)
+        while True:
+            value = await self.memory.read(context.conversation_id, **page)
+            if len(json_text(value)) <= budget or page["max_chars"] <= 1:
+                return value
+            page["max_chars"] = max(1, page["max_chars"] // 2)
+
+    @telemetry.traced("agent.tool.execute", fields=("conversation_id",))
+    async def _search_history(self, context: ToolContext, arguments: JSON) -> JSON | ToolResult:
+        budget = self._config.agent.max_tool_context_chars
         value = await self.memory.search(
-            conversation_id, scopes=await self.store.history_scopes(conversation_id),
-            **arguments)
+            context.conversation_id,
+            scopes=await self.store.history_scopes(context.conversation_id), **arguments)
         while len(json_text(value)) > budget and value["hits"]:
             if len(value["hits"]) > 1:
                 value["hits"].pop()

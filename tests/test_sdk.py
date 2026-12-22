@@ -11,6 +11,7 @@ from perennial_agent import (
     ConversationBusy,
     PendingRun,
     RecoveryRequired,
+    ToolContext,
     ToolResult,
 )
 from tests.helpers import (
@@ -373,6 +374,6 @@ async def test_history_search_result_budget(config):
         from tests.conftest import append_messages
         messages=await append_messages(sdk.store,"c",["needle "+"x"*2000 for _ in range(20)])
         await sdk.memory.archive("c",messages,"r")
-        value=await sdk._history_result("c","search_history",{"query":"needle","limit":20,"mode":"bm25"})
+        value=await sdk._search_history(ToolContext("c","r",1,"call","key"),{"query":"needle","limit":20,"mode":"bm25"})
         assert value["hits"]
         assert len(json.dumps(value,ensure_ascii=False,separators=(",",":")))<=config.agent.max_tool_context_chars
