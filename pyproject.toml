@@ -34,7 +34,7 @@ claude-code = ["claude-agent-sdk>=0.2.192,<0.3", "keyring>=25,<26"]
 # The Responses adapter itself is a plain ASGI application; this extra adds the
 # server and the streaming multipart parser used by POST /v1/files.
 responses = ["uvicorn>=0.30,<1", "python-multipart>=0.0.9,<1"]
-# Optional S3/MinIO storage for uploaded files. The backend is selected by the process
+# Optional S3 storage for uploaded files. The backend is selected by the process
 # environment (PERENNIAL_ATTACHMENTS_BACKEND=s3), never by SDK configuration.
 s3 = ["boto3>=1.34,<2"]
 # Default WebSocket transport for OpenAIRealtimeSession; a host may pass its own connector.

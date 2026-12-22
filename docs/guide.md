@@ -21,13 +21,19 @@ Optional features add their own requirements only when enabled:
 | Admission queues | `admission` | Redis |
 | Telemetry export | `otel` | your OpenTelemetry exporter |
 | Serving the Responses endpoint | `responses` | none |
-| S3/MinIO file storage | `s3` | S3 or MinIO |
+| S3 file storage | `s3` | Any S3-compatible service (tested with Garage; see the note below) |
 
 `responses` adds the multipart parser the `/v1/files` upload route needs. `s3` is only
 required when `PERENNIAL_ATTACHMENTS_BACKEND=s3`; the default `local` backend needs no
 extra. The `admission` extra depends on `essential-rate-limiter` 0.3 or later; install that
 package from its repository when your package index does not provide it. Cold
 archival needs no extra: its built-in store writes to a local directory.
+
+Garage note: Garage reports the checksum of a multipart object (one above boto3's 8 MiB
+threshold) without S3's `-N` suffix, so boto3 rejects a correct download with
+`FlexibleChecksumError`. The data is intact. Pass your own client to `S3BlobStore` with
+`botocore.config.Config(response_checksum_validation="when_required")`; uploads are still
+checksummed.
 
 Disabling history search skips per-conversation indexing; the default SDK still
 initializes and validates Qdrant at startup.

@@ -220,7 +220,7 @@ class FilesystemBlobStore:
 
 
 class S3BlobStore:
-    """S3/MinIO backend. Credentials come from the standard AWS chain, never config.
+    """S3 backend (any S3-compatible service). Credentials come from the standard AWS chain, never config.
 
     Large files are uploaded through the transfer manager, which switches to a
     multipart upload above the threshold. A precomputed whole-object ``ChecksumSHA256``

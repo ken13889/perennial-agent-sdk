@@ -17,16 +17,14 @@ services:
     image: qdrant/qdrant:v1.20.0
     tmpfs:
       - /qdrant/storage
-  minio:
-    # The Docker Hub `minio/minio` repository is no longer publicly pullable; this
-    # mirror serves the same binary and command line.
-    image: pgsty/minio:latest
-    command: server /data
-    environment:
-      MINIO_ROOT_USER: minio
-      MINIO_ROOT_PASSWORD: minio-secret
+  garage:
+    # Single-node S3 server. It starts with no storage layout; the S3 test prepares the
+    # layout, key and bucket through the admin API (tests/integration/garage.py).
+    image: dxflrs/garage:v2.1.0
+    volumes:
+      - ./tests/integration/garage/garage.toml:/etc/garage.toml:ro
     tmpfs:
-      - /data
+      - /tmp
   tests:
     build:
       context: .
@@ -34,15 +32,17 @@ services:
     environment:
       TEST_DATABASE_URL: postgresql+psycopg://agent:test-only-password@postgres:5432/agent_test
       TEST_QDRANT_URL: http://qdrant:6333
-      TEST_S3_ENDPOINT_URL: http://minio:9000
+      TEST_S3_ENDPOINT_URL: http://garage:3900
+      TEST_S3_ADMIN_URL: http://garage:3903
+      TEST_S3_ADMIN_TOKEN: test-only-admin-token
       TEST_S3_BUCKET: agent-files
-      AWS_ACCESS_KEY_ID: minio
-      AWS_SECRET_ACCESS_KEY: minio-secret
+      AWS_ACCESS_KEY_ID: GK0123456789abcdef01234567
+      AWS_SECRET_ACCESS_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
       REQUIRE_INTEGRATION: '1'
     depends_on:
       postgres:
         condition: service_healthy
       qdrant:
         condition: service_started
-      minio:
+      garage:
         condition: service_started
