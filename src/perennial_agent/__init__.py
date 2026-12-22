@@ -88,13 +88,17 @@ from .generation import (
     UsageRecord,
 )
 from .hooks import (
+    BoundaryContext,
     CompletionRequest,
     LifecycleContext,
     LifecycleHooks,
+    Notice,
     ToolDecision,
     ToolError,
-    ToolHooks,
+    ToolHook,
+    ToolMatch,
     ToolOutcome,
+    ToolRan,
     ToolRequest,
 )
 from .lifecycle import (
@@ -241,7 +245,8 @@ __all__ = [
     "GenerationDeferred", "GenerationHookError", "UsageRecord",
     # orchestration
     "ExecutionIdentity", "ToolCompleted", "ToolPending", "ToolRejected", "ToolDispatchResult",
-    "PendingToolRecord", "ToolHooks", "ToolRequest", "ToolDecision", "ToolOutcome",
+    "PendingToolRecord", "ToolHook", "ToolMatch", "ToolRan", "BoundaryContext",
+    "Notice", "ToolRequest", "ToolDecision", "ToolOutcome",
     "ToolError", "CompletionRequest", "LifecycleHooks", "LifecycleContext",
     "ExternalSignal", "SignalReceipt", "RUN_STATES", "RUN_TRANSITIONS", "TERMINAL_RUN_STATES",
     "CancelReceipt", "SuspendReceipt", "ToolResultReceipt", "AuthorizationReceipt",

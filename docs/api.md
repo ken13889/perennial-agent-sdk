@@ -153,7 +153,8 @@ start PostgreSQL, Qdrant, a model server, an editor, or a sandbox. Use Compose f
 the storage services and integrate the SDK into your own process.
 
 Constructor injection points: `run_command`, `execute_skill`,
-`idempotent_executors`, `on_event`, `generation_hooks`, `tool_hooks`, `lifecycle_hooks`,
+`idempotent_executors`, `on_event`, `generation_hooks`, `tool_hooks` (a list of `ToolHook`), `authorize_completion`,
+`hook_metadata`, `lifecycle_hooks`,
 `token_counter`, `model`, `embedder`, and `index`.
 Injected model/embedder/index clients remain caller-owned. SDK-created clients
 are closed on exit. Tool and skill adapters follow the same rule: an injected

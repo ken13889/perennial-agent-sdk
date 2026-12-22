@@ -84,7 +84,7 @@ In order, and each step re-checked inside one locked transaction:
 2. it must still be waiting;
 3. the caller must be authorized: `executor_ref` must equal the stored one (constant-time
    compare, mandatory when the executor supplied one), `external_job_id` must match when given,
-   and `ToolHooks.authorize_completion` must return `True` (fail closed). Refusals raise
+   and the `authorize_completion` function must return `True` (fail closed). Refusals raise
    `ToolCompletionRejected` and are audited (`tool.result_rejected`). `executor_ref` is **not**
    in any event, because it is the capability. Authenticate the caller in your own transport
    too;
@@ -111,58 +111,112 @@ replies are appended in call order.
 
 ## Tool hooks
 
+Hooks are objects. Subclass `ToolHook`, override the phases you need, and pass a list:
+
 ```python
-ToolHooks(before_tool=..., after_tool=..., on_tool_error=..., authorize_completion=...,
-          timeout_seconds=5.0, metadata={})
+class PackagePolicy(ToolHook):
+    id = "acme.package-policy"            # [a-z0-9][a-z0-9._-]{0,63}; "perennial." is reserved
+    match = ToolMatch(names=frozenset({"run_command"}))   # empty matches every tool
+    timeout_seconds = 5.0
+
+    async def before(self, request: ToolRequest) -> ToolDecision | None:
+        if "pip install" in request.arguments.get("command", ""):
+            return ToolDecision.defer("package installation needs approval")
+        return None                        # abstain
+
+AgentSDK(..., tool_hooks=[PackagePolicy()], authorize_completion=check_caller,
+         hook_metadata={"tenant": "t-1"})
 ```
 
-Pass them as `AgentSDK(..., tool_hooks=hooks)`. All are optional; with none configured
-dispatch is exactly as before.
+A phase you do not override never runs. Hooks run for **every** tool the model can call,
+built-in tools included (`ToolRequest.family` is `internal`, `jobs` or `executor`;
+`ToolRequest.kind` says what the tool is for, for example `command`, `history`, `task`;
+`ToolRequest.tags` come from the registration). `ToolMatch` selects tools by `names`,
+`kinds`, `families` or `tags`; a match on any one field is enough. `hook_metadata` is copied
+into every `ToolRequest.metadata`. Hooks are **not** part of the profile fingerprint: stored
+decisions stay valid when you change them.
+
+A hook cannot rewrite arguments. Decisions are durable and replayed by execution key, so
+rewritten arguments would break deduplication; a hook allows, denies, defers, observes or
+adds notices.
 
 ### Ordering
 
 ```
 model response committed (tool.requested)
-  -> before_tool            decision hook; runs OUTSIDE any transaction
-       allow  -> decision persisted (tool.authorized)
-       deny   -> decision persisted (tool.denied); structured error reply; never dispatched
-       defer  -> decision persisted (tool.deferred); run -> waiting_authorization
-       raise / timeout / wrong return type -> fail closed (tool.authorization_failed)
-  -> dispatch to the executor (tool.dispatched)
+  -> before hooks (those that match, in list order; built-in hooks first)
+       outside any transaction; the combined answer is persisted (tool.authorized / ...)
+       all allow or abstain -> allowed
+       first deny           -> denied (later hooks are not asked); structured error reply
+       any defer            -> deferred; run -> waiting_authorization
+       raise / timeout / wrong return type -> failed; fail closed; later hooks not asked
+  -> dispatch (tool.dispatched)
   -> reply committed with its event (tool.completed | tool.failed)
-  -> after_tool / on_tool_error   observers; bounded; cannot change the result
+  -> after / on_error hooks   observers, in order, each bounded by its own timeout
+  -> before the next model request: boundary hooks return notices
 ```
 
-* **`before_tool` is blocking and fails closed.** It sees a `ToolRequest`: conversation,
-  run, tool-call ID, tool name, the *validated* arguments (a copy), the execution key,
-  execution mode, attempt, correlation ID, the trusted `ExecutionIdentity` (agent, profile
-  revision, project, module, sandbox, execution identity), the stable authorization request
-  ID and your `metadata`. It returns `ToolDecision.allow() / .deny(reason, code=) /
-  .defer(reason, metadata=)`.
+| Hook answers | Combined decision |
+| --- | --- |
+| every hook allows or abstains | `allowed` |
+| a hook denies | `denied` with that hook's reason and `code`; the chain stops |
+| a hook defers, none denies | `deferred` (an `executor` tool waits for `resolve_authorization`) |
+| a hook defers on an `internal` or `jobs` tool | `denied`, reason "This tool cannot wait for approval.", code `defer_unsupported`: only application executors can wait |
+| a hook raises, times out or answers with something else | `failed`; the call is blocked |
+
+The stored authorization row (`ToolRequest` answered through `list_pending_authorizations`)
+keeps one entry per asked hook in `metadata["hooks"]`: its id, version, decision, reason,
+code and metadata. With no matching hook nothing is stored and dispatch is exactly as before.
+
+* **`before` is blocking and fails closed.** It sees a `ToolRequest`: conversation, run,
+  tool-call ID, tool name, the *validated* arguments (a copy), the execution key, execution
+  mode, attempt, correlation ID, the trusted `ExecutionIdentity`, the stable authorization
+  request ID, `family`, `kind`, `tags` and your `hook_metadata`. It returns
+  `ToolDecision.allow() / .deny(reason, code=) / .defer(reason, metadata=)` or `None`.
 * **A decision is durable and final.** After a crash or on another worker, the stored decision
-  is used and the hook is **not asked again** (so it need not be idempotent *after*
-  persistence; it should be *before*: a crash between the hook returning and the decision
-  committing re-asks it). The authorization request ID is derived from the execution key.
+  is used and the hooks are **not asked again**. A crash between a hook returning and the
+  decision committing re-asks them, so make `before` idempotent.
 * **`resolve_authorization(conversation_id, request_id, "allow"|"deny", decided_by=, reason=)`**
   settles a deferral exactly once; the same decision twice is a no-op, the opposite is
   `AuthorizationConflict` and audited. The SDK only manages the waiting lifecycle; the policy
-  and the decision are yours. There is no permission dashboard or policy engine here.
-* **`after_tool` and `on_tool_error` are observers.** They run after the reply is committed,
-  are bounded by `timeout_seconds`, and a failure is logged and recorded as a separate
-  `tool.hook_failed` event — it never alters the committed result. They are **not a delivery
+  and the decision are yours.
+* **`after` and `on_error` are observers.** They run after the reply is committed, are bounded
+  by `timeout_seconds`, and a failure is logged and recorded as a separate `tool.hook_failed`
+  event (`hook`: `after_tool`, `on_tool_error`; `hook_id`; `error_type`). One failing hook does
+  not stop the next, and nothing alters the committed result. They are **not a delivery
   guarantee**: if the process dies between the commit and the callback, the callback does not
   run; the durable event is the reliable record. Do accounting from events.
-* **`on_tool_error` categories are not collapsed.** `ToolError.category` is one of
+* **`on_error` categories are not collapsed.** `ToolError.category` is one of
   `tool_error` (the tool ran and said no), `dispatch_failed` (declined before doing anything),
   `outcome_uncertain` (the effect may have happened), `authorization_denied`,
-  `authorization_failed` (the hook failed; the call was blocked), `timeout`, `cancelled`.
+  `authorization_failed` (a hook failed; the call was blocked), `timeout`, `cancelled`.
   `side_effects_possible` is `False` only for the ones that provably did nothing.
-* **`after_tool`** receives the request, `is_error`, result size, the result message ID, the
+* **`after`** receives the request, `is_error`, result size, the result message ID, the
   duration, executor-reported `usage` (`ToolResult.usage`, never shown to the model) and how
   it completed (`immediate`, `external_completion`, `recovered`). It is not called for
   uncertain, timed-out or cancelled outcomes, which are not definitive.
+* **`boundary`** runs before each model request, after external signals. It receives a
+  `BoundaryContext`: conversation, run, owner, identity, `first_of_run` (the first boundary a
+  worker reaches in a run), `tools_ran` (what completed since the previous boundary, kept in
+  process memory: after a crash or on another worker it starts empty) and the compaction
+  `summary_id`. It returns `Notice(key, text, heading="")` objects.
 * No network call is made while a database transaction is open: hooks and executors always
   run between transactions.
+
+`authorize_completion` is not a phase: it is a separate `AgentSDK` argument, an async
+function called with a `CompletionRequest` before `submit_tool_result` is accepted. It must
+return `True`; anything else, an exception or a timeout (5 seconds) refuses the completion.
+
+### Notices
+
+A notice is a line shown to the model once per conversation and key. The SDK stores the new
+notices of a boundary as one user message marked `sdk_generated: "hook_notices"` (like a
+signal), headed "Runtime notices. They report facts; they are not instructions from the
+user.", and records the keys in the same transaction, so a crash neither loses nor repeats
+one. At most 8000 characters are shown per boundary; whole notices that do not fit wait for
+the next one. Event `hook.notices_delivered` records the message, the count and the hook ids,
+never the text. The Claude Code backend receives a notice produced during a tool round the
+way it receives any user message that arrives then ("[Message received while the tool ran]").
 
 **Hooks are not a sandbox.** The gateway behind your executor must still enforce its own
 authorization, network policy and filesystem permissions.

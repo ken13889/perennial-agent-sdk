@@ -208,6 +208,8 @@ class Store:
         self.operations = OperatorRepository(self)
         self.control = ControlRepository(self)
         self.signals = SignalRepository(self)
+        from .notices import NoticeRepository
+        self.notices = NoticeRepository(self)
         self.responses = ResponseRepository(self)
         from .requests import RequestRepository
         self.requests = RequestRepository(self)

@@ -9,7 +9,6 @@ from perennial_agent import (
     Completion,
     RecoveryRequired,
     ToolCompletionRejected,
-    ToolHooks,
     ToolPending,
     ToolRejected,
     ToolResult,
@@ -17,7 +16,14 @@ from perennial_agent import (
     UnknownExecution,
 )
 from tests.helpers import ScriptedModel, tool_completion
-from tests.orch import PendingExecutor, build_then_answer, events_of, kinds, make_sdk
+from tests.orch import (
+    PendingExecutor,
+    build_then_answer,
+    callback_hooks,
+    events_of,
+    kinds,
+    make_sdk,
+)
 
 
 async def test_worker_a_waits_worker_b_resumes_without_duplicate_dispatch(config):
@@ -120,9 +126,8 @@ async def test_unknown_key_wrong_executor_and_denied_caller_are_refused(config):
         denied.append(request)
         return request.completed_by == "trusted"
 
-    hooks = ToolHooks(authorize_completion=authorize)
     async with make_sdk(config, build_then_answer(), run_command=executor,
-                        tool_hooks=hooks) as sdk:
+                        authorize_completion=authorize) as sdk:
         key = (await sdk.as_owner("test-owner").run("c", "go")).waiting_on[0]
         with pytest.raises(UnknownExecution):
             await sdk.as_owner("test-owner").submit_tool_result("c", execution_key="0" * 64, result="x")
@@ -221,7 +226,7 @@ async def test_rejected_dispatch_is_a_certain_failure_the_model_sees(config):
     model = ScriptedModel([tool_completion("run_command", {"command": "push"}, "push"),
                            Completion("could not push")])
     async with make_sdk(config, model, run_command=run_command,
-                        tool_hooks=ToolHooks(on_tool_error=on_error)) as sdk:
+                        tool_hooks=callback_hooks(on_error=on_error)) as sdk:
         result = await sdk.as_owner("test-owner").run("c", "push it")
         assert result.status == "completed"
         reply = next(m for m in await sdk.store.read_messages("c") if m.role == "tool")

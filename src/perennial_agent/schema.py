@@ -858,3 +858,12 @@ budget_alerts = Table("budget_alerts", metadata,
     Column("retry_at", Float, nullable=False),
     UniqueConstraint("budget_id", "period_start", "amount", "threshold"),
     sqlite_autoincrement=True)
+
+# Notices tool hooks showed the model, at most once per conversation and key.
+hook_notices = Table(
+    "hook_notices", metadata,
+    Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
+    Column("key", String(200), primary_key=True),
+    Column("hook_id", String(64), nullable=False),
+    Column("message_id", BigInteger, nullable=False),
+    Column("created_at", Float, nullable=False))

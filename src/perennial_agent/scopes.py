@@ -325,7 +325,7 @@ class _Scope:
 
         The caller is authorized by presenting the ``executor_ref`` the executor returned
         when it accepted the work (checked in constant time), and optionally by
-        ``ToolHooks.authorize_completion``. Authenticate the caller in your own transport
+        the ``authorize_completion`` hook. Authenticate the caller in your own transport
         as well: this is not a replacement for that.
         """
         await self._authorize(conversation_id)
@@ -348,7 +348,7 @@ class _Scope:
         decided_by: str | None = None,
         reason: str | None = None,
     ) -> AuthorizationReceipt:
-        """Settle a deferred ``before_tool`` decision, exactly once.
+        """Settle a deferred ``ToolHook.before`` decision, exactly once.
 
         The SDK only manages the waiting lifecycle; the policy and the decision are the
         application's. ``allow`` lets the next ``resume()`` dispatch the call; ``deny``

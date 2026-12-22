@@ -82,15 +82,20 @@ from .files import Files
 from .generation import GenerationHooks, GenerationLifecycle, UsageRecord
 from .history import HOST_TURN
 from .hooks import (
+    AuthorizeCompletion,
+    BoundaryContext,
     CompletionRequest,
     HookDispatcher,
     LifecycleContext,
     LifecycleHooks,
+    Notice,
     ToolDecision,
     ToolError,
-    ToolHooks,
+    ToolHook,
     ToolOutcome,
+    ToolRan,
     ToolRequest,
+    validate_hooks,
 )
 from .json_logging import safe_error_metadata
 from .leases import CLEANUP_SECONDS, run_leased
@@ -369,7 +374,9 @@ class AgentSDK:
         attachment_handler: AttachmentHandler | None = None,
         context_provider: TurnContextProvider | None = None,
         on_queue_update: QueueObserver | None = None,
-        tool_hooks: ToolHooks | None = None,
+        tool_hooks: Sequence[ToolHook] = (),
+        authorize_completion: AuthorizeCompletion | None = None,
+        hook_metadata: JSON | None = None,
         lifecycle_hooks: LifecycleHooks | None = None,
         token_counter: TokenCounter | None = None,
         model: ChatModel | None = None,
@@ -459,7 +466,14 @@ class AgentSDK:
         self._owned_embedder = embedder is None
         self._owned_index = index is None
         self.counter = _SnapshotCounter(token_counter or _default_counter(config, self.model))
-        self.hooks = HookDispatcher(tool_hooks, lifecycle_hooks)
+        # Built-in hooks come before the host's. Hooks are not part of the profile: a
+        # stored decision stays valid when they change.
+        self._hooks = validate_hooks(tool_hooks)
+        self.hooks = HookDispatcher(self._hooks, lifecycle_hooks,
+                                    authorize_completion=authorize_completion,
+                                    metadata=hook_metadata)
+        # What ran since the previous boundary of a run, in this process only.
+        self._ran: dict[str, list[ToolRan]] = {}
         self.generation = GenerationLifecycle(self.model, self.counter, config.model,
             generation_hooks, model_is_injected=model is not None,
             usage_sink=self._record_usage, admission=self.queue_coordinator,
@@ -1419,6 +1433,9 @@ class AgentSDK:
                                              type(exc).__name__,
                                              execution_key=getattr(exc, "execution_key", None))
             raise
+        finally:
+            if run:
+                self._ran.pop(run["id"], None)
 
     async def _drive_with_endpoints(self, lease: Lease, conversation_id: str, run: JSON,
                                     *, automatic: bool) -> RunResult:
@@ -1688,6 +1705,37 @@ class AgentSDK:
         logger.debug("signals_delivered", extra={"message_id": message.id})
         return True
 
+    async def _deliver_hook_notices(self, lease: Lease, conversation_id: str, run_id: str, *,
+                                    first_of_run: bool) -> bool:
+        """Ask the boundary hooks for notices and show the new ones before the next request."""
+        hooks = self.hooks.implementing("boundary")
+        ran = tuple(self._ran.pop(run_id, ()))
+        if not hooks:
+            return False
+        conversation = await self.store.conversation(conversation_id)
+        context = BoundaryContext(
+            conversation_id, run_id, str(conversation["owner_id"]), self._identity_of(conversation),
+            first_of_run, ran, conversation.get("summary_id"))
+        batch: list[tuple[str, Notice]] = []
+        for hook in hooks:
+            try:
+                notices = await bounded(hook.boundary(context), hook.timeout_seconds)
+                batch += [(hook.id, n) for n in notices if isinstance(n, Notice)]
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                with suppress(Exception):
+                    await self.events_bus.emit(conversation_id, "tool.hook_failed", {
+                        "hook": "boundary", "hook_id": hook.id,
+                        "error_type": type(exc).__name__}, run_id)
+        if not batch:
+            return False
+        delivered = await self.store.notices.deliver(lease, conversation_id, run_id, batch)
+        if delivered is None:
+            return False
+        await self.events_bus.publish(delivered[1])
+        return True
+
     @staticmethod
     def _tool_events(name: str, key: str, result: ToolResult, **extra: Any) -> list[EventSpec]:
         return [EventSpec("tool.failed" if result.is_error else "tool.completed", {
@@ -1697,6 +1745,7 @@ class AgentSDK:
     async def _drive(self, lease: Lease, conversation_id: str, run: JSON, *,
                      automatic: bool = False) -> RunResult:
         generated = 0
+        first_of_run = True
         # An automatic background wakeup must not reset the step budget, otherwise a
         # long-lived run could be extended indefinitely by its own job completions. A
         # host-initiated resume() keeps the documented "continue the paused run"
@@ -1842,6 +1891,10 @@ class AgentSDK:
             # execution state.
             if await self._deliver_signals(lease, conversation_id, run["id"]):
                 conversation, active = await self._reload(conversation_id)
+            if await self._deliver_hook_notices(lease, conversation_id, run["id"],
+                                                first_of_run=first_of_run):
+                conversation, active = await self._reload(conversation_id)
+            first_of_run = False
 
             # Effective capacity: the configured window is a claim, so this policy may
             # already hold a smaller target learned from a real rejection. One policy per
@@ -2419,6 +2472,8 @@ class AgentSDK:
             spans=spans if spans is not None else tool.get("_spans"),
             events=self._tool_events(name, tool["key"], result, **(extra or {})), sink=sink)
         await self.events_bus.publish(sink)
+        self._ran.setdefault(tool["run_id"], []).append(ToolRan(
+            name, self._family_of(name), self._kind_of(name), result.is_error))
         return message
 
     async def _persist_application_result(self, source: JSON, result: ToolResult) -> ToolResult:
@@ -2562,11 +2617,13 @@ class AgentSDK:
             execution_mode=mode, message_id=tool["assistant_message_id"],
             attempt=int(tool.get("attempts") or 0) + 1, correlation_id=correlation_id,
             identity=identity, authorization_request_id=authorization_request_id(tool["key"]),
-            metadata=copy.deepcopy(self.hooks.tool_hooks.metadata) if self.hooks.tool_hooks else {})
+            metadata=copy.deepcopy(self.hooks.metadata),
+            family=self._family_of(tool["name"]), kind=self._kind_of(tool["name"]),
+            tags=self._tags_of(tool["name"]))
 
     async def _request_from_row(self, tool: JSON) -> ToolRequest | None:
         """Rebuild the hook request for a call finished by recovery or external completion."""
-        if self.hooks.tool_hooks is None:
+        if not self.hooks.tool_hooks:
             return None
         try:
             arguments, mode = self._validated_arguments(tool["name"], tool["arguments"])
@@ -2596,28 +2653,26 @@ class AgentSDK:
                            decision: ToolDecision | None = None,
                            external_job_id: str | None = None) -> None:
         """Run the observers for a committed reply. Their failure is recorded, not raised."""
-        if request is None or self.hooks.tool_hooks is None:
+        if request is None or not self.hooks.tool_hooks:
             return
-        failures: list[tuple[str, str]] = []
+        failures: list[tuple[str, str, str]] = []
         if category is not None:
-            failed = await self.hooks.observe_tool("on_tool_error", ToolError(
+            failures += [("on_tool_error", hook_id, error) for hook_id, error in
+                         await self.hooks.observe_tool("on_error", ToolError(
                 request, cast(Any, category), error_type, result.content[:500], duration,
                 side_effects_possible=category not in {
                     "dispatch_failed", "authorization_denied", "authorization_failed"},
-                decision=decision))
-            if failed:
-                failures.append(("on_tool_error", failed))
+                decision=decision))]
         if category in {None, "tool_error", "dispatch_failed"}:
-            failed = await self.hooks.observe_tool("after_tool", ToolOutcome(
+            failures += [("after_tool", hook_id, error) for hook_id, error in
+                         await self.hooks.observe_tool("after", ToolOutcome(
                 request, result.is_error, len(result.content), message_id, duration,
-                dict(result.usage), cast(Any, via), external_job_id))
-            if failed:
-                failures.append(("after_tool", failed))
-        for hook, error in failures:
+                dict(result.usage), cast(Any, via), external_job_id))]
+        for hook, hook_id, error in failures:
             # Recorded separately: the committed result stays exactly as it was.
             with suppress(Exception):
                 await self.events_bus.emit(request.conversation_id, "tool.hook_failed", {
-                    "hook": hook, "execution_key": request.execution_key,
+                    "hook": hook, "hook_id": hook_id, "execution_key": request.execution_key,
                     "error_type": error}, request.run_id)
 
     async def _authorize(self, lease: Lease, conversation_id: str, run: JSON, tool: JSON,
@@ -2631,27 +2686,15 @@ class AgentSDK:
         key = tool["key"]
         row = await self.store.control.get_authorization(key)
         if row is None:
-            hooks = self.hooks.tool_hooks
-            if hooks is None or hooks.before_tool is None:
+            combined = await self.hooks.decide(request)
+            if combined is None:
                 return None
-            state: str = "failed"
-            reason: str | None = None
-            code: str | None = None
-            metadata: JSON = {}
-            try:
-                decision = await self.hooks.decide_tool(request)
-                state = {"allow": "allowed", "deny": "denied", "defer": "deferred"}[decision.kind]
-                reason, code, metadata = decision.reason, decision.code, dict(decision.metadata)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                logger.warning("tool_authorization_failed", extra={
-                    "operation": "before_tool", "error_type": type(exc).__name__,
-                    "conversation_id": conversation_id})
-            if code:
-                metadata["code"] = code
+            metadata: JSON = {"hooks": combined.hooks}
+            if combined.code:
+                metadata["code"] = combined.code
             recorded = await self.store.control.record_authorization(
-                lease, tool=tool, state=state, source="hook", reason=reason, metadata=metadata)
+                lease, tool=tool, state=combined.state, source="hook",
+                reason=combined.reason, metadata=metadata)
             await self.events_bus.publish(recorded["events"])
             row = recorded["row"]
         state = row["state"]
@@ -2908,8 +2951,8 @@ class AgentSDK:
                 conversation_id, run_id, tool["assistant_message_id"], tool["call_id"],
                 tool["key"], identity=identity, owner_id=conversation["owner_id"],
                 correlation_id=correlation_id)
-            call.external = not internal and not job_tool
-            if call.external:
+            call.external = family == "executor"
+            if self.hooks.tool_hooks:
                 call.request = self._tool_request(
                     tool, call.arguments, call.mode, identity, correlation_id,
                     conversation["owner_id"])
@@ -3304,7 +3347,7 @@ class AgentSDK:
                                      extra={"recovered_from_job": job["id"], "via": via})
         if job["state"] in TERMINAL_JOB_STATES:
             await self.store.anchor_job_archive(job["id"], message.id)
-            if self.hooks.tool_hooks is not None and self._family_of(tool["name"]) == "executor":
+            if self.hooks.tool_hooks and self._family_of(tool["name"]) == "executor":
                 request = request or await self._request_from_row(tool)
                 await self._report_tool(
                     request, tool, result, message.id, duration, via,
@@ -3328,6 +3371,14 @@ class AgentSDK:
         as an application tool: it is never an SDK-internal operation."""
         definition = self.registry.get(name)
         return definition.family if definition is not None else "executor"
+
+    def _kind_of(self, name: str) -> str:
+        definition = self.registry.get(name)
+        return definition.kind if definition is not None else "tool"
+
+    def _tags_of(self, name: str) -> frozenset[str]:
+        definition = self.registry.get(name)
+        return definition.tags if definition is not None else frozenset()
 
     def _stores_large_results(self, name: str) -> bool:
         definition = self.registry.get(name)
@@ -4285,7 +4336,7 @@ class AgentSDK:
 
         The caller is authorized by presenting the ``executor_ref`` the executor returned
         when it accepted the work (checked in constant time), and optionally by
-        ``ToolHooks.authorize_completion``. Authenticate the caller in your own transport
+        the ``authorize_completion`` hook. Authenticate the caller in your own transport
         as well: this is not a replacement for that.
         """
         self._require_started()
@@ -4341,7 +4392,7 @@ class AgentSDK:
                                     decision: Literal["allow", "deny"], *,
                                     decided_by: str | None = None,
                                     reason: str | None = None) -> AuthorizationReceipt:
-        """Settle a deferred ``before_tool`` decision, exactly once.
+        """Settle a deferred ``ToolHook.before`` decision, exactly once.
 
         The SDK only manages the waiting lifecycle; the policy and the decision are the
         application's. ``allow`` lets the next ``resume()`` dispatch the call; ``deny``

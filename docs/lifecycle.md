@@ -18,7 +18,7 @@ returned (`paused` stands for the SDK-initiated pauses listed below).
 | `queued` | Accepted and runnable; no runner holds it. Also the state after a result or decision arrives. | A worker calls `resume()` (or `run()` for a new request). |
 | `running` | A runner holds the conversation lease. | The runner. |
 | `waiting_tool` | An external executor **accepted** a job and the SDK is waiting for its result. This is ordinary, not uncertain. | `submit_tool_result()` → `queued`. |
-| `waiting_authorization` | A `before_tool` hook **deferred** the call before any side effect. | `resolve_authorization()` → `queued`. |
+| `waiting_authorization` | A `ToolHook.before` hook **deferred** the call before any side effect. | `resolve_authorization()` → `queued`. |
 | `suspended` | Paused on purpose, at a safe boundary, because someone asked. | `resume()`. |
 | `paused` | The SDK paused with a reason (`step_limit`, `context_configuration_required`, `awaiting_background_jobs`, `model_stalled`, ...). | The host (or the SDK's own wake-up for `awaiting_background_jobs`). |
 | `needs_recovery` | An effect **might** have happened and nobody knows the outcome. | `resolve_tool()` then `resume()`. |
@@ -37,7 +37,7 @@ stateDiagram-v2
     queued --> running: resume()
     running --> completed: final answer
     running --> waiting_tool: executor accepted a job
-    running --> waiting_authorization: before_tool deferred
+    running --> waiting_authorization: ToolHook.before deferred
     running --> suspended: suspend() at a safe boundary
     running --> paused: step limit / context / background jobs
     running --> needs_recovery: outcome unknown
@@ -123,7 +123,7 @@ sequenceDiagram
     participant P as Platform / scheduler
     participant B as Worker B
     W->>S: model asks for run_command
-    W->>S: before_tool (optional) -> allow
+    W->>S: ToolHook.before (optional) -> allow
     W->>X: dispatch (idempotency key = execution key)
     X-->>W: ToolPending(job id, deadline, executor_ref)
     W->>S: ONE transaction: continuation row, job=pending, tool=waiting, event
@@ -141,7 +141,7 @@ sequenceDiagram
 ```mermaid
 sequenceDiagram
     participant R as Runner
-    participant H as before_tool hook
+    participant H as before hook
     participant S as SDK / database
     participant A as Approver (your app)
     R->>H: ToolRequest (validated args, identity, keys)

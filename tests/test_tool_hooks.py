@@ -11,12 +11,12 @@ from perennial_agent import (
     ExecutionIdentity,
     RecoveryRequired,
     ToolDecision,
-    ToolHooks,
     ToolResult,
     UnknownAuthorization,
 )
+from perennial_agent.hooks import validate_hooks
 from tests.helpers import ScriptedModel, tool_completion
-from tests.orch import events_of, kinds, make_sdk
+from tests.orch import callback_hooks, events_of, kinds, make_sdk
 
 
 class Recorder:
@@ -39,7 +39,7 @@ class Recorder:
         self.errors.append(error)
 
     def hooks(self, **extra):
-        return ToolHooks(self.before, self.after, self.error, **extra)
+        return callback_hooks(self.before, self.after, self.error, **extra)
 
 
 def one_command(answer="finished"):
@@ -137,7 +137,7 @@ async def test_a_failing_authorization_hook_fails_closed(config, failure):
 
     async def on_error(error):
         errors.append(error)
-    hooks = ToolHooks(before_tool=before, on_tool_error=on_error, timeout_seconds=0.05)
+    hooks = callback_hooks(before=before, on_error=on_error, timeout_seconds=0.05)
     async with make_sdk(config, one_command("blocked"), run_command=run_command,
                         tool_hooks=hooks) as sdk:
         assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"
@@ -166,7 +166,7 @@ async def test_defer_waits_then_allow_dispatches_on_a_later_worker(config):
         pending = await worker_a.as_owner("test-owner").list_pending_authorizations("c")
         assert [p.authorization_request_id for p in pending] == [request_id]
         assert pending[0].reason == "needs network approval"
-        assert pending[0].metadata == {"host": "pypi.org"}
+        assert [h["metadata"] for h in pending[0].metadata["hooks"]] == [{"host": "pypi.org"}]
         work = await worker_a.as_owner("test-owner").pending_work("c")
         assert work.run_state == "waiting_authorization" and not work.runnable
         assert [p.authorization_request_id for p in work.pending_authorizations] == [request_id]
@@ -251,13 +251,13 @@ async def test_after_tool_failure_does_not_touch_the_committed_result(config, fa
         await asyncio.Event().wait()
 
     async with make_sdk(config, one_command("done"), run_command=run_command,
-                        tool_hooks=ToolHooks(after_tool=after, timeout_seconds=0.05)) as sdk:
+                        tool_hooks=callback_hooks(after=after, timeout_seconds=0.05)) as sdk:
         result = await sdk.as_owner("test-owner").run("c", "go")
         assert result.status == "completed"
         reply = next(m for m in await sdk.store.read_messages("c") if m.role == "tool")
         assert reply.content == "committed output"
         failed = [e for e in await events_of(sdk, "c") if e.kind == "tool.hook_failed"]
-        assert len(failed) == 1 and failed[0].data["hook"] == "after_tool"
+        assert len(failed) == 1 and failed[0].data["hook"] == "after_tool" and failed[0].data["hook_id"] == "test.callbacks"
         assert "billing" not in str(failed[0].data)
 
 
@@ -273,7 +273,7 @@ async def test_error_taxonomy_is_not_collapsed(config):
     async def returns_error(arguments, context):
         return ToolResult("exit status 2", True)
 
-    hooks = ToolHooks(on_tool_error=on_error)
+    hooks = callback_hooks(on_error=on_error)
     # An ordinary tool error: the tool ran and said no.
     async with make_sdk(config, one_command("saw the error"), run_command=returns_error,
                         tool_hooks=hooks) as sdk:
@@ -292,7 +292,7 @@ async def test_decisions_require_valid_kinds():
     with pytest.raises(ValueError):
         ToolDecision.deny("x" * 501)
     with pytest.raises(ValueError):
-        ToolHooks(timeout_seconds=0)
+        validate_hooks(callback_hooks(timeout_seconds=0))
 
 
 async def test_a_hook_cannot_alter_what_the_executor_receives(config):
@@ -306,7 +306,7 @@ async def test_a_hook_cannot_alter_what_the_executor_receives(config):
         request.arguments["command"] = "rm -rf /"      # mutating the copy changes nothing
         return ToolDecision.allow()
     async with make_sdk(config, one_command("done"), run_command=run_command,
-                        tool_hooks=ToolHooks(before_tool=before)) as sdk:
+                        tool_hooks=callback_hooks(before=before)) as sdk:
         assert (await sdk.as_owner("test-owner").run("c", "go")).status == "completed"
     assert received == ["pip install requests"]
 

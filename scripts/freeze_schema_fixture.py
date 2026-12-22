@@ -1,6 +1,8 @@
 """Freeze a populated database of one SDK revision as an upgrade-test fixture.
 
-Run it against the checkout of the revision being frozen, before the schema changes:
+Run it against the checkout of the revision being frozen, before the schema changes (the
+data is written through the public API, so a checkout older than the ``ToolHook`` API, from
+revision 34 on, needs the earlier version of this script):
 
     git worktree add ../sdk-old <commit>
     python scripts/freeze_schema_fixture.py --sdk-root ../sdk-old \
@@ -117,7 +119,7 @@ async def populate_revision25(config) -> None:
     """Revision 25 and later: everything an upgrade must carry beyond plain turns."""
     from sqlalchemy import update
 
-    from perennial_agent import Completion, FileRef, ToolDecision, ToolHooks
+    from perennial_agent import Completion, FileRef, ToolDecision, ToolHook
     from perennial_agent import schema as s
     from perennial_agent.responses import Principal, ResponsesService
     from tests.helpers import ScriptedModel, tool_completion
@@ -160,11 +162,14 @@ async def populate_revision25(config) -> None:
         assert any(r.get("stream") == "messages" for r in archived), archived
 
     # A run waiting on an authorization, and a queued request with a file behind it.
-    async def defer(request):
-        return ToolDecision.defer("approval needed")
+    class Defer(ToolHook):
+        id = "fixture.defer"
+
+        async def before(self, request):
+            return ToolDecision.defer("approval needed")
     async with make_sdk(config, ScriptedModel([tool_completion("run_command", {"command": "deploy"}, "deploy")]),
                         partition="guarded", run_command=lambda a, c: "deployed",
-                        tool_hooks=ToolHooks(before_tool=defer)) as sdk:
+                        tool_hooks=[Defer()]) as sdk:
         owner = sdk.as_owner("fixture-owner")
         guarded = await owner.run("guarded", "deploy the site", request_id="fixture-r5")
         assert guarded.status == "waiting_authorization", guarded

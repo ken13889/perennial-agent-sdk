@@ -13,7 +13,6 @@ from perennial_agent import (
     ExecutionIdentity,
     LeaseLost,
     ToolDecision,
-    ToolHooks,
     ToolResult,
 )
 from perennial_agent import schema as s
@@ -21,7 +20,14 @@ from perennial_agent.migrations import HEAD
 from perennial_agent.store import Store
 from perennial_agent.types import EventSpec
 from tests.helpers import ScriptedModel, tool_completion
-from tests.orch import PendingExecutor, build_then_answer, events_of, kinds, make_sdk
+from tests.orch import (
+    PendingExecutor,
+    build_then_answer,
+    callback_hooks,
+    events_of,
+    kinds,
+    make_sdk,
+)
 
 
 async def test_fresh_schema_has_the_orchestration_tables_and_constraints(store):
@@ -44,7 +50,7 @@ async def test_fresh_schema_has_the_orchestration_tables_and_constraints(store):
         assert {"correlation_id", "suspend_requested_at", "cancel_requested_at",
                 "cancel_acknowledged_at", "started_at"} <= run_columns
     await store.call(inspect_schema, write=False)
-    assert HEAD == 33
+    assert HEAD == 34
 
 
 async def test_an_unsupported_older_schema_is_rejected_unchanged(config):
@@ -199,12 +205,12 @@ async def test_independent_conversations_keep_their_own_identity_and_pending_sta
 async def test_state_survives_closing_and_reopening_the_database(config):
     async with make_sdk(config, ScriptedModel([tool_completion("run_command", {"command": "x"}, "x")]),
                         run_command=PendingExecutor(),
-                        tool_hooks=ToolHooks(before_tool=_defer)) as first:
+                        tool_hooks=callback_hooks(before=_defer)) as first:
         waiting = await first.as_owner("test-owner").run("c", "go", identity=ExecutionIdentity(agent_id="a-1"))
         assert waiting.status == "waiting_authorization"
         await first.as_owner("test-owner").submit_signal("c", _signal())
     async with make_sdk(config, ScriptedModel([]), run_command=PendingExecutor(),
-                        tool_hooks=ToolHooks(before_tool=_defer)) as reopened:
+                        tool_hooks=callback_hooks(before=_defer)) as reopened:
         work = await reopened.as_owner("test-owner").pending_work("c")
         assert work.run_state == "waiting_authorization" and work.pending_signals == 1
         assert work.pending_authorizations[0].authorization_request_id == waiting.waiting_on[0]

@@ -158,7 +158,7 @@ uses the optional `websockets` package (`realtime` extra).
    - Everything with an effect goes through `delegate_task`. A `Delegate` starts the work
      and answers at once, so the call never blocks. `ConversationDelegate` runs it as an
      ordinary SDK run on the multi-source LLM conversation. That run uses the same tools,
-     `before_tool` hooks and durable authorization as any other run.
+     `ToolHook.before` hooks and durable authorization as any other run.
    - When the run is deferred for approval (`tool.deferred`), the call is told that approval
      is waiting on the phone. The model then asks the user to accept or reject it there.
      The model never approves anything by voice.
@@ -170,7 +170,7 @@ uses the optional `websockets` package (`realtime` extra).
 
 The SDK keeps no second approval system. Approvals stay where they already are:
 
-- The run's `before_tool` hook returns `defer`.
+- The run's `ToolHook.before` hook returns `defer`.
 - With `perennial-authorization`, `PerennialBridge.hooks()` creates the review.
 - The phone shows it from that service's review queue and submits the decision.
 - `ResolutionWorker` calls `resolve_authorization`, and the scheduler resumes the run.

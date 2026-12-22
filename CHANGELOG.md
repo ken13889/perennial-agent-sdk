@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased - tool registry, tool hooks, notebook memory
+
+- Every tool the model can call is a `ToolDefinition` in one registry, with a family
+  (`internal`, `jobs`, `executor`) and a kind; the run loop no longer compares tool names.
+  The model-facing schemas, system prompts and profile fingerprint are unchanged by this.
+- **Breaking:** `ToolHooks` is removed. Tool hooks are `ToolHook` objects passed as
+  `AgentSDK(tool_hooks=[...])`, with the phases `before`, `after`, `on_error` and `boundary`
+  and a `ToolMatch` selecting tools by name, kind, family or tag. They run for every tool,
+  built-in tools included. Several `before` hooks combine: the first deny wins, any defer
+  waits, a failure blocks. A defer on a tool that is not an application executor becomes a
+  denial (`defer_unsupported`). `authorize_completion` and `hook_metadata` are now
+  `AgentSDK` arguments. The stored authorization `metadata` holds one entry per asked hook
+  under `hooks`. `tool.hook_failed` events carry `hook_id`.
+- `boundary` hooks return `Notice` objects; the SDK shows each notice once per conversation
+  and key as a runtime message and emits `hook.notices_delivered`.
+- Schema revision 34 adds `hook_notices`; existing rows are unchanged.
+
 ## Unreleased - durable recovery for runs and nested agent tools
 
 - `SDKConfig.execution_scheduling` selects standalone SDK scheduling or host-managed

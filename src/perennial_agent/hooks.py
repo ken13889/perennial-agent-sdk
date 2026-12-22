@@ -2,13 +2,14 @@
 
 Two different things are called "hooks" and they are kept apart on purpose:
 
-* **Decision hooks** can change what happens. ``before_tool`` (allow / deny / defer),
+* **Decision hooks** can change what happens. ``ToolHook.before`` (allow / deny / defer),
   ``authorize_completion``, ``before_run`` and ``before_resume`` run *before* the
   guarded effect, are bounded by a timeout, and **fail closed**: an exception, a timeout
   or a malformed answer refuses the operation. They never run while a database
   transaction is open.
-* **Observers** report something already committed: ``after_tool``, ``on_tool_error`` and
-  the remaining lifecycle hooks. They are bounded, cannot alter the outcome, and a
+* **Observers** report something already committed: ``ToolHook.after``, ``ToolHook.on_error``
+  and the remaining lifecycle hooks. ``ToolHook.boundary`` is neither: it hands the model
+  notices before its next request. They are bounded, cannot alter the outcome, and a
   failure is recorded (log plus a durable ``*.hook_failed`` event where one applies)
   without undoing the committed result.
 
@@ -22,9 +23,11 @@ import asyncio
 import copy
 import logging
 import math
-from collections.abc import Awaitable, Callable
+import re
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from functools import partial
+from typing import Any, Literal
 
 from .async_utils import WaitBudgetExceeded, bounded
 from .errors import LifecycleHookRejected
@@ -68,6 +71,9 @@ class ToolRequest:
     authorization_request_id: str
     metadata: JSON = field(default_factory=dict)
     owner_id: str | None = None
+    family: str = "executor"
+    kind: str = "tool"
+    tags: frozenset[str] = frozenset()
 
     @property
     def agent_id(self) -> str | None:
@@ -88,7 +94,7 @@ class ToolRequest:
 
 @dataclass(frozen=True, slots=True)
 class ToolDecision:
-    """The answer of a ``before_tool`` hook. Build it with the class methods."""
+    """The answer of a ``before`` hook. Build it with the class methods."""
 
     kind: Literal["allow", "deny", "defer"]
     reason: str | None = None
@@ -117,7 +123,7 @@ class ToolDecision:
 
 @dataclass(frozen=True, slots=True)
 class ToolOutcome:
-    """A definitive tool result that has been committed (``after_tool``)."""
+    """A definitive tool result that has been committed (``after``)."""
 
     request: ToolRequest
     is_error: bool
@@ -131,7 +137,7 @@ class ToolOutcome:
 
 @dataclass(frozen=True, slots=True)
 class ToolError:
-    """A tool did not produce a clean result (``on_tool_error``).
+    """A tool did not produce a clean result (``on_error``).
 
     ``side_effects_possible`` is the safe reading of the category: it is ``False`` only
     when the SDK knows nothing was attempted (denied, blocked, or rejected before
@@ -161,10 +167,11 @@ class CompletionRequest:
     owner_id: str | None = None
 
 
-BeforeTool = Callable[[ToolRequest], Awaitable[ToolDecision]]
-AfterTool = Callable[[ToolOutcome], Awaitable[None]]
-OnToolError = Callable[[ToolError], Awaitable[None]]
 AuthorizeCompletion = Callable[[CompletionRequest], Awaitable[bool]]
+
+
+COMPLETION_HOOK_TIMEOUT = 5.0
+_HOOK_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
 def _check_timeout(value: float) -> None:
@@ -173,28 +180,123 @@ def _check_timeout(value: float) -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class ToolHooks:
-    """Optional hooks around every external tool call.
+class ToolMatch:
+    """Which tools a hook applies to. Empty matches every tool; otherwise any field may match."""
 
-    Without any hook the SDK dispatches exactly as before. With ``before_tool`` configured
-    **every** external call needs an ``allow`` (or a resolved deferral) before it is
-    dispatched; a failing hook blocks the call. This is a policy checkpoint, not a
-    sandbox: the executor must still enforce its own permissions.
+    names: frozenset[str] = frozenset()
+    kinds: frozenset[str] = frozenset()
+    families: frozenset[str] = frozenset()
+    tags: frozenset[str] = frozenset()
+
+    def matches(self, name: str, family: str, kind: str, tags: frozenset[str]) -> bool:
+        if not (self.names or self.kinds or self.families or self.tags):
+            return True
+        return (name in self.names or kind in self.kinds or family in self.families
+                or bool(tags & self.tags))
+
+
+@dataclass(frozen=True, slots=True)
+class ToolRan:
+    name: str
+    family: str
+    kind: str
+    is_error: bool
+
+
+@dataclass(frozen=True, slots=True)
+class BoundaryContext:
+    """Before a model request: what ran since the previous boundary of this run.
+
+    tools_ran is kept in process memory: after a crash or on another worker it starts
+    empty. first_of_run is true at the first boundary a worker reaches in a run.
     """
 
-    before_tool: BeforeTool | None = None
-    after_tool: AfterTool | None = None
-    on_tool_error: OnToolError | None = None
-    authorize_completion: AuthorizeCompletion | None = None
-    timeout_seconds: float = 5.0
-    metadata: JSON = field(default_factory=dict)
+    conversation_id: str
+    run_id: str
+    owner_id: str
+    identity: ExecutionIdentity | None
+    first_of_run: bool
+    tools_ran: tuple[ToolRan, ...]
+    summary_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Notice:
+    """A line shown to the model once per conversation and key."""
+
+    key: str
+    text: str
+    heading: str = ""
 
     def __post_init__(self) -> None:
-        _check_timeout(self.timeout_seconds)
-        for hook in (self.before_tool, self.after_tool, self.on_tool_error,
-                     self.authorize_completion):
-            if hook is not None and not callable(hook):
-                raise TypeError("Tool hooks must be async callables")
+        if not 1 <= len(self.key) <= 200:
+            raise ValueError("Notice.key is 1..200 characters")
+        if not 1 <= len(self.text) <= 2000:
+            raise ValueError("Notice.text is 1..2000 characters")
+        if len(self.heading) > 300:
+            raise ValueError("Notice.heading is at most 300 characters")
+
+
+class ToolHook:
+    """Subclass and override the phases you need. Phases you don't override never run.
+
+    before    decision hook; fail closed; its answer is stored and never asked again.
+              Return None to abstain.
+    after     observer of a committed definitive result.
+    on_error  observer of a call that did not produce a clean result.
+    boundary  before each model request; returns notices for the model.
+
+    A hook is a policy checkpoint, not a sandbox: the executor must still enforce its own
+    permissions. It cannot rewrite arguments, because a stored decision is replayed by
+    execution key and rewritten arguments would break deduplication.
+    """
+
+    id: str = ""
+    version: str = "1"
+    match: ToolMatch = ToolMatch()
+    timeout_seconds: float = 5.0
+
+    async def before(self, request: ToolRequest) -> ToolDecision | None:
+        return None
+
+    async def after(self, outcome: ToolOutcome) -> None:
+        return None
+
+    async def on_error(self, error: ToolError) -> None:
+        return None
+
+    async def boundary(self, context: BoundaryContext) -> Sequence[Notice]:
+        return ()
+
+
+def implements(hook: ToolHook, phase: str) -> bool:
+    return getattr(type(hook), phase) is not getattr(ToolHook, phase)
+
+
+def validate_hooks(hooks: Sequence[ToolHook], *, builtin: bool = False) -> tuple[ToolHook, ...]:
+    seen: set[str] = set()
+    for hook in hooks:
+        if not isinstance(hook, ToolHook):
+            raise TypeError("tool_hooks must be ToolHook instances")
+        if not _HOOK_ID.fullmatch(hook.id):
+            raise ValueError("ToolHook.id must match [a-z0-9][a-z0-9._-]{0,63}")
+        if hook.id.startswith("perennial.") and not builtin:
+            raise ValueError("Hook ids starting with 'perennial.' are reserved")
+        if hook.id in seen:
+            raise ValueError(f"Duplicate hook id {hook.id!r}")
+        seen.add(hook.id)
+        _check_timeout(hook.timeout_seconds)
+    return tuple(hooks)
+
+
+@dataclass(frozen=True, slots=True)
+class CombinedDecision:
+    """What the before hooks that matched a call decided together."""
+
+    state: Literal["allowed", "denied", "deferred", "failed"]
+    reason: str | None
+    code: str | None
+    hooks: list[JSON]          # one entry per asked hook, in order
 
 
 # --------------------------------------------------------------------------- #
@@ -256,27 +358,69 @@ class LifecycleHooks:
 class HookDispatcher:
     """Runs hooks with bounded waiting; owns the fail-closed / never-fail split."""
 
-    def __init__(self, tool_hooks: ToolHooks | None, lifecycle: LifecycleHooks | None) -> None:
-        self.tool_hooks = tool_hooks
+    def __init__(self, tool_hooks: Sequence[ToolHook], lifecycle: LifecycleHooks | None, *,
+                 authorize_completion: AuthorizeCompletion | None = None,
+                 metadata: JSON | None = None) -> None:
+        self.tool_hooks: tuple[ToolHook, ...] = tuple(tool_hooks)
         self.lifecycle = lifecycle
+        self.completion_hook = authorize_completion
+        self.metadata: JSON = copy.deepcopy(metadata) if metadata else {}
+        if authorize_completion is not None and not callable(authorize_completion):
+            raise TypeError("authorize_completion must be an async callable")
+
+    def implementing(self, phase: str) -> list[ToolHook]:
+        return [hook for hook in self.tool_hooks if implements(hook, phase)]
+
+    def matching(self, phase: str, request: ToolRequest) -> list[ToolHook]:
+        return [hook for hook in self.implementing(phase) if hook.match.matches(
+            request.tool_name, request.family, request.kind, request.tags)]
 
     # -- decision hooks ----------------------------------------------------- #
-    async def decide_tool(self, request: ToolRequest) -> ToolDecision:
-        """Ask ``before_tool``. Any failure raises; the caller treats that as a block."""
-        hooks = self.tool_hooks
-        assert hooks is not None and hooks.before_tool is not None
-        decision = await bounded(hooks.before_tool(copy.deepcopy(request)), hooks.timeout_seconds)
-        if not isinstance(decision, ToolDecision):
-            raise TypeError("before_tool must return a ToolDecision")
-        return decision
+    async def decide(self, request: ToolRequest) -> CombinedDecision | None:
+        """Ask every matching before hook in order; None when none matches.
+
+        The first deny stops the chain, a failing hook blocks the call (fail closed), and a
+        defer waits for the host only when the tool can wait (an application executor).
+        """
+        hooks = self.matching("before", request)
+        if not hooks:
+            return None
+        entries: list[JSON] = []
+        state, reason = "allowed", None
+        for hook in hooks:
+            entry: JSON = {"hook": hook.id, "version": hook.version}
+            try:
+                decision = await bounded(hook.before(copy.deepcopy(request)), hook.timeout_seconds)
+                if decision is not None and not isinstance(decision, ToolDecision):
+                    raise TypeError("before must return a ToolDecision or None")
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("tool_authorization_failed", extra={
+                    "operation": "before", "hook_id": hook.id,
+                    "error_type": type(exc).__name__,
+                    "conversation_id": request.conversation_id})
+                entries.append({**entry, "decision": "failed", "error_type": type(exc).__name__})
+                return CombinedDecision("failed", None, None, entries)
+            if decision is None:
+                entries.append({**entry, "decision": "abstain"})
+                continue
+            entries.append({**entry, "decision": decision.kind, "reason": decision.reason,
+                            "code": decision.code, "metadata": dict(decision.metadata)})
+            if decision.kind == "deny":
+                return CombinedDecision("denied", decision.reason, decision.code, entries)
+            if decision.kind == "defer" and state == "allowed":
+                state, reason = "deferred", decision.reason
+        if state == "deferred" and request.family != "executor":
+            return CombinedDecision("denied", "This tool cannot wait for approval.",
+                                    "defer_unsupported", entries)
+        return CombinedDecision(state, reason, None, entries)  # type: ignore[arg-type]
 
     async def authorize_completion(self, request: CompletionRequest) -> bool:
-        hooks = self.tool_hooks
-        if hooks is None or hooks.authorize_completion is None:
+        if self.completion_hook is None:
             return True
         try:
-            return (await bounded(hooks.authorize_completion(request),
-                                  hooks.timeout_seconds)) is True
+            return (await bounded(self.completion_hook(request), COMPLETION_HOOK_TIMEOUT)) is True
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -307,16 +451,18 @@ class HookDispatcher:
         await self._observe(lambda: hook(context), self.lifecycle.timeout_seconds, name,
                             context.conversation_id)
 
-    async def observe_tool(self, name: Literal["after_tool", "on_tool_error"],
-                           payload: ToolOutcome | ToolError) -> str | None:
-        """Run an observer. Returns the error type if it failed, else ``None``."""
-        hooks = self.tool_hooks
-        hook = getattr(hooks, name, None) if hooks else None
-        if hook is None:
-            return None
-        assert hooks is not None
-        return await self._observe(lambda: hook(copy.deepcopy(payload)), hooks.timeout_seconds,
-                                   name, payload.request.conversation_id)
+    async def observe_tool(self, name: Literal["after", "on_error"],
+                           payload: ToolOutcome | ToolError) -> list[tuple[str, str]]:
+        """Run each matching observer in turn. Returns (hook id, error type) per failure."""
+        failures: list[tuple[str, str]] = []
+        for hook in self.matching(name, payload.request):
+            method: Callable[[Any], Awaitable[None]] = getattr(hook, name)
+            failed = await self._observe(partial(method, copy.deepcopy(payload)),
+                                         hook.timeout_seconds, name,
+                                         payload.request.conversation_id)
+            if failed:
+                failures.append((hook.id, failed))
+        return failures
 
     @staticmethod
     async def _observe(factory: Callable[[], Awaitable[None]], seconds: float, name: str,

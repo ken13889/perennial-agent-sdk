@@ -135,7 +135,7 @@
    "kind": "class"
   },
   "AgentSDK": {
-   "constructor": "(config: 'SDKConfig', *, operator_only: 'bool' = False, partition: 'str | None' = None, profile_revision: 'str' = '1', default_tools: 'frozenset[str] | None' = None, run_command: 'ToolCallback | None' = None, execute_skill: 'ToolCallback | None' = None, idempotent_executors: 'frozenset[str]' = frozenset(), parallel_safe_callbacks: 'frozenset[str]' = frozenset(), on_event: 'EventCallback | None' = None, generation_hooks: 'GenerationHooks | None' = None, admission_gate: 'AdmissionGate | None' = None, archive_store: 'BlobStore | None' = None, attachment_store: 'BlobStore | None' = None, infrastructure_identity: 'str | None' = None, attachment_handler: 'AttachmentHandler | None' = None, context_provider: 'TurnContextProvider | None' = None, on_queue_update: 'QueueObserver | None' = None, tool_hooks: 'ToolHooks | None' = None, lifecycle_hooks: 'LifecycleHooks | None' = None, token_counter: 'TokenCounter | None' = None, model: 'ChatModel | None' = None, embedder: 'Embedder | None' = None, index: 'HistoryIndex | None' = None, tools: 'list[ToolSpec] | None' = None, skills: 'list[SkillSpec] | None' = None, job_log_readers: 'Mapping[str, JobLogReader] | None' = None, vendors: 'Sequence[VendorBinding | None]' = ()) -> 'None'",
+   "constructor": "(config: 'SDKConfig', *, operator_only: 'bool' = False, partition: 'str | None' = None, profile_revision: 'str' = '1', default_tools: 'frozenset[str] | None' = None, run_command: 'ToolCallback | None' = None, execute_skill: 'ToolCallback | None' = None, idempotent_executors: 'frozenset[str]' = frozenset(), parallel_safe_callbacks: 'frozenset[str]' = frozenset(), on_event: 'EventCallback | None' = None, generation_hooks: 'GenerationHooks | None' = None, admission_gate: 'AdmissionGate | None' = None, archive_store: 'BlobStore | None' = None, attachment_store: 'BlobStore | None' = None, infrastructure_identity: 'str | None' = None, attachment_handler: 'AttachmentHandler | None' = None, context_provider: 'TurnContextProvider | None' = None, on_queue_update: 'QueueObserver | None' = None, tool_hooks: 'Sequence[ToolHook]' = (), authorize_completion: 'AuthorizeCompletion | None' = None, hook_metadata: 'JSON | None' = None, lifecycle_hooks: 'LifecycleHooks | None' = None, token_counter: 'TokenCounter | None' = None, model: 'ChatModel | None' = None, embedder: 'Embedder | None' = None, index: 'HistoryIndex | None' = None, tools: 'list[ToolSpec] | None' = None, skills: 'list[SkillSpec] | None' = None, job_log_readers: 'Mapping[str, JobLogReader] | None' = None, vendors: 'Sequence[VendorBinding | None]' = ()) -> 'None'",
    "kind": "class",
    "methods": {
     "as_owner": "(self, owner_id: 'str') -> 'OwnerScope'",
@@ -322,6 +322,18 @@
     "put": "(self, key: 'str', data: 'bytes') -> 'None'",
     "put_file": "(self, key: 'str', path: 'str | Path') -> 'None'"
    }
+  },
+  "BoundaryContext": {
+   "fields": {
+    "conversation_id": "str",
+    "first_of_run": "bool",
+    "identity": "ExecutionIdentity | None",
+    "owner_id": "str",
+    "run_id": "str",
+    "summary_id": "str | None",
+    "tools_ran": "tuple[ToolRan, ...]"
+   },
+   "kind": "class"
   },
   "Budgets": {
    "kind": "class",
@@ -948,6 +960,14 @@
     "describe": "(self) -> 'str'",
     "get": "(self, model_id: 'str') -> 'ModelCard'"
    }
+  },
+  "Notice": {
+   "fields": {
+    "heading": "str",
+    "key": "str",
+    "text": "str"
+   },
+   "kind": "class"
   },
   "OpenAICompatible": {
    "kind": "class",
@@ -1712,16 +1732,26 @@
    },
    "kind": "class"
   },
-  "ToolHooks": {
+  "ToolHook": {
+   "kind": "class",
+   "methods": {
+    "after": "async (self, outcome: 'ToolOutcome') -> 'None'",
+    "before": "async (self, request: 'ToolRequest') -> 'ToolDecision | None'",
+    "boundary": "async (self, context: 'BoundaryContext') -> 'Sequence[Notice]'",
+    "on_error": "async (self, error: 'ToolError') -> 'None'"
+   }
+  },
+  "ToolMatch": {
    "fields": {
-    "after_tool": "AfterTool | None",
-    "authorize_completion": "AuthorizeCompletion | None",
-    "before_tool": "BeforeTool | None",
-    "metadata": "JSON",
-    "on_tool_error": "OnToolError | None",
-    "timeout_seconds": "float"
+    "families": "frozenset[str]",
+    "kinds": "frozenset[str]",
+    "names": "frozenset[str]",
+    "tags": "frozenset[str]"
    },
-   "kind": "class"
+   "kind": "class",
+   "methods": {
+    "matches": "(self, name: 'str', family: 'str', kind: 'str', tags: 'frozenset[str]') -> 'bool'"
+   }
   },
   "ToolNotAwaiting": {
    "kind": "class"
@@ -1748,6 +1778,15 @@
    },
    "kind": "class"
   },
+  "ToolRan": {
+   "fields": {
+    "family": "str",
+    "is_error": "bool",
+    "kind": "str",
+    "name": "str"
+   },
+   "kind": "class"
+  },
   "ToolRejected": {
    "fields": {
     "code": "str | None",
@@ -1764,11 +1803,14 @@
     "correlation_id": "str | None",
     "execution_key": "str",
     "execution_mode": "str",
+    "family": "str",
     "identity": "ExecutionIdentity | None",
+    "kind": "str",
     "message_id": "int",
     "metadata": "JSON",
     "owner_id": "str | None",
     "run_id": "str",
+    "tags": "frozenset[str]",
     "tool_call_id": "str",
     "tool_name": "str"
    },

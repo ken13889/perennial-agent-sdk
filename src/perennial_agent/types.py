@@ -280,7 +280,7 @@ class ToolContext:
 @dataclass(frozen=True, slots=True)
 class ToolResult:
     """A tool's reply. ``usage`` is optional, executor-reported accounting data
-    (for example CPU seconds); it reaches ``after_tool`` and is never shown to the model.
+    (for example CPU seconds); it reaches ``ToolHook.after`` and is never shown to the model.
 
     ``refers`` names records of the host the call made or touched (``kind:id``, such as
     ``authorization:<id>`` or ``task:<id>``, at most 16). They are kept with the reply,

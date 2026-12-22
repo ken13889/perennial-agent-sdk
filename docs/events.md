@@ -113,6 +113,7 @@ Families that are part of the contract (names are stable within schema `1.0`):
 | Endpoint routing | `model.endpoint.failover`, `.synthetic_tool_calls_rejected` |
 | Admission queues | `model.queue.entered`, `.admitted` |
 | Models | `model.generation.deferred`, `model.generation.started`, `.completed`, `.failed`, `model.usage.recorded` |
+| Hooks | `hook.notices_delivered` (message ID, count and hook IDs; never the text) |
 | Signals | `signal.received`, `.deduplicated`, `.queued`, `.consumed`, `.conflict` |
 | Conversation | `conversation.identity_changed`, `.partition_changed` |
 | Fork | `conversation.forked` | Shared-history branch created; nothing is copied. |

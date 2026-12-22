@@ -137,7 +137,7 @@ flowchart TD
 | Mid tool dispatch | The call is `uncertain`; `resume()` raises `RecoveryRequired`; `resolve_tool()`. |
 | After the executor's `ToolPending`, before the reference commit | As above (`uncertain`). |
 | After the reference commit | `waiting_tool` (or `running` with a pending reference, which re-waits). Clean. |
-| Between a hook's answer and its persistence | The hook is asked again — make `before_tool` idempotent. |
+| Between a hook's answer and its persistence | The hook is asked again — make `ToolHook.before` idempotent. |
 | Between persisting the decision and the dispatch | The stored decision is honoured; no second hook call. |
 | Mid-suspension / mid-cancellation | The request is durable; the run is `failed`/`running`-without-lease and `resume()` or `cancel()` finishes it. |
 
@@ -169,7 +169,7 @@ supervisor (a pending outcome that parks the job), `GenerationHooks` (`UsageReco
 correlation ID), `status()`, the manage CLI.
 
 *New:* run state machine and control (`suspend`, `cancel`, `enqueue`), blocking pending tools
-(`tool_continuations`), `ToolHooks` and durable authorization (`tool_authorizations`), lifecycle
+(`tool_continuations`), `ToolHook` and durable authorization (`tool_authorizations`), lifecycle
 hooks, the signal inbox (`signals`), the Responses adapter (`responses`), the
 `list_runnable` / `pending_work` discovery API.
 

@@ -18,12 +18,12 @@ from perennial_agent import (
     Completion,
     RecoveryRequired,
     ToolDecision,
-    ToolHooks,
     ToolPending,
     ToolResult,
 )
 from perennial_agent.tools import Arguments
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, call
+from tests.orch import callback_hooks
 from tests.test_async_jobs import async_config
 
 # A handler may never be reported as "too slow": a round that blocks its calls on an
@@ -422,7 +422,7 @@ async def test_deferred_authorization_cuts_the_batch_before_that_call(config):
     spec = __import__("perennial_agent").ToolSpec(
         "par", "d", LabelArgs, handler, parallel_safe=True)
     async with sdk_for(async_config(config), model, tools=[spec],
-                       tool_hooks=ToolHooks(before_tool=before)) as sdk:
+                       tool_hooks=callback_hooks(before=before)) as sdk:
         owner = sdk.as_owner("test-owner")
         result = await owner.run("c", "go")
         assert result.status == "waiting_authorization"

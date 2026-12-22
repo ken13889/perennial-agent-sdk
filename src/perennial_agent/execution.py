@@ -131,7 +131,7 @@ class ExecutionOutcome:
     state: str = "completed"
     side_effects_certain: bool = True
     error_type: str | None = None
-    # Executor-reported accounting, kept in memory for ``after_tool``.
+    # Executor-reported accounting, kept in memory for ``ToolHook.after``.
     usage: JSON = field(default_factory=dict)
     # ``state == "pending"``: the executor accepted the work and will report later.
     pending: ToolPending | None = None

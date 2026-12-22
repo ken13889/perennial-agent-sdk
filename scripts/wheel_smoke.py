@@ -33,7 +33,7 @@ def main() -> int:
         GenerationHooks,
         LifecycleHooks,
         SDKConfig,
-        ToolHooks,
+        ToolHook,
         ToolPending,
     )
     from perennial_agent.responses import ResponsesConfig, create_responses_app
@@ -43,7 +43,7 @@ def main() -> int:
     # import without any extra dependency.
     assert ToolPending("job").external_job_id == "job"
     assert ExternalSignal(event_id="e", event_type="timer.triggered", source="s").digest()
-    assert ToolHooks().timeout_seconds == LifecycleHooks().timeout_seconds == 5.0
+    assert ToolHook().timeout_seconds == LifecycleHooks().timeout_seconds == 5.0
     assert ResponsesConfig().models and callable(create_responses_app)
 
     origin = pathlib.Path(perennial_agent.__file__).resolve()

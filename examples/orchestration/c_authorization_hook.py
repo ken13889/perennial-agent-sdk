@@ -1,6 +1,6 @@
 """Example C: a command that needs approval to reach a package repository.
 
-``before_tool`` is the policy checkpoint. This one defers any command that mentions the
+``ToolHook.before`` is the policy checkpoint. This one defers any command that mentions the
 package index; a human (or another service) decides later, and the SDK continues safely.
 The firewall and the package proxy are *not* part of the SDK — the gateway still has to
 enforce its own network policy.
@@ -13,16 +13,19 @@ import asyncio
 
 from common import ScriptedModel, make_config, make_worker, scratch_directory, tool_call
 
-from perennial_agent import Completion, ToolDecision, ToolHooks, ToolRequest
+from perennial_agent import Completion, ToolDecision, ToolHook, ToolRequest
 
 
-async def before_tool(request: ToolRequest) -> ToolDecision:
-    command = request.arguments.get("command", "")
-    if "pip install" in command:
-        return ToolDecision.defer(
-            "package installation needs approval",
-            metadata={"host": "pypi.org", "agent": request.agent_id})
-    return ToolDecision.allow()
+class PackageApproval(ToolHook):
+    id = "example.package-approval"
+
+    async def before(self, request: ToolRequest) -> ToolDecision:
+        command = request.arguments.get("command", "")
+        if "pip install" in command:
+            return ToolDecision.defer(
+                "package installation needs approval",
+                metadata={"host": "pypi.org", "agent": request.agent_id})
+        return ToolDecision.allow()
 
 
 async def main() -> dict:
@@ -33,10 +36,10 @@ async def main() -> dict:
         executed.append(arguments["command"])
         return "Successfully installed requests"
 
-    hooks = ToolHooks(before_tool=before_tool)
     model = ScriptedModel([tool_call("run_command", {"command": "pip install requests"}),
                            Completion("requests is installed.")])
-    async with make_worker(config, model, run_command=run_command, tool_hooks=hooks) as sdk:
+    async with make_worker(config, model, run_command=run_command,
+                           tool_hooks=[PackageApproval()]) as sdk:
         blocked = await sdk.as_owner("example-user").run("pkg-1", "Install requests.", history_search=False)
         print("run ->", blocked.status, "| executed so far:", executed)
         request = (await sdk.as_owner("example-user").list_pending_authorizations("pkg-1"))[0]

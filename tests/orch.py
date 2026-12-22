@@ -1,8 +1,22 @@
 """Shared helpers for the orchestration tests."""
 from __future__ import annotations
 
-from perennial_agent import AgentSDK, Completion, ToolPending
+from perennial_agent import AgentSDK, Completion, ToolHook, ToolPending
 from tests.helpers import FakeEmbedder, FakeIndex, ScriptedModel, TestCounter, tool_completion
+
+
+def callback_hooks(before=None, after=None, on_error=None, *, timeout_seconds: float = 5.0,
+                   hook_id: str = "test.callbacks", **match) -> list[ToolHook]:
+    """One ToolHook that forwards the phases it is given to plain async functions."""
+    from perennial_agent import ToolMatch
+    namespace: dict = {"id": hook_id, "timeout_seconds": timeout_seconds,
+                       "match": ToolMatch(**match)}
+    for phase, function in (("before", before), ("after", after), ("on_error", on_error)):
+        if function is not None:
+            async def method(self, payload, function=function):
+                return await function(payload)
+            namespace[phase] = method
+    return [type("CallbackHook", (ToolHook,), namespace)()]
 
 
 def make_sdk(config, model, **kwargs) -> AgentSDK:

@@ -7,7 +7,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from sqlalchemy import inspect, select
+from sqlalchemy import func, inspect, select
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.schema import CreateIndex, CreateTable
 
@@ -62,7 +62,7 @@ def test_schema_changes_come_with_a_revision_and_an_upgrade_step():
             assert (FIXTURES / f"schema{revision}.{dialect}.sql").is_file(), (revision, dialect)
 
 
-@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32])
+@pytest.mark.parametrize("revision", [22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33])
 async def test_older_database_written_by_that_revision_upgrades_and_keeps_working(config, revision):
     load_sqlite_fixture(config, revision)
     await exercise_upgraded_database(config, revision)
@@ -77,6 +77,9 @@ async def exercise_upgraded_database(config, revision):
         await store.migrate()
         await store.check_schema()
         assert await store.call(lambda c: c.scalar(select(s.schema_revision.c.revision))) == migrations.HEAD
+        # Revision 34: hook notices exist and start empty.
+        assert await store.call(lambda c: c.scalar(
+            select(func.count()).select_from(s.hook_notices)), write=False) == 0
         # Revision 28: every job has a short code, in creation order within its conversation.
         jobs = await store.call(lambda c: [dict(r) for r in c.execute(select(
             s.async_jobs.c.conversation_id, s.async_jobs.c.code).order_by(

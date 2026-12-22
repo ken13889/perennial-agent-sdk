@@ -22,11 +22,10 @@ from perennial_agent import (  # noqa: E402
     ExternalSignal,
     PendingRun,
     ToolDecision,
-    ToolHooks,
     UnknownAuthorization,
 )
 from tests.helpers import ScriptedModel, tool_completion  # noqa: E402
-from tests.orch import PendingExecutor, build_then_answer, events_of, make_sdk  # noqa: E402
+from tests.orch import PendingExecutor, build_then_answer, callback_hooks, events_of, make_sdk  # noqa: E402
 
 SCHEDULER = Path(__file__).with_name("orch_scheduler.py")
 
@@ -62,7 +61,7 @@ async def test_a_result_that_arrived_before_a_scheduler_crash_is_still_discovera
 
 
 async def test_a_decision_made_before_a_scheduler_crash_is_still_discoverable(shared):
-    hooks = ToolHooks(before_tool=lambda request: _defer())
+    hooks = callback_hooks(before=lambda request: _defer())
     ran = []
 
     async def run_command(arguments, context):
@@ -137,7 +136,7 @@ async def test_two_independent_scheduler_processes_continue_a_run_exactly_once(t
 # ---- trust boundaries ------------------------------------------------------------------ #
 
 async def test_an_authorization_decision_cannot_be_made_through_another_conversation(shared):
-    hooks = ToolHooks(before_tool=lambda request: _defer())
+    hooks = callback_hooks(before=lambda request: _defer())
 
     async def run_command(arguments, context):
         raise AssertionError("must not dispatch")

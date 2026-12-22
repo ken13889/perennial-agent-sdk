@@ -5,9 +5,9 @@ import asyncio
 
 import pytest
 
-from perennial_agent import Completion, RecoveryRequired, ToolHooks, ToolResult
+from perennial_agent import Completion, RecoveryRequired, ToolResult
 from tests.helpers import ScriptedModel, tool_completion
-from tests.orch import PendingExecutor, events_of, kinds, make_sdk
+from tests.orch import PendingExecutor, callback_hooks, events_of, kinds, make_sdk
 from tests.test_async_jobs import async_config
 
 
@@ -119,7 +119,7 @@ async def test_timeout_is_reported_as_timeout_and_never_retried(config):
         update={"tool_timeout_seconds": 0.2})})
     model = ScriptedModel([tool_completion("run_command", {"command": "sleep"}, "s")])
     async with make_sdk(cfg, model, run_command=slow,
-                        tool_hooks=ToolHooks(on_tool_error=on_error)) as sdk:
+                        tool_hooks=callback_hooks(on_error=on_error)) as sdk:
         with pytest.raises(RecoveryRequired) as error:
             await sdk.as_owner("test-owner").run("c", "go")
         assert categories == [("timeout", "ExecutionTimeout")]

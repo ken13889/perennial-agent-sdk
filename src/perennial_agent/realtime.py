@@ -7,7 +7,7 @@
 * :class:`RealtimeCall` binds a session to a speech timeline: turns become beats, shared
   screenshots reach the model at once, read-only history tools answer inline, and work with
   effects is delegated so the call never blocks on it. Approvals stay with the run that
-  needs them (``before_tool`` / perennial-authorization); the model only tells the user
+  needs them (``ToolHook.before`` / perennial-authorization); the model only tells the user
   to accept or reject them in the phone app.
 
 Audio/video transport between the device and the host is the application's business:
@@ -775,7 +775,7 @@ class RealtimeCall:
 class ConversationDelegate:
     """Runs delegated work as an ordinary SDK run on the multi-source LLM conversation.
 
-    The run has the conversation's tools, ``before_tool`` hooks and durable authorization
+    The run has the conversation's tools, ``ToolHook.before`` hooks and durable authorization
     (for example perennial-authorization). While it waits for approval the call is told so;
     the approval itself happens in the phone app, never by voice. The run is durable: if
     this process stops, it continues under the host's scheduler, and only these progress

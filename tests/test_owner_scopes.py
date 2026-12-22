@@ -6,7 +6,7 @@ import pytest
 
 from perennial_agent import AgentSDK, Completion, OwnerScope, UnknownConversation
 from tests.helpers import ScriptedModel, tool_completion
-from tests.orch import make_sdk
+from tests.orch import callback_hooks, make_sdk
 
 
 def test_sdk_has_no_unscoped_conversation_methods():
@@ -82,7 +82,7 @@ async def test_owner_listing_paginates_and_system_creation_requires_owner(config
 
 
 async def test_callbacks_receive_stored_owner_on_system_resume(config):
-    from perennial_agent import GenerationHooks, LifecycleHooks, ToolDecision, ToolHooks
+    from perennial_agent import GenerationHooks, LifecycleHooks, ToolDecision
 
     owners = []
 
@@ -106,7 +106,7 @@ async def test_callbacks_receive_stored_owner_on_system_resume(config):
         model,
         run_command=execute,
         generation_hooks=GenerationHooks(before_generation=generation),
-        tool_hooks=ToolHooks(before_tool=before_tool),
+        tool_hooks=callback_hooks(before=before_tool),
         lifecycle_hooks=LifecycleHooks(before_run=lifecycle),
     ) as sdk:
         await sdk.as_owner("alice").enqueue("c", "go")
