@@ -28,7 +28,7 @@ from sqlalchemy.engine import Connection
 from .. import schema as s
 from ..errors import ConfigurationError
 
-HEAD = 34
+HEAD = 35
 OLDEST_UPGRADABLE = 22
 
 
@@ -221,12 +221,21 @@ def _upgrade34(conn: Connection) -> None:
     _reached(conn, 34)
 
 
+def _upgrade35(conn: Connection) -> None:
+    """Revision 35 added the agent's notebook; no existing row changes."""
+    s.notebook_entries.create(conn)
+    s.notebook_versions.create(conn)
+    s.notebook_citations.create(conn)
+    s.notebook_watch.create(conn)
+    _reached(conn, 35)
+
+
 # Key: the revision a step produces from the one before it.
 UPGRADES: dict[int, Callable[[Connection], None]] = {
     23: _upgrade23, 24: _upgrade24, 25: _upgrade25, 26: _upgrade26, 27: _upgrade27,
     28: _upgrade28, 29: _upgrade29,
     30: _upgrade30, 31: _upgrade31,
-    32: _upgrade32, 33: _upgrade33, 34: _upgrade34}
+    32: _upgrade32, 33: _upgrade33, 34: _upgrade34, 35: _upgrade35}
 if set(UPGRADES) != set(range(OLDEST_UPGRADABLE + 1, HEAD + 1)):
     raise RuntimeError("every revision after OLDEST_UPGRADABLE up to HEAD needs exactly one upgrade step")
 

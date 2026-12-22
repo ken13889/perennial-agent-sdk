@@ -624,6 +624,38 @@ class OwnerScope(_Scope):
         return await self._sdk._create_conversation(
             conversation_id, identity=identity, history_search=history_search, owner_id=owner_id)
 
+    async def list_notes(
+        self,
+        *,
+        project_id: str | None = None,
+        conversation_id: str | None = None,
+        category: str | None = None,
+        limit: int = 100,
+    ) -> list[JSON]:
+        """The active notes of one project, or of one conversation without a project."""
+        if (project_id is None) == (conversation_id is None):
+            raise ValueError("Pass exactly one of project_id and conversation_id")
+        assert self._owner_id is not None
+        if conversation_id is not None:
+            await self._authorize(conversation_id)
+        self._sdk._require_started()
+        scope = (f"project:{project_id}" if project_id is not None
+                 else f"conversation:{conversation_id}")
+        return await self._sdk.notebook.list_notes(
+            self._owner_id, scope, category=category, limit=limit)
+
+    async def read_note(self, note_id: str) -> JSON:
+        """One note with its versions and citations. Raises ``UnknownNote``."""
+        self._sdk._require_started()
+        assert self._owner_id is not None
+        return await self._sdk.notebook.read_note(self._owner_id, note_id)
+
+    async def delete_note(self, note_id: str) -> JSON:
+        """Delete a note, protected categories included. Every version is kept."""
+        self._sdk._require_started()
+        assert self._owner_id is not None
+        return await self._sdk.notebook.delete_note(self._owner_id, note_id)
+
     async def upload_file(
         self,
         content: bytes | str,

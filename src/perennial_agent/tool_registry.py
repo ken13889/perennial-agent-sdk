@@ -19,9 +19,13 @@ from .tools import (
     BUILTIN_NAMES,
     JOB_TOOL,
     JOB_TOOL_MODELS,
+    NOTEBOOK_DESCRIPTION,
+    NOTEBOOK_TOOL,
     TOOL_SCHEMAS,
+    MemoryArgs,
     ToolDisplay,
     ToolSpec,
+    _schema,
     check_slug,
     job_tool_schemas,
 )
@@ -98,7 +102,7 @@ assert _BUILTIN.keys() == ARGUMENT_MODELS.keys()
 def builtin_definitions(
     *, default_tools: Collection[str], tool_specs: Sequence[ToolSpec],
     parallel_safe_callbacks: Collection[str], job_tools_enabled: bool,
-    allow_model_cancel: bool,
+    allow_model_cancel: bool, notebook_categories: Sequence[str] | None = None,
 ) -> list[ToolDefinition]:
     """The definitions of one SDK instance, in the order the model is shown them."""
     definitions: list[ToolDefinition] = []
@@ -125,4 +129,15 @@ def builtin_definitions(
                 name=schema["function"]["name"], family="jobs", kind="jobs", schema=schema,
                 arguments=JOB_TOOL_MODELS[JOB_TOOL], stores_large_results=False,
                 display=ToolDisplay("jobs")))
+    if notebook_categories:
+        # Last, because the order of the schemas is part of the profile fingerprint.
+        schema = _schema(NOTEBOOK_TOOL, MemoryArgs, NOTEBOOK_DESCRIPTION)
+        schema["function"]["parameters"]["properties"]["category"] = {
+            "type": "string", "enum": list(notebook_categories)}
+        definitions.append(ToolDefinition(
+            name=NOTEBOOK_TOOL, family="internal", kind="memory", schema=schema,
+            arguments=MemoryArgs, stores_large_results=False, display=ToolDisplay("memory"),
+            guidance=("Keep lasting findings in memory (categories: "
+                      + ", ".join(notebook_categories)
+                      + ") and read relevant notes before relying on earlier conclusions.")))
     return definitions

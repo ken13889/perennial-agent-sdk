@@ -146,7 +146,7 @@ With Docker Compose, see [running it in Docker](docs/vendors.md#docker).
 | [Architecture](docs/architecture.md), [operations](docs/operations.md) | Storage, compaction, recovery, runbook |
 | [Orchestration](docs/orchestration.md), [lifecycle](docs/lifecycle.md) | External schedulers and run states |
 | [Durable recovery](docs/durable-recovery.md), [host runs](docs/host-runs.md) | Recovery work, host scheduling, host timelines |
-| [Tools](docs/tools.md), [events](docs/events.md), [admission](docs/admission.md) | Execution, events and signals, queues |
+| [Notebook](docs/notebook.md), [tools](docs/tools.md), [events](docs/events.md), [admission](docs/admission.md) | Execution, events and signals, queues |
 | [Attachments](docs/attachments.md), [multimodal conversations](docs/multimodal-conversations.md) | Files, timelines, derivations, realtime calls |
 | [Schemas and upgrades](docs/sdk-upgrades.md), [Responses endpoint](docs/responses-api.md), [observability](docs/observability.md) | Upgrades, OpenAI-compatible API, OpenTelemetry |
 | [Status](docs/status.md) | What has actually been verified |

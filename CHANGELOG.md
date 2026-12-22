@@ -27,6 +27,13 @@
 - `SystemScope.reconfigure_partitions()` and `Perennial.move_all(source, target)` move the
   idle conversations of an old agent profile to a new one after its tools changed; busy
   conversations stay and are reported. The profile fingerprint stays strict on purpose.
+- **Notebook** (`NotebookConfig`, off by default): a built-in `memory` tool for notes kept
+  across the conversations of a project, with code citations (`[[file:]]`, `[[symbol:]]`,
+  `[[text:]]`) fingerprinted by a host `CitationResolver` (`LocalCitationResolver`,
+  `ScriptCitationResolver`). Two built-in hooks tell the model the note titles and when
+  cited code changed. Host API: `list_notes`, `read_note`, `delete_note`; event
+  `notebook.changed`. Schema revision 35 adds four `notebook_*` tables; existing rows are
+  unchanged. See [the notebook](docs/notebook.md).
 
 ## Unreleased - durable recovery for runs and nested agent tools
 

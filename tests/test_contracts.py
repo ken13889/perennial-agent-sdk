@@ -126,7 +126,7 @@ def documented_event_kinds() -> set[str]:
 
 def emitted_event_kinds() -> set[str]:
     pattern = re.compile(r"""["']((?:agent\.run|tool|model\.generation|model\.usage|model\.queue|model\.endpoint|history|signal|"""
-                         r"""conversation|attachment|hook)\.[a-z_]+)["']""")
+                         r"""conversation|attachment|hook|notebook)\.[a-z_]+)["']""")
     found: set[str] = set()
     for path in Path(perennial_agent.__file__).parent.glob("*.py"):
         found |= set(pattern.findall(path.read_text(encoding="utf-8")))

@@ -135,7 +135,7 @@
    "kind": "class"
   },
   "AgentSDK": {
-   "constructor": "(config: 'SDKConfig', *, operator_only: 'bool' = False, partition: 'str | None' = None, profile_revision: 'str' = '1', default_tools: 'frozenset[str] | None' = None, run_command: 'ToolCallback | None' = None, execute_skill: 'ToolCallback | None' = None, idempotent_executors: 'frozenset[str]' = frozenset(), parallel_safe_callbacks: 'frozenset[str]' = frozenset(), on_event: 'EventCallback | None' = None, generation_hooks: 'GenerationHooks | None' = None, admission_gate: 'AdmissionGate | None' = None, archive_store: 'BlobStore | None' = None, attachment_store: 'BlobStore | None' = None, infrastructure_identity: 'str | None' = None, attachment_handler: 'AttachmentHandler | None' = None, context_provider: 'TurnContextProvider | None' = None, on_queue_update: 'QueueObserver | None' = None, tool_hooks: 'Sequence[ToolHook]' = (), authorize_completion: 'AuthorizeCompletion | None' = None, hook_metadata: 'JSON | None' = None, lifecycle_hooks: 'LifecycleHooks | None' = None, token_counter: 'TokenCounter | None' = None, model: 'ChatModel | None' = None, embedder: 'Embedder | None' = None, index: 'HistoryIndex | None' = None, tools: 'list[ToolSpec] | None' = None, skills: 'list[SkillSpec] | None' = None, job_log_readers: 'Mapping[str, JobLogReader] | None' = None, vendors: 'Sequence[VendorBinding | None]' = ()) -> 'None'",
+   "constructor": "(config: 'SDKConfig', *, operator_only: 'bool' = False, partition: 'str | None' = None, profile_revision: 'str' = '1', default_tools: 'frozenset[str] | None' = None, run_command: 'ToolCallback | None' = None, execute_skill: 'ToolCallback | None' = None, idempotent_executors: 'frozenset[str]' = frozenset(), parallel_safe_callbacks: 'frozenset[str]' = frozenset(), on_event: 'EventCallback | None' = None, generation_hooks: 'GenerationHooks | None' = None, admission_gate: 'AdmissionGate | None' = None, archive_store: 'BlobStore | None' = None, attachment_store: 'BlobStore | None' = None, infrastructure_identity: 'str | None' = None, attachment_handler: 'AttachmentHandler | None' = None, context_provider: 'TurnContextProvider | None' = None, on_queue_update: 'QueueObserver | None' = None, tool_hooks: 'Sequence[ToolHook]' = (), authorize_completion: 'AuthorizeCompletion | None' = None, hook_metadata: 'JSON | None' = None, citation_resolver: 'CitationResolver | None' = None, lifecycle_hooks: 'LifecycleHooks | None' = None, token_counter: 'TokenCounter | None' = None, model: 'ChatModel | None' = None, embedder: 'Embedder | None' = None, index: 'HistoryIndex | None' = None, tools: 'list[ToolSpec] | None' = None, skills: 'list[SkillSpec] | None' = None, job_log_readers: 'Mapping[str, JobLogReader] | None' = None, vendors: 'Sequence[VendorBinding | None]' = ()) -> 'None'",
    "kind": "class",
    "methods": {
     "as_owner": "(self, owner_id: 'str') -> 'OwnerScope'",
@@ -384,6 +384,12 @@
    "kind": "class",
    "methods": {
     "__call__": "async (self, job: 'DerivationJob') -> 'Produced'"
+   }
+  },
+  "CitationResolver": {
+   "kind": "class",
+   "methods": {
+    "resolve": "async (self, citations: 'Sequence[Citation]', context: 'ResolveContext') -> 'Sequence[CitationState]'"
    }
   },
   "ClaudeCodeSettings": {
@@ -874,6 +880,12 @@
    },
    "kind": "class"
   },
+  "LocalCitationResolver": {
+   "kind": "class",
+   "methods": {
+    "resolve": "async (self, citations: 'Sequence[Citation]', context: 'ResolveContext') -> 'Sequence[CitationState]'"
+   }
+  },
   "MediaRef": {
    "fields": {
     "kind": "str",
@@ -961,6 +973,23 @@
     "get": "(self, model_id: 'str') -> 'ModelCard'"
    }
   },
+  "NotebookConfig": {
+   "fields": {
+    "categories": "tuple[str, ...]",
+    "enabled": "<class 'bool'>",
+    "index_limit": "<class 'int'>",
+    "max_body_chars": "<class 'int'>",
+    "max_citations": "<class 'int'>",
+    "max_entries_per_scope": "<class 'int'>",
+    "protected_categories": "tuple[str, ...]",
+    "resolve_timeout_seconds": "<class 'float'>",
+    "watch_limit": "<class 'int'>"
+   },
+   "kind": "class",
+   "methods": {
+    "validate_notebook": "(self) -> 'NotebookConfig'"
+   }
+  },
   "Notice": {
    "fields": {
     "heading": "str",
@@ -1027,6 +1056,7 @@
     "cleanup_jobs": "async (self, conversation_id: 'str', job_ids: 'list[str] | None' = None, *, older_than_seconds: 'float | None' = None) -> 'JSON'",
     "create_conversation": "async (self, conversation_id: 'str', *, identity: 'ExecutionIdentity | None' = None, history_search: 'bool | None' = None) -> 'JSON'",
     "delete_conversation": "async (self, conversation_id: 'str') -> 'JSON'",
+    "delete_note": "async (self, note_id: 'str') -> 'JSON'",
     "enqueue": "async (self, conversation_id: 'str', user_message: 'str', *, request_id: 'str | None' = None, when_busy: \"Literal['raise', 'queue']\" = 'raise', history_search: 'bool | None' = None, correlation_id: 'str | None' = None, identity: 'ExecutionIdentity | None' = None, attachments: 'Sequence[Attachment | FileRef]' = (), project: 'str | None' = None) -> 'RunResult | QueuedRequestReceipt'",
     "event_publication_status": "async (self, conversation_id: 'str') -> 'EventPublicationStatus'",
     "events": "(self, conversation_id: 'str', after: 'int' = 0, *, follow: 'bool' = True) -> 'AsyncIterator[Event]'",
@@ -1039,6 +1069,7 @@
     "jobs": "async (self, conversation_id: 'str', *, view: 'str' = 'active', cursor: 'str | None' = None, limit: 'int' = 50) -> 'JSON'",
     "list_conversations": "async (self, limit: 'int' = 100, after: 'str | None' = None) -> 'list[JSON]'",
     "list_files": "async (self, *, limit: 'int' = 20, after: 'str | None' = None, order: 'str' = 'desc') -> 'list[JSON]'",
+    "list_notes": "async (self, *, project_id: 'str | None' = None, conversation_id: 'str | None' = None, category: 'str | None' = None, limit: 'int' = 100) -> 'list[JSON]'",
     "list_pending_authorizations": "async (self, conversation_id: 'str | None' = None, *, limit: 'int' = 100) -> 'list[PendingAuthorization]'",
     "list_pending_tools": "async (self, conversation_id: 'str | None' = None, *, limit: 'int' = 100, external_job_id: 'str | None' = None, metadata_equals: 'dict[str, str] | None' = None) -> 'list[PendingToolRecord]'",
     "list_queued_requests": "async (self, conversation_id: 'str', *, after: 'str | None' = None, limit: 'int' = 100) -> 'QueuedRequestPage'",
@@ -1047,6 +1078,7 @@
     "pending_work": "async (self, conversation_id: 'str') -> 'PendingWork'",
     "read_events": "async (self, conversation_id: 'str', after: 'int' = 0, *, limit: 'int' = 200) -> 'EventPage'",
     "read_file": "async (self, file_id: 'str') -> 'bytes'",
+    "read_note": "async (self, note_id: 'str') -> 'JSON'",
     "reconfigure_history_search": "async (self, conversation_id: 'str', enabled: 'bool') -> 'JSON'",
     "reconfigure_identity": "async (self, conversation_id: 'str', identity: 'ExecutionIdentity | None') -> 'JSON'",
     "resolve_async_job": "async (self, conversation_id: 'str', job_id: 'str', result: 'ToolResult | str | JSON') -> 'JSON | None'",
@@ -1473,12 +1505,19 @@
     "memory": "<class 'perennial_agent.config.MemoryConfig'>",
     "model": "<class 'perennial_agent.config.EndpointConfig'>",
     "model_fallbacks": "tuple[perennial_agent.config.EndpointConfig, ...]",
+    "notebook": "<class 'perennial_agent.config.NotebookConfig'>",
     "tool_results": "<class 'perennial_agent.config.ToolResultConfig'>"
    },
    "kind": "class",
    "methods": {
     "from_env": "(cls) -> 'SDKConfig'",
     "validate_cross_section": "(self) -> 'SDKConfig'"
+   }
+  },
+  "ScriptCitationResolver": {
+   "kind": "class",
+   "methods": {
+    "resolve": "async (self, citations: 'Sequence[Citation]', context: 'ResolveContext') -> 'Sequence[CitationState]'"
    }
   },
   "SearchHit": {
@@ -1943,6 +1982,9 @@
    "kind": "class"
   },
   "UnknownExecution": {
+   "kind": "class"
+  },
+  "UnknownNote": {
    "kind": "class"
   },
   "UnknownOutcome": {

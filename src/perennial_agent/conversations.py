@@ -135,6 +135,10 @@ class ConversationOperations:
                         select(s.attachments.c.file_id).where(
                             s.attachments.c.conversation_id == cid)))
                     counts = {}
+                    # Notes of a conversation without a project die with it. Their versions,
+                    # citations and watch rows go with them (ON DELETE CASCADE).
+                    counts["notebook_entries"] = conn.execute(delete(s.notebook_entries).where(
+                        s.notebook_entries.c.scope == "conversation:" + cid)).rowcount
                     for table in reversed(s.metadata.sorted_tables):
                         if table in (s.conversations, s.archive_gc, s.event_feed):
                             continue

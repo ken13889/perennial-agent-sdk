@@ -248,6 +248,8 @@ is explicit:
    profile, busy ones included. A moved conversation runs with the new tool list from its
    next turn; its transcript is unchanged.
 
+The agent's own long-term memory is a built-in tool, described in [the notebook](notebook.md).
+
 ## Trusted execution identity
 
 ```python

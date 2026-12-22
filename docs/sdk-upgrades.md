@@ -7,8 +7,8 @@ control. Never expose an SDK `SystemScope` or service credentials to a model.
 
 ## Schema setup and deployment
 
-The packaged schema is revision 34. `manage migrate` creates it on an empty database,
-checks an already-current database, and upgrades revisions 22 to 33 in place. Stop workers,
+The packaged schema is revision 35. `manage migrate` creates it on an empty database,
+checks an already-current database, and upgrades revisions 22 to 34 in place. Stop workers,
 take a coordinated backup, then run `python -m perennial_agent.manage migrate`.
 PostgreSQL setup serializes with an advisory transaction lock.
 

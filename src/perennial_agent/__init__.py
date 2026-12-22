@@ -28,6 +28,7 @@ from .config import (
     EmbeddingConfig,
     EndpointConfig,
     MemoryConfig,
+    NotebookConfig,
     SDKConfig,
     ToolResultConfig,
 )
@@ -75,6 +76,7 @@ from .errors import (
     UnknownAuthorization,
     UnknownConversation,
     UnknownExecution,
+    UnknownNote,
 )
 from .files import Files, OwnerFiles
 from .generation import (
@@ -247,7 +249,8 @@ __all__ = [
     # orchestration
     "ExecutionIdentity", "ToolCompleted", "ToolPending", "ToolRejected", "ToolDispatchResult",
     "PendingToolRecord", "ToolHook", "ToolMatch", "ToolRan", "BoundaryContext",
-    "Notice", "ToolRequest", "ToolDecision", "ToolOutcome",
+    "Notice", "NotebookConfig", "CitationResolver", "LocalCitationResolver",
+    "ScriptCitationResolver", "UnknownNote", "ToolRequest", "ToolDecision", "ToolOutcome",
     "ToolError", "CompletionRequest", "LifecycleHooks", "LifecycleContext",
     "ExternalSignal", "SignalReceipt", "RUN_STATES", "RUN_TRANSITIONS", "TERMINAL_RUN_STATES",
     "CancelReceipt", "SuspendReceipt", "ToolResultReceipt", "AuthorizationReceipt",
@@ -263,6 +266,7 @@ __all__ = [
     "RecoverableExecutionAdapter", "Unavailable", "UnknownOutcome", "ToolAttemptRef",
 ]
 
+from .citations import CitationResolver, LocalCitationResolver, ScriptCitationResolver
 from .errors import EventCursorExpired, RequestQueueFull
 from .isolation import ALL_PARTITIONS
 from .lifecycle import (

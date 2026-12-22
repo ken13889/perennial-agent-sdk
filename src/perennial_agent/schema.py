@@ -867,3 +867,53 @@ hook_notices = Table(
     Column("hook_id", String(64), nullable=False),
     Column("message_id", BigInteger, nullable=False),
     Column("created_at", Float, nullable=False))
+
+# --- revision 35: the agent's notebook --- #
+# Notes outlive conversations: no column is named conversation_id (except in
+# notebook_watch), so deleting a conversation never removes a project's notes.
+notebook_entries = Table(
+    "notebook_entries", metadata,
+    Column("id", String(32), primary_key=True),          # uuid4().hex
+    Column("owner_id", String(128), nullable=False),
+    Column("scope", String(300), nullable=False),        # project:<id> | conversation:<id>
+    Column("category", String(32), nullable=False),
+    Column("title", String(200), nullable=False),
+    Column("body", Text, nullable=False),
+    Column("revision", Integer, nullable=False),
+    Column("state", String(12), nullable=False),         # active | deleted
+    Column("created_at", Float, nullable=False),
+    Column("updated_at", Float, nullable=False))
+Index("ix_notebook_scope", notebook_entries.c.owner_id, notebook_entries.c.scope,
+      notebook_entries.c.state, notebook_entries.c.updated_at)
+
+notebook_versions = Table(
+    "notebook_versions", metadata,
+    Column("entry_id", ForeignKey("notebook_entries.id", ondelete="CASCADE"), primary_key=True),
+    Column("revision", Integer, primary_key=True),
+    Column("action", String(8), nullable=False),         # write | edit | delete
+    Column("category", String(32), nullable=False),
+    Column("title", String(200), nullable=False),
+    Column("body", Text, nullable=False),
+    # One tool call writes at most one version: a re-run after a crash finds it here.
+    Column("execution_key", String(64), unique=True),    # NULL for host deletions
+    Column("source_conversation", String(128)),
+    Column("source_run", String(36)),
+    Column("created_at", Float, nullable=False))
+
+notebook_citations = Table(
+    "notebook_citations", metadata,
+    Column("entry_id", ForeignKey("notebook_entries.id", ondelete="CASCADE"), primary_key=True),
+    Column("revision", Integer, primary_key=True),
+    Column("ordinal", Integer, primary_key=True),
+    Column("line", Integer, nullable=False),             # 1-based line of the body
+    Column("kind", String(8), nullable=False),           # file | symbol | text
+    Column("path", String(1024), nullable=False),
+    Column("target", String(1024)),
+    Column("fingerprint", String(100)))                  # NULL: could not be checked when written
+
+# Notes a conversation has read or written: the ones its boundary rechecks.
+notebook_watch = Table(
+    "notebook_watch", metadata,
+    Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
+    Column("entry_id", ForeignKey("notebook_entries.id", ondelete="CASCADE"), primary_key=True),
+    Column("seen_at", Float, nullable=False))

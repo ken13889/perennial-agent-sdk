@@ -9,7 +9,7 @@ not refreshed by changing dates.
 
 ## Current implementation
 
-Schema 34 supports in-place upgrades from revisions 22 through 33 and validates the
+Schema 35 supports in-place upgrades from revisions 22 through 34 and validates the
 resulting structure. Upgrades preserve existing work and may require the separate blob
 sealing and archived-history migration passes; see [SDK upgrades](sdk-upgrades.md).
 File uploads use owner-scoped encrypted storage and retryable pending-upload cleanup.

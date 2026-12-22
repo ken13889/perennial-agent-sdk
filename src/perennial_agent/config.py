@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from typing import Any, Literal
 from urllib.parse import urlparse
 
@@ -513,6 +514,32 @@ class ToolResultConfig(FrozenConfig):
         return self
 
 
+class NotebookConfig(FrozenConfig):
+    """The agent's own notes, kept across conversations of a project (docs/notebook.md)."""
+
+    enabled: bool = False
+    categories: tuple[str, ...] = ("final_report", "important", "decision", "reference")
+    # The model cannot delete these or move a note out of them; edits keep every version.
+    protected_categories: tuple[str, ...] = ("final_report",)
+    max_body_chars: int = Field(default=20000, ge=200, le=200_000)
+    max_entries_per_scope: int = Field(default=500, ge=1)
+    max_citations: int = Field(default=50, ge=0, le=200)
+    resolve_timeout_seconds: float = Field(default=10, gt=0)
+    watch_limit: int = Field(default=50, ge=1, le=500)   # notes rechecked at a boundary
+    index_limit: int = Field(default=100, ge=0, le=500)  # titles shown at run start
+
+    @model_validator(mode="after")
+    def validate_notebook(self) -> NotebookConfig:
+        if not self.categories or len(set(self.categories)) != len(self.categories):
+            raise ValueError("categories must be unique and nonempty")
+        for name in self.categories:
+            if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", name):
+                raise ValueError("category names match [a-z][a-z0-9_]{0,31}")
+        if not set(self.protected_categories) <= set(self.categories):
+            raise ValueError("protected_categories must be categories")
+        return self
+
+
 class SDKConfig(FrozenConfig):
     tool_results: ToolResultConfig = Field(default_factory=ToolResultConfig)
     archive: ArchiveConfig = Field(default_factory=ArchiveConfig)
@@ -523,6 +550,7 @@ class SDKConfig(FrozenConfig):
     model: EndpointConfig = Field(default_factory=EndpointConfig)
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    notebook: NotebookConfig = Field(default_factory=NotebookConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
     async_tools: AsyncToolConfig = Field(default_factory=AsyncToolConfig)
     # Who claims and dispatches recoverable work. ``sdk`` is the standalone default;

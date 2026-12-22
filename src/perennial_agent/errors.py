@@ -218,3 +218,7 @@ class RequestQueueFull(AgentError):
 
 class EventCursorExpired(AgentError):
     """Replay epoch changed or the cursor predates retained coverage."""
+
+
+class UnknownNote(AgentError, KeyError):
+    """The note does not exist, or belongs to another owner."""
