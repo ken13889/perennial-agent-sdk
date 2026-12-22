@@ -372,12 +372,15 @@ def test_backend_selection(monkeypatch, config):
 class FakeS3:
     def __init__(self):
         self.objects: dict[str, bytes] = {}
+        self.metadata: dict[str, dict[str, str]] = {}
 
-    def put_object(self, *, Bucket, Key, Body, ChecksumSHA256=None):
+    def put_object(self, *, Bucket, Key, Body, ChecksumSHA256=None, Metadata=None):
         self.objects[Key] = Body
+        self.metadata[Key] = dict(Metadata or {})
 
     def upload_file(self, path, bucket, key, ExtraArgs=None):
         self.objects[key] = Path(path).read_bytes()
+        self.metadata[key] = dict((ExtraArgs or {}).get("Metadata") or {})
 
     def get_object(self, *, Bucket, Key, Range=None):
         data = self.objects[Key]
@@ -397,7 +400,7 @@ class FakeS3:
             def close(self):
                 pass
 
-        return {"Body": Body()}
+        return {"Body": Body(), "Metadata": self.metadata.get(Key, {})}
 
     def delete_object(self, *, Bucket, Key):
         self.objects.pop(Key, None)
@@ -415,6 +418,53 @@ def test_s3_backend_stores_reads_and_deletes(tmp_path):
     assert store.get("large") == b"x" * 100
     store.delete("k")
     assert "p/k" not in client.objects
+
+
+def test_s3_backend_detects_a_damaged_object_whole_or_streamed(tmp_path):
+    from perennial_agent.blobcrypt import BlobIntegrityError
+    client = FakeS3()
+    store = S3BlobStore("bucket", client=client)
+    store.put("small", b"hello")
+    big = tmp_path / "big"
+    big.write_bytes(b"x" * 100)
+    store.put_file("big", big)
+    for key in ("small", "big"):
+        client.objects[key] = b"Z" + client.objects[key][1:]
+        with pytest.raises(BlobIntegrityError):
+            store.get(key)
+        with pytest.raises(BlobIntegrityError):
+            list(store.iter_bytes(key, 16))
+        # A range from the middle cannot be checked against the whole digest.
+        assert list(store.iter_bytes(key, 16, start=1))
+
+
+def test_s3_backend_ignores_the_checksum_a_server_reports_for_a_multipart_object(tmp_path):
+    """Garage reports a composite checksum without S3's "-N" suffix. The SDK does not read it."""
+    client = FakeS3()
+    original = client.get_object
+
+    def get_object(**kwargs):
+        response = original(**kwargs)
+        response["ChecksumSHA256"] = "bm90IHRoZSB3aG9sZS1vYmplY3Qgc2hhMjU2"
+        response["ETag"] = '"abc-3"'
+        return response
+    client.get_object = get_object
+    store = S3BlobStore("bucket", client=client)
+    big = tmp_path / "big"
+    big.write_bytes(b"x" * 100)
+    store.put_file("big", big)
+    assert store.get("big") == b"x" * 100
+
+
+def test_s3_backend_builds_a_client_that_leaves_response_checksums_to_the_sdk(monkeypatch):
+    import sys
+    import types
+    seen = {}
+    fake = types.ModuleType("boto3")
+    fake.client = lambda *args, **kwargs: seen.update(kwargs) or object()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "boto3", fake)
+    S3BlobStore("bucket", endpoint_url="http://s3.test")
+    assert seen["config"].response_checksum_validation == "when_required"
 
 
 async def test_upload_file_python_api_and_pagination(config, tmp_path):

@@ -29,11 +29,13 @@ extra. The `admission` extra depends on `essential-rate-limiter` 0.3 or later; i
 package from its repository when your package index does not provide it. Cold
 archival needs no extra: its built-in store writes to a local directory.
 
-Garage note: Garage reports the checksum of a multipart object (one above boto3's 8 MiB
-threshold) without S3's `-N` suffix, so boto3 rejects a correct download with
-`FlexibleChecksumError`. The data is intact. Pass your own client to `S3BlobStore` with
-`botocore.config.Config(response_checksum_validation="when_required")`; uploads are still
-checksummed.
+Integrity on S3: the SDK stores the SHA-256 of every object it writes in the object's
+metadata and verifies it when the object is read back (a read that starts inside the object
+cannot be verified). It does not rely on the checksum a server reports, which differs for
+multipart objects (Garage omits S3's `-N` suffix). The client the SDK builds for you sets
+`response_checksum_validation="when_required"` for this reason; if you pass your own
+`client=` to `S3BlobStore` and use Garage, set the same on it. Objects written by something
+other than the SDK carry no stored digest and are not checked.
 
 Disabling history search skips per-conversation indexing; the default SDK still
 initializes and validates Qdrant at startup.

@@ -34,6 +34,9 @@
   cited code changed. Host API: `list_notes`, `read_note`, `delete_note`; event
   `notebook.changed`. Schema revision 35 adds four `notebook_*` tables; existing rows are
   unchanged. See [the notebook](docs/notebook.md).
+- `S3BlobStore` stores each object's SHA-256 in its metadata and verifies it on read, so
+  multipart objects read back correctly on servers such as Garage that report their checksum
+  differently from S3. The S3 integration tests now run against Garage instead of MinIO.
 - `task_tool(name, description, arguments, adapter=...)` builds the `ToolSpec` of a tool that
   hands work to another agent or service: kind `task`, card `task`, tag `delegation`.
 

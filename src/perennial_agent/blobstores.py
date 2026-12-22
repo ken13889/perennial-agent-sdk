@@ -219,6 +219,10 @@ class FilesystemBlobStore:
         self._path(key).unlink(missing_ok=True)
 
 
+# Object metadata key holding the hex SHA-256 of the whole object, written by the SDK.
+SHA256_METADATA = "sha256"
+
+
 class S3BlobStore:
     """S3 backend (any S3-compatible service). Credentials come from the standard AWS chain, never config.
 
@@ -239,7 +243,13 @@ class S3BlobStore:
             except ImportError as exc:  # pragma: no cover - exercised via a fake client
                 raise ConfigurationError(
                     "The s3 attachments backend requires the 's3' extra (boto3)") from exc
-            client = boto3.client("s3", region_name=region, endpoint_url=endpoint_url)
+            # The SDK verifies every object itself (see ``_verify``): servers differ in
+            # what checksum they report for a multipart object (Garage omits S3's "-N"
+            # suffix), and boto3 would reject a correct download.
+            from botocore.config import Config
+            client = boto3.client(
+                "s3", region_name=region, endpoint_url=endpoint_url,
+                config=Config(response_checksum_validation="when_required"))
         self.bucket = bucket
         self.prefix = prefix.strip("/")
         self.client = client
@@ -248,22 +258,43 @@ class S3BlobStore:
         return f"{self.prefix}/{key}" if self.prefix else key
 
     def put(self, key: str, data: bytes) -> None:
+        digest = hashlib.sha256(data)
         self.client.put_object(
             Bucket=self.bucket, Key=self._key(key), Body=data,
-            ChecksumSHA256=base64.b64encode(
-                hashlib.sha256(data).digest()).decode())
+            ChecksumSHA256=base64.b64encode(digest.digest()).decode(),
+            Metadata={SHA256_METADATA: digest.hexdigest()})
 
     def put_file(self, key: str, path: str | Path) -> None:
         # ``ChecksumSHA256`` in ``ExtraArgs`` is rejected by ``CreateMultipartUpload``
         # ("Invalid checksum provided") for any object above the multipart threshold.
         # ``ChecksumAlgorithm`` is valid for both a single PUT and a multipart upload.
+        digest = hashlib.sha256()
+        with open(path, "rb") as source:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
         self.client.upload_file(
             str(path), self.bucket, self._key(key),
-            ExtraArgs={"ChecksumAlgorithm": "SHA256"})
+            ExtraArgs={"ChecksumAlgorithm": "SHA256",
+                       "Metadata": {SHA256_METADATA: digest.hexdigest()}})
+
+    @staticmethod
+    def _verify(response: Any, digest: Any) -> None:
+        """Compare what was read with the SHA-256 the SDK stored with the object.
+
+        This holds for single and multipart objects and for any server, because it does not
+        depend on how the server reports a checksum. An object written by something else
+        has no stored digest and is not checked here.
+        """
+        expected = (response.get("Metadata") or {}).get(SHA256_METADATA)
+        if expected is not None and digest.hexdigest() != expected:
+            from .blobcrypt import BlobIntegrityError  # blobcrypt imports this module
+            raise BlobIntegrityError("Stored object does not match its SHA-256")
 
     def get(self, key: str) -> bytes:
         response = self.client.get_object(Bucket=self.bucket, Key=self._key(key))
-        return response["Body"].read()
+        data = response["Body"].read()
+        self._verify(response, hashlib.sha256(data))
+        return data
 
     def iter_bytes(self, key: str, chunk_size: int = 1024 * 1024, start: int = 0) -> Iterator[bytes]:
         if start < 0 or chunk_size < 1:
@@ -271,11 +302,17 @@ class S3BlobStore:
         response = self.client.get_object(Bucket=self.bucket, Key=self._key(key),
                                           Range=f"bytes={start}-")
         body = response["Body"]
+        # A range that starts inside the object cannot be checked against its whole digest.
+        digest = hashlib.sha256() if start == 0 else None
         try:
             while True:
                 chunk = body.read(chunk_size)
                 if not chunk:
+                    if digest is not None:
+                        self._verify(response, digest)
                     return
+                if digest is not None:
+                    digest.update(chunk)
                 yield chunk
         finally:
             close = getattr(body, "close", None)
