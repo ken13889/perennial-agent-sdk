@@ -24,6 +24,9 @@
   job record, submitted through `submit_tool_result` or delivered from a detached job carry
   none. `kind` joins the profile fingerprint of application tools, so existing deployments
   with registered tools start a new profile revision.
+- `SystemScope.reconfigure_partitions()` and `Perennial.move_all(source, target)` move the
+  idle conversations of an old agent profile to a new one after its tools changed; busy
+  conversations stay and are reported. The profile fingerprint stays strict on purpose.
 
 ## Unreleased - durable recovery for runs and nested agent tools
 

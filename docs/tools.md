@@ -221,6 +221,33 @@ way it receives any user message that arrives then ("[Message received while the
 **Hooks are not a sandbox.** The gateway behind your executor must still enforce its own
 authorization, network policy and filesystem permissions.
 
+## Changing an agent's tools
+
+An agent's tool list is part of its profile fingerprint. Workers only run conversations of
+their own profile, because during a rolling deploy an old worker and a new worker share a
+partition: if the tool list were not part of the profile, the old worker could pick up a
+conversation whose transcript already holds calls to a tool it does not have. So a change
+is explicit:
+
+1. Start the new agent with a new `profile_revision` (with `Perennial`, a new `agent(...)`
+   call is a new partition).
+2. Move the idle conversations of the old profile:
+
+   ```python
+   while True:
+       report = await platform.move_all(old_agent, new_agent, limit=100)
+       if not report["moved"]:
+           break
+   # report == {"moved": [ids], "busy": [ids], "remaining": n}
+   ```
+
+   `SystemScope.reconfigure_partitions(expected_partition=, expected_fingerprint=, limit=)`
+   is the same operation on one instance. A conversation with an unfinished run, queued
+   request, staged response, job or authorization is **busy** and stays on the old profile;
+   call again after it finishes. `remaining` counts the conversations still on the old
+   profile, busy ones included. A moved conversation runs with the new tool list from its
+   next turn; its transcript is unchanged.
+
 ## Trusted execution identity
 
 ```python

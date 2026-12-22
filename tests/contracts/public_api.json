@@ -1177,7 +1177,8 @@
     "agent": "async (self, name: 'str', *, vendor: 'str', model: 'str', fallbacks: 'Sequence[tuple[str, str]]' = (), endpoint_options: 'JSON | None' = None, profile_revision: 'str' = '1', **sdk_options: 'Any') -> 'AgentSDK'",
     "check_budgets": "async (self) -> 'list[JSON]'",
     "close": "async (self) -> 'None'",
-    "move": "async (self, conversation_id: 'str', *, source: 'AgentSDK', target: 'AgentSDK') -> 'JSON'"
+    "move": "async (self, conversation_id: 'str', *, source: 'AgentSDK', target: 'AgentSDK') -> 'JSON'",
+    "move_all": "async (self, source: 'AgentSDK', target: 'AgentSDK', *, limit: 'int' = 100) -> 'JSON'"
    }
   },
   "Prices": {
@@ -1603,6 +1604,7 @@
     "reconfigure_history_search": "async (self, conversation_id: 'str', enabled: 'bool') -> 'JSON'",
     "reconfigure_identity": "async (self, conversation_id: 'str', identity: 'ExecutionIdentity | None') -> 'JSON'",
     "reconfigure_partition": "async (self, conversation_id: 'str', *, expected_partition: 'str | None', expected_fingerprint: 'str') -> 'JSON'",
+    "reconfigure_partitions": "async (self, *, expected_partition: 'str | None', expected_fingerprint: 'str', limit: 'int' = 100) -> 'JSON'",
     "resolve_async_job": "async (self, conversation_id: 'str', job_id: 'str', result: 'ToolResult | str | JSON') -> 'JSON | None'",
     "resolve_authorization": "async (self, conversation_id: 'str', authorization_request_id: 'str', decision: \"Literal['allow', 'deny']\", *, decided_by: 'str | None' = None, reason: 'str | None' = None) -> 'AuthorizationReceipt'",
     "resolve_tool": "async (self, conversation_id: 'str', execution_key: 'str', result: 'ToolResult | str | JSON') -> 'int'",

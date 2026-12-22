@@ -125,6 +125,17 @@ class Perennial:
             self._agents[partition] = agent
             return agent
 
+    async def move_all(self, source: AgentSDK, target: AgentSDK, *, limit: int = 100) -> JSON:
+        """Hand up to ``limit`` idle conversations of ``source`` to ``target``.
+
+        Use it after changing an agent's tools: start the new agent (a new
+        ``profile_revision``), then call this until ``remaining`` is 0. Busy conversations
+        stay where they are. Returns ``{"moved": [...], "busy": [...], "remaining": n}``.
+        """
+        return await target.as_system().reconfigure_partitions(
+            expected_partition=source.partition,
+            expected_fingerprint=source.profile_fingerprint, limit=limit)
+
     async def move(self, conversation_id: str, *, source: AgentSDK, target: AgentSDK) -> JSON:
         """Hand an idle conversation to another agent, for example one on another model."""
         return await target.as_system().reconfigure_partition(

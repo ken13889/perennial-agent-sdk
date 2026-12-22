@@ -704,6 +704,49 @@ class SystemScope(_Scope):
         return await reconfigure(self._sdk, conversation_id, expected_partition=expected_partition,
                                  expected_fingerprint=expected_fingerprint)
 
+    async def reconfigure_partitions(self, *, expected_partition: str | None,
+                                     expected_fingerprint: str, limit: int = 100) -> JSON:
+        """Move up to ``limit`` idle conversations of a profile to this instance's profile.
+
+        Returns ``{"moved": [ids], "busy": [ids], "remaining": n}``. A busy conversation
+        (an unfinished run, job, queued request or staged response) is left as it is; call
+        again later. ``remaining`` counts the conversations still on the source profile.
+        """
+        self._sdk._require_started()
+        if not 1 <= limit <= 10_000:
+            raise ValueError("limit must be between 1 and 10000")
+        from sqlalchemy import func, select
+
+        from . import schema as s
+        from .errors import ConfigurationError, PendingRun
+        from .profiles import reconfigure
+
+        def matches(query):
+            partition = s.conversations.c.partition
+            return query.where(
+                partition.is_(None) if expected_partition is None else partition == expected_partition,
+                s.conversations.c.profile_fingerprint == expected_fingerprint)
+
+        def candidates(conn):
+            # Conversations without a live run first, so busy ones cannot starve the rest.
+            return list(conn.scalars(matches(select(s.conversations.c.id)).order_by(
+                s.conversations.c.active_run_id.is_not(None), s.conversations.c.created_at,
+                s.conversations.c.id).limit(limit)))
+        moved: list[str] = []
+        busy: list[str] = []
+        for conversation_id in await self._sdk.store.call(candidates, write=False):
+            try:
+                await reconfigure(self._sdk, conversation_id, expected_partition=expected_partition,
+                                  expected_fingerprint=expected_fingerprint)
+            except (PendingRun, ConfigurationError, UnknownConversation):
+                # Not idle, or its source profile changed under us: leave it for later.
+                busy.append(conversation_id)
+            else:
+                moved.append(conversation_id)
+        remaining = await self._sdk.store.call(lambda conn: int(conn.scalar(matches(
+            select(func.count()).select_from(s.conversations))) or 0), write=False)
+        return {"moved": moved, "busy": busy, "remaining": remaining}
+
     async def adopt_conversation(self, conversation_id: str, *, expected_partition: str | None = None) -> JSON:
         """Attest, after a schema upgrade, that this instance carries the conversation's
         original registration. Until then the conversation is never scheduled."""
