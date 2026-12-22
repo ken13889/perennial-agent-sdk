@@ -120,6 +120,12 @@ Families that are part of the contract (names are stable within schema `1.0`):
 | Attachments | `attachment.handled`, `attachment.handler_failed` | Handler note length or error type only; never text or bytes. |
 | History | `history.archived` | Verified immutable history segment committed. |
 
+`tool.requested` carries `family` (`internal`, `jobs`, `executor`), `kind`, `card` (the card
+kind a UI renders the call with) and `label` when the tool has one. `tool.completed` and
+`tool.failed` carry the reply's `card` object when it had one (see *Cards* in
+[host runs](host-runs.md)). `tool.hook_failed` names the failing hook in `hook_id`, and its
+`hook` is `after_tool`, `on_tool_error` or `boundary`.
+
 Operational events (`job_*`, `compaction_*`, `history_*`, `embedding_*`, `context_*`,
 `background_*`, `model_stalled`) keep their existing names; they use the same envelope but
 are not part of the stability promise.

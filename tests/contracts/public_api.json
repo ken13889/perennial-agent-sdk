@@ -1720,6 +1720,13 @@
   "ToolDispatchResult": {
    "kind": "UnionType"
   },
+  "ToolDisplay": {
+   "fields": {
+    "card": "str",
+    "label": "str | None"
+   },
+   "kind": "class"
+  },
   "ToolError": {
    "fields": {
     "category": "ToolErrorCategory",
@@ -1818,6 +1825,7 @@
   },
   "ToolResult": {
    "fields": {
+    "card": "JSON | None",
     "content": "str",
     "is_error": "bool",
     "refers": "tuple[str, ...]",
@@ -1873,9 +1881,11 @@
     "arguments": "type[BaseModel] | JSON",
     "background_supported": "bool",
     "description": "str",
+    "display": "ToolDisplay | None",
     "execution_timeout_seconds": "float | None",
     "fork_delivery": "str | None",
     "handler": "Callable[..., Awaitable[ToolResult | ToolDispatchResult | str | JSON] | ToolResult | ToolDispatchResult | str | JSON] | None",
+    "kind": "str",
     "max_launches": "int | None",
     "name": "str",
     "observation_policy": "Literal['active', 'passive']",
@@ -1884,6 +1894,7 @@
     "pass_context": "bool",
     "recovery_policy": "Literal['manual', 'deduplicated_launch', 'restart_if_stopped'] | None",
     "summarize_large_results": "bool | None",
+    "tags": "frozenset[str]",
     "version": "str"
    },
    "kind": "class",

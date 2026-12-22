@@ -140,6 +140,7 @@ class ExecutionOutcome:
     refers: tuple[str, ...] = ()
     # Passive observation: how long until the next bounded poll.
     next_observation_seconds: float | None = None
+    card: JSON | None = None
 
     def __post_init__(self) -> None:
         if self.state not in OUTCOME_STATES and self.state not in {"pending", "awaiting_external"}:
@@ -160,7 +161,7 @@ class ExecutionOutcome:
         result = ToolResult.from_value(value)
         return cls(result.content, result.is_error,
                    "failed" if result.is_error else "completed", usage=dict(result.usage),
-                   refers=result.refers)
+                   refers=result.refers, card=result.card)
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +212,7 @@ class _Running:
     cancel_task: asyncio.Task[ExecutionOutcome | None] | None = None
     usage: JSON = field(default_factory=dict)
     refers: tuple[str, ...] = ()
+    card: JSON | None = None
 
 
 class ExecutionSupervisor:
@@ -441,7 +443,8 @@ class ExecutionSupervisor:
         finished = await self._wait_foreground(running, target)
         if finished:
             return await self._foreground_verdict(conversation_id, job["id"], execution_key,
-                                                  usage=running.usage, refers=running.refers)
+                                                  usage=running.usage, refers=running.refers,
+                                                  card=running.card)
         if not target.background_supported:
             # Foreground-only capability: never outlive the promised caller lifetime by
             # silently promoting to background. The call stays synchronous but bounded.
@@ -462,7 +465,8 @@ class ExecutionSupervisor:
                 # the pending tool journal is what recovery needs, so the run pauses.
                 raise RecoveryRequired(execution_key)
             return await self._foreground_verdict(conversation_id, job["id"], execution_key,
-                                                  usage=running.usage, refers=running.refers)
+                                                  usage=running.usage, refers=running.refers,
+                                                  card=running.card)
         # Threshold reached: hand off in the same transaction that made the job visible.
         handed = await self.store.promote_to_background(
             job["id"], self.owner, int(claimed["claim_generation"] or 0),
@@ -475,7 +479,8 @@ class ExecutionSupervisor:
             # a handoff here would tell the model to go and collect work that is already
             # in hand, and its `job_handoff` event would contradict the stored state.
             return await self._foreground_verdict(conversation_id, job["id"], execution_key,
-                                                  usage=running.usage, refers=running.refers)
+                                                  usage=running.usage, refers=running.refers,
+                                                  card=running.card)
         await self.events.emit(
             conversation_id, "job_handoff",
             {"job_id": job["id"], "tool": target.tool_name,
@@ -496,7 +501,8 @@ class ExecutionSupervisor:
 
     async def _foreground_verdict(self, conversation_id: str, job_id: str,
                                   execution_key: str, *, usage: JSON | None = None,
-                                  refers: tuple[str, ...] = ()) -> DispatchOutcome:
+                                  refers: tuple[str, ...] = (),
+                                  card: JSON | None = None) -> DispatchOutcome:
         """Answer a foreground call only from the durable terminal record.
 
         The local task may have observed a result before its terminal write committed,
@@ -511,6 +517,8 @@ class ExecutionSupervisor:
             result = result_from_job(job)
             if refers and job["state"] == "completed":
                 result = replace(result, refers=refers)
+            if card is not None and job["state"] in {"completed", "failed"}:
+                result = replace(result, card=card)
             return DispatchOutcome(result=result, job_id=job_id, usage=usage or {})
         if job["state"] == "pending":
             return await self._pending_verdict(job, usage or {})
@@ -634,6 +642,7 @@ class ExecutionSupervisor:
             running.execution_done.set()
             running.usage = settlement.usage
             running.refers = settlement.refers
+            running.card = settlement.card
             if settlement.state == "awaiting_external":
                 # Passive observation hands back an operational job without holding a
                 # live observer lease; the next bounded probe is scheduled durably.

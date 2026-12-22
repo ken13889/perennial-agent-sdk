@@ -545,7 +545,8 @@ class AgentSDK:
                           for e in config.model_fallbacks],
             "schemas": self._tool_schemas,
             "tools": [(x.name, x.version, x.pass_context, x.background_supported,
-                       x.execution_timeout_seconds, x.parallel_safe, x.adapter.name if x.adapter else None)
+                       x.execution_timeout_seconds, x.parallel_safe, x.adapter.name if x.adapter else None,
+                       x.kind)
                       for x in self.tool_specs],
             "skills": [(x.name, x.version, x.pass_context, x.background_supported,
                         x.execution_timeout_seconds, x.parallel_safe, x.adapter.name if x.adapter else None)
@@ -560,6 +561,8 @@ class AgentSDK:
         self.store.scope_bound = not operator_only
         self.store.partition = self.partition
         self.store.profile_fingerprint = self.profile_fingerprint
+        self.store.tool_meta = MappingProxyType({d.name: (
+            d.family, d.kind, (d.display.card, d.display.label)) for d in self.registry})
         self.infrastructure_fingerprint = isolation.digest({
             "services": {"archive": describe(self.archive.reader.blobs, infrastructure_identity),
                          "attachments": describe(self.attachment_store.blobs, infrastructure_identity),
@@ -1740,7 +1743,8 @@ class AgentSDK:
     def _tool_events(name: str, key: str, result: ToolResult, **extra: Any) -> list[EventSpec]:
         return [EventSpec("tool.failed" if result.is_error else "tool.completed", {
             "name": name, "execution_key": key, "is_error": result.is_error,
-            "result_chars": len(result.content), **extra})]
+            "result_chars": len(result.content),
+            **({"card": result.card} if result.card else {}), **extra})]
 
     async def _drive(self, lease: Lease, conversation_id: str, run: JSON, *,
                      automatic: bool = False) -> RunResult:

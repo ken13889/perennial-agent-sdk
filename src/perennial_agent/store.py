@@ -199,6 +199,9 @@ class Store:
         # Set by AgentSDK from AgentConfig; used only to bound lineage walks when a
         # branch is created.
         self.max_branch_depth = 256
+        # Set by AgentSDK: tool name -> (family, kind, (display card, label) or None), so the
+        # events and the steps of a run can say what a tool is without importing the registry.
+        self.tool_meta: Mapping[str, tuple[str, str, tuple[str, str | None] | None]] = {}
         # Domain repositories share this store's transactions, clock, fencing and event
         # counters. They are separate modules so this file does not absorb every feature.
         from .control import ControlRepository
@@ -1440,11 +1443,15 @@ class Store:
                     ordinal=ordinal, call_id=call["id"], name=call["function"]["name"],
                     arguments=arguments, step_reason=reason, status="prepared", attempts=0,
                 ))
+                family, kind, display = self.tool_meta.get(
+                    call["function"]["name"], ("executor", "tool", None))
                 requested.append(self._event(
                     conn, conversation_id, "tool.requested",
                     {"execution_key": key, "tool_call_id": call["id"],
                      "name": call["function"]["name"], "ordinal": ordinal,
-                     "message_id": message.id, "reason": reason}, run_id))
+                     "message_id": message.id, "reason": reason,
+                     "family": family, "kind": kind, **({"card": display[0]} if display else {}),
+                     **({"label": display[1]} if display and display[1] else {})}, run_id))
             conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(steps=s.runs.c.steps + 1))
             if request_id:
                 request = conn.execute(select(s.model_requests).where(
@@ -1548,7 +1555,8 @@ class Store:
         message = self._append(conn, tool["conversation_id"], role="tool", content=result.content,
             tool_call_id=tool["call_id"], name=tool["name"], raw={"is_error": result.is_error,
             "result_spans": spans or [], "stored_result_id": stored["id"] if stored else None,
-            **({"refers": list(result.refers)} if result.refers else {})}, run_id=tool["run_id"])
+            **({"refers": list(result.refers)} if result.refers else {}),
+            **({"card": result.card} if result.card else {})}, run_id=tool["run_id"])
         if stored:
             conn.execute(update(s.tool_results).where(s.tool_results.c.id == stored["id"],
                 s.tool_results.c.message_id.is_(None)).values(message_id=message.id))
@@ -1774,7 +1782,8 @@ class Store:
             conn.execute(update(s.runs).where(s.runs.c.id == run_id).values(**values))
             if status == "completed" and final_message_id is not None:
                 # The run's final answer becomes the beat the user sees.
-                history.publish_answer(conn, conversation["timeline_id"], int(final_message_id), now)
+                history.publish_answer(conn, conversation["timeline_id"], int(final_message_id), now,
+                                       {name: meta[1] for name, meta in self.tool_meta.items()})
             changes: JSON = {"status": status}
             if status in {"completed", "cancelled"}:
                 changes["active_run_id"] = None

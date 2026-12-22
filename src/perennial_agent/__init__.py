@@ -181,6 +181,7 @@ from .tools import (
     JOB_TOOL_SCHEMAS,
     TOOL_SCHEMAS,
     SkillSpec,
+    ToolDisplay,
     ToolSpec,
 )
 from .types import (
@@ -230,7 +231,7 @@ __all__ = [
     "EndpointConfig", "ClaudeCodeSettings", "EmbeddingConfig", "MemoryConfig", "ToolContext", "ToolResult",
     "TurnContext", "TurnContextProvider",
     "ContextAwareExecutionAdapter", "RunResult", "Event", "EVENT_SCHEMA_VERSION", "Message", "Completion", "TOOL_SCHEMAS",
-    "JOB_TOOL_SCHEMAS", "ToolSpec", "SkillSpec",
+    "JOB_TOOL_SCHEMAS", "ToolSpec", "ToolDisplay", "SkillSpec",
     "AsyncJobController", "JobCancelled", "ExecutionAdapter", "RemoteOperation",
     "JobLogPage", "JobLogReader",
     "AdapterStatus", "OpenAICompatible", "OpenAIResponses", "build_chat_model",

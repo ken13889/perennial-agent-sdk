@@ -15,6 +15,10 @@ JSON = dict[str, Any]
 # relation, and a tool reply's `ToolResult.refers`.
 REFER_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,31}:[A-Za-z0-9._:@/-]{1,200}$")
 MAX_RESULT_REFERS = 16
+# A result card: a small object a UI renders by its ``kind`` (docs/host-runs.md).
+CARD_KEYS = {"kind": 32, "id": 128, "status": 32, "title": 200}
+MAX_CARD_CHARS = 1024
+_CARD_KIND = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 Role = Literal["user", "assistant", "tool"]
 
@@ -57,6 +61,23 @@ class FileRef:
 
 def json_text(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def check_card(card: Any) -> JSON:
+    """A copy of a valid result card, or ``ValueError``."""
+    if not isinstance(card, dict):
+        raise ValueError("ToolResult.card must be a JSON object")
+    if set(card) - CARD_KEYS.keys():
+        raise ValueError("ToolResult.card holds only kind, id, status and title")
+    if not isinstance(card.get("kind"), str) or not _CARD_KIND.fullmatch(card["kind"]):
+        raise ValueError("ToolResult.card needs a kind like [a-z][a-z0-9_]{0,31}")
+    for key, limit in CARD_KEYS.items():
+        value = card.get(key)
+        if value is not None and (not isinstance(value, str) or len(value) > limit):
+            raise ValueError(f"ToolResult.card.{key} must be a string of at most {limit} characters")
+    if len(json_text(card)) > MAX_CARD_CHARS:
+        raise ValueError(f"ToolResult.card is limited to {MAX_CARD_CHARS} characters of JSON")
+    return dict(card)
 
 
 def retrieval_hint(message_id: int, *, history_search: bool) -> str:
@@ -286,12 +307,17 @@ class ToolResult:
     ``authorization:<id>`` or ``task:<id>``, at most 16). They are kept with the reply,
     and the run's answer, when it becomes a beat, carries them as ``refers`` relations,
     so the host can show its own cards with the answer. They are never shown to the model.
+
+    ``card`` is a small object a UI renders by its ``kind``: ``{"kind": "task", "id": ...,
+    "status": ..., "title": ...}`` (only ``kind`` is required, at most 1024 characters of
+    JSON). It travels with the reply and its events and is never shown to the model.
     """
 
     content: str
     is_error: bool = False
     usage: JSON = field(default_factory=dict)
     refers: tuple[str, ...] = ()
+    card: JSON | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, str) or not isinstance(self.is_error, bool):
@@ -305,6 +331,8 @@ class ToolResult:
                 isinstance(r, str) and REFER_PATTERN.match(r) for r in refers):
             raise ValueError(f"ToolResult.refers holds at most {MAX_RESULT_REFERS} refs like kind:id")
         object.__setattr__(self, "refers", refers)
+        if self.card is not None:
+            object.__setattr__(self, "card", check_card(self.card))
 
     @classmethod
     def from_value(cls, value: ToolResult | str | JSON) -> ToolResult:

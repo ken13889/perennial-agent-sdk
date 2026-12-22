@@ -16,6 +16,14 @@
 - `boundary` hooks return `Notice` objects; the SDK shows each notice once per conversation
   and key as a runtime message and emits `hook.notices_delivered`.
 - Schema revision 34 adds `hook_notices`; existing rows are unchanged.
+- `ToolSpec` takes `kind`, `display=ToolDisplay(card, label)` and `tags`; every tool has a
+  card kind. `ToolResult(card={...})` carries a small object a UI renders by kind (never
+  shown to the model). `tool.requested` carries `family`, `kind`, `card`; `tool.completed`
+  and `tool.failed` carry the reply's `card`; the `steps` data part carries `kind` and
+  `card`. A card is kept with the foreground reply like `refers`: results recovered from the
+  job record, submitted through `submit_tool_result` or delivered from a detached job carry
+  none. `kind` joins the profile fingerprint of application tools, so existing deployments
+  with registered tools start a new profile revision.
 
 ## Unreleased - durable recovery for runs and nested agent tools
 

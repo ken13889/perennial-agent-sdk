@@ -61,8 +61,9 @@ async def test_the_reason_reaches_the_user_and_never_the_tool(config):
         answer = beats[-1]
         assert answer.text == "Built; the deploy was refused."
         assert answer.parts[-1].data == {"steps": [
-            {"tool": "run_command", "reason": "build the image you asked for", "state": "done"},
-            {"tool": "run_command", "reason": None, "state": "failed"}]}
+            {"tool": "run_command", "kind": "command", "reason": "build the image you asked for",
+             "state": "done"},
+            {"tool": "run_command", "kind": "command", "reason": None, "state": "failed"}]}
 
 
 async def test_an_answer_without_tools_has_no_steps(config):

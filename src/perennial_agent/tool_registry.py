@@ -8,7 +8,6 @@ tool is for; hooks and UIs use it, the run loop never does.
 from __future__ import annotations
 
 import copy
-import re
 from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
@@ -21,7 +20,9 @@ from .tools import (
     JOB_TOOL,
     JOB_TOOL_MODELS,
     TOOL_SCHEMAS,
+    ToolDisplay,
     ToolSpec,
+    check_slug,
     job_tool_schemas,
 )
 from .types import JSON
@@ -31,27 +32,6 @@ __all__ = ["BUILTIN_NAMES", "FAMILIES", "Family", "ToolDefinition", "ToolDisplay
 
 Family = Literal["internal", "jobs", "executor"]
 FAMILIES: tuple[Family, ...] = ("internal", "jobs", "executor")
-_SLUG = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
-
-
-def check_slug(owner: str, value: str) -> None:
-    if not _SLUG.fullmatch(value):
-        raise ValueError(f"{owner} must match [a-z][a-z0-9_]{{0,31}}")
-
-
-@dataclass(frozen=True, slots=True)
-class ToolDisplay:
-    """How a UI shows calls of this tool. ``card`` picks the UI component."""
-
-    card: str = "tool"
-    label: str | None = None
-
-    def __post_init__(self) -> None:
-        check_slug("ToolDisplay.card", self.card)
-        if self.label is not None and not 1 <= len(self.label) <= 60:
-            raise ValueError("ToolDisplay.label is 1..60 characters")
-
-
 @dataclass(frozen=True, slots=True)
 class ToolDefinition:
     name: str
@@ -136,8 +116,9 @@ def builtin_definitions(
             **traits))  # type: ignore[arg-type]
     for spec in tool_specs:
         definitions.append(ToolDefinition(
-            name=spec.name, family="executor", kind="tool", schema=spec.schema(),
-            arguments=spec.arguments, parallel_safe=spec.parallel_safe))
+            name=spec.name, family="executor", kind=spec.kind, schema=spec.schema(),
+            arguments=spec.arguments, parallel_safe=spec.parallel_safe,
+            display=spec.display or ToolDisplay(card=spec.kind), tags=spec.tags))
     if job_tools_enabled:
         for schema in job_tool_schemas(allow_cancel=allow_model_cancel):
             definitions.append(ToolDefinition(

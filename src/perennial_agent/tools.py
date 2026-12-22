@@ -23,6 +23,27 @@ from .types import (
 _TOOL_NAME = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
+_SLUG = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+
+
+def check_slug(owner: str, value: str) -> None:
+    if not isinstance(value, str) or not _SLUG.fullmatch(value):
+        raise ValueError(f"{owner} must match [a-z][a-z0-9_]{{0,31}}")
+
+
+@dataclass(frozen=True, slots=True)
+class ToolDisplay:
+    """How a UI shows calls of this tool. ``card`` picks the UI component."""
+
+    card: str = "tool"
+    label: str | None = None
+
+    def __post_init__(self) -> None:
+        check_slug("ToolDisplay.card", self.card)
+        if self.label is not None and not 1 <= len(self.label) <= 60:
+            raise ValueError("ToolDisplay.label is 1..60 characters")
+
+
 class Arguments(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
 
@@ -289,10 +310,23 @@ class ToolSpec:
     recovery_policy: Literal["manual", "deduplicated_launch", "restart_if_stopped"] | None = None
     max_launches: int | None = None
     observation_policy: Literal["active", "passive"] = "active"
+    # What the tool is for (``command``, ``task``, ...): hooks and UIs use it, the run loop
+    # never does. ``display`` picks the UI card (default: one named after ``kind``).
+    kind: str = "tool"
+    display: ToolDisplay | None = None
+    tags: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
         _validate_context_handler(self.handler, self.pass_context)
         _check_fork_delivery("ToolSpec", self.fork_delivery)
+        check_slug("ToolSpec.kind", self.kind)
+        if self.display is not None and not isinstance(self.display, ToolDisplay):
+            raise TypeError("ToolSpec.display must be a ToolDisplay")
+        if isinstance(self.tags, str) or not isinstance(self.tags, (set, frozenset)):
+            raise TypeError("ToolSpec.tags must be a set of strings")
+        for tag in self.tags:
+            check_slug("ToolSpec tags", tag)
+        object.__setattr__(self, "tags", frozenset(self.tags))
         if self.recovery_policy is not None and self.recovery_policy not in {
                 "manual", "deduplicated_launch", "restart_if_stopped"}:
             raise ValueError(

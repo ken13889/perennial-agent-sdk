@@ -16,7 +16,7 @@ These are connection-level helpers for the store; they do not check leases or sc
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from sqlalchemy import insert, select, update
@@ -130,7 +130,8 @@ def append(conn: Connection, *, conversation_id: str, timeline_id: str, now: flo
                        content=content, attachments=[str(f["id"]) for f in files])
 
 
-def publish_answer(conn: Connection, timeline_id: str, seq: int, now: float) -> bool:
+def publish_answer(conn: Connection, timeline_id: str, seq: int, now: float,
+                   tool_kinds: Mapping[str, str] | None = None) -> bool:
     """Make the final answer at ``seq`` a beat the user sees: its text moves from the run
     item to a model beat. False when there is nothing to publish (no text, already a
     beat, or longer than a beat holds)."""
@@ -143,7 +144,7 @@ def publish_answer(conn: Connection, timeline_id: str, seq: int, now: float) -> 
             s.timeline_beats.c.timeline_id == timeline_id, s.timeline_beats.c.seq == seq)) is not None:
         return False
     parts: tuple[Part, ...] = (Part.of_text(item["content"]),)
-    steps = run_steps(conn, timeline_id, item["run_id"]) if item["run_id"] else []
+    steps = run_steps(conn, timeline_id, item["run_id"], tool_kinds or {}) if item["run_id"] else []
     if steps:
         parts += (Part("data", data={"steps": steps}),)
     refers = run_refers(conn, timeline_id, item["run_id"]) if item["run_id"] else []
@@ -165,23 +166,30 @@ def run_refers(conn: Connection, timeline_id: str, run_id: str) -> list[str]:
     return list(refers)[:MAX_RELATIONS]
 
 
-def run_steps(conn: Connection, timeline_id: str, run_id: str) -> list[JSON]:
-    """The tool steps of a run, in call order: tool, the model's reason, and the outcome."""
+def run_steps(conn: Connection, timeline_id: str, run_id: str,
+              tool_kinds: Mapping[str, str] | None = None) -> list[JSON]:
+    """The tool steps of a run, in call order: tool, its kind, the model's reason, the
+    outcome and, when the tool's reply had one, its card."""
     calls = conn.execute(select(s.tool_executions.c.name, s.tool_executions.c.step_reason,
                                 s.tool_executions.c.status, s.tool_executions.c.result_message_id)
                          .where(s.tool_executions.c.run_id == run_id)
                          .order_by(s.tool_executions.c.assistant_message_id, s.tool_executions.c.ordinal)
                          .limit(MAX_STEPS)).mappings().all()
     results = [int(c["result_message_id"]) for c in calls if c["result_message_id"] is not None]
-    failed = {int(r["seq"]) for r in conn.execute(select(s.run_items.c.seq, s.run_items.c.raw).where(
+    replies = {int(r["seq"]): r["raw"] or {} for r in conn.execute(select(
+        s.run_items.c.seq, s.run_items.c.raw).where(
         s.run_items.c.timeline_id == timeline_id, s.run_items.c.seq.in_(results))).mappings()
-        if (r["raw"] or {}).get("is_error")} if results else set()
+    } if results else {}
+    failed = {seq for seq, raw in replies.items() if raw.get("is_error")}
     steps = []
     for call in calls:
         state = call["status"]
         if state == "completed":
             state = "failed" if call["result_message_id"] is not None and int(call["result_message_id"]) in failed                 else "done"
-        steps.append({"tool": call["name"], "reason": call["step_reason"], "state": state})
+        card = replies.get(int(call["result_message_id"] or 0), {}).get("card")
+        steps.append({"tool": call["name"], "kind": (tool_kinds or {}).get(call["name"], "tool"),
+                      "reason": call["step_reason"], "state": state,
+                      **({"card": card} if card else {})})
     return steps
 
 

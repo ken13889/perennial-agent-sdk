@@ -74,6 +74,27 @@ references, deduplicated, kept with the tool reply. The run's published answer b
 carries them as `refers` relations, so a host can show its cards with the answer.
 A result recovered from the job record after a crash carries none.
 
+## Cards
+
+A UI chooses the component for a tool call by **card kind**, never by tool name.
+
+- **The tool's card.** Every tool has a `ToolDisplay(card, label=None)`. The built-ins use
+  `history`, `result`, `jobs`, `command` and `skill`; `ToolSpec(kind="task", display=...)`
+  sets the card of an application tool (default: a card named after its `kind`). The live
+  `tool.requested` event carries `family`, `kind`, `card` (the card kind, a string) and
+  `label` when set.
+- **The reply's card.** `ToolResult(content, card={"kind": "task", "id": "t1", "status":
+  "running", "title": "Review the diff"})`: a small object for the UI, never shown to the
+  model. `kind` is required (`[a-z][a-z0-9_]{0,31}`); `id` (128), `status` (32) and `title`
+  (200) are optional; no other keys; at most 1024 characters of JSON. It is stored with the
+  reply and sent on the `tool.completed` / `tool.failed` event as `card`, and each step of
+  the answer's `steps` data part carries `kind` and, when present, `card`.
+- **What does not carry a card.** A card is kept in memory with the foreground reply, like
+  `refers`: a result recovered from the job record after a crash, a result submitted through
+  `submit_tool_result` and a detached job's delivered result carry none.
+- **Unknown kinds.** Render a card kind your UI does not know as a generic tool card
+  (name, state, label) and never fail on it.
+
 ## Host storage and memory off
 
 - `attachment_store=` (a `BlobStore`) replaces the environment's attachment backend, as

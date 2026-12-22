@@ -283,6 +283,11 @@ A failing `usage_sink` or hook never changes the generation's outcome.
 run's published answer beat carries them as `refers` relations (see
 [host runs](host-runs.md)).
 
+A reply can also carry a small `card` (`{"kind", "id", "status", "title"}`) that a UI renders
+by kind; see *Cards* in [host runs](host-runs.md). `ToolSpec` takes `kind` (what the tool is
+for; hooks match on it), `display=ToolDisplay(card, label)` and `tags` (hooks match on them
+too). Changing `kind` changes the profile fingerprint.
+
 ## Large tool results
 
 Application outputs of at most `tool_results.inline_max_chars` characters remain in SQL
@@ -341,6 +346,7 @@ or direction characters, at most 120 characters) and kept as
 
 Hosts see the reason live as `reason` on the `tool.requested` event. When the run's answer
 becomes a beat, the run's steps (at most 40) are written on it once as a data part:
-`{"steps": [{"tool": "run_command", "reason": "build the image", "state": "done"}]}`;
+`{"steps": [{"tool": "run_command", "kind": "command", "reason": "build the image",
+"state": "done"}]}` (plus the reply's `card` when it had one);
 `state` is `failed` when the tool returned an error. The reason is the model's own claim:
 show it as such, and never treat it as describing or authorizing an operation.
