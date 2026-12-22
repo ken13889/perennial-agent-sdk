@@ -368,6 +368,13 @@ class HookDispatcher:
         if authorize_completion is not None and not callable(authorize_completion):
             raise TypeError("authorize_completion must be an async callable")
 
+    @property
+    def observes_tools(self) -> bool:
+        """True when some hook implements a per-call phase. Boundary-only hooks, like the
+        notebook's, cost a tool call nothing."""
+        return any(implements(hook, phase) for hook in self.tool_hooks
+                   for phase in ("before", "after", "on_error"))
+
     def implementing(self, phase: str) -> list[ToolHook]:
         return [hook for hook in self.tool_hooks if implements(hook, phase)]
 

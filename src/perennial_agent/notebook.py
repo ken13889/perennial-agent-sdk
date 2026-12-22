@@ -340,19 +340,16 @@ class Notebook:
                 entry_id=entry_id, revision=revision, action=action, **new, execution_key=key,
                 source_conversation=context.conversation_id, source_run=context.run_id,
                 created_at=now))
-            if action == "delete":
-                pass
-            elif action == "edit" and body is None:
+            if action == "edit" and body is None:
+                # Title or category only: the body, so its citations, are unchanged.
                 for row in self._stored_citations(conn, entry_id, revision - 1):
                     conn.execute(insert(cites).values(**{**row, "revision": revision}))
-            else:
-                for ordinal, (citation, state) in enumerate(zip(citations, states, strict=False)):
+            elif action != "delete":
+                for ordinal, (citation, state) in enumerate(zip(citations, states, strict=True)):
                     conn.execute(insert(cites).values(
                         entry_id=entry_id, revision=revision, ordinal=ordinal, line=citation.line,
                         kind=citation.kind, path=citation.path, target=citation.target,
                         fingerprint=state.fingerprint if state.state == "found" else None))
-                if citations and not states:      # defensive: never store a citation unchecked
-                    raise RuntimeError("citations were not resolved")
             if action != "delete":
                 self._watch(conn, self.store, context.conversation_id, entry_id, now)
             event = self.store._event(conn, context.conversation_id, "notebook.changed", {

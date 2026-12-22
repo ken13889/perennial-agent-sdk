@@ -2647,7 +2647,7 @@ class AgentSDK:
 
     async def _request_from_row(self, tool: JSON) -> ToolRequest | None:
         """Rebuild the hook request for a call finished by recovery or external completion."""
-        if not self.hooks.tool_hooks:
+        if not self.hooks.observes_tools:
             return None
         try:
             arguments, mode = self._validated_arguments(tool["name"], tool["arguments"])
@@ -2677,7 +2677,7 @@ class AgentSDK:
                            decision: ToolDecision | None = None,
                            external_job_id: str | None = None) -> None:
         """Run the observers for a committed reply. Their failure is recorded, not raised."""
-        if request is None or not self.hooks.tool_hooks:
+        if request is None or not self.hooks.observes_tools:
             return
         failures: list[tuple[str, str, str]] = []
         if category is not None:
@@ -2976,7 +2976,7 @@ class AgentSDK:
                 tool["key"], identity=identity, owner_id=conversation["owner_id"],
                 correlation_id=correlation_id)
             call.external = family == "executor"
-            if self.hooks.tool_hooks:
+            if self.hooks.observes_tools:
                 call.request = self._tool_request(
                     tool, call.arguments, call.mode, identity, correlation_id,
                     conversation["owner_id"])
@@ -3371,7 +3371,7 @@ class AgentSDK:
                                      extra={"recovered_from_job": job["id"], "via": via})
         if job["state"] in TERMINAL_JOB_STATES:
             await self.store.anchor_job_archive(job["id"], message.id)
-            if self.hooks.tool_hooks and self._family_of(tool["name"]) == "executor":
+            if self.hooks.observes_tools and self._family_of(tool["name"]) == "executor":
                 request = request or await self._request_from_row(tool)
                 await self._report_tool(
                     request, tool, result, message.id, duration, via,

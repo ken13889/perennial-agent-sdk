@@ -437,3 +437,59 @@ async def test_the_tool_runs_through_a_model_turn(config):
         reply = next(m for m in await sdk.store.read_messages("c") if m.role == "tool")
         assert "Saved note" in reply.content
         assert "notebook.changed" in [e.kind for e in await events_of(sdk, "c")]
+
+
+async def test_the_notebook_hooks_add_no_per_call_authorization(config):
+    """Boundary-only hooks must not make every tool call go through authorization."""
+    async def command(arguments, context):
+        return "ok"
+    model = ScriptedModel([tool_completion("run_command", {"command": "ls"}, "c1"),
+                           Completion("done")])
+    async with make_sdk(enabled(config), model, run_command=command) as sdk:
+        assert sdk.hooks.observes_tools is False
+        await sdk.as_owner(OWNER).run("c", "go")
+        assert await sdk.store.call(lambda c: c.scalar(
+            select(func.count()).select_from(s.tool_authorizations)), write=False) == 0
+
+
+async def test_an_executor_edit_is_noticed_at_the_next_boundary_of_the_same_run(config):
+    resolver = StubResolver({("symbol", "a.py", "f"): "py3.12:one"})
+
+    async def command(arguments, context):
+        resolver.table[("symbol", "a.py", "f")] = "py3.12:two"     # the tool edits the code
+        return "edited"
+    model = ScriptedModel([tool_completion("run_command", {"command": "sed"}, "c1"),
+                           Completion("done")])
+    async with make_sdk(enabled(config, index_limit=0), model, run_command=command,
+                        citation_resolver=resolver) as sdk:
+        await conversation(sdk)
+        await sdk.notebook.call(context("k1"), write(body="Uses [[symbol:a.py#f]]"))
+        await sdk.as_owner(OWNER).run("c", "go")
+        found = user_notices(await sdk.store.read_messages("c"))
+        assert len(found) == 1 and "CHANGED symbol:a.py#f" in found[0]
+        # It came after the tool reply, before the model's next request.
+        roles = [m.role for m in await sdk.store.read_messages("c")]
+        assert roles.index("tool") < max(i for i, m in enumerate(
+            await sdk.store.read_messages("c")) if m.raw.get("sdk_generated") == "hook_notices")
+
+
+async def test_the_index_changes_key_after_compaction_and_when_titles_change(config):
+    from perennial_agent.hooks import BoundaryContext
+    from perennial_agent.notebook import NotebookIndexHook
+
+    async with make_sdk(enabled(config), ScriptedModel([])) as sdk:
+        await conversation(sdk)
+        await sdk.notebook.call(context("k1"), write(title="First"))
+        hook = NotebookIndexHook(sdk.notebook)
+
+        def boundary(summary_id, first=True):
+            return BoundaryContext("c", "r1", OWNER, ExecutionIdentity(project_id="p1"),
+                                   first, (), summary_id)
+        (before,) = await hook.boundary(boundary(None))
+        (same,) = await hook.boundary(boundary(None))
+        (compacted,) = await hook.boundary(boundary("sum-1"))
+        assert before.key == same.key != compacted.key
+        await sdk.notebook.call(context("k2"), write(title="Second"))
+        (grown,) = await hook.boundary(boundary(None))
+        assert grown.key != before.key and "Second" in grown.text
+        assert await hook.boundary(boundary(None, first=False)) == ()
