@@ -41,7 +41,7 @@ from .blobcrypt import EncryptedBlobStore, Keyring
 from .blobstores import BlobStore, FilesystemBlobStore, select_attachment_store
 from .citations import CitationResolver
 from .compaction import Compactor, render_context, select_boundary, settle_host_beats
-from .config import SDKConfig
+from .config import SDKConfig, SuggestionConfig
 from .context import ContextBudgetPolicy, Projection, RequestProfile
 from .control import authorization_request_id
 from .conversations import ConversationOperations
@@ -125,11 +125,13 @@ from .routing import EndpointRouter, endpoint_broken, endpoint_saturated, endpoi
 from .scopes import OwnerScope, SystemScope
 from .signals import ExternalSignal, SignalReceipt, signal_view
 from .store import Store
+from .suggestions import Suggestions
 from .tool_registry import ToolRegistry, ToolSurface, builtin_definitions
 from .tools import (
     EXECUTION_MODE_FIELD,
     JOB_TOOL,
     NOTEBOOK_TOOL,
+    SUGGESTION_TOOL,
     ExecuteSkillArgs,
     RunCommandArgs,
     SkillSpec,
@@ -378,6 +380,7 @@ class AgentSDK:
         attachment_handler: AttachmentHandler | None = None,
         context_provider: TurnContextProvider | None = None,
         tool_provider: ToolProvider | None = None,
+        suggestions: SuggestionConfig | None = None,
         on_queue_update: QueueObserver | None = None,
         tool_hooks: Sequence[ToolHook] = (),
         authorize_completion: AuthorizeCompletion | None = None,
@@ -415,6 +418,9 @@ class AgentSDK:
             # Without memory there is nothing for the history tools to search or read.
             self._default_tools -= {"search_history", "read_history"}
         self.parallel_safe_callbacks = frozenset(parallel_safe_callbacks)
+        if suggestions is not None:
+            # Per agent, over the shared configuration (``Perennial.agent(..., suggestions=)``).
+            config = config.model_copy(update={"suggestions": suggestions})
         config = config.model_copy(deep=True)
         from .infrastructure import describe
         if infrastructure_identity is not None:
@@ -527,6 +533,18 @@ class AgentSDK:
         }
         if config.notebook.enabled:
             self._internal[NOTEBOOK_TOOL] = self.notebook.call
+        # Built even when the tool is off: the host can still read earlier suggestions.
+        self.suggestions = Suggestions(
+            self.store, config.suggestions, self.events_bus,
+            skills=tuple(self._skill_index),
+            skills_installed=bool(self._skill_specs or config.suggestions.skill_groups
+                                  or execute_skill is not None),
+            skills_directory=config.agent.skills_directory,
+            available_tools=lambda conversation_id: [
+                d.name for d in self._surface(conversation_id).registry
+                if d.name != SUGGESTION_TOOL])
+        if config.suggestions.enabled:
+            self._internal[SUGGESTION_TOOL] = self.suggestions.call
         # Effective request capacity, learned per endpoint profile and request kind. It is
         # per conversation so one conversation's rejection cannot shrink another's.
         self._budgets: OrderedDict[str, ContextBudgetPolicy] = OrderedDict()
@@ -568,6 +586,8 @@ class AgentSDK:
             "execution": config.async_tools.model_dump(mode="json"),
             **({"notebook": config.notebook.model_dump(mode="json")}
                if config.notebook.enabled else {}),
+            **({"suggestions": config.suggestions.model_dump(mode="json")}
+               if config.suggestions.enabled else {}),
             "tool_results": config.tool_results.model_dump(mode="json", exclude={"summary_endpoint": {"api_key"}}),
             "summary_flags": [(x.name, x.summarize_large_results) for x in self.tool_specs] +
                              [(x.name, x.summarize_large_results) for x in self.skill_specs]})
@@ -694,7 +714,9 @@ class AgentSDK:
             parallel_safe_callbacks=self.parallel_safe_callbacks,
             job_tools_enabled=config.async_tools.job_tools_enabled,
             allow_model_cancel=config.async_tools.allow_model_cancel,
-            notebook_categories=config.notebook.categories if config.notebook.enabled else None))
+            notebook_categories=config.notebook.categories if config.notebook.enabled else None,
+            suggestion_groups=(config.suggestions.skill_groups if config.suggestions.enabled
+                               else None)))
         # Two schema lists exist because history search is per conversation.
         return ToolSurface(registry, {spec.name: spec for spec in specs},
                            self._build_schemas(registry),

@@ -21,8 +21,11 @@ from .tools import (
     JOB_TOOL_MODELS,
     NOTEBOOK_DESCRIPTION,
     NOTEBOOK_TOOL,
+    SUGGESTION_DESCRIPTION,
+    SUGGESTION_TOOL,
     TOOL_SCHEMAS,
     MemoryArgs,
+    SuggestToolOrSkillArgs,
     ToolDisplay,
     ToolSpec,
     _schema,
@@ -130,6 +133,7 @@ def builtin_definitions(
     *, default_tools: Collection[str], tool_specs: Sequence[ToolSpec],
     parallel_safe_callbacks: Collection[str], job_tools_enabled: bool,
     allow_model_cancel: bool, notebook_categories: Sequence[str] | None = None,
+    suggestion_groups: Sequence[str] | None = None,
 ) -> list[ToolDefinition]:
     """The definitions of one SDK instance, in the order the model is shown them."""
     definitions: list[ToolDefinition] = []
@@ -167,4 +171,16 @@ def builtin_definitions(
             guidance=("Keep lasting findings in memory (categories: "
                       + ", ".join(notebook_categories)
                       + ") and read relevant notes before relying on earlier conclusions.")))
+    if suggestion_groups is not None:
+        schema = _schema(SUGGESTION_TOOL, SuggestToolOrSkillArgs, SUGGESTION_DESCRIPTION)
+        if suggestion_groups:
+            schema["function"]["parameters"]["properties"]["skill_path"]["description"] += (
+                " Skill groups: " + ", ".join(suggestion_groups) + ".")
+        definitions.append(ToolDefinition(
+            name=SUGGESTION_TOOL, family="internal", kind="suggestion", schema=schema,
+            arguments=SuggestToolOrSkillArgs, stores_large_results=False,
+            display=ToolDisplay("suggestion"),
+            guidance=(f"When your job needs a tool or skill you do not have, or one that would "
+                      f"replace a long chain of calls, record it once with {SUGGESTION_TOOL} "
+                      "and continue with what you have.")))
     return definitions

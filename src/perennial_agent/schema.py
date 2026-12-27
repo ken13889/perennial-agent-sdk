@@ -917,3 +917,36 @@ notebook_watch = Table(
     Column("conversation_id", ForeignKey("conversations.id"), primary_key=True),
     Column("entry_id", ForeignKey("notebook_entries.id", ondelete="CASCADE"), primary_key=True),
     Column("seen_at", Float, nullable=False))
+
+# --- revision 36: tools and skills the agent asked for --- #
+# Written once by ``suggest_tool_or_skill`` and never changed. The text may quote the
+# conversation, so deleting the conversation deletes its suggestions.
+tool_suggestions = Table(
+    "tool_suggestions", metadata,
+    Column("id", String(32), primary_key=True),          # uuid4().hex
+    Column("owner_id", String(128), nullable=False),
+    Column("conversation_id", ForeignKey("conversations.id"), nullable=False),
+    Column("run_id", String(36), nullable=False),
+    # One tool call writes at most one row: a re-run after a crash finds it here.
+    Column("execution_key", String(64), nullable=False, unique=True),
+    Column("kind", String(8), nullable=False),           # tool | skill
+    Column("name", String(128), nullable=False),
+    Column("description", Text, nullable=False),
+    Column("problem", Text, nullable=False),
+    Column("input_schema", JSON, nullable=False),
+    Column("implementation", Text),
+    Column("code", Text),
+    Column("code_language", String(32)),
+    Column("skill_path", String(300)),                   # relative to the skills directory
+    # Who asked, and what it could call then.
+    Column("agent_id", String(256)),
+    Column("agent_profile_revision", String(256)),
+    Column("project_id", String(256)),
+    Column("partition", String(128)),
+    Column("profile_fingerprint", String(64)),
+    Column("available_tools", JSON, nullable=False),
+    Column("available_skills", JSON, nullable=False),
+    Column("created_at", Float, nullable=False))
+Index("ix_tool_suggestions_owner", tool_suggestions.c.owner_id, tool_suggestions.c.created_at,
+      tool_suggestions.c.id)
+Index("ix_tool_suggestions_run", tool_suggestions.c.conversation_id, tool_suggestions.c.run_id)

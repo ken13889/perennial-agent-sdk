@@ -184,6 +184,21 @@ async def test_a_tool_call_waits_in_the_open_process_for_perennials_result(confi
     assert messages[-1].raw["claude_code"]["session_id"] == "session-1"
 
 
+async def test_claude_can_suggest_a_tool(config, tmp_path):
+    from perennial_agent import SuggestionConfig
+    from tests.test_suggestions import SCHEMA, TOOL, arguments
+    fake = FakeClaude([("call", TOOL, arguments()), ("text", "Done without it.")])
+    sdk, _ = sdk_with(config, tmp_path, fake, suggestions=SuggestionConfig(enabled=True))
+    async with sdk:
+        owner = sdk.as_owner("me")
+        result = await owner.run("c", "Merge the files", request_id="r1")
+        saved = await owner.read_tool_suggestion((await owner.list_tool_suggestions())[0]["id"])
+    assert result.content == "Done without it."
+    assert saved["name"] == "merge_pdfs" and saved["input_schema"] == SCHEMA
+    (only,) = fake.turns
+    assert "Recorded suggestion" in only["results"][0]
+
+
 async def test_next_user_turn_resumes_with_only_the_new_message(config, tmp_path):
     fake = FakeClaude([("text", "Hello."), ("text", "Still here.")])
     sdk, _ = sdk_with(config, tmp_path, fake)

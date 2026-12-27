@@ -286,6 +286,7 @@ The Claude Code backend reopens its CLI process when the list changes between a 
 result, because a running process cannot take new tools.
 
 The agent's own long-term memory is a built-in tool, described in [the notebook](notebook.md).
+Another one lets it ask for a tool or skill it lacks: see [tool suggestions](suggestions.md).
 
 ## Trusted execution identity
 

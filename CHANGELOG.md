@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0 - tool suggestions
+
+Everything listed as unreleased below is part of 0.2.0; 0.1.1 has a different API.
+
+- **Tool suggestions** (`SuggestionConfig`, off by default): the built-in
+  `suggest_tool_or_skill` tool records a tool or skill the agent needs and does not have, with
+  the JSON Schema of a call, what the call does in words or code and, for a skill, the group or
+  path it belongs to. Turn it on per agent with `AgentSDK(suggestions=...)`. Host API:
+  `list_tool_suggestions`, `read_tool_suggestion`; event `tool.suggested`. The tool name is
+  reserved. Agents without it keep their profile fingerprint. See
+  [tool suggestions](docs/suggestions.md).
+- Schema revision 36 adds `tool_suggestions`; existing rows are unchanged.
+
 ## Unreleased - tools that change while the agent runs
 
 - `AgentSDK(tool_provider=...)`: an async callable asked at every step of a run for the tools

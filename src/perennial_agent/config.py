@@ -540,6 +540,26 @@ class NotebookConfig(FrozenConfig):
         return self
 
 
+class SuggestionConfig(FrozenConfig):
+    """The agent may ask for a tool or skill it does not have (docs/suggestions.md)."""
+
+    enabled: bool = False
+    # The groups of the skills directory a suggested skill can join, as relative paths
+    # ("office", "data/sql"). Empty: any path inside the directory is accepted.
+    skill_groups: tuple[str, ...] = ()
+    max_per_run: int = Field(default=5, ge=1, le=100)
+
+    @model_validator(mode="after")
+    def validate_suggestions(self) -> SuggestionConfig:
+        from .suggestions import normalize_skill_path
+        if len(set(self.skill_groups)) != len(self.skill_groups):
+            raise ValueError("skill_groups must be unique")
+        for group in self.skill_groups:
+            if group == "." or len(group) > 200 or normalize_skill_path(group, "") != group:
+                raise ValueError("skill_groups are relative paths such as 'office' or 'data/sql'")
+        return self
+
+
 class SDKConfig(FrozenConfig):
     tool_results: ToolResultConfig = Field(default_factory=ToolResultConfig)
     archive: ArchiveConfig = Field(default_factory=ArchiveConfig)
@@ -551,6 +571,7 @@ class SDKConfig(FrozenConfig):
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     notebook: NotebookConfig = Field(default_factory=NotebookConfig)
+    suggestions: SuggestionConfig = Field(default_factory=SuggestionConfig)
     agent: AgentConfig = Field(default_factory=AgentConfig)
     async_tools: AsyncToolConfig = Field(default_factory=AsyncToolConfig)
     # Who claims and dispatches recoverable work. ``sdk`` is the standalone default;

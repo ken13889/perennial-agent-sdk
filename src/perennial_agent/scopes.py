@@ -656,6 +656,35 @@ class OwnerScope(_Scope):
         assert self._owner_id is not None
         return await self._sdk.notebook.delete_note(self._owner_id, note_id)
 
+    async def list_tool_suggestions(
+        self,
+        *,
+        kind: Literal["tool", "skill"] | None = None,
+        agent_id: str | None = None,
+        project_id: str | None = None,
+        conversation_id: str | None = None,
+        run_id: str | None = None,
+        after: str | None = None,
+        limit: int = 100,
+    ) -> list[JSON]:
+        """The tools and skills this owner's agents asked for, newest first.
+
+        Covers every agent profile (partition) of the owner. ``after`` is the ID of the last
+        row of the previous page. Rows leave out the schema, implementation and code:
+        :meth:`read_tool_suggestion` returns them. The text is untrusted model output.
+        """
+        self._sdk._require_started()
+        assert self._owner_id is not None
+        return await self._sdk.suggestions.page(self._owner_id, filters={
+            "kind": kind, "agent_id": agent_id, "project_id": project_id,
+            "conversation_id": conversation_id, "run_id": run_id}, after=after, limit=limit)
+
+    async def read_tool_suggestion(self, suggestion_id: str) -> JSON:
+        """One whole suggestion. Raises ``UnknownSuggestion``."""
+        self._sdk._require_started()
+        assert self._owner_id is not None
+        return await self._sdk.suggestions.read(self._owner_id, suggestion_id)
+
     async def upload_file(
         self,
         content: bytes | str,

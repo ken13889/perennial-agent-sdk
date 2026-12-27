@@ -222,3 +222,7 @@ class EventCursorExpired(AgentError):
 
 class UnknownNote(AgentError, KeyError):
     """The note does not exist, or belongs to another owner."""
+
+
+class UnknownSuggestion(AgentError, KeyError):
+    """The tool suggestion does not exist, or belongs to another owner."""

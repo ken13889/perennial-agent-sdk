@@ -30,6 +30,7 @@ from .config import (
     MemoryConfig,
     NotebookConfig,
     SDKConfig,
+    SuggestionConfig,
     ToolResultConfig,
 )
 from .derivations import (
@@ -77,6 +78,7 @@ from .errors import (
     UnknownConversation,
     UnknownExecution,
     UnknownNote,
+    UnknownSuggestion,
 )
 from .files import Files, OwnerFiles
 from .generation import (
@@ -251,7 +253,8 @@ __all__ = [
     "ExecutionIdentity", "ToolCompleted", "ToolPending", "ToolRejected", "ToolDispatchResult",
     "PendingToolRecord", "ToolHook", "ToolMatch", "ToolRan", "BoundaryContext",
     "Notice", "NotebookConfig", "CitationResolver", "LocalCitationResolver",
-    "ScriptCitationResolver", "UnknownNote", "ToolRequest", "ToolDecision", "ToolOutcome",
+    "ScriptCitationResolver", "UnknownNote", "SuggestionConfig",
+    "UnknownSuggestion", "ToolRequest", "ToolDecision", "ToolOutcome",
     "ToolError", "CompletionRequest", "LifecycleHooks", "LifecycleContext",
     "ExternalSignal", "SignalReceipt", "RUN_STATES", "RUN_TRANSITIONS", "TERMINAL_RUN_STATES",
     "CancelReceipt", "SuspendReceipt", "ToolResultReceipt", "AuthorizationReceipt",

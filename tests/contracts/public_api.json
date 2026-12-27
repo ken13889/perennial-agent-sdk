@@ -135,7 +135,7 @@
    "kind": "class"
   },
   "AgentSDK": {
-   "constructor": "(config: 'SDKConfig', *, operator_only: 'bool' = False, partition: 'str | None' = None, profile_revision: 'str' = '1', default_tools: 'frozenset[str] | None' = None, run_command: 'ToolCallback | None' = None, execute_skill: 'ToolCallback | None' = None, idempotent_executors: 'frozenset[str]' = frozenset(), parallel_safe_callbacks: 'frozenset[str]' = frozenset(), on_event: 'EventCallback | None' = None, generation_hooks: 'GenerationHooks | None' = None, admission_gate: 'AdmissionGate | None' = None, archive_store: 'BlobStore | None' = None, attachment_store: 'BlobStore | None' = None, infrastructure_identity: 'str | None' = None, attachment_handler: 'AttachmentHandler | None' = None, context_provider: 'TurnContextProvider | None' = None, tool_provider: 'ToolProvider | None' = None, on_queue_update: 'QueueObserver | None' = None, tool_hooks: 'Sequence[ToolHook]' = (), authorize_completion: 'AuthorizeCompletion | None' = None, hook_metadata: 'JSON | None' = None, citation_resolver: 'CitationResolver | None' = None, lifecycle_hooks: 'LifecycleHooks | None' = None, token_counter: 'TokenCounter | None' = None, model: 'ChatModel | None' = None, embedder: 'Embedder | None' = None, index: 'HistoryIndex | None' = None, tools: 'list[ToolSpec] | None' = None, skills: 'list[SkillSpec] | None' = None, job_log_readers: 'Mapping[str, JobLogReader] | None' = None, vendors: 'Sequence[VendorBinding | None]' = ()) -> 'None'",
+   "constructor": "(config: 'SDKConfig', *, operator_only: 'bool' = False, partition: 'str | None' = None, profile_revision: 'str' = '1', default_tools: 'frozenset[str] | None' = None, run_command: 'ToolCallback | None' = None, execute_skill: 'ToolCallback | None' = None, idempotent_executors: 'frozenset[str]' = frozenset(), parallel_safe_callbacks: 'frozenset[str]' = frozenset(), on_event: 'EventCallback | None' = None, generation_hooks: 'GenerationHooks | None' = None, admission_gate: 'AdmissionGate | None' = None, archive_store: 'BlobStore | None' = None, attachment_store: 'BlobStore | None' = None, infrastructure_identity: 'str | None' = None, attachment_handler: 'AttachmentHandler | None' = None, context_provider: 'TurnContextProvider | None' = None, tool_provider: 'ToolProvider | None' = None, suggestions: 'SuggestionConfig | None' = None, on_queue_update: 'QueueObserver | None' = None, tool_hooks: 'Sequence[ToolHook]' = (), authorize_completion: 'AuthorizeCompletion | None' = None, hook_metadata: 'JSON | None' = None, citation_resolver: 'CitationResolver | None' = None, lifecycle_hooks: 'LifecycleHooks | None' = None, token_counter: 'TokenCounter | None' = None, model: 'ChatModel | None' = None, embedder: 'Embedder | None' = None, index: 'HistoryIndex | None' = None, tools: 'list[ToolSpec] | None' = None, skills: 'list[SkillSpec] | None' = None, job_log_readers: 'Mapping[str, JobLogReader] | None' = None, vendors: 'Sequence[VendorBinding | None]' = ()) -> 'None'",
    "kind": "class",
    "methods": {
     "as_owner": "(self, owner_id: 'str') -> 'OwnerScope'",
@@ -1073,12 +1073,14 @@
     "list_pending_authorizations": "async (self, conversation_id: 'str | None' = None, *, limit: 'int' = 100) -> 'list[PendingAuthorization]'",
     "list_pending_tools": "async (self, conversation_id: 'str | None' = None, *, limit: 'int' = 100, external_job_id: 'str | None' = None, metadata_equals: 'dict[str, str] | None' = None) -> 'list[PendingToolRecord]'",
     "list_queued_requests": "async (self, conversation_id: 'str', *, after: 'str | None' = None, limit: 'int' = 100) -> 'QueuedRequestPage'",
+    "list_tool_suggestions": "async (self, *, kind: \"Literal['tool', 'skill'] | None\" = None, agent_id: 'str | None' = None, project_id: 'str | None' = None, conversation_id: 'str | None' = None, run_id: 'str | None' = None, after: 'str | None' = None, limit: 'int' = 100) -> 'list[JSON]'",
     "page_pending_tools": "async (self, conversation_id: 'str | None' = None, *, external_job_id: 'str | None' = None, metadata_equals: 'dict[str, str] | None' = None, after: 'str | None' = None, limit: 'int' = 100) -> 'PendingToolPage'",
     "pending_signals": "async (self, conversation_id: 'str', *, limit: 'int' = 100) -> 'list[JSON]'",
     "pending_work": "async (self, conversation_id: 'str') -> 'PendingWork'",
     "read_events": "async (self, conversation_id: 'str', after: 'int' = 0, *, limit: 'int' = 200) -> 'EventPage'",
     "read_file": "async (self, file_id: 'str') -> 'bytes'",
     "read_note": "async (self, note_id: 'str') -> 'JSON'",
+    "read_tool_suggestion": "async (self, suggestion_id: 'str') -> 'JSON'",
     "reconfigure_history_search": "async (self, conversation_id: 'str', enabled: 'bool') -> 'JSON'",
     "reconfigure_identity": "async (self, conversation_id: 'str', identity: 'ExecutionIdentity | None') -> 'JSON'",
     "resolve_async_job": "async (self, conversation_id: 'str', job_id: 'str', result: 'ToolResult | str | JSON') -> 'JSON | None'",
@@ -1506,6 +1508,7 @@
     "model": "<class 'perennial_agent.config.EndpointConfig'>",
     "model_fallbacks": "tuple[perennial_agent.config.EndpointConfig, ...]",
     "notebook": "<class 'perennial_agent.config.NotebookConfig'>",
+    "suggestions": "<class 'perennial_agent.config.SuggestionConfig'>",
     "tool_results": "<class 'perennial_agent.config.ToolResultConfig'>"
    },
    "kind": "class",
@@ -1595,6 +1598,17 @@
     "version": "str"
    },
    "kind": "class"
+  },
+  "SuggestionConfig": {
+   "fields": {
+    "enabled": "<class 'bool'>",
+    "max_per_run": "<class 'int'>",
+    "skill_groups": "tuple[str, ...]"
+   },
+   "kind": "class",
+   "methods": {
+    "validate_suggestions": "(self) -> 'SuggestionConfig'"
+   }
   },
   "SuspendReceipt": {
    "fields": {
@@ -1992,6 +2006,9 @@
   },
   "UnknownOutcome": {
    "fields": {},
+   "kind": "class"
+  },
+  "UnknownSuggestion": {
    "kind": "class"
   },
   "UnknownTimeline": {
