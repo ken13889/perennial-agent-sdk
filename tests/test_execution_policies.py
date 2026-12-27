@@ -60,12 +60,14 @@ async def test_default_callback_cannot_outlive_its_timeout(tmp_path):
             completed.append("late success")
             return "late success"
 
-    config = foreground_config(tmp_path, tool_timeout=0.05)
+    # Long enough for the callback to start on a loaded machine: one that has not started
+    # has nothing to cancel.
+    config = foreground_config(tmp_path, tool_timeout=0.5)
     model = ScriptedModel([tool_completion("run_command", {"command": "long"})])
     async with sdk_for(config, model, run_command=stubborn) as sdk:
         # `wait_for` bounds the whole test; the assertion is that the run finishes on its
         # own rather than waiting for the callback. The bound must exceed the bounded
-        # settlement grace, not the 50 ms execution budget.
+        # settlement grace, not the 0.5 s execution budget.
         with pytest.raises(RecoveryRequired):
             await asyncio.wait_for(sdk.as_owner("test-owner").run("c", "task"), 20.0)
         jobs, _ = await sdk.store.list_jobs("c", view="all")

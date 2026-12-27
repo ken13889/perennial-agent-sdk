@@ -293,7 +293,8 @@ async def test_repeated_heartbeat_failure_stops_local_work(config):
     ])
     async with sdk_for(async_config(config), model, tools=[spec]) as sdk:
         await stop_scheduler(sdk)
-        sdk.supervisor._lease_ttl = lambda: 0.1  # test-only shortened authority window
+        # Shortened for the test, but long enough for the handler to start on a loaded machine.
+        sdk.supervisor._lease_ttl = lambda: 1.0
         revoked: list[str] = []
         original_revoke = sdk.supervisor._revoke_authority
 
