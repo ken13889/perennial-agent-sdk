@@ -119,6 +119,8 @@ class _Process:
         self.session_id: str | None = None
         self.task: asyncio.Task[None] | None = None
         self.idle: asyncio.TimerHandle | None = None
+        # The tools the process was started with: the CLI cannot take others while it runs.
+        self.tools_digest = ""
 
     def start(self, stream: AsyncIterator[Any]) -> None:
         async def pump() -> None:
@@ -342,6 +344,10 @@ def _normal(message: JSON) -> JSON:
 
 def _digest(messages: list[JSON]) -> str:
     return hashlib.sha256(json_text([_normal(m) for m in messages]).encode()).hexdigest()
+
+
+def _tools_digest(tools: list[JSON]) -> str:
+    return hashlib.sha256(json_text(tools).encode()).hexdigest()
 
 
 def _split_system(messages: list[JSON]) -> tuple[str, list[JSON]]:
@@ -763,13 +769,15 @@ class ClaudeCodeModel:
         mode = "reseeded" if moved else "seeded"
         try:
             if plan is not None and segment is not None and plan.results:
-                if held is not None and held.alive and held.session_id == segment.session_id:
+                if held is not None and held.alive and held.session_id == segment.session_id \
+                        and held.tools_digest == _tools_digest(tools):
                     process, held = held, None
                     process.deliver(plan.results)
                     outcome, mode = await self._read(process), "continued"
                 else:
-                    # The calls waited in a process that is gone; its session ends in
-                    # calls without results, so the conversation moves to a new one.
+                    # The calls waited in a process that is gone, or that has other tools
+                    # than this request; its session ends in calls without results, so the
+                    # conversation moves to a new one.
                     mode = "reseeded"
             elif plan is not None and segment is not None and plan.prompt:
                 try:
@@ -847,6 +855,7 @@ class ClaudeCodeModel:
                      resume: str | None = None, persist: bool = True) -> tuple[_Process, _Outcome]:
         """Start a CLI process and read its first reply."""
         process = _Process()
+        process.tools_digest = _tools_digest(tools)
         names: list[str] = []
         mcp_tools: list[Any] = []
         for schema in tools:

@@ -125,7 +125,7 @@ from .routing import EndpointRouter, endpoint_broken, endpoint_saturated, endpoi
 from .scopes import OwnerScope, SystemScope
 from .signals import ExternalSignal, SignalReceipt, signal_view
 from .store import Store
-from .tool_registry import ToolRegistry, builtin_definitions
+from .tool_registry import ToolRegistry, ToolSurface, builtin_definitions
 from .tools import (
     EXECUTION_MODE_FIELD,
     JOB_TOOL,
@@ -133,6 +133,7 @@ from .tools import (
     ExecuteSkillArgs,
     RunCommandArgs,
     SkillSpec,
+    ToolProvider,
     ToolSpec,
     decode_arguments,
     execution_mode_schema,
@@ -376,6 +377,7 @@ class AgentSDK:
         infrastructure_identity: str | None = None,
         attachment_handler: AttachmentHandler | None = None,
         context_provider: TurnContextProvider | None = None,
+        tool_provider: ToolProvider | None = None,
         on_queue_update: QueueObserver | None = None,
         tool_hooks: Sequence[ToolHook] = (),
         authorize_completion: AuthorizeCompletion | None = None,
@@ -441,6 +443,9 @@ class AgentSDK:
         if context_provider is not None and not callable(context_provider):
             raise TypeError("context_provider must be an async callable")
         self.context_provider = context_provider
+        if tool_provider is not None and not callable(tool_provider):
+            raise TypeError("tool_provider must be an async callable")
+        self.tool_provider = tool_provider
         logger.info("attachment_backend", extra={
             "attachment_backend": type(self.attachment_store.blobs).__name__})
         self.conversations = ConversationOperations(self)
@@ -511,12 +516,10 @@ class AgentSDK:
         # The effective registry is used for inference, token accounting, AND the
         # compactor, so none of the three can disagree about what the model can call.
         # It is built before the compactor, which needs it.
-        self.registry = ToolRegistry(builtin_definitions(
-            default_tools=self._default_tools, tool_specs=self._tool_specs,
-            parallel_safe_callbacks=self.parallel_safe_callbacks,
-            job_tools_enabled=config.async_tools.job_tools_enabled,
-            allow_model_cancel=config.async_tools.allow_model_cancel,
-            notebook_categories=config.notebook.categories if config.notebook.enabled else None))
+        # Tools from a ``tool_provider`` are added per conversation (`_refresh_tools`).
+        self._profile_surface = self._build_surface(())
+        self._surfaces: OrderedDict[str, ToolSurface] = OrderedDict()
+        self.registry = self._profile_surface.registry
         self._internal: dict[str, Callable[[ToolContext, JSON], Awaitable[JSON | ToolResult]]] = {
             "search_history": self._search_history,
             "read_history": self._read_history,
@@ -524,16 +527,6 @@ class AgentSDK:
         }
         if config.notebook.enabled:
             self._internal[NOTEBOOK_TOOL] = self.notebook.call
-        self._tool_schemas = self._build_schemas()
-        # Names the runtime will actually execute. Anything else is rejected as an
-        # unavailable tool, whether or not it appeared in history. Two sets exist
-        # because history search is per conversation: the full one, and the one a
-        # conversation without history search is shown.
-        self._schemas_without_history = self._build_schemas(history_search=False)
-        # Immutable sets: a caller could otherwise mutate the registry's exposure through
-        # the accessor, and mypy (correctly) refuses to call a mutable set a frozenset.
-        self._exposed: frozenset[str] = self.registry.names(history_search=True)
-        self._exposed_without_history: frozenset[str] = self.registry.names(history_search=False)
         # Effective request capacity, learned per endpoint profile and request kind. It is
         # per conversation so one conversation's rejection cannot shrink another's.
         self._budgets: OrderedDict[str, ContextBudgetPolicy] = OrderedDict()
@@ -559,7 +552,9 @@ class AgentSDK:
             "model": config.model.model_dump(mode="json", exclude=UNPROFILED_ENDPOINT_FIELDS),
             "fallbacks": [e.model_dump(mode="json", exclude=UNPROFILED_ENDPOINT_FIELDS)
                           for e in config.model_fallbacks],
-            "schemas": self._tool_schemas,
+            "schemas": self._profile_surface.schemas,
+            # Provided tools change while the profile runs, so only their source is part of it.
+            **({"tool_provider": True} if tool_provider is not None else {}),
             "tools": [(x.name, x.version, x.pass_context, x.background_supported,
                        x.execution_timeout_seconds, x.parallel_safe, x.adapter.name if x.adapter else None,
                        x.kind)
@@ -579,8 +574,7 @@ class AgentSDK:
         self.store.scope_bound = not operator_only
         self.store.partition = self.partition
         self.store.profile_fingerprint = self.profile_fingerprint
-        self.store.tool_meta = MappingProxyType({d.name: (
-            d.family, d.kind, (d.display.card, d.display.label)) for d in self.registry})
+        self.store.tool_meta = lambda conversation_id: self._surface(conversation_id).meta()
         self.infrastructure_fingerprint = isolation.digest({
             "services": {"archive": describe(self.archive.reader.blobs, infrastructure_identity),
                          "attachments": describe(self.attachment_store.blobs, infrastructure_identity),
@@ -690,13 +684,72 @@ class AgentSDK:
     @property
     def tool_schemas(self) -> list[JSON]:
         """An independent snapshot; mutations never change the registered tool surface."""
-        return copy.deepcopy(self._tool_schemas)
+        return copy.deepcopy(self._profile_surface.schemas)
 
-    def _build_schemas(self, *, history_search: bool = True) -> list[JSON]:
+    def _build_surface(self, provided: tuple[ToolSpec, ...]) -> ToolSurface:
+        config = self._config
+        specs = [*self._tool_specs, *provided]
+        registry = ToolRegistry(builtin_definitions(
+            default_tools=self._default_tools, tool_specs=specs,
+            parallel_safe_callbacks=self.parallel_safe_callbacks,
+            job_tools_enabled=config.async_tools.job_tools_enabled,
+            allow_model_cancel=config.async_tools.allow_model_cancel,
+            notebook_categories=config.notebook.categories if config.notebook.enabled else None))
+        # Two schema lists exist because history search is per conversation.
+        return ToolSurface(registry, {spec.name: spec for spec in specs},
+                           self._build_schemas(registry),
+                           self._build_schemas(registry, history_search=False), provided)
+
+    def _surface(self, conversation_id: str) -> ToolSurface:
+        """The conversation's tools as last resolved; the profile's own without a provider."""
+        return self._surfaces.get(conversation_id, self._profile_surface)
+
+    async def _refresh_tools(self, conversation: JSON, run_id: str) -> ToolSurface:
+        """Ask the ``tool_provider`` which tools the conversation has now.
+
+        Called at every step of a run, so a tool that was added is in the next request, and
+        a pending call to one that was withdrawn is refused instead of executed.
+        """
+        if self.tool_provider is None:
+            return self._profile_surface
+        conversation_id = str(conversation["id"])
+        specs = await asyncio.wait_for(self.tool_provider(TurnContext(
+            conversation_id, run_id, str(conversation["owner_id"]),
+            self._identity_of(conversation))),
+            timeout=self._config.agent.turn_context_timeout_seconds)
+        provided = tuple(specs)
+        for spec in provided:
+            if not isinstance(spec, ToolSpec):
+                raise TypeError("tool_provider must return ToolSpec objects")
+            if spec.own_adapter:
+                raise ValueError(f"Provided tool {spec.name!r} cannot own its adapter: "
+                                 "the provider's tools come and go while the SDK runs")
+        surface = self._surfaces.get(conversation_id)
+        if surface is None or surface.provided != provided:
+            surface = self._build_surface(provided)
+        self._surfaces[conversation_id] = surface
+        self._surfaces.move_to_end(conversation_id)
+        # Bounded like the capacity cache: an evicted entry is resolved again when needed.
+        while len(self._surfaces) > 1024:
+            self._surfaces.popitem(last=False)
+        return surface
+
+    async def _known_tools(self, conversation_id: str, run_id: str) -> None:
+        """Resolve a conversation's tools outside its run loop (a result submitted to a
+        process that never ran the conversation). Best effort: only hooks and result
+        summaries read them there, never a dispatch."""
+        if self.tool_provider is None or conversation_id in self._surfaces:
+            return
+        try:
+            await self._refresh_tools(await self.store.conversation(conversation_id), run_id)
+        except Exception as exc:
+            logger.warning("tool_provider_failed", extra={"error_type": type(exc).__name__})
+
+    def _build_schemas(self, registry: ToolRegistry, *, history_search: bool = True) -> list[JSON]:
         # One schema surface for every execution path. Whether background execution is
         # currently permitted is an execution policy checked at dispatch, not a second
         # dialect of the tool contract.
-        schemas = self.registry.schemas(history_search=history_search)
+        schemas = registry.schemas(history_search=history_search)
         offered = execution_mode_schema(self._config.async_tools.model_modes)
         for schema in schemas:
             properties = schema["function"].get("parameters", {}).get("properties", {})
@@ -838,13 +891,6 @@ class AgentSDK:
         if not self._started or self._closed:
             raise RuntimeError("Use the SDK inside 'async with AgentSDK(...) as sdk'")
 
-    def _schemas_for(self, history_search: bool) -> list[JSON]:
-        """The tool surface this conversation is actually shown."""
-        return copy.deepcopy(self._tool_schemas if history_search else self._schemas_without_history)
-
-    def _exposed_for(self, history_search: bool) -> frozenset[str]:
-        return self._exposed if history_search else self._exposed_without_history
-
     def _request_profile(self) -> RequestProfile:
         """The identity a learned capacity belongs to.
 
@@ -935,9 +981,12 @@ class AgentSDK:
                                            {"error_type": type(exc).__name__})
 
     def _system_prompt(self, history_search: bool = True) -> str:
-        names = [schema["function"]["name"] for schema in self._schemas_for(history_search)]
+        # Stored with the conversation, so it names the profile's tools only; the provided
+        # ones follow in each request (`_with_turn_context`).
+        surface = self._profile_surface
+        names = [schema["function"]["name"] for schema in surface.schemas_for(history_search)]
         sentences = [f"These tools are exposed: {', '.join(names)}. "]
-        external = [name for name in names if self._stores_large_results(name)]
+        external = [name for name in names if self._stores_large_results(name, surface)]
         if external:
             if self.background_enabled:
                 # Only the modes the model is offered (AsyncToolConfig.model_modes).
@@ -1796,8 +1845,7 @@ class AgentSDK:
             retried_delivery = False
             conversation = await self.store.conversation(conversation_id)
             history_search = bool(conversation.get("history_search", True))
-            schemas = self._schemas_for(history_search)
-            exposed = self._exposed_for(history_search)
+            exposed = (await self._refresh_tools(conversation, run["id"])).exposed(history_search)
             stop = await self._control_boundary(lease, conversation_id, run["id"],
                                                 finishing_ok=True)
             if stop is not None:
@@ -1925,7 +1973,10 @@ class AgentSDK:
             # conversation and per request kind, so a summary request's failure never
             # silently resizes an agent request (or another conversation's).
             # The host's context for this request: after the system prompt, never stored.
-            system_prompt = await self._with_turn_context(conversation, run["id"])
+            # The tools are asked for again: the round's own calls may have changed them.
+            surface = await self._refresh_tools(conversation, run["id"])
+            schemas = surface.schemas_for(history_search)
+            system_prompt = await self._with_turn_context(conversation, run["id"], surface)
             budget = await self._context_policy(conversation_id)
             compacted = False
             refined = False
@@ -1948,7 +1999,7 @@ class AgentSDK:
                             lease, conversation_id, run["id"])
                     prompt = render_context(system_prompt,
                                             summary["text"] if summary else None, active,
-                                            self._config.agent, history_search=(history_search and self._is_exposed("read_history", history_search)),
+                                            self._config.agent, history_search=(history_search and "read_history" in exposed),
                                             max_tool_chars=projection.max_tool_context_chars,
                                             attachments=loaded,
                                             input_modalities=endpoint_config.input_modalities)
@@ -1993,7 +2044,7 @@ class AgentSDK:
                             lease, conversation_id, run["id"],
                             detail=self._context_detail(
                                 conversation, active, summary, schemas, budget.projection("agent"), budget,
-                                history_search=(history_search and self._is_exposed("read_history", history_search))))
+                                history_search=(history_search and "read_history" in exposed)))
                     overflow = None
                     break
                 if base_steps + generated >= self._config.agent.max_steps:
@@ -2239,9 +2290,13 @@ class AgentSDK:
         await self.events_bus.publish(events)
         return await self._result(await self.store.get_run(run_id), reason=reason)
 
-    async def _with_turn_context(self, conversation: JSON, run_id: str) -> str:
+    async def _with_turn_context(self, conversation: JSON, run_id: str,
+                                 surface: ToolSurface) -> str:
         """The conversation's system prompt with the host's context for one request."""
         prompt = str(conversation["system_prompt"])
+        if surface.provided:
+            prompt += "\n\nThese tools are also exposed now: " + ", ".join(
+                spec.name for spec in surface.provided) + "."
         provider = self.context_provider
         if provider is None:
             return prompt
@@ -2330,7 +2385,8 @@ class AgentSDK:
                   + summary["text"] + "\n</conversation-summary>"}], [])
         retained = self.counter.count(
             [message.wire(max_tool_chars=projection.max_tool_context_chars,
-                          history_search=(history_search and self._is_exposed("read_history", history_search)))
+                          history_search=(history_search and any(
+                              x["function"]["name"] == "read_history" for x in schemas)))
              for message in active if not message.raw.get("context_hidden")], [])
         components = {"system_prompt_and_tools": system, "summary": handoff,
                       "retained_messages": retained}
@@ -2488,7 +2544,8 @@ class AgentSDK:
                       spans: list[JSON] | None = None,
                       extra: JSON | None = None) -> Message:
         """Commit a tool's reply together with its ``tool.completed``/``tool.failed`` event."""
-        if self._stores_large_results(name):
+        surface = self._surface(tool["conversation_id"])
+        if self._stores_large_results(name, surface):
             result = await self._persist_application_result(tool, result)
         sink: list[Event] = []
         message = await self.store.finish_tool(
@@ -2497,15 +2554,17 @@ class AgentSDK:
             events=self._tool_events(name, tool["key"], result, **(extra or {})), sink=sink)
         await self.events_bus.publish(sink)
         self._ran.setdefault(tool["run_id"], []).append(ToolRan(
-            name, self._family_of(name), self._kind_of(name), result.is_error))
+            name, self._family_of(name, surface), self._kind_of(name, surface), result.is_error))
         return message
 
     async def _persist_application_result(self, source: JSON, result: ToolResult) -> ToolResult:
         from .tool_results import SummaryContext
         name = str(source.get("tool_name", source.get("name", "")))
-        if not self._stores_large_results(name) or len(result.content) <= self._config.tool_results.inline_max_chars:
+        cid = source.get("conversation_id", "")
+        if not self._stores_large_results(name, self._surface(cid)) or len(result.content) <= self._config.tool_results.inline_max_chars:
             return result
-        cid = source["conversation_id"]
+        await self._known_tools(cid, source.get("run_id") or "")
+        surface = self._surface(cid)
         key = source.get("execution_key", source.get("key"))
         job = source if "tool_name" in source else (
             await self.store.get_job_by_execution_key(cid, key) if key else None)
@@ -2520,7 +2579,7 @@ class AgentSDK:
         arguments = source.get("arguments") or {}
         if isinstance(arguments, str):
             arguments = json.loads(arguments)
-        spec: ToolSpec | SkillSpec | None = self._tool_index.get(name)
+        spec: ToolSpec | SkillSpec | None = surface.specs.get(name)
         if name == "execute_skill":
             spec = self._skill_index.get(str(arguments.get("skill", "")))
         enabled = getattr(spec, "summarize_large_results", None)
@@ -2634,6 +2693,7 @@ class AgentSDK:
 
     def _tool_request(self, tool: JSON, arguments: JSON, mode: str, identity: ExecutionIdentity | None,
                       correlation_id: str | None, owner_id: str) -> ToolRequest:
+        surface = self._surface(tool["conversation_id"])
         return ToolRequest(
             owner_id=owner_id, conversation_id=tool["conversation_id"], run_id=tool["run_id"],
             tool_call_id=tool["call_id"], tool_name=tool["name"],
@@ -2642,15 +2702,17 @@ class AgentSDK:
             attempt=int(tool.get("attempts") or 0) + 1, correlation_id=correlation_id,
             identity=identity, authorization_request_id=authorization_request_id(tool["key"]),
             metadata=copy.deepcopy(self.hooks.metadata),
-            family=self._family_of(tool["name"]), kind=self._kind_of(tool["name"]),
-            tags=self._tags_of(tool["name"]))
+            family=self._family_of(tool["name"], surface), kind=self._kind_of(tool["name"], surface),
+            tags=self._tags_of(tool["name"], surface))
 
     async def _request_from_row(self, tool: JSON) -> ToolRequest | None:
         """Rebuild the hook request for a call finished by recovery or external completion."""
         if not self.hooks.observes_tools:
             return None
         try:
-            arguments, mode = self._validated_arguments(tool["name"], tool["arguments"])
+            await self._known_tools(tool["conversation_id"], tool["run_id"])
+            arguments, mode = self._validated_arguments(
+                tool["name"], tool["arguments"], self._surface(tool["conversation_id"]))
             conversation = await self.store.conversation(tool["conversation_id"])
             run = await self.store.get_run(tool["run_id"])
         except (ValueError, TypeError, KeyError):
@@ -2796,7 +2858,7 @@ class AgentSDK:
         raise RecoveryRequired(key)
 
     async def _execute_pending(self, lease: Lease, conversation_id: str, run_id: str,
-                               exposed: frozenset[str] | None = None) -> RunResult | None:
+                               allowed: frozenset[str]) -> RunResult | None:
         """Run the pending tool calls of the latest model response, in order.
 
         Returns a :class:`RunResult` when the run must stop here (waiting on an external
@@ -2809,7 +2871,7 @@ class AgentSDK:
         that is already owned by an external job (a resumed run) is settled before the
         next batch, exactly as a sequential run would.
         """
-        allowed = self._exposed if exposed is None else exposed
+        surface = self._surface(conversation_id)
         pending = await self.store.pending_tools(run_id)
         if not pending:
             return None
@@ -2822,7 +2884,7 @@ class AgentSDK:
         while index < len(pending):
             tool = pending[index]
             name = tool["name"]
-            internal = self._family_of(name) == "internal"
+            internal = self._family_of(name, surface) == "internal"
             # Schema exposure is not an allowlist. A model can emit any name, so
             # membership is validated against the effective registry before a tool is
             # marked running or any capability (read, archive, cancel) is exercised.
@@ -2864,12 +2926,12 @@ class AgentSDK:
             # whose tool is not parallel safe, or that is not prepared, becomes a batch
             # of one so it keeps today's sequential semantics.
             batch_end = index + 1
-            if tool["status"] == "prepared" and self._is_parallel_safe(name, tool["arguments"]):
+            if tool["status"] == "prepared" and self._is_parallel_safe(name, surface, tool["arguments"]):
                 while batch_end < len(pending):
                     candidate = pending[batch_end]
                     if (candidate["status"] != "prepared"
                             or candidate["name"] not in allowed
-                            or not self._is_parallel_safe(candidate["name"],
+                            or not self._is_parallel_safe(candidate["name"], surface,
                                                           candidate["arguments"])):
                         break
                     batch_end += 1
@@ -2921,9 +2983,9 @@ class AgentSDK:
             return None, True
         return None, False
 
-    def _is_parallel_safe(self, name: str, raw: str | None = None) -> bool:
+    def _is_parallel_safe(self, name: str, surface: ToolSurface, raw: str | None = None) -> bool:
         """Whether concurrent calls of this specific call are non-interfering."""
-        definition = self.registry.get(name)
+        definition = surface.registry.get(name)
         if definition is None:
             return False
         if name == "execute_skill" and not definition.parallel_safe:
@@ -2952,11 +3014,12 @@ class AgentSDK:
         the calls before it are still prepared and committed, and the calls after it are
         left untouched for the resume path.
         """
+        surface = self._surface(conversation_id)
         prepared: list[_Call] = []
         stop_after: RunResult | None = None
         for tool in calls:
             name = tool["name"]
-            family = self._family_of(name)
+            family = self._family_of(name, surface)
             internal = family == "internal"
             job_tool = family == "jobs"
             call = _Call(tool=tool, name=name, internal=internal, job_tool=job_tool)
@@ -2966,7 +3029,8 @@ class AgentSDK:
                 prepared.append(call)
                 continue
             try:
-                call.arguments, call.mode = self._validated_arguments(name, tool["arguments"])
+                call.arguments, call.mode = self._validated_arguments(
+                    name, tool["arguments"], surface)
             except (ValueError, TypeError) as exc:
                 call.outcome = ToolResult(str(exc), True)
                 prepared.append(call)
@@ -3133,14 +3197,7 @@ class AgentSDK:
         return stop_after
 
 
-    def _is_exposed(self, name: str, history_search: bool = True) -> bool:
-        """The effective registry: exactly the tools the model was shown."""
-        return name in self._exposed_for(history_search)
-
-    def _extra_models(self) -> dict[str, Any]:
-        return {spec.name: spec.arguments for spec in self.tool_specs}
-
-    def _validated_arguments(self, name: str, raw: str) -> tuple[JSON, str]:
+    def _validated_arguments(self, name: str, raw: str, surface: ToolSurface) -> tuple[JSON, str]:
         """Decode, strip the reserved mode argument, then validate the business payload.
 
         The mode must be removed first: the business model uses ``extra="forbid"``, so
@@ -3148,7 +3205,8 @@ class AgentSDK:
         """
         decoded = decode_arguments(raw)
         business, mode = extract_execution_mode(name, decoded)
-        return validate_arguments(name, business, extra_models=self._extra_models()), mode
+        return validate_arguments(name, business, extra_models={
+            spec.name: spec.arguments for spec in surface.specs.values()}), mode
 
     @telemetry.traced('agent.tool.dispatch', fields=('conversation_id', 'run_id'))
     async def _dispatch_external(self, lease: Lease, conversation_id: str, run_id: str,
@@ -3313,7 +3371,7 @@ class AgentSDK:
                 observation_policy=(getattr(spec, "observation_policy", "active")
                                     if spec is not None else "active"),
             )
-        tool_spec = self._tool_index.get(name)
+        tool_spec = self._surface(context.conversation_id).specs.get(name)
         if tool_spec is None:
             return None
         if mode != "foreground" and not tool_spec.background_supported:
@@ -3371,7 +3429,8 @@ class AgentSDK:
                                      extra={"recovered_from_job": job["id"], "via": via})
         if job["state"] in TERMINAL_JOB_STATES:
             await self.store.anchor_job_archive(job["id"], message.id)
-            if self.hooks.observes_tools and self._family_of(tool["name"]) == "executor":
+            if self.hooks.observes_tools and self._family_of(
+                    tool["name"], self._surface(conversation_id)) == "executor":
                 request = request or await self._request_from_row(tool)
                 await self._report_tool(
                     request, tool, result, message.id, duration, via,
@@ -3390,22 +3449,22 @@ class AgentSDK:
                 draft_message_id=(state or {}).get("draft_message_id"),
             )
 
-    def _family_of(self, name: str) -> str:
+    def _family_of(self, name: str, surface: ToolSurface) -> str:
         """How a call of this tool executes. A name the registry does not know is treated
         as an application tool: it is never an SDK-internal operation."""
-        definition = self.registry.get(name)
+        definition = surface.registry.get(name)
         return definition.family if definition is not None else "executor"
 
-    def _kind_of(self, name: str) -> str:
-        definition = self.registry.get(name)
+    def _kind_of(self, name: str, surface: ToolSurface) -> str:
+        definition = surface.registry.get(name)
         return definition.kind if definition is not None else "tool"
 
-    def _tags_of(self, name: str) -> frozenset[str]:
-        definition = self.registry.get(name)
+    def _tags_of(self, name: str, surface: ToolSurface) -> frozenset[str]:
+        definition = surface.registry.get(name)
         return definition.tags if definition is not None else frozenset()
 
-    def _stores_large_results(self, name: str) -> bool:
-        definition = self.registry.get(name)
+    def _stores_large_results(self, name: str, surface: ToolSurface) -> bool:
+        definition = surface.registry.get(name)
         return definition is None or definition.stores_large_results
 
     @telemetry.traced("agent.tool.execute", fields=("conversation_id",))
@@ -3629,7 +3688,7 @@ class AgentSDK:
         from .delivery import synthetic_messages
         conversation, active = await self._reload(conversation_id)
         history_search = bool(conversation.get("history_search", True))
-        schemas = self._schemas_for(history_search)
+        schemas = self._surface(conversation_id).schemas_for(history_search)
         budget = await self._context_policy(conversation_id)
         selected = pending[:4]
         compacted = False
@@ -4869,7 +4928,11 @@ class AgentSDK:
             return None
         except Exception as exc:
             raise RecoveryTargetUnavailable("Conversation could not be loaded") from exc
-        if not self._is_exposed(job["tool_name"], bool(conversation.get("history_search", True))):
+        try:
+            surface = await self._refresh_tools(conversation, job["run_id"])
+        except Exception as exc:
+            raise RecoveryTargetUnavailable("Conversation tools could not be loaded") from exc
+        if job["tool_name"] not in surface.exposed(bool(conversation.get("history_search", True))):
             return None
         try:
             tool = await self.store.tool_execution(job["execution_key"])

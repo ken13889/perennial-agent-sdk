@@ -595,7 +595,7 @@ EventCallback = Callable[[Event], Awaitable[None]]
 
 @dataclass(frozen=True, slots=True)
 class TurnContext:
-    """What a ``context_provider`` is asked about: one agent request of a run."""
+    """What a ``context_provider`` or ``tool_provider`` is asked about: one agent request."""
 
     conversation_id: str
     run_id: str

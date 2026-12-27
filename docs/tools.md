@@ -255,6 +255,36 @@ is explicit:
    profile, busy ones included. A moved conversation runs with the new tool list from its
    next turn; its transcript is unchanged.
 
+## Tools that change while the agent runs
+
+`tools=` is fixed for the life of a profile. For tools that come and go (the tools of a
+connected MCP server, or grants that differ per conversation), give the SDK a `tool_provider`:
+
+```python
+async def provide(turn: TurnContext) -> list[ToolSpec]:
+    return [spec_for(tool) for tool in await granted_tools(turn.conversation_id)]
+
+sdk = AgentSDK(config, model=model, tools=[...], tool_provider=provide)
+```
+
+- **When it is asked.** At every step of a run, before pending calls execute and again before
+  the model request. A tool that was added is in the next request, also in the middle of a
+  run. Nothing restarts, and the conversation keeps its profile: provided tools are not part
+  of the fingerprint. Keep the provider cheap, and return equal specs while nothing changed.
+- **What the model sees.** The schemas after the profile's own, and one line after the system
+  prompt naming the tools. Changing the list invalidates the provider's prompt cache once.
+- **A withdrawn tool.** A call the model already made is answered "not available in this
+  configuration" and never executed. Work already running finishes and is delivered.
+- **Recovery.** A job is relaunched only if the provider still returns its tool with the same
+  version, backend and argument contract, as for a registered tool.
+- **Rules.** Names must not repeat a registered or built-in tool. `own_adapter` is refused.
+  The call is bounded by `AgentConfig.turn_context_timeout_seconds`. A provider that fails
+  or returns something invalid fails the run, and `resume()` retries it.
+- **Rolling deploys.** Every worker of the profile must have the same provider.
+
+The Claude Code backend reopens its CLI process when the list changes between a call and its
+result, because a running process cannot take new tools.
+
 The agent's own long-term memory is a built-in tool, described in [the notebook](notebook.md).
 
 ## Trusted execution identity

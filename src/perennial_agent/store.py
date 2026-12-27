@@ -201,7 +201,8 @@ class Store:
         self.max_branch_depth = 256
         # Set by AgentSDK: tool name -> (family, kind, (display card, label) or None), so the
         # events and the steps of a run can say what a tool is without importing the registry.
-        self.tool_meta: Mapping[str, tuple[str, str, tuple[str, str | None] | None]] = {}
+        self.tool_meta: Callable[[str], Mapping[
+            str, tuple[str, str, tuple[str, str | None] | None]]] = lambda _conversation_id: {}
         # Domain repositories share this store's transactions, clock, fencing and event
         # counters. They are separate modules so this file does not absorb every feature.
         from .control import ControlRepository
@@ -1434,6 +1435,7 @@ class Store:
                                    # must be recorded, not rejected by the database.
                                    finish_reason=completion.finish_reason[:30])
             requested: list[Event] = []
+            tool_meta = self.tool_meta(conversation_id)
             for ordinal, call in enumerate(completion.tool_calls):
                 key = hashlib.sha256(f"{conversation_id}\0{message.id}\0{call['id']}".encode()).hexdigest()
                 # The model's reason for the call never reaches the tool (steps.py).
@@ -1443,7 +1445,7 @@ class Store:
                     ordinal=ordinal, call_id=call["id"], name=call["function"]["name"],
                     arguments=arguments, step_reason=reason, status="prepared", attempts=0,
                 ))
-                family, kind, display = self.tool_meta.get(
+                family, kind, display = tool_meta.get(
                     call["function"]["name"], ("executor", "tool", None))
                 requested.append(self._event(
                     conn, conversation_id, "tool.requested",
@@ -1783,7 +1785,7 @@ class Store:
             if status == "completed" and final_message_id is not None:
                 # The run's final answer becomes the beat the user sees.
                 history.publish_answer(conn, conversation["timeline_id"], int(final_message_id), now,
-                                       {name: meta[1] for name, meta in self.tool_meta.items()})
+                                       {name: meta[1] for name, meta in self.tool_meta(run["conversation_id"]).items()})
             changes: JSON = {"status": status}
             if status in {"completed", "cancelled"}:
                 changes["active_run_id"] = None

@@ -49,14 +49,14 @@ def tool_names(schemas):
 async def test_history_tools_are_absent_when_search_is_disabled(config):
     model = ScriptedModel([Completion("done")])
     async with sdk_for(config, model) as sdk:
-        assert "search_history" in tool_names(sdk._schemas_for(True))
-        assert "read_history" in tool_names(sdk._schemas_for(True))
-        disabled = tool_names(sdk._schemas_for(False))
+        assert "search_history" in tool_names(sdk._profile_surface.schemas_for(True))
+        assert "read_history" in tool_names(sdk._profile_surface.schemas_for(True))
+        disabled = tool_names(sdk._profile_surface.schemas_for(False))
         assert "search_history" not in disabled
         assert "read_history" not in disabled
         # Everything else is untouched: disabling retrieval must not shrink the surface
         # beyond the two history tools.
-        assert [n for n in tool_names(sdk._schemas_for(True)) if n not in
+        assert [n for n in tool_names(sdk._profile_surface.schemas_for(True)) if n not in
                 {"search_history", "read_history"}] == disabled
 
 
@@ -73,7 +73,7 @@ async def test_system_prompt_does_not_promise_retrieval_when_disabled(config):
         assert "History retrieval tools are unavailable" in disabled
         assert "preserve necessary details" in disabled
         # And the exposed-tool list itself no longer contains them.
-        names = tool_names(sdk._schemas_for(False))
+        names = tool_names(sdk._profile_surface.schemas_for(False))
         assert "search_history" not in names and "read_history" not in names
 
 

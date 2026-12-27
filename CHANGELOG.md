@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased - tools that change while the agent runs
+
+- `AgentSDK(tool_provider=...)`: an async callable asked at every step of a run for the tools
+  one conversation has now, besides the registered ones. Added tools are in the next model
+  request and withdrawn ones are refused, with no restart, new profile or schema change. See
+  "Tools that change while the agent runs" in docs/tools.md.
+- The Claude Code backend reseeds the conversation when its tools changed between a call and
+  its result.
+
 ## Unreleased - tool registry, tool hooks, notebook memory
 
 - Every tool the model can call is a `ToolDefinition` in one registry, with a family

@@ -199,8 +199,8 @@ async def test_foreground_uses_reference_and_read_tool_without_history(config, t
         assert tool.wire(max_tool_chars=100)["content"] == tool.content
         page = await sdk.tool_results.read("c", result_id=envelope["result_id"])
         assert not page.is_error
-        assert "read_tool_result" in {x["function"]["name"] for x in sdk._schemas_for(False)}
-        assert "search_history" not in {x["function"]["name"] for x in sdk._schemas_for(False)}
+        assert "read_tool_result" in {x["function"]["name"] for x in sdk._profile_surface.schemas_for(False)}
+        assert "search_history" not in {x["function"]["name"] for x in sdk._profile_surface.schemas_for(False)}
 
 
 async def test_concurrent_recovery_summarizes_once(results):

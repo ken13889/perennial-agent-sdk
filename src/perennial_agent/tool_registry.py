@@ -8,7 +8,7 @@ tool is for; hooks and UIs use it, the run loop never does.
 from __future__ import annotations
 
 import copy
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -32,7 +32,7 @@ from .tools import (
 from .types import JSON
 
 __all__ = ["BUILTIN_NAMES", "FAMILIES", "Family", "ToolDefinition", "ToolDisplay",
-           "ToolRegistry", "builtin_definitions"]
+           "ToolRegistry", "ToolSurface", "builtin_definitions"]
 
 Family = Literal["internal", "jobs", "executor"]
 FAMILIES: tuple[Family, ...] = ("internal", "jobs", "executor")
@@ -81,6 +81,33 @@ class ToolRegistry:
     def schemas(self, *, history_search: bool = True) -> list[JSON]:
         """Copies of the provider schemas, before mode and reason patches."""
         return [copy.deepcopy(d.schema) for d in self if history_search or not d.needs_history]
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSurface:
+    """Everything one conversation can call at one moment.
+
+    The profile's own surface is fixed. With a ``tool_provider``, a conversation has the
+    profile's tools plus the ones the provider returned last; a new surface replaces the old
+    one whole, so what the model is shown and what is executed cannot disagree.
+    """
+
+    registry: ToolRegistry
+    specs: Mapping[str, ToolSpec]
+    schemas: list[JSON]
+    schemas_without_history: list[JSON]
+    provided: tuple[ToolSpec, ...] = ()
+
+    def schemas_for(self, history_search: bool) -> list[JSON]:
+        return copy.deepcopy(self.schemas if history_search else self.schemas_without_history)
+
+    def exposed(self, history_search: bool) -> frozenset[str]:
+        return self.registry.names(history_search=history_search)
+
+    def meta(self) -> dict[str, tuple[str, str, tuple[str, str | None] | None]]:
+        """Family, kind and card of each tool, as the store writes them on its events."""
+        return {d.name: (d.family, d.kind, (d.display.card, d.display.label))
+                for d in self.registry}
 
 
 # What each built-in is, besides its name. Order is the order the model sees.

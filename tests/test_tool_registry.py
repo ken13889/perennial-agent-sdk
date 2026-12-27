@@ -71,8 +71,8 @@ def _describe(sdk) -> dict:
         "tool_schemas": sdk.tool_schemas,
         "prompt_with_history": sdk._system_prompt(True),
         "prompt_without_history": sdk._system_prompt(False),
-        "exposed": sorted(sdk._exposed),
-        "exposed_without_history": sorted(sdk._exposed_without_history),
+        "exposed": sorted(sdk._profile_surface.exposed(True)),
+        "exposed_without_history": sorted(sdk._profile_surface.exposed(False)),
         "profile_fingerprint": sdk.profile_fingerprint,
     }
 
@@ -116,9 +116,11 @@ async def test_registry_describes_every_tool(config):
             "background_jobs": ("jobs", "jobs", False, False, False),
         }
         assert list(seen) == [s["function"]["name"] for s in sdk.tool_schemas]
-        assert sdk._is_parallel_safe("read_history") and sdk._is_parallel_safe("run_command")
-        assert not sdk._is_parallel_safe("background_jobs")
-        assert not sdk._is_parallel_safe("no_such_tool")
+        surface = sdk._profile_surface
+        assert sdk._is_parallel_safe("read_history", surface)
+        assert sdk._is_parallel_safe("run_command", surface)
+        assert not sdk._is_parallel_safe("background_jobs", surface)
+        assert not sdk._is_parallel_safe("no_such_tool", surface)
     finally:
         await sdk.store.close()
 

@@ -184,6 +184,7 @@ from .tools import (
     TOOL_SCHEMAS,
     SkillSpec,
     ToolDisplay,
+    ToolProvider,
     ToolSpec,
 )
 from .types import (
@@ -231,7 +232,7 @@ __all__ = [
     "CancellableExecutionAdapter", "ReconnectableExecutionAdapter",
     "AgentSDK", "OwnerScope", "SystemScope", "SDKConfig", "ToolResultConfig", "AgentConfig", "AsyncToolConfig", "DatabaseConfig",
     "EndpointConfig", "ClaudeCodeSettings", "EmbeddingConfig", "MemoryConfig", "ToolContext", "ToolResult",
-    "TurnContext", "TurnContextProvider",
+    "TurnContext", "TurnContextProvider", "ToolProvider",
     "ContextAwareExecutionAdapter", "RunResult", "Event", "EVENT_SCHEMA_VERSION", "Message", "Completion", "TOOL_SCHEMAS",
     "JOB_TOOL_SCHEMAS", "ToolSpec", "ToolDisplay", "task_tool", "SkillSpec",
     "AsyncJobController", "JobCancelled", "ExecutionAdapter", "RemoteOperation",

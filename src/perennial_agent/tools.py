@@ -4,7 +4,7 @@ import inspect
 import json
 import math
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -16,6 +16,7 @@ from .types import (
     ExecutionAdapter,
     ToolDispatchResult,
     ToolResult,
+    TurnContext,
 )
 
 # Provider-compatible tool identifier. Anything outside this set is rejected by model
@@ -482,6 +483,11 @@ class SkillSpec:
     @property
     def executable(self) -> bool:
         return self.handler is not None or self.adapter is not None
+
+
+# The tools one conversation has right now, besides those given to ``AgentSDK(tools=)``.
+# Asked at every step of a run, so the answer may differ each time.
+ToolProvider = Callable[[TurnContext], Awaitable[Sequence[ToolSpec]]]
 
 
 def validate_registration(tools: list[ToolSpec], skills: list[SkillSpec]) -> None:

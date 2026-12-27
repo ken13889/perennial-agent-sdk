@@ -305,6 +305,22 @@ async def test_every_call_of_a_reply_is_returned_and_answered_in_the_same_proces
     assert not model._live, "a finished reply releases its process"
 
 
+async def test_a_changed_tool_list_reopens_the_process(tmp_path):
+    fake = FakeClaude([("call", "lookup", {"product": "gears"}), ("text", "12 gears.")])
+    model = ClaudeCodeModel(endpoint(tmp_path), runner=fake)
+    history = [{"role": "user", "content": "gears?"}]
+    reply = await complete(model, history, tools=TOOLS)
+    history += [{"role": "assistant", "content": "", "tool_calls": reply.tool_calls},
+                {"role": "tool", "tool_call_id": "toolu_001", "content": "12"}]
+    added = [*TOOLS, {"type": "function", "function": {
+        "name": "search", "description": "Search.", "parameters": {"type": "object"}}}]
+    final = await complete(model, history, tools=added)
+    assert final.content == "12 gears." and final.raw["claude_code"]["mode"] == "reseeded"
+    assert TOOL_PREFIX + "search" in fake.turns[1]["options"].allowed_tools
+    assert "[result of call toolu_001]\n12" in fake.turns[1]["prompt"]
+    assert not model._live, "the process with the old tools is closed"
+
+
 async def test_results_for_a_process_that_is_gone_seed_a_new_session(tmp_path):
     fake = FakeClaude([("call", "lookup", {"product": "gears"}), ("text", "12 gears.")])
     history = [{"role": "user", "content": "gears?"}]
