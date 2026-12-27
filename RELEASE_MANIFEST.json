@@ -2,8 +2,8 @@
   "artifact": {
     "build_command": "python -m build --wheel --outdir dist",
     "name": "perennial_agent_sdk-0.2.0-py3-none-any.whl",
-    "sha256": "a65b302f75267c93e3711db6089f517afab410f0fe2d73fe64d739a03965fc49",
-    "size_bytes": 531430
+    "sha256": "5b8f46c538c754154067efb8e748cd67394eb8977a0a0e063b1719d25c9b54c8",
+    "size_bytes": 531549
   },
   "distribution": "perennial-agent-sdk",
   "environment": {
@@ -239,7 +239,7 @@
     "src/perennial_agent/signals.py": "0caf217d2517599231e28f730323700be2e2ccf5464cd2abc1c6a11a2e0fcb46",
     "src/perennial_agent/steps.py": "6517e52eff419f96da24ef710e7cfdc2919ff2d530659ccd6e6879f54188baf5",
     "src/perennial_agent/store.py": "b55d122923dc4bc412acdda45b8740f6c38319d0fdd65e7e4fd308b8f831aa42",
-    "src/perennial_agent/suggestions.py": "16ba4fbffde06e40a4d0a2c254c485075e4d24c3cf00289acb20d3f67b57c036",
+    "src/perennial_agent/suggestions.py": "f6c03c63f25eb86b1b95d1caefa848f8eb090ea31771e0bc2118b212c931db91",
     "src/perennial_agent/telemetry.py": "6316665f5e3a78dc52259debbe5256ff9abbc5747aff36c7f4cc813c6d24e80d",
     "src/perennial_agent/timeline.py": "c4fcffecce97b1531bfe37111c661d23beeaa812296c33ba90b81fd3019cdbc2",
     "src/perennial_agent/tool_registry.py": "39f4f5f04995f41859986f0ab2d54577f4fdbd299920f030f51b48120cacd7cd",
@@ -427,7 +427,7 @@
     "tests/test_signals.py": "9577b438c8f3cb56f7d260f10fe1e00224cade5ee41c370f718737c3ecf30fe3",
     "tests/test_store.py": "2d23e959bd24b050aed3f9e0d6e8d2aa55f909859db4f24a9076f0e3172a6e2b",
     "tests/test_structure_hardening.py": "3d5b7c7a331e9b6968d7fae29c3af9bb34b44a6c5dff7dd5831631d26c5b8546",
-    "tests/test_suggestions.py": "293d02a3a1c4c471a3ae05f4498923500d92656892a0fa2f08e3cacf844e47b9",
+    "tests/test_suggestions.py": "114ff6c6e98a62a4ded0068c6f7f89b810e55039219020fb1b781728fa77b9eb",
     "tests/test_synthetic_delivery.py": "291303d0620b747912a0c32a173cde5a933de4f0c4889fb84b95d4317fc3fe48",
     "tests/test_telemetry.py": "79538f5afaadbeb9cf25ba43e0b126a853427974b77529ba1454a45b486396e8",
     "tests/test_timeline.py": "0928c85f0e3a0294c87562a0b9f10c6dff70d8a8d4601a82559cfe868cac532f",
@@ -444,13 +444,13 @@
     "vendor/vscode/SummaryPrompt.rendered.txt": "77ce67860df5b7574c476bcaf3128d6441c5bb939a124fcb09cab2c24c52d417",
     "vendor/vscode/source_manifest.json": "2f0ee02f2e3f860fa1d771fdb7eea56087968d845408b9818ccbd8f9620747a7"
   },
-  "generated_at": "2026-12-27T21:31:01.812203+00:00",
+  "generated_at": "2026-12-27T22:09:04.607485+00:00",
   "source": {
     "branch": "live-tools",
-    "commit": "cf0f0d0ebde939fd9b98287ae828c5b2934c99e8",
-    "commit_subject": "Add suggest_tool_or_skill, schema revision 36, and release 0.2.0",
+    "commit": "67ae26e4c3f4793b6db1d36f5dac2b65f925b790",
+    "commit_subject": "Refuse suggested schemas that are not plain JSON",
     "file_count": 431,
-    "tree_sha256": "46d468ec128bb110195e8be01109e6ec423d70ae5a3ff39a395d5c36d3a43941",
+    "tree_sha256": "7475d5653cd12e8e277dd34a23d3c226d665d36ffca6832f6ecacc888cbec13e",
     "working_tree_dirty": false
   },
   "version": "0.2.0"
