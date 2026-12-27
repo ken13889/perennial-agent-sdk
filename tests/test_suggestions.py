@@ -105,6 +105,9 @@ async def test_a_run_records_the_suggestion_and_goes_on(config):
     ({"input_schema": {}}, "must describe an object"),
     ({"input_schema": {"type": "object", "properties": {"a": {"type": "strin"}}}}, "properties/a/type"),
     ({"input_schema": {"type": "object", "description": "x" * 60_000}}, "longer than"),
+    ({"input_schema": {"type": "object", "maxProperties": float("inf")}}, "finite numbers"),
+    ({"input_schema": {"type": "object", "description": "\ud800"}}, "valid Unicode"),
+    ({"input_schema": {"type": "object", "$schema": 5}}, "$schema must be"),
     ({"problem": "a\0b"}, "NUL"),
 ])
 async def test_a_bad_call_is_refused_with_a_reason_and_writes_nothing(config, changes, says):

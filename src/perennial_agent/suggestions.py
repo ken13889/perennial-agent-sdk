@@ -40,8 +40,15 @@ def schema_problem(schema: JSON) -> str | None:
     from jsonschema.validators import validator_for
     if schema.get("type") != "object":
         return 'input_schema must describe an object: {"type": "object", "properties": {...}}'
-    if len(json_text(schema)) > MAX_SCHEMA_CHARS:
+    try:
+        text = json_text(schema)
+        text.encode()
+    except ValueError:  # a number that overflows, or half of a surrogate pair
+        return "input_schema must be plain JSON, with finite numbers and valid Unicode"
+    if len(text) > MAX_SCHEMA_CHARS:
         return f"input_schema is longer than {MAX_SCHEMA_CHARS} characters"
+    if not isinstance(schema.get("$schema", ""), str):
+        return "$schema must be the URI of a JSON Schema dialect"
     try:
         validator_for(schema).check_schema(schema)
     except SchemaError as exc:
